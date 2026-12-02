@@ -37,6 +37,7 @@ from typing import Any
 
 import pytest
 from git_maintenance_helpers import git_maintenance_off_entries
+from redaction_structured_cases import github_classic
 
 from kiro_crew.apps.builtins.dev_fleet import release_worktree, repository, runtime
 from kiro_crew.dashboard.handlers import worktree as dash_worktree
@@ -251,6 +252,12 @@ def _install(
         return filter_key
 
     monkeypatch.setattr(release_worktree, "_checkout_filter", _filter)
+
+
+def _shell_quoted(path: str) -> str:
+    from kiro_crew.shell_quoting import shell_quoted
+
+    return shell_quoted(path)
 
 
 @pytest.fixture(autouse=True)
@@ -701,7 +708,7 @@ async def test_a_worktree_add_timeout_removes_nothing_and_says_how_to_clear_it(r
     dest = release_worktree.worktree_path(repo)
     assert got["ok"] is False and got["code"] == "git_failed"
     assert "may still be finishing" in got["error"]
-    assert f"git worktree remove -f -f {dest}" in got["error"]
+    assert f"git worktree remove -f -f {_shell_quoted(dest)}" in got["error"]
     assert not any(
         a[:2] in (["worktree", "remove"], ["worktree", "prune"]) for a in fake.run_git_calls
     )
@@ -718,7 +725,7 @@ async def test_a_refused_tree_git_cannot_remove_is_left_with_how_to_clear_it(rep
     got = await release_worktree.create_release_worktree()
     dest = release_worktree.worktree_path(repo)
     assert got["ok"] is False and got["code"] == "git_failed"
-    assert f"git worktree remove -f -f {dest}" in got["error"]
+    assert f"git worktree remove -f -f {_shell_quoted(dest)}" in got["error"]
     assert Path(dest).is_dir(), "the tree was deleted by path after git refused to remove it"
     assert ["worktree", "prune"] not in fake.run_git_calls
 
@@ -1378,7 +1385,7 @@ async def test_real_git_a_credential_shaped_filter_name_is_redacted_from_the_ref
     home.mkdir()
     env = _fixture_env(home)
     clone = _origin_with_tag(tmp_path, env, "v0.10.0")
-    token = "ghp_" + "a" * 36
+    token = github_classic(seed=71)
     assert _git(env, clone, "config", "--local", f"filter.{token}.smudge", "cat").returncode == 0
     monkeypatch.setattr(repository, "_repo", lambda: str(clone))
 

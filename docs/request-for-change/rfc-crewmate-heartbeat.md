@@ -1,12 +1,12 @@
 ---
 title: Crewmate heartbeat -- an opt-in wake that keeps the crewmate working on its own, quietly by default
-status: accepted
+status: implemented
 author: buluoray
 created: 2026-10-15
-last-audited: 2026-10-21
-audited-at: 85a081707c
+last-audited: 2026-11-20
+audited-at: cdb601611f
 doc-pr: 20934
-implementation-prs: [21172]
+implementation-prs: [21172, 25476, 26401]
 tracking-issues: []
 supersedes: []
 superseded-by: []
@@ -14,7 +14,7 @@ superseded-by: []
 
 # RFC: Crewmate heartbeat
 
-- Status: accepted. See the history below for what was accepted when.
+- Status: implemented. Accepted (see the history below for what was accepted when) and shipped in [#21172](https://github.com/kirodotdev/KiroCrew/pull/21172), merged 2026-10-21 (`member_goals.HEARTBEAT_INTERVALS`, `dashboard/goal_reminder.py`); the 2026-10-29 and 2026-10-31 amendments shipped in #25476 and #26401.
 - Audit: every claim about code was checked on 2026-10-21. Claims about main
   were checked at `85a081707c`. Claims about the implementation were checked
   against [#21172](https://github.com/kirodotdev/KiroCrew/pull/21172), first at
@@ -105,7 +105,9 @@ turn, since the stop would cancel a turn that had already been paid for; the
 cron timer itself stops firing once the event is set. A wake that fires while a
 monitor loop that will fire again is bound to the thread starts no turn either:
 between two loop cycles the thread is idle, and the loop already drives that
-work. That answer is the work ledger's own (`ledger_wake.worker_looping`). A wake never interrupts
+work. That answer is the work ledger's own (`ledger_wake.worker_loop_will_fire`): an active
+bounded loop with budget left counts, but a work-ledger patrol in its person-wait hold does
+not, since a held tick fires no turn and the hold has no bound. A wake never interrupts
 the user or the crewmate.
 
 The prompt carries the goal block (`member_goals.progress_block`). Right under
@@ -308,7 +310,7 @@ before this change reads with `heartbeat` off and the default interval.
 | Crew removal removes a crewmate's check-in jobs | `agent_admin/crew_removal._remove_goal_check_ins` |
 | The gateway's stop signal | `kiro_crew.shutdown_event` |
 
-### Added by #21172 only (not on main)
+### Added by #21172 only (not on main at `85a081707c`; merged 2026-10-21)
 
 | Fact | Where |
 |---|---|
@@ -317,7 +319,7 @@ before this change reads with `heartbeat` off and the default interval.
 | The wake prompt, with the silent-end line under the goal block | `goal_reminder.heartbeat_prompt` |
 | No new milestones while a milestones card waits on the user | `goal_reminder.milestones_card_waiting` |
 | The stopping skip, once, after the wake's reads | `goal_reminder.gateway_stopping` |
-| The monitor-loop skip | `goal_reminder._monitor_loop_drives`, through `ledger_wake.worker_looping` |
+| The monitor-loop skip | `goal_reminder._monitor_loop_drives`, through `ledger_wake.worker_loop_will_fire` |
 | Worker session or small steps | `goal_reminder.member_has_session_tools`, through `agent_sdk.agent_specs.session_mcp_server_is_disabled` |
 | The credits wording: "Each run uses credits." on the check-ins page; "Heartbeat (each run uses credits)" on the card | `en.json` `goals_heartbeat_credits`; `change_card_catalog.py` |
 | The Heartbeat in the offer after milestones are confirmed (amended 2026-10-29: since #25476 it is offered when a goal is saved, `goal_setup.kickoff_prompt`; the offer after milestones names only the three reminders, `goal_setup.milestones_prompt`) | `goal_setup.py` |

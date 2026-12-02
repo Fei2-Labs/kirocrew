@@ -30,6 +30,7 @@ from kiro_crew.subagent_command_authority import (
     CommandIdentity,
     SubagentCommandAuthority,
 )
+from kiro_crew.testing.synthetic_credentials import github_classic
 
 
 class _FinishUnavailableCoordinator(MemoryRunCoordinator):
@@ -477,7 +478,7 @@ async def test_keyed_batch_rejection_completion_failure_is_not_delivered() -> No
 
 @pytest.mark.asyncio
 async def test_rejected_execution_redacts_error_before_return_and_persistence() -> None:
-    secret = "AKIAIOSFODNN7EXAMPLE"
+    secret = github_classic()
 
     class CredentialRejectingManager(_RejectingManager):
         def spawn(self, task: str, **kwargs: Any) -> _Info:
@@ -685,7 +686,7 @@ async def test_waiting_execution_rejection_finishes_durable_command() -> None:
 
 @pytest.mark.asyncio
 async def test_waiting_execution_rejection_redacts_durable_reason() -> None:
-    secret = "AKIAIOSFODNN7EXAMPLE"
+    secret = github_classic()
     coordinator = MemoryRunCoordinator()
     authority = SubagentCommandAuthority(coordinator, _Manager(register_spawn=False))
     identity = _identity("waiting-redacted")
@@ -858,7 +859,7 @@ async def test_lookup_response_redacts_stored_spawn_task() -> None:
     coordinator = MemoryRunCoordinator()
     authority = SubagentCommandAuthority(coordinator, _Manager())
     identity = _identity("redacted-task")
-    secret = "AKIAIOSFODNN7EXAMPLE"
+    secret = github_classic()
 
     await authority.spawn(identity, f"inspect {secret}")
 
@@ -984,7 +985,7 @@ async def test_batch_rejection_preserves_wave_metadata_and_routes_one_event() ->
     manager = _RejectingManager()
     authority = SubagentCommandAuthority(coordinator, manager)
     identity = _identity("batch-rejection")
-    agent_secret = "AKIAIOSFODNN7EXAMPLE"
+    agent_secret = github_classic()
 
     result = await authority.spawn(
         identity,
@@ -1295,7 +1296,7 @@ async def test_keyed_release_runs_blocking_manager_cleanup_off_the_event_loop() 
 
 @pytest.mark.asyncio
 async def test_control_result_is_redacted_before_return_and_persistence() -> None:
-    secret = "AKIAIOSFODNN7EXAMPLE"
+    secret = github_classic()
 
     class _SecretManager(_Manager):
         async def steer_run(self, run_id: str, message: str) -> tuple[bool, str]:

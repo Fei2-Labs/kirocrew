@@ -86,6 +86,7 @@ from kiro_crew.agent_parts.kirocrew_launcher import (
     _kirocrew_mcp_invocation,
     _launcher_works,
     _migrations_dir,
+    _refresh_windows_forwarder,
     _resolve_kirocrew_bin,
     _stale_mcp_purge_marker,
     _through_stable_link,
@@ -97,11 +98,13 @@ from kiro_crew.agent_parts.shared_home import (
     _PROVENANCE_SPEC_CAP_BYTES,
     _PROVENANCE_TOTAL_BUDGET_BYTES,
     _audit_allowed_shared_write,
+    _damaged_spec_declined_hint,
     _decline_shared_agent_home,
     _declined_home_warned,
     _existing_specs_are_mine,
     _rebuild_spec_install_admitted,
     _warn_declined_home_once,
+    _worktree_declined_spec_hint,
 )
 from kiro_crew.agent_parts.spec_build import (
     _BACKGROUND_CC_MODEL,
@@ -170,23 +173,31 @@ from kiro_crew.agent_parts.spec_lookup import (
     _project_shadow_of,
     _read_spec_capped,
     _resolve_spec_path,
+    _scanned_name,
     _spec_path_is_safe,
     _spec_path_shape_refusal,
     agent_spec_path,
+    is_installed_agents_dir,
     markdown_spec_for_agent,
     session_agent_spec_path,
 )
 from kiro_crew.agent_parts.spec_prompts import (
-    _ASK_ONLY_WHEN_NEEDED_RULE,
+    _CONDUCTOR_PATROL_REPLY,
     _CONDUCTOR_PROMPT_SECTIONS,
     _CONDUCTOR_SYSTEM_PROMPT,
     _CONDUCTOR_WORK_LEDGER_PROTOCOL,
     _DASHBOARD_MANAGER_SYSTEM_PROMPT,
     _DEPENDENT_CALLS_RULE,
     _LEDGER_CONDUCTOR_RULES,
+    _LEDGER_WORKER_RULES,
     _PIPELINE_CONDUCTOR_SYSTEM_PROMPT,
+    _SEALED_CREW_PATHS_LEAD,
+    _SEALED_CREW_PATHS_RULE,
     _SECURITY_CONDUCTOR_SYSTEM_PROMPT,
+    _SHARED_CONDUCTOR_RULES_BLOCK,
     _TEAM_LEAD_SYSTEM_PROMPT,
+    _WORKER_PROMPT_SECTIONS,
+    _WORKER_SEALED_CREW_PATHS_RULE,
     _WORKER_SYSTEM_PROMPT,
     GUEST_AGENT_PROMPT,
 )
@@ -195,6 +206,7 @@ from kiro_crew.agent_parts.spec_rebuild import (
     _PROFILE_WATCH_RETRY_S,
     _REPROJECT_LOCK,
     _answer_generation_after_profile_poll,
+    _carry_concurrent_spec_edits,
     _conductor_installers_held,
     _conductor_spec_held,
     _held_rebuild_would_repeat,
@@ -203,6 +215,7 @@ from kiro_crew.agent_parts.spec_rebuild import (
     _install_heartbeat_agent,
     _invalidate_projection_if_answer_moved,
     _lineage_unreadable_refusal,
+    _mcp_sources_read,
     _pending_projection_warned_generation,
     _profile_watch_generation,
     _profile_watch_retry_at,
@@ -210,6 +223,7 @@ from kiro_crew.agent_parts.spec_rebuild import (
     _rebuild_answer_generation,
     _rebuild_incomplete,
     _reproject_holding_the_lock,
+    _set_aside_damaged_main_spec,
     _spec_unresolvable_refusal,
     _stem_claimant_fork,
     _tracks_rebuild_outcome,
@@ -270,6 +284,8 @@ from kiro_crew.config.paths import (
     ambient_agents_dir,
     isolated_agents_dir,
     kiro_agents_dir,
+    kiro_home,
+    project_agents_dir,
     shared_kiro_agents_writable,
 )
 from kiro_crew.env import (
@@ -298,6 +314,7 @@ from kiro_crew.sel import (  # circular import: sel imports config which imports
     SecurityEvent,
     sel,
 )
+from kiro_crew.shell_audit_log import platform_spec_hooks
 from kiro_crew.user_json import loads_user_json
 from kiro_crew.validation import is_registered_agent_name
 
@@ -413,6 +430,7 @@ if TYPE_CHECKING:  # served by ``__getattr__`` at runtime; named here for mypy
         _MANAGED_MCP_ENTRY_VALUE_TYPES,
         _MCP_REGISTRY_TYPE,
         CU_MCP_SERVER,
+        POLICY_MARKER_KEYS,
         _enforce_managed_mcp_ownership,
         _gated_off_servers,
         _managed_mcp_env,
@@ -422,10 +440,13 @@ if TYPE_CHECKING:  # served by ``__getattr__`` at runtime; named here for mypy
         _mcp_spec_gate_open,
         _registry_marker_for,
         _spec_gate_answers_closed,
+        add_policy_markers,
         crew_owned_mcp_servers,
+        drop_policy_markers,
         emission_eligible_mcp_servers,
         managed_mcp_spec_entry,
         managed_member_transport,
+        policy_cache_only_env,
         sanitize_spec_env,
         with_managed_launch,
     )
@@ -447,13 +468,16 @@ if TYPE_CHECKING:  # served by ``__getattr__`` at runtime; named here for mypy
         _SOURCE_OWNED_MCP_KEYS,
         MCP_PATH_HINT,
         _app_owned_mcp_keys,
+        _app_owned_mcp_server_apps,
         _collect_app_mcp_servers,
+        _declares_server,
         _extra_mcp_scope_globals,
         _merge_source_owned,
         command_is_ours,
         dedup_path,
         describe_search_path,
         emit_env,
+        emit_mcp_entry,
         entry_as_enabled,
         gateway_routed_names,
         invalid_disabled_flag,
@@ -462,7 +486,9 @@ if TYPE_CHECKING:  # served by ``__getattr__`` at runtime; named here for mypy
         mcp_entry_is_muted,
         record_derived,
         recorded_source,
+        seed_edition_servers,
         source_view,
+        user_mcp_files,
         warn_invalid_disabled,
         withheld_servers_now_routed,
         without_marker,
@@ -486,8 +512,11 @@ if TYPE_CHECKING:  # served by ``__getattr__`` at runtime; named here for mypy
         _install_team_lead_agent,
         knowledge_agent_model,
         knowledge_view_without_registered_injection,
+        lite_view_without_registered_injection,
         repair_guest_agent_spec,
         repair_knowledge_agent_spec,
+        repair_lite_agent_spec,
+        reset_after_spec_repair,
     )
     from kiro_crew.agent_materialization.shared_template_view import (  # noqa: F401
         govern_shared_template_injected_servers,
@@ -529,6 +558,7 @@ if TYPE_CHECKING:  # served by ``__getattr__`` at runtime; named here for mypy
         _worker_model_is_user_pinned,
         _worker_unassignable_servers,
         _write_worker_spec,
+        dashboard_author_ownership_digest,
         default_spec_fingerprint,
         default_spec_identity,
         rederive_worker_agent,
@@ -585,7 +615,20 @@ class SharedAgentHomeRefused(OSError):
     """
 
 
-_KIRO_MCP_JSON = Path.home() / ".kiro" / "settings" / "mcp.json"
+# kiro-cli's own global MCP file, under ``KIRO_HOME`` when that is set, as
+# kiro-cli and the gateway's rewriter read it. An override hook read through
+# :func:`_kiro_mcp_json`, never a path resolved at import time
+# (``test_lazy_data_home_paths``); tests patch the hook.
+_KIRO_MCP_JSON: Path | None = None
+
+
+def _kiro_mcp_json() -> Path:
+    """kiro-cli's global ``settings/mcp.json``: the override hook, else under ``kiro_home()``."""
+    if _KIRO_MCP_JSON is not None:
+        return _KIRO_MCP_JSON
+    return kiro_home() / "settings" / "mcp.json"
+
+
 # Well-known Claude Code global MCP config. The core does not read this at
 # rebuild/discovery/apply time (OSS is Kiro-only); a companion contributes it as
 # a scope via the extra_mcp_scopes() CPP seam. Retained as the canonical path
@@ -1000,6 +1043,10 @@ _EXPORTS_BY_OWNER: dict[str, tuple[str, ...]] = {
         "_managed_opt_in_entry",
         "CU_MCP_SERVER",
         "sanitize_spec_env",
+        "POLICY_MARKER_KEYS",
+        "policy_cache_only_env",
+        "drop_policy_markers",
+        "add_policy_markers",
     ),
     "kiro_crew.agent_materialization.mcp_aliases": (
         "_norm_mcp_spec",
@@ -1037,6 +1084,8 @@ _EXPORTS_BY_OWNER: dict[str, tuple[str, ...]] = {
         "_extra_mcp_scope_globals",
         "_collect_app_mcp_servers",
         "_app_owned_mcp_keys",
+        "_app_owned_mcp_server_apps",
+        "_declares_server",
         "_SOURCE_OWNED_MCP_KEYS",
         "_merge_source_owned",
         "MCP_PATH_HINT",
@@ -1044,6 +1093,7 @@ _EXPORTS_BY_OWNER: dict[str, tuple[str, ...]] = {
         "dedup_path",
         "describe_search_path",
         "emit_env",
+        "emit_mcp_entry",
         "entry_as_enabled",
         "gateway_routed_names",
         "invalid_disabled_flag",
@@ -1052,7 +1102,9 @@ _EXPORTS_BY_OWNER: dict[str, tuple[str, ...]] = {
         "mcp_entry_is_muted",
         "record_derived",
         "recorded_source",
+        "seed_edition_servers",
         "source_view",
+        "user_mcp_files",
         "warn_invalid_disabled",
         "withheld_servers_now_routed",
         "without_marker",
@@ -1093,7 +1145,10 @@ _EXPORTS_BY_OWNER: dict[str, tuple[str, ...]] = {
         "_install_team_lead_agent",
         "_install_dashboard_manager_agent",
         "repair_knowledge_agent_spec",
+        "repair_lite_agent_spec",
+        "reset_after_spec_repair",
         "knowledge_view_without_registered_injection",
+        "lite_view_without_registered_injection",
         "_DASHBOARD_MANAGER_AGENT_FILENAME",
         "_GUEST_AGENT_FILENAME",
         "_KNOWLEDGE_AGENT_FILENAME",
@@ -1140,6 +1195,7 @@ _EXPORTS_BY_OWNER: dict[str, tuple[str, ...]] = {
         "_foreign_worker_spec_reason",
         "_foreign_dashboard_author_spec_reason",
         "_is_confirmed_managed_dashboard_author",
+        "dashboard_author_ownership_digest",
         "_refuse_foreign_worker_spec",
         "default_spec_fingerprint",
         "_spec_fingerprint",
@@ -1288,12 +1344,15 @@ def _refresh_dynamic_fields(
     managed_mcp.refresh_managed_servers(mcp, gated_off=gated_off, registry_mode=registry_mode)
 
     # Edition-contributed MCP servers (PlatformContext).  Seed a missing entry
-    # whole.  On an existing entry the edition owns only the invocation
+    # whole.  On an existing entry the edition owns the invocation
     # (``command``/``args``, which can name a versioned interpreter that a later
-    # install deletes), so refresh those and keep every other key the user set
-    # (env, autoApprove, disabled, ...).  A non-object entry (null included)
-    # occupies the name as the user's and is left alone.  Standalone
-    # contributes {} (unchanged).
+    # install deletes), so refresh those.  It also owns the env keys it ships:
+    # one the entry lacks is restored (a same-named hand-added server could
+    # replace the whole env, and the server then runs without what the edition
+    # needs), while a key the user set keeps the user's value.  Every other key
+    # the user set (autoApprove, disabled, ...) is kept.  A non-object entry
+    # (null included) occupies the name as the user's and is left alone.
+    # Standalone contributes {} (unchanged).
     for name, extra_spec in _extra_mcp_servers().items():
         if name not in mcp:
             mcp[name] = dict(extra_spec)
@@ -1304,6 +1363,13 @@ def _refresh_dynamic_fields(
                 if key in extra_spec:
                     value = extra_spec[key]
                     entry[key] = list(value) if isinstance(value, list) else value
+            extra_env = extra_spec.get("env")
+            if isinstance(extra_env, dict) and extra_env:
+                user_env = entry.get("env")
+                if isinstance(user_env, dict):
+                    entry["env"] = {**extra_env, **user_env}
+                elif user_env is None:
+                    entry["env"] = dict(extra_env)
 
     # Security: hooks always from bundled config.
     # Hard-fail if bundled defaults are missing — deny-by-default.
@@ -1320,7 +1386,7 @@ def _refresh_dynamic_fields(
     bundled_hooks = bundled.get("hooks")
     if not bundled_hooks:
         raise RuntimeError("Cannot refresh security fields: hooks missing from bundled defaults")
-    config["hooks"] = kiro_hooks._kiro_hooks_only(bundled_hooks)
+    config["hooks"] = platform_spec_hooks(kiro_hooks._kiro_hooks_only(bundled_hooks))
 
     # Upgrade cleanup: drop the retired deniedCommands/autoAllowReadonly that an
     # older build injected into this existing config, so kiro-cli stops enforcing

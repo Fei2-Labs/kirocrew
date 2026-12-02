@@ -1,11 +1,13 @@
-"""Per-turn and per-broadcast work answered from a memo, without changing an answer.
+"""Per-turn, per-broadcast and per-boot work answered from a memo, without changing an answer.
 
 Each memo below sits on a path that runs several times a turn or on every slots
 broadcast with the GIL held (on the event loop, for the preview): the skills off
 switch rebuilt the whole config per catalog read, the disabled-app filter resolved
 real paths for every skill per read, and every slot's last-message preview hashed
-the whole message. Each test pins both halves: the repeated call skips the work,
-and a change to any input the answer depends on is still seen.
+the whole message. Gateway boot rebuilt it once per builtin app for the adoption
+markers and once per clone-host check for the registry list. Each test pins both
+halves: the repeated call skips the work, and a change to any input the answer
+depends on is still seen.
 """
 
 from __future__ import annotations
@@ -16,10 +18,16 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
+from redaction_structured_cases import github_classic
+from skills_helpers import _settled
 
 from kiro_crew import skill_trust
 from kiro_crew.config import paths
 from kiro_crew.config.loader import KiroCrewConfig
+
+# A GitHub token with a valid checksum, which the plan redacts. An AWS key ID
+# stays visible as an identifier, so it cannot show that a value is redacted.
+_SECRET_TOKEN = github_classic(seed=37)
 
 
 @pytest.fixture
@@ -177,6 +185,61 @@ class TestTurnTimeouts:
         assert turn_dispatch.chat_turn_timeout_secs() == CHAT_TURN_TIMEOUT
 
 
+def _write_file(path: Path, data: dict) -> None:
+    staged = path.with_name(path.name + ".tmp")
+    staged.write_text(json.dumps(data))
+    staged.replace(path)
+
+
+def _marker(state: str) -> dict:
+    return {
+        "state": state,
+        "repository": "https://github.com/example/app-one.git",
+        "commit": "a" * 40,
+        "addedName": False,
+        "setRepository": False,
+        "removedLocal": False,
+    }
+
+
+class TestBootPathReads:
+    """Gateway boot asks these once per builtin app and once per clone-host check."""
+
+    def test_adoption_markers_are_built_once_per_config_change(self, data_home, monkeypatch):
+        from kiro_crew.apps.builtin_adoption_state import read_adoption_markers
+
+        # Overlay only, so the marker comes from the effective config, not the base file.
+        overlay = data_home / "config.local.json"
+        _write_file(overlay, {"agent": {"apps_builtin_adoption": {"app-one": _marker("granting")}}})
+        for _ in range(2):
+            assert read_adoption_markers()["app-one"]["state"] == "granting"
+        rebuilds = _count_rebuilds(monkeypatch)
+        for _ in range(5):
+            markers = read_adoption_markers()
+            assert markers["app-one"]["state"] == "granting"
+            markers["app-one"]["state"] = "adopted"  # a caller's edit stays its own
+        assert rebuilds == []
+        _write_file(overlay, {"agent": {"apps_builtin_adoption": {"app-one": _marker("adopted")}}})
+        assert read_adoption_markers()["app-one"]["state"] == "adopted"
+
+    def test_registries_are_built_once_per_config_change(self, data_home, monkeypatch):
+        from kiro_crew.apps.registry_pipeline.sources import _effective_registries
+
+        repo = "https://git.example.com/team/apps.git"
+        _write_file(data_home / "config.json", {"registries": [{"name": "team", "repo": repo}]})
+        for _ in range(2):
+            assert [reg.repo for reg in _effective_registries()] == [repo]
+        rebuilds = _count_rebuilds(monkeypatch)
+        for _ in range(5):
+            rows = _effective_registries()
+            assert [reg.repo for reg in rows] == [repo]
+            rows[0].repo = "https://git.example.com/other/apps.git"  # stays this caller's
+        assert rebuilds == []
+        moved = "https://git.example.com/moved/apps.git"
+        _write_file(data_home / "config.json", {"registries": [{"name": "team", "repo": moved}]})
+        assert [reg.repo for reg in _effective_registries()] == [moved]
+
+
 def _skill(root: Path, key: str) -> None:
     path = root / key / "SKILL.md"
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -190,7 +253,9 @@ class TestVisibleRows:
         root = tmp_path / "skills"
         _skill(root, "app-one/kept")
         _skill(root, "app-two/hidden")
-        loader = opened(SkillsLoader(skills_path=root, install_builtins=False))
+        # Settled: a cold catalog answers [] once its 2 s budget runs out, which a
+        # loaded Windows runner can reach before these two skills are listed.
+        loader = _settled(opened(SkillsLoader(skills_path=root, install_builtins=False)))
         monkeypatch.setattr(loader, "_get_disabled_app_names", lambda: frozenset({"app-two"}))
         resolved = []
         real = loader._owning_app
@@ -201,6 +266,14 @@ class TestVisibleRows:
 
         monkeypatch.setattr(loader, "_owning_app", counting)
         return loader, resolved
+
+    def test_the_rows_are_listed_however_slow_the_first_walk(self, tmp_path, monkeypatch, opened):
+        from kiro_crew import skills as sk
+
+        # A walk that outlasts the cold budget, as on a loaded Windows runner.
+        monkeypatch.setattr(sk, "_COLD_CATALOG_WAIT_SECS", 0.0)
+        loader, _resolved = self._loader(tmp_path, monkeypatch, opened)
+        assert [name for name, _p, _w in loader._iter_visible()] == ["app-one/kept"]
 
     def test_the_same_catalog_is_filtered_once(self, tmp_path, monkeypatch, opened):
         loader, resolved = self._loader(tmp_path, monkeypatch, opened)
@@ -304,13 +377,13 @@ class TestLastMessagePreview:
     def test_an_equal_string_in_another_object_answers_the_same(self):
         from kiro_crew.dashboard import chat_utils_display as cud
 
-        text = "token AKIAIOSFODNN7EXAMPLE in a message " * 3
+        text = f"token {_SECRET_TOKEN} in a message " * 3
         twin = "".join(list(text))
         assert twin is not text
         assert cud._redacted_preview(text, 80) == cud._redacted_preview(twin, 80)
-        assert "AKIAIOSFODNN7EXAMPLE" not in cud._redacted_preview(twin, 80)
+        assert _SECRET_TOKEN not in cud._redacted_preview(twin, 80)
 
-    def test_a_changed_exempt_host_set_is_seen(self, monkeypatch):
+    def test_a_changed_token_parameter_exemption_is_seen(self, monkeypatch):
         from kiro_crew.dashboard import chat_utils_display as cud
 
         text = "see https://tenant.example.com/view and more"
@@ -320,9 +393,11 @@ class TestLastMessagePreview:
         monkeypatch.setattr(
             cud, "_display_redaction_cache_key", lambda *a, **k: keys.append(1) or real(*a, **k)
         )
-        monkeypatch.setattr(cud, "_exempt_exact_hosts", lambda: frozenset({"tenant.example.com"}))
+        monkeypatch.setattr(
+            cud, "_token_param_exempt_prefixes", lambda: ("https://tenant.example.com/",)
+        )
         cud._redacted_preview(text, 80)
-        assert keys, "a new exempt-host set must miss the object memo"
+        assert keys, "a new token-parameter exemption must miss the object memo"
 
     def test_retained_text_is_bounded_by_characters(self, monkeypatch):
         from kiro_crew.dashboard import chat_utils_display as cud
@@ -343,8 +418,10 @@ class TestLastMessagePreview:
     def test_the_redaction_context_is_held_once(self, monkeypatch):
         from kiro_crew.dashboard import chat_utils_display as cud
 
-        # A fresh host set per call, as the policy reader builds one.
-        monkeypatch.setattr(cud, "_exempt_exact_hosts", lambda: frozenset({"a.example.com"}))
+        # A fresh prefix tuple per call, as the policy reader builds one.
+        monkeypatch.setattr(
+            cud, "_token_param_exempt_prefixes", lambda: ("https://a.example.com/",)
+        )
         texts = [f"message number {i}" for i in range(50)]
         for text in texts:
             cud._redacted_preview(text, 80)
@@ -355,7 +432,9 @@ class TestLastMessagePreview:
             len(entry) == 3 and isinstance(entry[1], int)
             for entry in cud._display_preview_by_object.values()
         )
-        monkeypatch.setattr(cud, "_exempt_exact_hosts", lambda: frozenset({"b.example.com"}))
+        monkeypatch.setattr(
+            cud, "_token_param_exempt_prefixes", lambda: ("https://b.example.com/",)
+        )
         cud._redacted_preview(texts[0], 80)
         assert len(cud._display_preview_by_object) == 1, "a new context empties the map"
 

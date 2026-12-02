@@ -20,7 +20,6 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import time
 from pathlib import Path
 
 import pytest
@@ -356,8 +355,36 @@ def _require_codex_acp(*, with_node: bool = False) -> None:
         )
 
 
+def _record_driver_drains(
+    monkeypatch: pytest.MonkeyPatch, argv: list[str]
+) -> list[tuple[object, str]]:
+    """Record the timeout and the outcome of every pipe drain on the process run as *argv*.
+
+    Records only, so every thread may pass through it; other processes' drains are untouched.
+    The entry is appended on the calling thread before the call returns or raises.
+    """
+    drains: list[tuple[object, str]] = []
+    real = subprocess.Popen.communicate
+
+    def communicate(self, *args, **kwargs):
+        if self.args != argv:
+            return real(self, *args, **kwargs)
+        try:
+            result = real(self, *args, **kwargs)
+        except subprocess.TimeoutExpired:
+            drains.append((kwargs.get("timeout"), "timed out"))
+            raise
+        drains.append((kwargs.get("timeout"), "returned"))
+        return result
+
+    monkeypatch.setattr(subprocess.Popen, "communicate", communicate)
+    return drains
+
+
 @pytest.mark.skipif(not hasattr(os, "getpgid"), reason="POSIX process groups only")
-def test_the_driver_runner_reaps_descendants_on_the_timeout_path():
+def test_the_driver_runner_reaps_descendants_on_the_timeout_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """The leak the outer bound exists to prevent, driven end to end.
 
     A parent that spawns a sleeping grandchild and hangs stands in for driver, codex-acp and
@@ -380,10 +407,16 @@ def test_the_driver_runner_reaps_descendants_on_the_timeout_path():
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as w:
         script = Path(w) / "parent.py"
         script.write_text(parent, encoding="utf-8")
-        started = time.monotonic()
-        result = _run_driver_reaping_group([sys.executable, str(script)], timeout=5, cwd=w)
-        # The bound is the control here, and the reap must not add a long second wait.
-        assert time.monotonic() - started < 90
+        argv = [sys.executable, str(script)]
+        drains = _record_driver_drains(monkeypatch, argv)
+        result = _run_driver_reaping_group(argv, timeout=5, cwd=w)
+        # The bound is the control here: the first drain runs out its 5 s, and the reap
+        # must leave no live writer on the pipes, so the second drain returns on EOF
+        # instead of waiting out its own 60 s bound.
+        assert drains == [(5, "timed out"), (60, "returned")], (
+            f"driver pipe drains were {drains}: the reap left a process holding the "
+            "driver's pipes, so draining them waited out the whole second bound"
+        )
         reported = (result.stdout or "").strip().splitlines()[0].split()
         grandchild = int(reported[0])
         assert len(reported) == 2, (
@@ -1483,7 +1516,7 @@ try:
         out["steer_reached_model"] = any("STEER-MID-TURN" in e.get("body", "") for e in log[(held or [0])[0] + 1:])
         out["close"] = a.call("session/close", {"sessionId": sid})
         mark = len(a.frames)
-        out["load_same"] = a.call("session/load", {"sessionId": sid, "cwd": work, "mcpServers": []})
+        out["load_same"] = a.call("session/resume", {"sessionId": sid, "cwd": work, "mcpServers": []})
         a.until(lambda m: False, 3)
         out["load_same_replay"] = "TURN-ONE-PELICAN" in json.dumps(since(a, mark, sid))
         out["recall_same"] = a.call("session/prompt", {"sessionId": sid, "prompt": text("RECALL-SAME: which word?")})
@@ -1497,7 +1530,7 @@ if out.get("sid"):
     try:
         b.call("initialize", {"protocolVersion": 1, "clientCapabilities": {"fs": {}}})
         mark = len(b.frames)
-        out["load_fresh"] = b.call("session/load", {"sessionId": sid, "cwd": work, "mcpServers": []})
+        out["load_fresh"] = b.call("session/resume", {"sessionId": sid, "cwd": work, "mcpServers": []})
         b.until(lambda m: False, 3)
         out["load_fresh_replay"] = "TURN-ONE-PELICAN" in json.dumps(since(b, mark, sid))
         out["recall_fresh"] = b.call("session/prompt", {"sessionId": sid, "prompt": text("RECALL-FRESH: which word?")})
@@ -1615,7 +1648,7 @@ def test_real_codex_acp_compact_pair_reads_as_started_then_completed(codex_turns
 
 @pytest.mark.real_adapter
 def test_real_codex_acp_closed_session_loads_again(codex_turns):
-    """Codex's membership in ``ACP_BACKENDS_SESSION_SHARING``: close, then load restores."""
+    """Codex's membership in ``ACP_BACKENDS_SESSION_SHARING``: close, then resume restores."""
     m, ctx = codex_turns, codex_turns["_context"]
     close = m.get("close") or {}
     assert "result" in close and not close.get("error"), ctx

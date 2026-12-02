@@ -11,15 +11,31 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
-import tempfile
 import unittest
+from typing import Any
 
+import pytest
 from aiohttp import web
-from backend import routes
 from sage_lib import discovery, store
 
+from kiro_crew.apps.builtins.code_review_sage.tests.backend_routes_helpers import (
+    _load_routes_module,
+)
 from kiro_crew.apps.builtins.code_review_sage.tests.fixtures import OwnerRequest
+
+#: This test's own copy of ``backend/routes.py``, bound by ``_fresh_routes``.
+routes: Any
+
+
+@pytest.fixture(autouse=True)
+def _fresh_routes():
+    """Give each test its own copy of ``backend/routes.py``, named inside the package.
+
+    The handlers keep process state on the module, so a fresh copy per test starts that
+    state empty and nothing one test leaves there reaches the next.
+    """
+    global routes
+    routes = _load_routes_module()
 
 
 class _FakeRequest(OwnerRequest):
@@ -74,8 +90,13 @@ class TestPullRequestRef(unittest.TestCase):
 
 
 class TestRepoEndpointWithPullRequest(unittest.IsolatedAsyncioTestCase):
+    @pytest.fixture(autouse=True)
+    def _per_test_dirs(self, tmp_path):
+        """Hand ``setUp`` pytest's per-test directory; pytest removes it."""
+        self._tmp_path = tmp_path
+
     def setUp(self):
-        self.tmp = tempfile.mkdtemp()
+        self.tmp = str(self._tmp_path)
         self._old = os.environ.get("KIROCREW_HOME")
         os.environ["KIROCREW_HOME"] = self.tmp
         store.ensure_layout()
@@ -85,7 +106,6 @@ class TestRepoEndpointWithPullRequest(unittest.IsolatedAsyncioTestCase):
             os.environ.pop("KIROCREW_HOME", None)
         else:
             os.environ["KIROCREW_HOME"] = self._old
-        shutil.rmtree(self.tmp, ignore_errors=True)
 
     async def test_pins_the_repo_and_reports_the_pull_request(self):
         resp = await routes._handle_repos(_FakeRequest(  # type: ignore[arg-type]

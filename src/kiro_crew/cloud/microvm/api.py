@@ -424,13 +424,13 @@ def list_microvms(
     next_token = ""
     while True:
         # 50, which is this parameter's own documented maximum -- botocore's model
-        # says ``{'min': 1, 'max': 50}``. 100 is refused outright:
+        # says ``{'min': 1, 'max': 50}``. A larger value is refused outright:
         #   ValidationException: Value '100' at 'maxResults' failed to satisfy
         #   constraint: Member must have value less than or equal to 50
-        # so the call never returned a page. This list is an ORPHAN sweep's only
-        # input, and a sweep that cannot list is one that reports every leaking VM
-        # as absent -- which is why it was failing closed on an unreadable list
-        # rather than reporting zero orphans. Measured against the real service.
+        # and the call returns no page. This list is an ORPHAN sweep's only input,
+        # and a sweep that cannot list would report every leaking VM as absent, so
+        # an unreadable list fails closed rather than reporting zero orphans.
+        # Measured against the real service.
         args = ["--max-results", str(MAX_LIST_RESULTS)]
         if next_token:
             args += ["--next-token", next_token]
@@ -911,25 +911,17 @@ def image_version_status(
 def staging_dir(prefix: str) -> Iterator[Path]:
     """A private directory for a file the AWS CLI must read by name.
 
-    Cut by the app that provides the ``transfer_staging`` seam, under the
-    ``aws-control-staging`` root, which every agent sandbox masks, so a same-UID
-    sandboxed agent cannot read a control secret or an activation code while the
-    call runs. A ``0600`` file in the shared temp directory does not stop that,
+    Cut under the gateway's own transfer staging root
+    (:mod:`kiro_crew.deploy.transfer_staging`), which every agent sandbox masks, so a
+    same-UID sandboxed agent cannot read a control secret or an activation code while
+    the call runs. A ``0600`` file in the shared temp directory does not stop that,
     because the agent runs as the same user. The CLI child is granted this one
-    directory through ``visible_dirs``. Removed on exit.
-
-    Refused, with :class:`RuntimeError`, when no app provides the seam: falling back
-    to the shared temp directory would hand the secret to that same agent.
+    directory through ``visible_dirs``. Removed on exit. A root that cannot be cut
+    raises; there is never a fallback to the shared temp directory.
     """
-    from kiro_crew.apps import seams
+    from kiro_crew.deploy.transfer_staging import pinned_staging
 
-    staging = seams.transfer_staging()
-    if staging is None:
-        raise RuntimeError(
-            "no sandbox-masked staging root is available, so no secret is written: "
-            "the app that provides the transfer_staging seam is not installed"
-        )
-    with staging.pinned_staging(prefix) as (path, _fd):
+    with pinned_staging(prefix) as (path, _fd):
         yield Path(path)
 
 

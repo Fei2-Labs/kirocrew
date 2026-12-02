@@ -1,6 +1,6 @@
 """Reading installed apps: the app list, one app's row, enablement, and agent ownership.
 
-``list_apps``, ``get_app``, ``app_enabled_state`` / ``is_app_enabled`` / ``app_disabled``,
+``list_apps``, ``get_app``, ``app_enabled_state`` / ``is_app_enabled``,
 the source and provenance setters, and which installed app owns an agent and whether a
 session bound to it may run (``owning_app_for_agent``, ``app_command_agent_refusal``).
 
@@ -17,9 +17,10 @@ import logging
 import stat
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from kiro_crew.apps.composer_action_grants import composer_action_grant_row
+from kiro_crew.apps.desktop_capabilities import desktop_capabilities_grant_row
 from kiro_crew.apps.execution import shipped_builtin_app_root
 from kiro_crew.apps.link_open_grants import link_open_grant_row
 from kiro_crew.apps.link_preview_grants import link_preview_grant_row
@@ -28,9 +29,11 @@ from kiro_crew.apps.manager_records import (
     APP_MANIFEST_FILENAME,
     INSTALLED_META_FILENAME,
     InstalledApp,
+    InstalledRecordShapeError,
     _approved_grants_row,
     _is_sidecar_entry,
     _read_installed,
+    _recorded_app_names,
     _write_installed,
     app_dir,
     apps_dir,
@@ -136,18 +139,23 @@ def _app_display_name(app_name: str) -> str:
     return label if isinstance(label, str) and label.strip() else app_name
 
 
-def _screened_spec_path(path: Path) -> Path | None:
+def _screened_spec_path(path: Path, *, canonical_gate: bool = False) -> Path | None:
     """*path* as the screened canonical path to read, or None when the screen refuses.
 
     :func:`kiro_crew.hooks.validate_file_path` reads a link's own target before
     anything resolves it, so a link into a protected location or an untrusted share
-    is refused without being followed; the hardened reader then reads the canonical
-    path the screen returned.
+    is refused without being followed; the caller then reads the canonical path
+    the screen returned. *canonical_gate* answers inline off the event loop,
+    with no resolver-pool submission.
     """
     from kiro_crew import hooks
 
     try:
-        screened = hooks.validate_file_path(str(path))
+        # Passed only when set: a default call keeps the one-argument shape stand-ins take.
+        if canonical_gate:
+            screened = hooks.validate_file_path(str(path), canonical_gate=True)
+        else:
+            screened = hooks.validate_file_path(str(path))
     except (OSError, ValueError):
         return None
     return None if screened is None else Path(screened)
@@ -211,11 +219,15 @@ def app_command_agent_refusal(owner: str, agent: str) -> str | None:
     if registration == "unverifiable":
         return f"{app} can't run: {others[0]}"
     if registration == "ambiguous":
+        from kiro_crew.apps import bridges  # bridges imports this module
+        from kiro_crew.dashboard.side_readonly_spec import _home_relative
+
+        folder = _home_relative(bridges._kiro_agents_dir())
         where = ", ".join(others) if others else f'the other agent named "{agent}"'
         return (
-            f'{app} can\'t run: another agent in ~/.kiro/agents is also named "{agent}", '
+            f'{app} can\'t run: another agent in {folder} is also named "{agent}", '
             f"so {app}'s agent can't be told apart from it. Rename or remove {where} "
-            "in ~/.kiro/agents, then run the command again from the command palette."
+            f"in {folder}, then run the command again from the command palette."
         )
     if registration != "ok":
         return (
@@ -234,7 +246,9 @@ class AgentOwner:
     enabled: bool
 
 
-def _owner_json(path: Path) -> dict[str, Any] | None:
+def _owner_json(
+    path: Path, *, admit_hardlinked: Callable[[str, bytes], bool] | None = None
+) -> dict[str, Any] | None:
     """*path* parsed as a JSON object for the owner lookup, or None when refused.
 
     Every file the lookup reads -- an app's ``installed.json``, its ``app.json``
@@ -242,17 +256,29 @@ def _owner_json(path: Path) -> dict[str, Any] | None:
     before anything follows a link (:func:`_screened_spec_path`) and read through
     the hardened, audited agent-spec reader. A link into a protected location, an
     oversized file and a document that is not an object all read as None.
+
+    *admit_hardlinked* is given only for a file under a shipped builtin's package
+    root. An installer that hardlinks package files leaves those with a second
+    link, so such a file is admitted when it is the app's ``app.json`` or a
+    declared agent spec and its bytes match the installed RECORD digest
+    (:func:`kiro_crew.skills_discovery._builtin_app_file_admission`). A
+    hardlinked file anywhere else stays refused.
     """
     from kiro_crew.agent_discovery import _read_agent_spec
 
     screened = _screened_spec_path(path)
     if screened is None:
         return None
-    data = _read_agent_spec(screened, operation="app_agent_owner", source="unknown")
+    extra: dict[str, Any] = {}
+    if admit_hardlinked is not None:
+        extra["admit_hardlinked"] = admit_hardlinked
+    data = _read_agent_spec(screened, operation="app_agent_owner", source="unknown", **extra)
     return data if isinstance(data, dict) else None
 
 
-def _app_agent_names(app_name: str, manifest: AppManifest, app_root: Path) -> set[str]:
+def _app_agent_names(
+    app_name: str, manifest: AppManifest, app_root: Path, *, shipped: bool = False
+) -> set[str]:
     """Every name *app_name*'s own agents are selected by, for attributing a binding.
 
     Each agent's declared ``name`` (its file stem when it declares none), plus the
@@ -260,18 +286,27 @@ def _app_agent_names(app_name: str, manifest: AppManifest, app_root: Path) -> se
     names either is recognised. Attribution only, never an authorization: a
     templated spec still names its agent here, unlike the command-agent check in
     :mod:`kiro_crew.apps.manifest`. A path escaping the app root, and a spec the
-    screened read refuses (:func:`_owner_json`), contribute nothing.
+    screened read refuses (:func:`_owner_json`), contribute nothing. *shipped*
+    marks a shipped builtin's package root: its hardlinked ``app.json`` and the
+    specs that pass the path screen are admitted by their RECORD digest.
     """
     from kiro_crew.apps import bridges  # bridges imports this module
     from kiro_crew.apps.manifest import _app_path_refusal, screen_app_path
 
     names: set[str] = set()
     screened_root = screen_app_path(app_root) if manifest.agents else None
-    for rel in manifest.agents:
-        rel = str(rel)
-        if not rel or _app_path_refusal(rel, app_root, screened_root):
-            continue
-        data = _owner_json(app_root / rel)
+    accepted = [
+        rel
+        for rel in map(str, manifest.agents)
+        if rel and not _app_path_refusal(rel, app_root, screened_root)
+    ]
+    admit = None
+    if shipped:
+        from kiro_crew.skills_discovery import _builtin_app_file_admission
+
+        admit = _builtin_app_file_admission(app_root, [APP_MANIFEST_FILENAME, *accepted])
+    for rel in accepted:
+        data = _owner_json(app_root / rel, admit_hardlinked=admit)
         if data is None:
             continue
         name = data.get("name", Path(rel.replace("\\", "/")).stem)
@@ -304,26 +339,61 @@ def owning_app_for_agent(agent: str) -> AgentOwner | None:
         entries = sorted(apps_dir().iterdir())
     except OSError:
         return None
+    from kiro_crew.build_reuse import reuse
+
     for entry in entries:
         if _is_sidecar_entry(entry.name):
             continue
         try:
-            raw_meta = _owner_json(entry / INSTALLED_META_FILENAME)
-            if raw_meta is None:
+            # One session start asks this for each of its sub-agent targets.
+            declared = reuse(
+                ("app-agents", str(entry)),
+                functools.partial(_declared_agents, entry),
+                weight=lambda kept: len(str(entry))
+                + (len(kept[0]) + sum(map(len, kept[2])) if kept else 0),
+            )
+            if declared is None:
                 continue
-            root = shipped_builtin_app_root(entry.name) or entry
-            raw_manifest = _owner_json(root / APP_MANIFEST_FILENAME)
-            if raw_manifest is None:
+            label, enabled, names = declared
+            if agent not in names:
                 continue
-            manifest = AppManifest.from_dict(raw_manifest)
-            if not manifest.agents or agent not in _app_agent_names(entry.name, manifest, root):
-                continue
-            label = manifest.displayName.strip() or entry.name
-            enabled = bool(InstalledApp.from_dict(raw_meta).enabled)
             return AgentOwner(entry.name, label, enabled)
         except Exception:  # noqa: BLE001 - one unreadable app must not hide the others
             logger.debug("agent owner lookup skipped app %s", entry.name, exc_info=True)
     return None
+
+
+def _declared_agents(entry: Path) -> tuple[str, bool, frozenset[str]] | None:
+    """*entry*'s label, whether it is enabled and the agent names it declares, or
+    ``None`` when *entry* is not a readable app (:func:`owning_app_for_agent`).
+
+    Only those three are returned, so a caller that keeps the answer keeps no
+    manifest. Every read is screened (:func:`_owner_json`), from where registration
+    reads it. An app that declares no agent answers no names, and its label and
+    state are not read.
+    """
+    raw_meta = _owner_json(entry / INSTALLED_META_FILENAME)
+    if raw_meta is None:
+        return None
+    shipped_root = shipped_builtin_app_root(entry.name)
+    root = shipped_root or entry
+    shipped = shipped_root is not None
+    admit = None
+    if shipped:
+        from kiro_crew.skills_discovery import _builtin_app_file_admission
+
+        admit = _builtin_app_file_admission(root, [APP_MANIFEST_FILENAME])
+    raw_manifest = _owner_json(root / APP_MANIFEST_FILENAME, admit_hardlinked=admit)
+    if raw_manifest is None:
+        return None
+    manifest = AppManifest.from_dict(raw_manifest)
+    if not manifest.agents:
+        return "", False, frozenset()
+    names = frozenset(_app_agent_names(entry.name, manifest, root, shipped=shipped))
+    if not names:
+        return "", False, names
+    label = manifest.displayName.strip() or entry.name
+    return label, bool(InstalledApp.from_dict(raw_meta).enabled), names
 
 
 def missing_agent_reason(agent: str, *, member: str = "") -> str:
@@ -352,6 +422,14 @@ def missing_agent_reason(agent: str, *, member: str = "") -> str:
         default = missing_default_agent_explanation(agent)
         if default is not None:
             reason += f" It is agent.default_agent, which setup does not write. {default[1]}"
+        # A linked-worktree gateway is refused the shared agent home, so on a home
+        # with no specs the definition was never written: say so, and what to do.
+        try:
+            from kiro_crew.agent import _worktree_declined_spec_hint
+
+            reason += _worktree_declined_spec_hint()
+        except Exception:  # noqa: BLE001 - the hint is a label, never a gate
+            logger.debug("no worktree hint for a missing agent %r", agent, exc_info=True)
         return reason
     if not owner.enabled:
         return (
@@ -367,16 +445,34 @@ def missing_agent_reason(agent: str, *, member: str = "") -> str:
 
 def list_apps() -> list[dict[str, Any]]:
     """Return metadata for all installed apps."""
+    # Deferred: frame_sources stays off an MCP server's pre-list import budget.
+    from kiro_crew.apps.agent_tool_grants import agent_tools_grant_row  # noqa: PLC0415
+    from kiro_crew.apps.app_workflows import workflows_grant_row  # noqa: PLC0415
+    from kiro_crew.apps.aws_cli_operations import aws_cli_grant_row  # noqa: PLC0415
+    from kiro_crew.apps.browser_recipes import browser_recipes_grant_row  # noqa: PLC0415
+    from kiro_crew.apps.browser_sdk import browser_grant_row  # noqa: PLC0415
+    from kiro_crew.apps.browser_sites import browser_sites_grant_row  # noqa: PLC0415
+    from kiro_crew.apps.frame_sources import frame_sources_grant_row  # noqa: PLC0415
+    from kiro_crew.apps.github_cli_commands import github_cli_grant_row  # noqa: PLC0415
+    from kiro_crew.apps.host_data_grants import host_data_grant_row  # noqa: PLC0415
+    from kiro_crew.apps.kiro_operations import kiro_operations_grant_row  # noqa: PLC0415
+    from kiro_crew.apps.members_grant import members_grant_row  # noqa: PLC0415
+
     root = apps_dir()
-    if not root.is_dir():
+    names = _recorded_app_names(root)
+    if not names:
         return []
     orphaned_set = detect_orphaned_builtins()
     adoption_markers = _adoption_rows_context()
     result: list[dict[str, Any]] = []
-    for entry in sorted(root.iterdir()):
-        if _is_sidecar_entry(entry.name) or not entry.is_dir():
+    for entry in (root / name for name in names):
+        try:
+            meta = _read_installed(entry.name)
+        except InstalledRecordShapeError as exc:
+            # One damaged record must not take the whole listing down; it is left
+            # on disk untouched and named in the log.
+            logger.warning("Skipping app %s in the listing: %s", entry.name, exc)
             continue
-        meta = _read_installed(entry.name)
         if not meta:
             continue
         # Also load manifest for full info
@@ -423,6 +519,18 @@ def list_apps() -> list[dict[str, Any]]:
             **selection_action_grant_row(entry.name, manifest_data),
             **worker_auto_approve_grant_row(entry.name, manifest_data),
             **user_session_reach_grant_row(entry.name, manifest_data),
+            **desktop_capabilities_grant_row(entry.name, manifest_data),
+            **frame_sources_grant_row(entry.name, manifest_data),
+            **browser_sites_grant_row(entry.name, manifest_data),
+            **kiro_operations_grant_row(entry.name, manifest_data),
+            **members_grant_row(entry.name, manifest_data),
+            **agent_tools_grant_row(entry.name, manifest_data),
+            **github_cli_grant_row(entry.name, manifest_data),
+            **aws_cli_grant_row(entry.name, manifest_data),
+            **workflows_grant_row(entry.name, manifest_data),
+            **host_data_grant_row(entry.name, manifest_data),
+            **browser_grant_row(entry.name, manifest_data),
+            **browser_recipes_grant_row(entry.name, manifest_data),
             "manifest": manifest_data,
         }
         # Include migratedTo if non-empty
@@ -433,12 +541,26 @@ def list_apps() -> list[dict[str, Any]]:
             app_info["orphaned"] = True
         if adoption_markers is not None:
             _add_adoption_row(app_info, entry.name, meta, manifest_data, adoption_markers)
+        _add_shadowed_builtin_row(app_info, entry.name, meta)
         result.append(app_info)
     return result
 
 
 def get_app(name: str) -> dict[str, Any] | None:
     """Return full metadata for a single installed app, or None."""
+    # Deferred: frame_sources stays off an MCP server's pre-list import budget.
+    from kiro_crew.apps.agent_tool_grants import agent_tools_grant_row  # noqa: PLC0415
+    from kiro_crew.apps.app_workflows import workflows_grant_row  # noqa: PLC0415
+    from kiro_crew.apps.aws_cli_operations import aws_cli_grant_row  # noqa: PLC0415
+    from kiro_crew.apps.browser_recipes import browser_recipes_grant_row  # noqa: PLC0415
+    from kiro_crew.apps.browser_sdk import browser_grant_row  # noqa: PLC0415
+    from kiro_crew.apps.browser_sites import browser_sites_grant_row  # noqa: PLC0415
+    from kiro_crew.apps.frame_sources import frame_sources_grant_row  # noqa: PLC0415
+    from kiro_crew.apps.github_cli_commands import github_cli_grant_row  # noqa: PLC0415
+    from kiro_crew.apps.host_data_grants import host_data_grant_row  # noqa: PLC0415
+    from kiro_crew.apps.kiro_operations import kiro_operations_grant_row  # noqa: PLC0415
+    from kiro_crew.apps.members_grant import members_grant_row  # noqa: PLC0415
+
     meta = _read_installed(name)
     if not meta:
         return None
@@ -467,12 +589,34 @@ def get_app(name: str) -> dict[str, Any] | None:
         **selection_action_grant_row(name, manifest_data),
         **worker_auto_approve_grant_row(name, manifest_data),
         **user_session_reach_grant_row(name, manifest_data),
+        **desktop_capabilities_grant_row(name, manifest_data),
+        **frame_sources_grant_row(name, manifest_data),
+        **browser_sites_grant_row(name, manifest_data),
+        **kiro_operations_grant_row(name, manifest_data),
+        **members_grant_row(name, manifest_data),
+        **agent_tools_grant_row(name, manifest_data),
+        **github_cli_grant_row(name, manifest_data),
+        **aws_cli_grant_row(name, manifest_data),
+        **workflows_grant_row(name, manifest_data),
+        **host_data_grant_row(name, manifest_data),
+        **browser_grant_row(name, manifest_data),
+        **browser_recipes_grant_row(name, manifest_data),
         "manifest": manifest_data,
     }
     adoption_markers = _adoption_rows_context()
     if adoption_markers is not None:
         _add_adoption_row(row, name, meta, manifest_data, adoption_markers)
+    _add_shadowed_builtin_row(row, name, meta)
     return row
+
+
+def _add_shadowed_builtin_row(app_info: dict[str, Any], name: str, meta: InstalledApp) -> None:
+    """Set ``app_info["shadowedBuiltin"]`` when a still-running built-in shares the name."""
+    from kiro_crew.apps.builtin_shadow import shadowed_builtin_notice
+
+    notice = shadowed_builtin_notice(name, meta)
+    if notice:
+        app_info["shadowedBuiltin"] = notice
 
 
 def _adoption_rows_context() -> dict[str, Any] | None:
@@ -590,11 +734,25 @@ def app_enabled_state(name: str) -> bool | None:
     healthy app's routes and modules on the next tick. That reader has 24 callers and
     ``get_app``/``list_apps`` 63, so it is not made tri-state here; the reconciler
     confirms absence through THIS function instead and defers on unknown.
+
+    A record that is itself a link is screened as :func:`_owner_json` screens it before
+    anything follows it, and a refused link reads as None. A regular record is read
+    unscreened, so the gate's fence over the whole apps folder (one entry there that
+    cannot be stat'd) cannot make every installed app unknown.
     """
     meta_path = app_dir(name) / INSTALLED_META_FILENAME
     try:
+        record = meta_path
+        if meta_path.is_symlink() or is_link_or_junction(meta_path):
+            screened = _screened_spec_path(meta_path, canonical_gate=True)
+            if screened is None:
+                logger.warning(
+                    "Metadata path %s is refused by the sensitive-path screen", meta_path
+                )
+                return None
+            record = screened
         try:
-            st = meta_path.stat()
+            st = record.stat()
         except FileNotFoundError:
             # A dangling link is a path that EXISTS and whose target cannot be
             # seen, which is not the same as nothing being there. Both predicates
@@ -615,7 +773,7 @@ def app_enabled_state(name: str) -> bool | None:
         if not stat.S_ISREG(st.st_mode):
             logger.warning("Metadata path %s is not a regular file", meta_path)
             return None
-        data = json.loads(meta_path.read_text(encoding="utf-8"))
+        data = json.loads(record.read_text(encoding="utf-8"))
         # The owner's disable, kept outside the app's tree, outranks this file.
         return bool(InstalledApp.from_dict(data).enabled) and not owner_disabled(name)
     # No `json.JSONDecodeError` member: it subclasses ValueError, so pairing the two is
@@ -634,25 +792,6 @@ def is_app_enabled(name: str) -> bool:
     """
     meta = _read_installed(name)
     return bool(meta and meta.enabled)
-
-
-# The builtin that owns the Task Runner page. Its routes are host-owned, so the
-# start paths read this app's switch themselves (see ``app_disabled``).
-TASK_RUNNER_APP = "projects"
-
-TASK_RUNNER_DISABLED_MESSAGE = "Task Runner is disabled. Enable it in Library to start tasks."
-
-
-def app_disabled(name: str) -> bool:
-    """True only when the app is installed and switched off.
-
-    Not ``not is_app_enabled(name)``: that is also True when no record exists,
-    and a host-owned surface (Task Runner on a headless host or in tests) runs
-    without one. Only an explicit ``enabled: false`` reads as disabled here.
-    Read-only, like :func:`is_app_enabled`.
-    """
-    meta = _read_installed(name)
-    return meta is not None and not meta.enabled
 
 
 @holds_app_record_locks

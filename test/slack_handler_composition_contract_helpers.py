@@ -119,9 +119,9 @@ class _Slack(MockSlackClient):
         self._maybe_fail("post_ephemeral")
         return await super().post_ephemeral(channel, user_id, text, blocks, thread_ts)
 
-    async def stop_stream(self, channel, ts, final_text=None):
+    async def stop_stream(self, channel, ts, final_text=None, blocks=None):
         self._maybe_fail("stop_stream")
-        return await super().stop_stream(channel, ts, final_text)
+        return await super().stop_stream(channel, ts, final_text, blocks)
 
     async def update_message(self, channel, ts, text):
         self._maybe_fail("update_message")
@@ -356,7 +356,11 @@ class _Config:
 
     def __init__(self) -> None:
         self.slack = SimpleNamespace(
-            reactions_enabled=True, show_thinking=True, sessions_limit=10, reactions={}
+            reactions_enabled=True,
+            show_thinking=True,
+            show_timing_footer=True,
+            sessions_limit=10,
+            reactions={},
         )
         self.agent = SimpleNamespace(default_agent="")
         self.raw: dict = {}

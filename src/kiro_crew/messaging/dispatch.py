@@ -54,6 +54,7 @@ from kiro_crew.executors import (
 from kiro_crew.hooks import (
     HOOK_REPLY,
 )
+from kiro_crew.llm_helpers import record_interaction_event
 from kiro_crew.memory_stores import UnknownMemoryStore
 from kiro_crew.messaging import turn_ceiling
 from kiro_crew.messaging.dispatch_admission import (
@@ -240,6 +241,16 @@ def build_directive_consumer(
         # turn owes the thread no empty-turn notice.
         return outcome.ends_turn
 
+    def _claim_parked(input_digest: str, not_before: float) -> dict[str, Any] | None:
+        # The out-of-band half ``messaging.directive_tracker`` uses on a backend
+        # whose tool calls carry no trusted tool name (KAS). It claims only from
+        # THIS consumer's own session, so the tracker never names a session.
+        # Deferred import, for the same cycle as the applier above.
+        from kiro_crew.directive_queue import claim
+
+        return claim(session_key, input_digest, not_before=not_before)
+
+    setattr(_consume, "claim_parked", _claim_parked)
     return _consume
 
 
@@ -441,6 +452,8 @@ class ChannelTurns:
     * ``notice(reply_to, session_key, provider)`` -- post-turn threshold handling.
     * ``surface()`` -- runs after the record of a turn that opened its conversation.
     * ``restricted(session_key)`` -- whether a shutdown refusal may NOT be spooled.
+    * ``blocks_reads(session_key)`` -- whether the turn's prompt takes NO memory or
+      lessons (a ``temporary`` conversation). Unset, every turn reads, as before.
     * ``slot_state()`` -- the dashboard state the crew-log opener reads the slot's
       workspace from; defaults to ``dispatcher.dashboard_state``.
     * ``approvals`` -- the grant and the window sweep (:class:`Approvals`).
@@ -459,6 +472,7 @@ class ChannelTurns:
         notice: Callable[[Any, str, Any], Awaitable[None]] | None = None,
         surface: Callable[[], Awaitable[None]] | None = None,
         restricted: Callable[[str], Awaitable[bool]] | None = None,
+        blocks_reads: Callable[[str], Awaitable[bool]] | None = None,
         conv_log: Any = None,
         slot_state: Callable[[], Any] | None = None,
         approvals: Approvals = Approvals(),
@@ -473,6 +487,7 @@ class ChannelTurns:
         self._notice = notice
         self._surface = surface
         self._restricted = restricted
+        self._blocks_reads = blocks_reads
         self._conv_log = conv_log
         self._slot_state = slot_state
         self._approvals = approvals
@@ -488,6 +503,7 @@ class ChannelTurns:
         prepare: Callable[[Any, str], Awaitable[str]] | None = None,
         monitor: MonitorWake | None = None,
         skill_trigger_text: str | None = None,
+        quick_prompts: bool = True,
     ) -> TurnOutcome:
         """Answer *text* from *asker*, rendering into *renderer*.
 
@@ -499,6 +515,8 @@ class ChannelTurns:
         idempotent, and an empty answer ends the turn EMPTY with nothing recorded.
         *skill_trigger_text*, when given, is what skill triggers match instead of
         *text*: a turn Kiro Crew generated names the words its sender wrote.
+        *quick_prompts* off sends a leading quick-prompt token as written: a
+        tapped chat option passes it, because the model wrote that label.
 
         Every classified ending returns a :class:`TurnOutcome`. Once the turn body
         is entered only ``CancelledError`` propagates, after the turn is finalized --
@@ -538,6 +556,7 @@ class ChannelTurns:
             prepare=prepare,
             monitor=monitor,
             skill_trigger_text=skill_trigger_text,
+            quick_prompts=quick_prompts,
         )
 
     def _opens_crew_log(self, asker: Asker) -> bool:
@@ -675,6 +694,8 @@ class ChannelTurns:
         quiet: bool = False,
         monitor: MonitorWake | None = None,
         skill_trigger_text: str | None = None,
+        quick_prompts: bool = True,
+        text_injected: bool = False,
     ) -> TurnOutcome:
         """Run one turn from fully resolved inputs; :meth:`answer` resolves them.
 
@@ -683,7 +704,10 @@ class ChannelTurns:
         the mute read with :func:`drive_turn`'s :func:`conversation_is_muted`.
         *quiet* silences the tool-less and memory refusals without touching the
         record, which is all ``ChannelTurn.unprompted`` ever meant.
-        *skill_trigger_text* is handed to ``build_message`` unchanged.
+        *skill_trigger_text* and *quick_prompts* are handed to ``build_message``
+        unchanged. *text_injected* marks a turn whose text the person did not
+        write: its whole prompt goes out as injected context
+        (:mod:`kiro_crew.prompt_segments`), so a picture the text names stays a path.
         """
         channel = self.channel
         sessions = self._sessions
@@ -699,6 +723,13 @@ class ChannelTurns:
         # session is acquired.
         if Drift.NO_GOVERNANCE_BACKSTOP not in drift and not await inbound_permitted(channel):
             return self._outcome(Verdict.DENIED, monitor)
+        from kiro_crew import running_bot_turns
+        from kiro_crew.start_priority import StartPriority  # noqa: F811
+        from kiro_crew.stats import Stats  # in-function: keeps them off the facade
+
+        # Only a message a person sent counts; a loop or monitor wake starts BACKGROUND.
+        if asker.start_priority is StartPriority.FOREGROUND:
+            Stats().inc_message_admitted()
         agent = asker.agent or self._agent()
         if asker.resumed:
             # A resumed session must run as ITSELF: on a cold start ``get_or_create``
@@ -762,6 +793,9 @@ class ChannelTurns:
         # compaction replay fences against the session the replay reacquired, not
         # the first acquisition's entry that an earlier reset already popped.
         _fence_token: Any = None
+        # Built before the wake's own claim, so that claim's resume debt is
+        # recorded too.
+        bracket = TurnBracket(sessions, ctx_builder, session_key)
         if monitor is not None:
             # A wake claims its session WITHOUT waiting, before anything is built: a
             # conversation already in a turn answers BUSY and the wake retries its
@@ -790,6 +824,7 @@ class ChannelTurns:
                 logger.exception("%s monitor session claim failed", channel)
                 return self._outcome(Verdict.FAILED, monitor)
             _acquired = claimed = True
+            bracket.owe_resume(is_new=is_new, resumed=resumed)
             _fence_token = _claim_token
             _turn_provider = provider
             if self._opens_crew_log(asker):
@@ -815,6 +850,7 @@ class ChannelTurns:
                     # A wake owns its claim before the renderer exists, unlike an
                     # inbound turn: fail closed and give the claim back.
                     sessions.release(session_key)
+                    bracket.settle()
                     logger.exception("%s monitor pre-turn setup failed", channel)
                     return self._outcome(Verdict.BUSY, monitor, acquired=True)
                 raise
@@ -823,11 +859,11 @@ class ChannelTurns:
                 getattr(renderer, "capabilities", None),
                 getattr(renderer, "channel_type", "") or channel,
             )
-        bracket = TurnBracket(sessions, ctx_builder, session_key)
         driver: Any = None
         prompt = text
         accumulated = ""
         verdict = Verdict.FAILED
+        bot_turn = object()
         try:
             # ── Hook auto-reply: answer and stop, without acquiring a session ──
             # A ``HOOK_REPLY`` from the context builder's user-defined hooks
@@ -958,6 +994,9 @@ class ChannelTurns:
                         **extra,
                     )
                     _acquired = True
+                    # The claim consumed a one-shot resume: owe its re-sent
+                    # lessons and steering before any await a Stop can cut.
+                    bracket.owe_resume(is_new=is_new, resumed=resumed)
                     # Hold the provider this attempt obtained, for the failure
                     # handler's attribution question. Captured HERE rather than looked
                     # up when a failure is handled: the recovery paths replace a dead
@@ -1043,6 +1082,7 @@ class ChannelTurns:
                         _fence_token,
                     )
                     provider, is_new, resumed = reprojection.claimed
+                    bracket.owe_resume(is_new=is_new, resumed=resumed)
                     _reprojected = _reprojected or reprojection.reprojected
                     if reprojection.superseded or (
                         reprojection.reprojected
@@ -1054,6 +1094,9 @@ class ChannelTurns:
                         )
                         verdict = Verdict.ABANDONED
                         return self._outcome(verdict, monitor, acquired=True)
+                await running_bot_turns.begin_channel(
+                    bot_turn, sessions, session_key, session_agent, extra.get("crew_agent")
+                )
                 if retry_guard is not None:
                     retry_guard.provider = provider
                 if prepare is not None:
@@ -1151,6 +1194,11 @@ class ChannelTurns:
                 # This conversation's own silo comes from the session's RECORDED
                 # binding (``memory_store`` above), never from ``agent``: that is a
                 # kiro-cli template id, a namespace disjoint from ``cfg.agents``.
+                # Temporary reads NO memory: refusing the transcript write alone
+                # would still put stored memories and lessons into this prompt.
+                blocks_reads = self._blocks_reads is not None and await self._blocks_reads(
+                    session_key
+                )
                 # Off-loop: build_message embeds the episodic query (blocking urllib).
                 full_message, _ = await run_in_embed_pool(
                     ctx_builder.build_message,
@@ -1163,15 +1211,21 @@ class ChannelTurns:
                     resumed=resumed,
                     needs_reinjection=needs_reinjection,
                     minimal_context=minimal_context,
+                    blocks_reads=blocks_reads,
                     runtime_source=channel,
                     context_provider=provider,
                     user_display_name=asker.display_name,
                     skill_trigger_text=skill_trigger_text,
+                    quick_prompts=quick_prompts,
                     tab_notices=bracket.tab_notices,
                     **typed_text_span(cancelled_preamble, prompt),
                     # A wake has nobody waiting on it, and a refused one stops its monitor.
                     _admission_timeout=None if monitor else TURN_BUILD_ADMISSION_TIMEOUT_SECS,
                 )
+                if text_injected:
+                    from kiro_crew.prompt_segments import SOURCE_INJECTED, SegmentedPrompt
+
+                    full_message = SegmentedPrompt([(SOURCE_INJECTED, full_message)])
                 # A monitor wake runs with nobody watching: a governance check
                 # that cannot be evaluated refuses the call.
                 tool_gate = build_tool_gate(
@@ -1334,6 +1388,11 @@ class ChannelTurns:
             # recorded a failure, but the context it carried has already landed,
             # and re-arming would inject it a second time on the next turn.
             landed = bracket.landed(driver)
+            if landed:
+                # Per-interaction telemetry, on the landed verdict alone and
+                # before delivery is judged: a reply the channel failed to carry
+                # was still a model turn. On the provider this turn ran on.
+                record_interaction_event(_turn_provider, session_key, channel)
             stop_reason = (
                 (getattr(driver, "last_stop_reason", "") or "")
                 if getattr(driver, "completion_observed", False)
@@ -1497,15 +1556,17 @@ class ChannelTurns:
             # Durability, at the ONE point where the payload is still in memory and
             # the turn is provably unopened. Every other outcome of this dispatch is
             # already recorded somewhere, which is why nothing is spooled on those
-            # paths and why a replay cannot double-answer. Best-effort by
-            # construction: the helper never raises, so a full disk degrades to
-            # today's loss rather than becoming the thing that fails shutdown.
+            # paths and why a replay cannot double-answer. Best-effort: the helper
+            # never raises, so a full disk loses the message rather than failing
+            # shutdown.
+            #
             # ``route.text`` and ONLY ``route.text`` -- never the prompt. The two
             # differ wherever a channel transforms the prompt, and the difference is
             # not cosmetic: WhatsApp's rules mode prepends the group's private
             # operating rules to the model prompt, so spooling the turn text would
-            # quote those rules back into the group in the restart notice. NOT for a
-            # restricted session: an incognito or temporary conversation is a promise
+            # quote those rules back into the group in the restart notice.
+            #
+            # NOT for a restricted session: an incognito or temporary conversation is a promise
             # that nothing persists, and the spool is a durable file holding the
             # message verbatim.
             if monitor is None and not (
@@ -1581,6 +1642,7 @@ class ChannelTurns:
                             exc_info=True,
                         )
         finally:
+            running_bot_turns.end(bot_turn)  # first, so nothing below can skip it; never raises
             # An approval window the driver never awaited -- the prompt went out and
             # the turn then ended before the decider -- has no wait of its own to
             # close it, so it would outlive this turn with its nonce still armed.
@@ -1666,6 +1728,7 @@ async def drive_turn(turn: ChannelTurn, *, sessions: Any, ctx_builder: Any) -> N
             turn.conversation_id,
             route=turn.inbound_route,
             start_priority=turn.start_priority,
+            owner=turn.owner,
             audit_caller=turn.audit_caller,
             origin=turn.origin_conversation,
             display_name=turn.user_display_name,
@@ -1684,6 +1747,7 @@ async def drive_turn(turn: ChannelTurn, *, sessions: Any, ctx_builder: Any) -> N
         is_muted=lambda: conversation_is_muted(sessions, turn),
         quiet=turn.unprompted,
         skill_trigger_text=turn.skill_trigger_text,
+        quick_prompts=turn.quick_prompts,
     )
 
 
@@ -1717,7 +1781,6 @@ if TYPE_CHECKING:  # every owner-defined name in _EXPORTS, for type checkers and
         _breaker_threshold,
     )
     from kiro_crew.messaging.dispatch_tools import (  # noqa: F401
-        _GUEST_RESET_TIMEOUT_SECS,
         _guest_resets_failed,
         _guest_spec_repair_tasks,
         _guest_spec_repairs_finished,
@@ -1738,6 +1801,9 @@ if TYPE_CHECKING:  # names it serves from outside the family, from their homes
     )
     from kiro_crew.agent_sdk.drivers.acp_vocab import (  # noqa: F401
         is_runtime_death,
+    )
+    from kiro_crew.embeddings_shared import (  # noqa: F401
+        warm_embedder_for_person_soon,
     )
     from kiro_crew.history import (  # noqa: F401
         transcript_stem,

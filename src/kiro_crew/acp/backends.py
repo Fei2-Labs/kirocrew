@@ -31,10 +31,12 @@ from enum import Enum
 from typing import Any
 
 from kiro_crew.acp.types import (
+    ACP_BACKEND_ANTIGRAVITY,
     ACP_BACKEND_CLAUDE,
     ACP_BACKEND_CODEX,
     ACP_BACKEND_COPILOT,
     ACP_BACKEND_DEEPSEEK,
+    ACP_BACKEND_MIMOCODE,
     ACP_BACKEND_GOOSE,
     ACP_BACKEND_KAS,
     ACP_BACKEND_KIRO,
@@ -594,9 +596,81 @@ _STRANDS = BackendDescriptor(
     },
 )
 
+_ANTIGRAVITY = BackendDescriptor(
+    id=ACP_BACKEND_ANTIGRAVITY,
+    label="Google Antigravity",
+    experimental=True,
+    dialect=Dialect.SPEC,
+    # ``default`` mode carries a per-tool permission flow (verified on release
+    # 1.4.4) but ``auto_edit``/``yolo`` suppress it, and reads ran without
+    # asking even in ``default`` — no routing guarantee is established here.
+    routing=Routing.UNVERIFIED,
+    signin_command="",
+    install_command="",
+    registry_id="",
+    credential_leaves=(),
+    process_markers=("antigravity",),
+    permission_config_id="",
+    permission_config_value="",
+    capabilities={
+        CAP_SESSION_SHARING: Level.UNAVAILABLE,
+        CAP_REASONING_EFFORT: Level.UNVERIFIED,
+        CAP_TOOL_SEARCH: Level.UNAVAILABLE,
+        CAP_AGENT_PROFILES: Level.UNVERIFIED,
+        CAP_SLASH_COMMANDS: Level.UNVERIFIED,
+        CAP_TURN_USAGE: Level.UNVERIFIED,
+        CAP_BILLING: Level.UNAVAILABLE,
+        CAP_NATIVE_RESUME: Level.UNVERIFIED,
+        CAP_REGISTRY_MODEL_IDS: Level.UNAVAILABLE,
+        CAP_MID_TURN_STEER: Level.UNAVAILABLE,
+    },
+)
+
+_MIMOCODE = BackendDescriptor(
+    id=ACP_BACKEND_MIMOCODE,
+    label="MiMo Code",
+    experimental=True,
+    dialect=Dialect.SPEC,
+    # Xiaomi's own binary serves ACP (``mimo acp``); its tool-permission route
+    # is not measured, so no routing guarantee is established here.
+    routing=Routing.UNVERIFIED,
+    signin_command="",
+    install_command="",
+    registry_id="",
+    credential_leaves=(),
+    process_markers=("mimo",),
+    permission_config_id="",
+    permission_config_value="",
+    capabilities={
+        CAP_SESSION_SHARING: Level.UNAVAILABLE,
+        CAP_REASONING_EFFORT: Level.UNVERIFIED,
+        CAP_TOOL_SEARCH: Level.UNAVAILABLE,
+        CAP_AGENT_PROFILES: Level.UNVERIFIED,
+        CAP_SLASH_COMMANDS: Level.UNVERIFIED,
+        CAP_TURN_USAGE: Level.UNVERIFIED,
+        CAP_BILLING: Level.UNAVAILABLE,
+        CAP_NATIVE_RESUME: Level.UNVERIFIED,
+        CAP_REGISTRY_MODEL_IDS: Level.UNAVAILABLE,
+        CAP_MID_TURN_STEER: Level.UNAVAILABLE,
+    },
+)
+
 _BY_ID: dict[str, BackendDescriptor] = {
     d.id: d
-    for d in (_KIRO, _CLAUDE, _CODEX, _COPILOT, _KAS, _STRANDS, _GOOSE, _OPENCODE, _PI, _DEEPSEEK)
+    for d in (
+        _KIRO,
+        _CLAUDE,
+        _CODEX,
+        _COPILOT,
+        _KAS,
+        _STRANDS,
+        _GOOSE,
+        _OPENCODE,
+        _PI,
+        _DEEPSEEK,
+        _ANTIGRAVITY,
+        _MIMOCODE,
+    )
 }
 
 

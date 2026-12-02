@@ -152,9 +152,11 @@ def _pid_start_token(pid: int) -> str | None:
 
     SUBTRACTIVE ONLY. A live value that differs from the recorded one proves the PID
     was recycled and prunes the entry without a signal; a value that MATCHES never
-    authorizes one, because the tracking file is same-uid-writable and this token is
-    readable from ``/proc`` for any introspectable PID. What authorizes a kill is the
-    argv test plus each arm's own reparent or gateway-liveness condition.
+    authorizes one alone, because the tracking file is same-uid-writable and this token
+    is readable from ``/proc`` for any introspectable PID. What authorizes a kill is the
+    argv test plus each arm's own reparent or gateway-liveness condition, or in the
+    Windows ``kiro_pids.txt`` arm a gone parent and the live parent link, where a match
+    only names the exact process the handle ends.
 
     That rule is also why the Linux value needs no boot scope here: it counts
     ``/proc`` start ticks from BOOT, so a post-reboot PID can repeat an earlier
@@ -575,11 +577,11 @@ def _track_pid(pid: int) -> None:
 def _track_child_pids(pids: Mapping[int, object], parent_pid: int = 0) -> None:
     """Append descendant PIDs to the tracking file as ``child:parent[:start-id]``.
 
-    The third field is the child's process-start identity
-    (:func:`_pid_start_token` -- colon-free, in-process and non-blocking on
-    every platform), recorded so the orphan sweep can prove a PID was
-    recycled before killing it. A child whose identity cannot be read at
-    track time is written in the legacy two-field shape.
+    The third field is the child's process-start identity as the caller
+    captured it (``(start_id, basename)`` records, carried through
+    :func:`_recorded_start_token`), never read again here: a fresh read could
+    be a stranger's that took the number since. A child the caller holds no
+    identity for is written in the legacy two-field shape.
     """
     if not pids:
         return
@@ -592,7 +594,7 @@ def _track_child_pids(pids: Mapping[int, object], parent_pid: int = 0) -> None:
                 key = f"{pid}:{parent_pid}"
                 if any(e == key or e.startswith(key + ":") for e in existing):
                     continue
-                token = _pid_start_token(pid)
+                token = _recorded_start_token(pids[pid])
                 entry = f"{key}:{token}" if token else key
                 f.write(f"{entry}\n")
                 existing.add(entry)

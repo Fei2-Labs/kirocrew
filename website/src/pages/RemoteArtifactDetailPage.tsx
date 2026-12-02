@@ -24,6 +24,7 @@ import { i18nT } from '../i18n/t'
 import { useSandboxDoc } from '../hooks/useSandboxDoc'
 import { useFrameLinkBridge } from '../hooks/useFrameLinkBridge'
 import { useFrameSrc } from '../hooks/useFrameSrc'
+import { useFrameAliveRecovery } from '../hooks/useFrameAliveRecovery'
 import { useSilentLoadWatch } from '../hooks/useSilentLoadWatch'
 
 /** The selection an open comment composer annotates, resolved while it was
@@ -261,7 +262,7 @@ export default function RemoteArtifactDetailPage() {
   const isHtml = ctype.includes('html')
   const isMarkdown = ctype.includes('markdown') || ctype.includes('text/md')
   const srcdoc = useMemo(
-    () => (isHtml && art?.content ? buildSrcdoc({ html: art.content, themeVars, mode: theme, enableComments: true, linkBridge: true }) : null),
+    () => (isHtml && art?.content ? buildSrcdoc({ html: art.content, themeVars, mode: theme, enableComments: true, linkBridge: true, aliveReply: true }) : null),
     [isHtml, art?.content, themeVars, theme],
   )
   // A gateway-served document, not a `blob:` URL — the same reason the artifact
@@ -270,6 +271,9 @@ export default function RemoteArtifactDetailPage() {
   const { url: blobUrl, failed, pending, retry } = useSandboxDoc(srcdoc)
   // Later documents replace the first in place (hooks/useFrameSrc.ts).
   const frameSrc = useFrameSrc(iframeRef, blobUrl)
+  // The browser can reload this frame by itself onto its spent url: re-mint when
+  // the document stops answering (AGENT_PAGE_SANDBOX grants scripts).
+  useFrameAliveRecovery(iframeRef, blobUrl, true, retry)
   // Links in a shared page open through the host after a real click in this
   // frame (the frame itself grants no popups), or through the button it returns.
   const linkChip = useFrameLinkBridge([iframeRef])
@@ -594,7 +598,7 @@ export default function RemoteArtifactDetailPage() {
             ) : (
               <div ref={mdScrollerRef} className="relative rounded-xl border border-border bg-card overflow-auto p-5" style={{ minHeight: 480, height: 'calc(100vh - 240px)' }}>
                 {isMarkdown
-                  ? <div ref={mdPreviewRef} className="msg-content text-sm leading-relaxed"><MarkdownRenderer content={art.content ?? ''} /></div>
+                  ? <div ref={mdPreviewRef} data-hl-scope="" className="msg-content text-sm leading-relaxed"><MarkdownRenderer content={art.content ?? ''} /></div>
                   : <pre className="text-[13px] text-text whitespace-pre-wrap break-words font-mono">{art.content ?? ''}</pre>}
                 {isMarkdown && comments.length > 0 && (
                   <InlineCommentOverlay
@@ -622,6 +626,8 @@ export default function RemoteArtifactDetailPage() {
 
           {sidebarOpen && (
             <CommentsSidebar
+              // Per artifact, like the toolbars above: a box left open on A must not post to B.
+              key={`${provider}/${externalId}`}
               comments={comments}
               loading={commentsQuery.isFetching}
               remoteSyncError={remoteSyncError}

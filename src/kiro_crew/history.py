@@ -139,6 +139,7 @@ from kiro_crew.history_files import (  # noqa: F401 - facade re-exports
     _safe_key,
     _safe_mtime,
     _sessions_dir,
+    archive_segments_of,
     can_hold_tab_id_index_entry,
     transcript_lock_stems,
     transcript_stem,
@@ -638,6 +639,15 @@ class ConversationLog:
         """
         return self._listing_index.has_messages(key)
 
+    def listing_identities(self) -> dict[str, CacheIdentity] | None:
+        """The listing index's cache identity per transcript stem, else None.
+
+        For the rows :meth:`list_sessions_indexed` just returned: as current as those
+        rows and costs no ``stat``. A caller passes one to
+        :meth:`read_file_change_messages` as ``identity``.
+        """
+        return self._listing_index.identities()
+
     def session_mtime(self, key: str) -> float | None:
         """Return the session file's mtime, or None if it can't be stat'd.
 
@@ -722,7 +732,12 @@ class ConversationLog:
         return self._listing_index.warm(should_stop)
 
     def list_sessions_status(self) -> tuple[list[dict], bool]:
-        return self._catalog_projection.list_sessions_status()
+        """:meth:`list_sessions_indexed` plus whether the listing is complete.
+
+        Both answer as the direct scan answers them (see
+        ``SessionListingIndex.list_sessions_status``), as current as :meth:`list_sessions_indexed`.
+        """
+        return self._listing_index.list_sessions_status()
 
     def newest_session_stems(self, max_entries: int) -> tuple[list[tuple[str, float]], bool]:
         return self._catalog_projection.newest_session_stems(max_entries)
@@ -731,9 +746,23 @@ class ConversationLog:
         return self._catalog_projection.agent_usage()
 
     def search_sessions(
-        self, query: str, limit: int = 50, *, keys: Container[str] | None = None
+        self,
+        query: str,
+        limit: int = 50,
+        *,
+        keys: Container[str] | None = None,
+        snippets: bool = True,
+        by_meaning: bool = True,
+        meaning_accept: Callable[[dict], bool] | None = None,
     ) -> list[dict]:
-        return self._catalog_projection.search_sessions(query, limit, keys=keys)
+        return self._catalog_projection.search_sessions(
+            query,
+            limit,
+            keys=keys,
+            snippets=snippets,
+            by_meaning=by_meaning,
+            meaning_accept=meaning_accept,
+        )
 
     def warm_search(self) -> None:
         self._catalog_projection.warm_search()
@@ -752,8 +781,10 @@ class ConversationLog:
     ) -> tuple[int, str] | None:
         return self._catalog_projection._build_folded(key, identity, gen)
 
-    def _iter_message_texts(self, key: str) -> Iterator[str]:
-        return self._catalog_projection._iter_message_texts(key)
+    def _iter_message_texts(
+        self, key: str, *, roles: AbstractSet[str] | None = None
+    ) -> Iterator[str]:
+        return self._catalog_projection._iter_message_texts(key, roles=roles)
 
     _SNIPPET_LEAD = SessionCatalogProjection._SNIPPET_LEAD
     _SNIPPET_TRAIL = SessionCatalogProjection._SNIPPET_TRAIL
@@ -773,8 +804,10 @@ class ConversationLog:
     def read_messages(self, key: str) -> list[dict]:
         return self._read_projection.read_messages(key)
 
-    def read_file_change_messages(self, key: str) -> list[dict]:
-        return self._read_projection.read_file_change_messages(key)
+    def read_file_change_messages(
+        self, key: str, *, identity: CacheIdentity | None = None
+    ) -> list[dict]:
+        return self._read_projection.read_file_change_messages(key, identity=identity)
 
     def read_messages_chained(self, key: str) -> list[dict]:
         return self._read_projection.read_messages_chained(key)
@@ -785,6 +818,24 @@ class ConversationLog:
         See ``TranscriptReadProjection.read_messages_chained_tail``.
         """
         return self._read_projection.read_messages_chained_tail(key, limit)
+
+    def read_newest_first(
+        self, key: str, consume: Callable[[Iterator[dict]], Any], *, chained: bool = False
+    ) -> Any:
+        """``consume`` over the rows newest first, decoding a long transcript only as far back as it reads.
+
+        See ``TranscriptReadProjection.read_newest_first``.
+        """
+        return self._read_projection.read_newest_first(key, consume, chained=chained)
+
+    def read_oldest_first(
+        self, key: str, consume: Callable[[Iterator[dict]], Any], *, chained: bool = False
+    ) -> Any:
+        """``consume`` over the rows oldest first, holding a long transcript one line at a time.
+
+        See ``TranscriptReadProjection.read_oldest_first``.
+        """
+        return self._read_projection.read_oldest_first(key, consume, chained=chained)
 
     def read_messages_chained_full(self, key: str) -> list[dict]:
         """Chained transcript INCLUDING each key's size-rotated archive head.
@@ -874,9 +925,8 @@ class ConversationLog:
 
         removed = bool(deleted)
         archive_dir = _archive_dir(self._dir)
-        stem = _safe_key(key) + ARCHIVE_SEGMENT_DELIMITER
         if archive_dir.exists():
-            for archived in archive_dir.glob(f"{stem}*.jsonl"):
+            for archived in archive_segments_of(archive_dir, _safe_key(key)):
                 archived.unlink()
                 removed = True
         lock_path = self._lock_path(key)
@@ -978,6 +1028,9 @@ class ConversationLog:
 
     def last_row_ts(self, key: str) -> str | None:
         return self._read_projection.last_row_ts(key)
+
+    def last_speech_row_ts(self, key: str) -> str | None:
+        return self._read_projection.last_speech_row_ts(key)
 
     @staticmethod
     def _cache_key_identities(key: str) -> tuple[str, ...]:
@@ -1120,6 +1173,7 @@ class ConversationLog:
     _persist_inline_attachments = _history_append._persist_inline_attachments
     append = _history_append.append
     append_if_absent = _history_append.append_if_absent
+    store_ingested_images = _history_append.store_ingested_images
     _holds_identical_row = _history_append._holds_identical_row
 
     # -- Consolidation marker and retry ledger (``history_marker``).
@@ -1128,6 +1182,8 @@ class ConversationLog:
     _sub_offset_for_generation = staticmethod(_history_marker._sub_offset_for_generation)
     mark_consolidated = _history_marker.mark_consolidated
     advance_consolidation_sub_offset = _history_marker.advance_consolidation_sub_offset
+    prefs_position = _history_marker.prefs_position
+    mark_prefs_consolidated = _history_marker.mark_prefs_consolidated
     unconsolidated_count = _history_marker.unconsolidated_count
     consolidation_counts = _history_marker.consolidation_counts
     consolidated_offset = _history_marker.consolidated_offset
@@ -1137,6 +1193,9 @@ class ConversationLog:
     record_consolidation_failure = _history_marker.record_consolidation_failure
     record_consolidation_environment_failure = (
         _history_marker.record_consolidation_environment_failure
+    )
+    clear_consolidation_environment_backoff = (
+        _history_marker.clear_consolidation_environment_backoff
     )
 
 

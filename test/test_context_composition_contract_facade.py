@@ -179,7 +179,6 @@ _FACADE_IMPORTS: dict[str, tuple[str, str]] = {
     "read_member_briefing": ("kiro_crew.members", "read_member_briefing"),
     "read_member_rules": ("kiro_crew.members", "read_member_rules"),
     "redact_credentials": ("kiro_crew.security", "redact_credentials"),
-    "redact_exfiltration_urls": ("kiro_crew.security", "redact_exfiltration_urls"),
     "render_essentials": ("kiro_crew.member_essential_context", "render_essentials"),
     "render_folder_steering": ("kiro_crew.folder_steering", "render_folder_steering"),
     "render_omission_notice": ("kiro_crew.folder_steering", "render_omission_notice"),
@@ -233,7 +232,7 @@ _BUILDER_MEMBERS: dict[str, tuple[str, str]] = {
     "_remember_startup_lessons": ("method", "(self, session_key: 'str', block: 'str') -> 'None'"),
     "_resolve_agent_prompt": (
         "method",
-        "(self, agent: 'str | None', *, project: 'str | None', mode: 'str', session_key: 'str | None', is_cc: 'bool', private_owner: 'bool', session_start: 'bool') -> 'str'",
+        "(self, agent: 'str | None', *, project: 'str | None', mode: 'str', session_key: 'str | None', private_owner: 'bool', session_start: 'bool') -> 'str'",
     ),
     "_resolve_prompt_templates": (
         "static",
@@ -308,9 +307,9 @@ FACADE_LOGGER = "kiro_crew.context"
 #: The owners the facade composes. A module added or removed changes the
 #: composition, so the set is spelled out rather than globbed.
 OWNER_MODULES = frozenset(
-    """agent_spec budget delivery_records inclusion markers member member_gates
-    output_contract replay sections session_start store_admission tool_names turn
-    turn_message""".split()
+    """agent_spec aws_access budget delivery_records inclusion markers mcp_servers member
+    member_gates output_contract replay sections session_start store_admission tool_names
+    turn turn_message worker_mcp""".split()
 )
 
 

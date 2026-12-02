@@ -29,6 +29,7 @@ import workerPoseB from '../../assets/ghost-poses/pose-6.svg'
 import { api, type MemberRosterRow } from '../../api/client'
 import { isNotFoundError } from '../../api/apiError'
 import { CREW_BOARD_POLL_MS, crewBoardQueryKey } from '../../api/crewBoard'
+import { timedPoll, usePollRule } from '../../lib/pollRule'
 import { retryPolicy } from '../../api/queryClient'
 import { crewDisplayName } from '../../components/AgentSelector'
 import { AUTONUDGE_LOOPS_QUERY_KEY } from '../../components/autoNudgeLoop'
@@ -45,6 +46,7 @@ import { useConfirm } from '../../components/ConfirmDialog'
 import { useGuardedLeave } from '../../components/NavigationLeaveGuard'
 import CrewNotesTab from './CrewNotesTab'
 import MateSessionsList from './MateSessionsList'
+import BotSessionListSwitches from './BotSessionListSwitches'
 import { AnimatePresence, motion, useReducedMotion } from 'framer-motion'
 import CrewWakeSection from '../../components/CrewWakeSection'
 import { crewWakeQueryKey, wakesCrew } from '../../components/crew/wakesCrew'
@@ -57,6 +59,7 @@ import { type MembersPageLayout } from './useMembersPageLayout'
 import { type MembersPageRosterSignals } from './useMembersPageRoster'
 import { type AutomationRecord, type LegacyGoalLoop } from '../../monitoring/automation'
 import { readSessionAutomationSnapshot } from '../../monitoring/sessionAutomationSnapshot'
+import { memoryRoute } from '../settings/memoryRoute'
 
 // Lazy for the same reason as `CrewEditorDialog` in MembersPage.tsx: its fields come from the crew manager page module.
 const CrewProfileSettings = lazy(() => import('./CrewProfileSettings'))
@@ -484,12 +487,13 @@ function CrewPatrolRow({ loop, slotKey, nowTs, onBusyChange }: {
   onBusyChange?: (busy: boolean) => void
 }) {
   const queryClient = useQueryClient()
+  const boardInterval = usePollRule(`crew-board:${slotKey}`, CREW_BOARD_POLL_MS, true, crewBoardQueryKey(slotKey))
   const boardQuery = useQuery({
     queryKey: crewBoardQueryKey(slotKey),
-    queryFn: () => api.crewBoard(slotKey),
+    queryFn: () => timedPoll(`crew-board:${slotKey}`, () => api.crewBoard(slotKey)),
     enabled: !!slotKey,
     // Items close while the tab is open; the count follows at the board's cadence.
-    refetchInterval: CREW_BOARD_POLL_MS,
+    refetchInterval: boardInterval,
     retry: (failureCount, error) => !isNotFoundError(error) && retryPolicy(failureCount, error),
   })
   const openTasks = boardQuery.data
@@ -550,13 +554,15 @@ interface MembersPageProfileCardProps {
   onGoalsDraftChange: (dirty: boolean, busy: boolean) => void
   /** The Export view's lessons text is typed (see MembersPage's exit guards). */
   onExportDraftChange?: (dirty: boolean) => void
+  /** Make a copy is offered: true exactly where both Import from file doors are. */
+  copyOpen?: boolean
 }
 
 /** The Profile card, as a docked column or a floating card over the thread column. */
 export function MembersPageProfileCard({
   crewEditing, profileCard, rosterView, thread, sidePanel, schedules, profileFlight, navigate, leave,
   setEditingCrew, profile, threadColumnRef, slotsLoaded, active, activeSlug, activeMemberName,
-  onGoalsDraftChange, onExportDraftChange,
+  onGoalsDraftChange, onExportDraftChange, copyOpen,
 }: MembersPageProfileCardProps) {
   const { t } = useTranslation()
   const { profileRegistryQuery } = crewEditing
@@ -564,7 +570,7 @@ export function MembersPageProfileCard({
   const { isRunning, activeView } = rosterView
   const { activeSlot, freshStart, askFreshStart, confirmedSlot } = thread
   const {
-    profileCardW, openCrewView, activeMemberKey, drivingSessions,
+    profileCardW, openCrewView, activeMemberKey, drivingSessions, openSessionInPanel,
   } = sidePanel
   const {
     schedAgentField, profileGoalsQuery, schedulesCountQuery, schedulesForActive, setSchedDraftDirty,
@@ -588,6 +594,15 @@ export function MembersPageProfileCard({
     : patrolLoop
       ? <CrewPatrolRow key={patrolSlot} loop={patrolLoop} slotKey={patrolSlot} nowTs={nowTs} onBusyChange={setPatrolBusy} />
       : null
+  // What wakes this crewmate without being a schedule row: its goal check-ins
+  // (listed on the Goals tab) and its Heartbeat or patrol (rows above the list).
+  // Both empty lines below say so rather than "nothing wakes this bot".
+  const goalSchedules = profileGoalsQuery.data?.schedules
+  const heartbeatOn = !!goalSchedules?.heartbeat
+  const checkInsOn = !!(goalSchedules?.daily || goalSchedules?.weekly || goalSchedules?.monthly)
+  const schedulesEmptyLine = checkInsOn
+    ? t('pages.membersPage.schedule_none_check_ins')
+    : heartbeatOn || selfBody ? t('pages.membersPage.schedule_none_self_waking') : t('pages.membersPage.schedules_empty')
   // Notes — the crewmate's own standing notes, read-only (no editor:
   // see CrewNotesTab). Its briefing read is gated on the tab being on
   // screen, like the work log's reads.
@@ -622,6 +637,7 @@ export function MembersPageProfileCard({
         // name made every such crewmate read as having no schedules and hid
         // a job the moment it was created here. See `wakesCrew`.
         memberId={activeSlug}
+        memberStore={activeView?.memory_store}
         // The job's `agent` field, which has to be passed: `JobForm` falls back
         // to `''`, so omitting it persisted a created schedule with no agent at
         // all and `/schedule` labelled this crewmate's own job as the default
@@ -647,7 +663,7 @@ export function MembersPageProfileCard({
         dense
         heading={t('pages.membersPage.schedules_heading')}
         blurb={t('pages.membersPage.schedules_blurb')}
-        emptyLine={t('pages.membersPage.schedules_empty')}
+        emptyLine={schedulesEmptyLine}
         // The create form's pinned-crew hint names the crew EDITOR; this
         // page is the crewmate's Profile, so it says so in its own noun.
         pinnedHint={t('pages.membersPage.schedules_pinned_hint')}
@@ -658,8 +674,8 @@ export function MembersPageProfileCard({
     </div>
   ) : null
   // The card's Sessions tab: every session this crewmate dispatched, at any
-  // depth, in the Crew panel's groups. A click expands the row in place and
-  // shows its recap from records only; it never leaves the page.
+  // depth, in the Crew panel's groups. A click opens that session in the side
+  // panel's Sessions tab, so the two lists lead to one place.
   const sessionsEmpty = (
     // A first-time reader has no model for why a crewmate would open
     // sessions at all, so the empty box explains the mechanism in plain
@@ -687,6 +703,8 @@ export function MembersPageProfileCard({
         liveSlots={drivingSessions}
         slotsLoaded={slotsLoaded}
         empty={sessionsEmpty}
+        onOpen={(w) => openSessionInPanel(w.key)}
+        header={active && <BotSessionListSwitches member={activeView ?? active} displayName={crewDisplayName(active)} />}
       />
     </div>
   )
@@ -740,7 +758,7 @@ export function MembersPageProfileCard({
       // Only a crewmate's OWN (V2) store has a page to manage; the shared
       // global store is not this crewmate's, so that tile stays a readout.
       onOpenMemory={memberMemoryDisplay(activeView) === 'private' && activeView.memory_store
-        ? () => { const destination = `/settings/overview?view=memory&store=${encodeURIComponent(activeView.memory_store ?? '')}`; leave(() => navigate(destination), destination) }
+        ? () => { const destination = memoryRoute({ store: activeView.memory_store ?? '' }); leave(() => navigate(destination), destination) }
         : undefined}
       initialTab={profile.tab}
       schedules={schedulesForActive}
@@ -748,10 +766,11 @@ export function MembersPageProfileCard({
       schedulesError={schedulesCountQuery.isError}
       nowTs={nowTs}
       onOpenSchedule={() => { const destination = '/schedule'; leave(() => navigate(destination), destination) }}
-      onOpenScheduleJob={(id) => { const destination = `/schedule?job=${encodeURIComponent(id)}`; leave(() => navigate(destination), destination) }}
+      onOpenScheduleJob={(id, tab) => { const destination = `/schedule?job=${encodeURIComponent(id)}${tab ? `&tab=${tab}` : ''}`; leave(() => navigate(destination), destination) }}
       newScheduleBody={schedulesBody}
       heartbeatBody={activeSlug && activeMemberName ? <CrewHeartbeatRow slug={activeSlug} member={activeMemberName} onBusyChange={onHeartbeatBusyChange} /> : null}
-      heartbeatOn={!!profileGoalsQuery.data?.schedules?.heartbeat}
+      heartbeatOn={heartbeatOn}
+      checkInsOn={checkInsOn}
       heartbeatBusy={heartbeatBusy || patrolBusy}
       sessionsBody={sessionsBody}
       notesBody={notesBody}
@@ -772,6 +791,7 @@ export function MembersPageProfileCard({
       onClose={requestCloseProfile}
       onRequestBack={requestProfileBack}
       onExportDraftChange={onExportDraftChange}
+      canCopy={copyOpen}
       onEdit={() => setEditingCrew(active.name)}
       onOpenFiles={() => openCrewView('files')}
       onFreshStart={activeSlot && !freshStart.isPending ? askFreshStart : undefined}

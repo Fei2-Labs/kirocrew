@@ -13,7 +13,7 @@ from __future__ import annotations
 import logging
 import re
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
 
 # Read by no code here; the ``work_ledger`` facade serves it from this module.
@@ -25,6 +25,8 @@ from kiro_crew.work_vocab import (
     WORK_MAX_DEPTH_DEFAULT,
     WORK_VERDICTS,
     WORK_WORKER_STATUSES,
+    coerce_ask,
+    coerce_discussion,
     coerce_retired_bindings,
 )
 
@@ -75,7 +77,10 @@ ACCEPTANCE_PLACEHOLDERS: frozenset[str] = frozenset({"tbd", ""})
 #: one of these makes a bar unevaluable for :func:`is_acceptance_concrete`. ``cmd``
 #: reads nothing because the script always REFUSES it, and that refusal must still
 #: reach the conductor, so such an item stays in the batch. A test derives this map's
-#: keys from the script's own dispatch and fails on drift.
+#: keys from the script's own dispatch and fails on drift. The optional pins
+#: (``pr_merged`` ``head``; ``file`` ``min_bytes``, ``newer_than``) are
+#: left out: their type rules already refuse a placeholder, and every field here is
+#: also quoted in ``ACCEPTANCE_SHAPES``, a tool description every conductor carries.
 ACCEPTANCE_READ_FIELDS: dict[str, tuple[str, ...]] = {
     "pr_checks": ("pr", "repo"),
     "pr_merged": ("pr", "repo"),
@@ -83,6 +88,7 @@ ACCEPTANCE_READ_FIELDS: dict[str, tuple[str, ...]] = {
     "human_approval": (),
     "cmd": (),
     "edition_check": ("check", "ref"),
+    "git_commit": ("repo", "branch", "base"),
 }
 
 #: ``accept_eval.py``'s own ``pr_merged`` ``repo`` pattern, mirrored so a bar it can
@@ -96,6 +102,11 @@ ACCEPTANCE_GH_REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1
 ACCEPTANCE_CHECK_NAME = re.compile(r"[a-z][a-z0-9-]{0,31}")
 ACCEPTANCE_CHECK_REF = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 
+#: ``accept_eval.py``'s own ``git_commit`` ``branch`` and ``base`` patterns, mirrored
+#: the same way and pinned equal by a test. A ``branch`` holding ``..`` is refused
+#: there too.
+ACCEPTANCE_GIT_BRANCH = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,199}")
+ACCEPTANCE_GIT_BASE = re.compile(r"[0-9a-f]{7,64}")
 #: The ``kind`` values that script dispatches on at all. Anything else is an error-only
 #: spec (its closing ``return ("error", f"unknown accept kind ...")``), so it is not
 #: concrete. Derived from the map above rather than spelled twice.
@@ -106,7 +117,18 @@ ACCEPTANCE_KINDS: frozenset[str] = frozenset(ACCEPTANCE_READ_FIELDS)
 #: ``report`` is the only kind a worker produces; ``steer`` comes from a person's
 #: Crew Mode side panel and moves no field.
 EVENT_KINDS: frozenset[str] = frozenset(
-    {"create", "bind", "report", "decision", "verdict", "close", "steer", "retire", "destroy"}
+    {
+        "create",
+        "bind",
+        "report",
+        "decision",
+        "verdict",
+        "close",
+        "steer",
+        "retire",
+        "destroy",
+        "ask",
+    }
 )
 
 #: The conductor's disjoint operations. One action per call, because the field sets
@@ -124,13 +146,14 @@ CONDUCTOR_ACTIONS: frozenset[str] = frozenset(
 #: forgets a closed item once ``work_vocab.WORK_CLOSED_WINDOW`` newer closed items sit
 #: behind it. This cache keeps every record.
 MAX_ITEMS_PER_CONDUCTOR = 32
-#: How many OPEN items one GOAL may hold at once when the user set no bound: the bound
-#: on parallel work, tighter than :data:`MAX_ITEMS_PER_CONDUCTOR`. Stored as
-#: :attr:`ConductorRecord.concurrency_cap` (``work_ledger_record action=goal
-#: concurrency_cap=N``) and enforced by :func:`_create_item` only on a board that
-#: recorded a goal; queue boards that never write one (the pipeline and security
-#: conductors) keep only the store's open bound. Closed items do not count.
-DEFAULT_GOAL_CONCURRENCY_CAP = 6
+#: How many OPEN items one GOAL may hold at once when the user set no bound: the
+#: store's own open bound, so no fixed number sits below it. Host resources size
+#: each wave instead (the conductors' ``resource_status`` rule). A bound the user
+#: sets is stored as :attr:`ConductorRecord.concurrency_cap` (``work_ledger_record
+#: action=goal concurrency_cap=N``) and enforced by :func:`_create_item` only on a
+#: board that recorded a goal; queue boards that never write one (the pipeline and
+#: security conductors) keep only the store's open bound. Closed items do not count.
+DEFAULT_GOAL_CONCURRENCY_CAP = MAX_ITEMS_PER_CONDUCTOR
 #: The highest ``concurrency_cap`` a goal write accepts: a cap past the store's open
 #: bound could never be reached.
 MAX_GOAL_CONCURRENCY_CAP = MAX_ITEMS_PER_CONDUCTOR
@@ -195,6 +218,8 @@ CODE_DUPLICATE_ITEM = "duplicate_item"
 CODE_ITEM_CLOSED = "item_closed"
 CODE_ITEM_CAP_EXCEEDED = "item_cap_exceeded"
 CODE_GOAL_CONCURRENCY_CAP_REACHED = "goal_concurrency_cap_reached"
+#: A ``create`` while host memory is critical (rfc-work-ledger-resource-pressure §3.5).
+CODE_HOST_MEMORY_CRITICAL = "host_memory_critical"
 CODE_CREW_LOG_INCOMPLETE = "crew_log_incomplete"
 CODE_CACHE_DIRTY = "cache_dirty"
 CODE_DEPTH_EXCEEDED = "depth_exceeded"
@@ -276,6 +301,15 @@ class ConductorRecord:
     #: current goal then counts from the upgrade, and the next header write
     #: settles it to the board's create total (:func:`_settle_goal_base`).
     goal_items_base: int = 0
+    #: A random id minted with the board and by each ``new_goal`` (and by the next
+    #: goal write on a header from before it), so every round of one goal shares it;
+    #: the tracer keys a round's trace on it. Rides no crew-log entry: a rebuild
+    #: keeps the cache's, as it does :attr:`goal_items_base`.
+    goal_id: str = ""
+    #: When the current round began: stamped with the board, and by a goal write that
+    #: changes the round or starts a new goal. The tracer rolls a round's trace over
+    #: by its age. Rides no crew-log entry: a rebuild keeps the cache's.
+    round_started_at: str = ""
 
     @property
     def goal_items_used(self) -> int:
@@ -299,6 +333,8 @@ class ConductorRecord:
             "created_total": self.created_total,
             "concurrency_cap": self.concurrency_cap,
             "goal_items_base": self.goal_items_base,
+            "goal_id": self.goal_id,
+            "round_started_at": self.round_started_at,
         }
 
     @classmethod
@@ -329,6 +365,8 @@ class ConductorRecord:
                 if "goal_items_base" in raw
                 else LEGACY_GOAL_BASE
             ),
+            goal_id=_as_str(raw.get("goal_id")),
+            round_started_at=_as_str(raw.get("round_started_at")),
         )
 
 
@@ -365,9 +403,9 @@ class WorkItem:
     """One dispatched work item. Two writers, one per-item lock, disjoint fields.
 
     Conductor-owned: ``title``, ``acceptance``, ``state``, ``verdict``, ``decision``,
-    ``worker_session_key``, ``round``, ``fails``.
+    ``worker_session_key``, ``round``, ``fails``, ``ask``.
     Worker-owned: ``status``, ``reason``, ``wake_at``, ``summary``, ``artifacts``,
-    ``pr``, ``last_report_at``.
+    ``pr``, ``discussion``, ``last_report_at``, ``received_at``.
     Server-owned: ``item_id``, ``created_at``, ``closed_at``, ``decided_at``,
     ``pending_since``.
 
@@ -409,6 +447,12 @@ class WorkItem:
     artifacts: dict[str, str] = field(default_factory=dict)
     pr: int | None = None
     last_report_at: str | None = None
+    #: The HUB's clock when it filed the last report, set only on a report ingested
+    #: from a remote peer, else ``None``. ``last_report_at`` is then the peer's own
+    #: stamp, which keys ingest dedup, so the quiet-window rules measure from this
+    #: one instead. Every report replaces it. Serialized only when set, so a local
+    #: item is stored exactly as before the field.
+    received_at: str | None = None
     created_at: str = ""
     closed_at: str | None = None
     #: When the conductor last wrote ``decide`` on this item, or ``None``. A ``decide``
@@ -419,6 +463,15 @@ class WorkItem:
     #: first ``pending`` verdict stamps it; any other verdict, or a new bar from
     #: ``accept``, clears it. See :func:`is_pending_overdue`.
     pending_since: str | None = None
+    #: What the item needs from the person, as the conductor wrote it when it relayed
+    #: the question (:func:`~kiro_crew.work_vocab.coerce_ask`), or ``None``. ``decide``
+    #: and ``close`` clear it. Serialized only when set, so an item that never asked
+    #: is stored exactly as before.
+    ask: dict[str, Any] | None = None
+    #: Where a discussion this item's worker hosts stands, from its last report
+    #: (:func:`~kiro_crew.work_vocab.coerce_discussion`), or ``None``. Every report
+    #: replaces it, so one without it clears it. Serialized only when set.
+    discussion: dict[str, Any] | None = None
     schema: int = SCHEMA_VERSION
     #: When the crew log first held this item whole (its recorded create, or the
     #: baseline its first recorded mutation carried). Empty until then: the write
@@ -435,8 +488,14 @@ class WorkItem:
             out["worker_instance_id"] = self.worker_instance_id
         if self.wake_at:
             out["wake_at"] = self.wake_at
+        if self.received_at:
+            out["received_at"] = self.received_at
         if self.retired_bindings:
             out["retired_bindings"] = [dict(b) for b in self.retired_bindings]
+        if self.ask:
+            out["ask"] = dict(self.ask)
+        if self.discussion:
+            out["discussion"] = dict(self.discussion)
         return out
 
     def _base_dict(self) -> dict[str, Any]:
@@ -498,10 +557,13 @@ class WorkItem:
             artifacts=artifacts,
             pr=_finite_int(raw.get("pr")),
             last_report_at=_as_opt_str(raw.get("last_report_at")),
+            received_at=_as_opt_str(raw.get("received_at")) or None,
             created_at=_as_str(raw.get("created_at")),
             closed_at=_as_opt_str(raw.get("closed_at")),
             decided_at=_as_opt_str(raw.get("decided_at")),
             pending_since=_as_opt_str(raw.get("pending_since")),
+            ask=coerce_ask(raw.get("ask")),
+            discussion=coerce_discussion(raw.get("discussion")),
             recorded_at=_as_str(raw.get("recorded_at")),
             schema=_as_int(raw.get("schema"), SCHEMA_VERSION),
         )
@@ -601,6 +663,36 @@ def _now_iso() -> str:
     :mod:`kiro_crew.session_ledger` writes, so two ledgers read side by side sort
     against each other."""
     return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def _parse_iso(value: str) -> datetime | None:
+    try:
+        return datetime.fromisoformat(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def parse_stamp(value: str) -> datetime | None:
+    """An ISO-8601 stamp as an AWARE datetime, or ``None`` when it is not one.
+
+    :func:`_now_iso` writes local time with an offset; a stamp without one (a caller's
+    ``since``, an older record) is taken as local time, because comparing naive with
+    aware raises and a read filter must never raise.
+
+    A naive stamp at either end of the calendar (``0001-01-01T00:00:00``,
+    ``9999-12-31T23:59:59``) may not shift into the local zone, and the platform raises
+    ``OverflowError`` or ``ValueError`` depending on the host. Such a sentinel is read as
+    UTC, so ``since=0001-01-01T00:00:00`` means "everything", never a failed read.
+    """
+    parsed = _parse_iso(value)
+    if parsed is None:
+        return None
+    if parsed.tzinfo is not None:
+        return parsed
+    try:
+        return parsed.astimezone()
+    except (OverflowError, ValueError, OSError):
+        return parsed.replace(tzinfo=timezone.utc)
 
 
 # Named by the path callers import it from, so a traceback or an error chain renders

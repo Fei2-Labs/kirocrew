@@ -23,6 +23,7 @@ from contextlib import aclosing
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from image_destination_helpers import md_image_dest
 
 from kiro_crew.acp import prompt_blocks
 from kiro_crew.acp import session_handle as session_handle_module
@@ -84,7 +85,8 @@ def _png(tmp_path, name="shot.png"):
 
 
 def _other_png_bytes() -> bytes:
-    pil = pytest.importorskip("PIL.Image")
+    import PIL.Image as pil
+
     buf = io.BytesIO()
     pil.new("RGB", (3, 1), (10, 200, 30)).save(buf, format="PNG")
     return buf.getvalue()
@@ -198,12 +200,12 @@ class TestBuilderReadsTheLedger:
         p = _png(tmp_path)
         ledger = SentImageLedger()
         staged = ledger.staging()
-        build_prompt_blocks(f"![shot]({p})", sent_images=staged)
+        build_prompt_blocks(f"![shot]({md_image_dest(p)})", sent_images=staged)
         staged.commit()
 
-        blocks = build_prompt_blocks(f"![shot]({p})", sent_images=ledger.staging())
+        blocks = build_prompt_blocks(f"![shot]({md_image_dest(p)})", sent_images=ledger.staging())
 
-        assert blocks[0]["text"] == f"![shot]({p}) {ALREADY_SENT_NOTE}"
+        assert blocks[0]["text"] == f"![shot]({md_image_dest(p)}) {ALREADY_SENT_NOTE}"
 
     def test_a_typed_already_sent_note_is_escaped(self):
         blocks = build_prompt_blocks(

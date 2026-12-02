@@ -172,7 +172,12 @@ class _FakeBackend:
         return False
 
     async def forward_from_stub(
-        self, _uuid: str, _msg: dict, caller: Any = None, tenant_nonce: str = ""
+        self,
+        _uuid: str,
+        _msg: dict,
+        caller: Any = None,
+        tenant_nonce: str = "",
+        admitted: Any = None,
     ) -> None:
         self.callers.append(caller)
         self.nonces.append(tenant_nonce)
@@ -218,6 +223,13 @@ def _patch_env(monkeypatch: pytest.MonkeyPatch) -> tuple[_FakeBackend, list[dict
     monkeypatch.setattr(gw, "_acquire_backend", _fake_acquire)
     monkeypatch.setattr(gw, "_drain_inbox_to_stub", _fake_drain)
     return fake_backend, sel_calls
+
+
+def _attest_walk(monkeypatch: pytest.MonkeyPatch, session_key: str) -> None:
+    """The kernel reports the stub's parent as the peer and gatewayd's own walk
+    from it resolves *session_key*: the identity a Register cannot name itself."""
+    monkeypatch.setattr(socketsec, "get_peer_pid", lambda _w: _PID)
+    monkeypatch.setattr(gw, "_resolve_peer_identity", lambda _pid: (session_key, list(_ANCESTORS)))
 
 
 def _claim_events(sel_calls: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -649,6 +661,7 @@ async def test_claim_replaces_existing_identity(monkeypatch: pytest.MonkeyPatch)
     """Re-claim: unlike the stub recaller (deny-by-default), a gateway claim
     REPLACES an existing identity so a re-claimed pool runtime is never stale."""
     fb, sel = _patch_env(monkeypatch)
+    _attest_walk(monkeypatch, "dashboard:old-session")
     reader = _QueueReader()
     reader.feed(_register("dashboard:old-session"))
     reader.feed(_CALL)
@@ -675,6 +688,7 @@ async def test_claim_replaces_existing_identity(monkeypatch: pytest.MonkeyPatch)
 async def test_claim_idempotent_same_key(monkeypatch: pytest.MonkeyPatch) -> None:
     """Claiming the identity a connection already has is a no-op (no audit spam)."""
     fb, sel = _patch_env(monkeypatch)
+    _attest_walk(monkeypatch, "dashboard:same-1")
     reader = _QueueReader()
     reader.feed(_register("dashboard:same-1"))
     reader.feed(_CALL)
@@ -1123,13 +1137,27 @@ async def test_send_claim_aggregate_timeout_bound(monkeypatch: pytest.MonkeyPatc
         writer.close()
 
     server = await transport.serve(sock, _serve, limit=1 << 16)
+    budgets: list[float | None] = []
+    real_wait_for = asyncio.wait_for
+    # The patch replaces the stdlib's wait_for for every task and thread; record
+    # only this test's task (wait_for awaits in the caller's task on 3.12+, so a
+    # per-phase wait nested inside send_claim's is still seen).
+    me = asyncio.current_task()
+
+    async def _recording_wait_for(aw, timeout):
+        if asyncio.current_task() is me:
+            budgets.append(timeout)
+        return await real_wait_for(aw, timeout)
+
     try:
-        loop = asyncio.get_running_loop()
-        start = loop.time()
-        assert await claim_mod.send_claim(str(sock), 7, "dashboard:x") is False
-        elapsed = loop.time() - start
-        # Single aggregate bound: well under 2x the budget, never 3x.
-        assert elapsed < claim_mod._CLAIM_TIMEOUT_SECS * 2
+        with monkeypatch.context() as m:
+            m.setattr(claim_mod.asyncio, "wait_for", _recording_wait_for)
+            assert await claim_mod.send_claim(str(sock), 7, "dashboard:x") is False
+        # The whole round-trip ran under ONE wait of the budget, none per phase.
+        assert budgets == [claim_mod._CLAIM_TIMEOUT_SECS], (
+            f"send_claim bounded its round-trip with waits {budgets}, not one "
+            f"aggregate {claim_mod._CLAIM_TIMEOUT_SECS}s budget"
+        )
     finally:
         stalled.set()
         server.close()

@@ -26,6 +26,7 @@ is the assertion that keeps it that way.
 
 from __future__ import annotations
 
+import asyncio
 import pathlib
 
 import pytest
@@ -71,7 +72,7 @@ def test_the_ratchet_can_actually_fail() -> None:
     `slot_ownership.slot_not_found` set the code there and are counted in those modules.
     """
     coded = [f for f in _findings() if f.bucket == "compliant"]
-    assert len(coded) == 28, f"scanner reached {len(coded)} coded sites, expected 28"
+    assert len(coded) == 27, f"scanner reached {len(coded)} coded sites, expected 27"
     assert all(f.code_value for f in coded)
 
 
@@ -244,7 +245,9 @@ async def test_a_parent_with_an_unrecognised_persisted_mode_is_refused(
     slot.append("assistant", "hi", "msg msg-a")
     slot.drain()
     _save_slot_to_history(state, slot, closed=False)
-    state.conversation_log.update_metadata("dashboard:forkable", {"memory_mode": "off"})
+    await asyncio.to_thread(
+        state.conversation_log.update_metadata, "dashboard:forkable", {"memory_mode": "off"}
+    )
     del state._slots["forkable"]
     parent = _rehydrate_slot_from_history(state, "forkable")
     assert parent is not None and parent.memory_mode == "off"

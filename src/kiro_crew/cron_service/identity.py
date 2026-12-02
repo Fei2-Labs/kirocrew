@@ -84,6 +84,197 @@ def split_cron_agent_member(
     return agent_id, member_id
 
 
+def app_schedule_names_bot(
+    agent_id: str,
+    member_id: str,
+    *,
+    maker_session: str = "",
+    job: CronJob | None = None,
+) -> bool:
+    """Whether a schedule an app is creating or changing would run as a Bot.
+
+    The create and update entries that carry an app claim ask this before storing:
+    ``POST /api/crons`` and ``PATCH /api/crons/{id}`` from an app token, and the
+    ``cron_add`` and ``cron_update`` tools called from an app's session, scheduled
+    run or background run (*maker_session*). It judges the record the write would
+    store: for a create, what :func:`cron_capture_execution` captures (the function
+    ``bind_cron_memory`` stores); for an update of *job*, the job's capture
+    re-pointed by :func:`recapture_cron_template`. With that record R and the
+    maker's own record M, it refuses when any holds:
+
+    1. ``agent`` is a Bot's own file (``mate_worker.is_mate_owned_agent``) and is not
+       M's template, whatever ``member_id`` names;
+    2. R is a Bot's own (``execution_context.is_bot_own_execution``) and M is not
+       already that Bot (``execution_context.is_same_bot``);
+    3. R names no member and ``agent`` keys ``config.agents``: fire time collapses
+       such an alias onto its row, so that row's execution is judged as in 2.
+
+    A selection that does not resolve is refused rather than handed to an app on a
+    guess. Naming neither an agent nor a member names no Bot; whether such a job
+    may run at all is :func:`app_schedule_lacks_agent`'s question. Neither entry takes an
+    ``agent_sequence``; a step an App Kit job stores is refused at fire time.
+
+    shortcut: a job the ``cron_add`` tool makes carries no ``app:`` tag, so it is
+    judged once, here; a later config change (an alias rebound to a Bot, a template
+    that becomes a Bot's file, a Bot's file set as the default agent) is not judged
+    again at fire time. Upgrade by tagging such jobs once the fire-time guards
+    exempt a Bot that schedules as itself.
+
+    Reads the configuration and session records from disk, so an ``async`` caller
+    hands this function to ``asyncio.to_thread``.
+    """
+    from kiro_crew.config.loader import KiroCrewConfig
+    from kiro_crew.execution_context import (
+        execution_from_record,
+        is_bot_own_execution,
+        is_same_bot,
+        read_session_execution,
+        resolve_member_execution,
+    )
+    from kiro_crew.mate_worker import is_mate_owned_agent
+
+    try:
+        config = KiroCrewConfig.load()
+        maker = read_session_execution(maker_session) if maker_session else None
+        if job is None:
+            agent, member = split_cron_agent_member(agent_id, member_id, config=config)
+            if not agent and not member:
+                return False
+            stored = cron_capture_execution(maker_session, "", agent, member)
+        else:
+            agent, member = agent_id, member_id or job.member_id
+            if member != job.member_id or job.execution_context is None:
+                # The store refuses a member change on update; judged as the capture
+                # it would make, so an app never learns otherwise.
+                stored = cron_capture_execution(job.session_key, job.memory_store, agent, member)
+            else:
+                record = recapture_cron_template(job, agent) or job.execution_context
+                stored = execution_from_record({"execution_context": record}, required=True)
+        alias = (
+            resolve_member_execution(config, agent)
+            if stored.member_id is None and agent in config.agents
+            else None
+        )
+    except (OSError, ValueError):
+        return True
+    if is_mate_owned_agent(agent) and not (maker is not None and agent == maker.template_id):
+        return True
+    return any(
+        is_bot_own_execution(record, config) and not is_same_bot(maker, record)
+        for record in (stored, alias)
+        if record is not None
+    )
+
+
+#: The template a job that names no agent is captured under. It is the owner's main
+#: agent, with every server and tool the owner has, and at fire time the configured
+#: ``agent.default_agent`` may stand in for it.
+FLOOR_TEMPLATE = "kirocrew"
+
+#: Why an app's schedule that names none of its own agents is refused.
+APP_JOB_NEEDS_AGENT = (
+    "an app's schedule must name one of the app's own agents; "
+    "without one it would run on the owner's default agent"
+)
+
+
+def names_no_agent(template_id: str) -> bool:
+    """Whether *template_id* is the floor a job that names no agent runs on.
+
+    A generated skill-view name counts too: dispatch runs the agent the view was
+    projected from, which may be the floor, and the name alone does not say which.
+    """
+    from kiro_crew.agent_spec_format import is_native_skill_alias_name
+
+    name = (template_id or "").strip()
+    return name in ("", FLOOR_TEMPLATE) or is_native_skill_alias_name(name)
+
+
+def app_schedule_lacks_agent(
+    agent_id: str,
+    member_id: str,
+    *,
+    agent_sequence: list[str] | None = None,
+    command: str = "",
+    script: str = "",
+    notify_only: bool = False,
+    maker_session: str = "",
+) -> bool:
+    """Whether a schedule an app is creating would run on the owner's default agent.
+
+    Only a job that starts a model turn is judged: a ``command`` or ``script`` job
+    or a ``notify_only`` reminder runs no agent. A dispatching ``agent_sequence`` is judged step by step: each step
+    runs as the agent it names, so one step naming none lacks an agent. A ``member_id``
+    is a selection of its own. Otherwise the job names an agent only when
+    ``agent_id`` names one other than :data:`FLOOR_TEMPLATE`, or, for a ``cron_add``
+    call from an app's session (*maker_session*), when the capture
+    :func:`cron_capture_execution` makes from that session carries a template other
+    than the floor: such a job runs on the agent the session already runs on.
+
+    The create entries an app reaches ask this before storing: ``POST /api/crons``
+    from an app token, the ``cron_add`` tool from an app's session, and the App Kit
+    SDK (``apps.cron_sdk``), which the manifest bridge also creates through. A
+    session record that cannot be read is refused rather than guessed. Reads the
+    session record from disk when *maker_session* is set, so an ``async`` caller
+    hands this function to ``asyncio.to_thread``.
+    """
+    if command or script or notify_only:
+        return False
+    steps = list(agent_sequence or [])
+    if agent_sequence_dispatches(steps):
+        # Each step dispatches on its own, so one that names no agent runs the floor.
+        return any(names_no_agent(str(step or "")) for step in steps)
+    if (member_id or "").strip():
+        return False
+    if not names_no_agent(agent_id):
+        return False
+    if not maker_session:
+        return True
+    try:
+        captured = cron_capture_execution(maker_session, "", (agent_id or "").strip(), "")
+    except (OSError, ValueError):
+        return True
+    return (
+        captured.member_id is None
+        and captured.selection_kind != "member"
+        and names_no_agent(captured.template_id)
+    )
+
+
+def app_update_lacks_agent(job: CronJob, agent_id: str) -> bool:
+    """Whether an app's update setting *job*'s agent to *agent_id* leaves it with none.
+
+    The rule :func:`app_schedule_lacks_agent` holds on create, for the update entries
+    an app reaches: ``PATCH /api/crons/{id}`` from an app token, the ``cron_update``
+    tool from an app's session, and ``CronSDK.update_job``. An unchanged name moves
+    nothing (:func:`recapture_cron_template`), so it is never refused; a member
+    schedule keeps its member's template whatever ``agent_id`` says. A ``notify_only``
+    reminder runs no agent and is not judged. A capture that
+    cannot be read is refused rather than guessed.
+    """
+    if job.notify_only is True:
+        return False
+    if (agent_id or "").strip() == (job.agent_id or "").strip():
+        return False
+    member = job.member_id or ""
+    if not member and job.execution_context is not None:
+        from kiro_crew.execution_context import execution_from_record
+
+        try:
+            execution = execution_from_record({"execution_context": job.execution_context})
+        except ValueError:
+            return True
+        if execution.member_id is not None or execution.selection_kind == "member":
+            return False
+    return app_schedule_lacks_agent(
+        agent_id,
+        member,
+        agent_sequence=list(job.agent_sequence or []),
+        command=job.command or "",
+        script=job.script or "",
+    )
+
+
 def build_cron_session_context(job: CronJob) -> tuple[str, str]:
     """Compute (session_key, prompt) for one cron run.
 
@@ -103,13 +294,30 @@ def build_cron_session_context(job: CronJob) -> tuple[str, str]:
     return f"cron:{job.id}:{run_id}", job.message
 
 
+def cron_sequence_step_keys(job: CronJob, agents: list[str]) -> list[str]:
+    """The session key each step of *job*'s agent sequence runs on, parallel to *agents*.
+
+    A sequence reads ``persistent_session`` as a single-agent job does. A persistent
+    job keys each agent ``cron:{job.id}:{agent}`` on every run, so each agent keeps
+    one session across runs. A stateless job gives each agent a fresh run key from
+    :func:`build_cron_session_context`, so every run starts every agent clean. An
+    agent the sequence names twice shares one key within a run either way.
+    """
+    if job.persistent_session:
+        return [f"cron:{job.id}:{agent}" for agent in agents]
+    run_keys = {agent: build_cron_session_context(job)[0] for agent in dict.fromkeys(agents)}
+    return [run_keys[agent] for agent in agents]
+
+
 def is_stateless_cron_run_key(key: str) -> bool:
     """Whether *key* names one fire of a stateless job, minted above.
 
-    Every fire of such a job writes its own transcript, so a job firing every few
-    minutes writes thousands, and session search leaves them out of its window
-    unless the run opened a chat tab. A persistent job's ``cron:<job id>`` is not one: that single transcript can
-    hold a conversation. Neither is the sequential-agent ``cron:<job id>:<agent>``,
+    A stateless sequence's steps get keys of this shape too
+    (:func:`cron_sequence_step_keys`). Every fire of such a job writes its own
+    transcript, so a job firing every few minutes writes thousands, and session
+    search leaves them out of its window unless the run opened a chat tab. A
+    persistent job's ``cron:<job id>`` is not one: that single transcript can hold a
+    conversation. Neither is a persistent sequence step's ``cron:<job id>:<agent>``,
     unless the agent's name is eight lowercase hex characters, the one shape the
     two kinds share.
     """
@@ -161,14 +369,12 @@ def cron_prior_result_context(job: CronJob) -> str:
 def cron_session_key_is_stable(job: CronJob) -> bool:
     """Whether every run of *job* presents the SAME session key.
 
-    Kept beside :func:`build_cron_session_context` so the two cannot disagree.
-    The key's shape cannot answer it: ``cron:<job_id>:<run_id>`` from
-    :func:`build_cron_session_context` is fresh per fire, while the Slack
-    gateway's sequential-agent path mints ``cron:<job_id>:<agent>``, which is
-    stable. That path ignores ``persistent_session``, so it is checked first.
+    Kept beside :func:`build_cron_session_context` and
+    :func:`cron_sequence_step_keys` so the three cannot disagree: both mint a stable
+    key only for a persistent job. The key's shape cannot answer it, because a
+    persistent sequence step's ``cron:<job_id>:<agent>`` and a stateless run's
+    ``cron:<job_id>:<run_id>`` both have three segments.
     """
-    if agent_sequence_dispatches(job.agent_sequence):
-        return True
     return job.persistent_session
 
 
@@ -729,8 +935,18 @@ def recapture_cron_template(job: CronJob, agent_id: str) -> dict[str, Any] | Non
     return replace(execution, template_id=template_id).to_record()
 
 
-def bind_cron_memory(job: CronJob) -> None:
-    """Capture existing member or creator once inside the new job record."""
+def cron_capture_execution(
+    session_key: str, memory_store: str, agent_id: str, member_id: str
+) -> ExecutionContext:
+    """The execution a new job created with these fields captures.
+
+    The creator session's record, else the job's store under ``agent_id`` (or the
+    ``kirocrew`` floor); moved to ``member_id`` when one is named; its template
+    replaced by ``agent_id`` when one is named. :func:`bind_cron_memory` stores
+    this and :func:`app_schedule_names_bot` judges it, so the two cannot disagree
+    about what a create runs as. Reads the session record and configuration
+    from disk; raises ``ValueError`` when a selection does not resolve.
+    """
     from dataclasses import replace
 
     from kiro_crew.execution_context import (
@@ -739,19 +955,27 @@ def bind_cron_memory(job: CronJob) -> None:
         read_session_execution,
     )
 
+    creator = read_session_execution(session_key) if session_key else None
+    execution = creator or execution_for_store(memory_store, template_id=agent_id or "kirocrew")
+    if member_id:
+        execution = derive_execution(execution, target_member=member_id)
+    if agent_id:
+        execution = replace(execution, template_id=agent_id)
+    return execution
+
+
+def bind_cron_memory(job: CronJob) -> None:
+    """Capture existing member or creator once inside the new job record."""
     if job.execution_context is not None:
         resolve_cron_memory(job, validate_memory_files=False)
         return
-    creator = read_session_execution(job.session_key) if job.session_key else None
-    execution = creator or execution_for_store(
-        job.memory_store, template_id=job.agent_id or "kirocrew"
+    execution = cron_capture_execution(
+        job.session_key, job.memory_store, job.agent_id, job.member_id
     )
-    if job.member_id:
-        execution = derive_execution(execution, target_member=job.member_id)
+    # The template swap leaves the mode as derived, so checking it after the
+    # swap refuses exactly what checking it before did.
     if execution.memory_mode != "persistent":
         raise ValueError("Restricted sessions cannot create persistent schedules")
-    if job.agent_id:
-        execution = replace(execution, template_id=job.agent_id)
     job.execution_context = execution.to_record()
     job.member_id = execution.member_id or ""
     job.memory_store = execution.store.legacy_name

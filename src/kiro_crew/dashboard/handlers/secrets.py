@@ -6,7 +6,7 @@ import asyncio
 import logging
 import os
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 from aiohttp import web
@@ -32,6 +32,7 @@ from kiro_crew.config.loader import (
     read_env_text,
 )
 from kiro_crew.config.resolution import DEGRADED_WHOLE_CONFIG
+from kiro_crew.dashboard.handlers._shared import _owner_denial_response
 from kiro_crew.dashboard.handlers.source_providers import is_owner_dashboard_request
 from kiro_crew.dashboard.origin import is_direct_local_request
 from kiro_crew.dashboard.source_providers.gerrit import (
@@ -41,7 +42,7 @@ from kiro_crew.dashboard.source_providers.gerrit import (
     host_credential_name as gerrit_host_credential_name,
 )
 from kiro_crew.platform_compat import is_link_or_junction
-from kiro_crew.secrets import SecretVault
+from kiro_crew.secrets import SecretVault, items
 
 logger = logging.getLogger(__name__)
 
@@ -93,7 +94,7 @@ def _connections_client_secret_owned(name: str) -> web.Response | None:
     return web.json_response(
         {
             "error": "this secret belongs to a Connections OAuth app; change it under "
-            "Settings → OAuth Apps",
+            "Settings → Connections",
             "code": "managed_by_connections",
             "slug": slug,
         },
@@ -171,6 +172,67 @@ def _channel_referenced_names() -> frozenset[str] | None:
     )
 
 
+async def _remote_channel_reserved(request: web.Request) -> Callable[[str], bool]:
+    """Whether *request* may not write a vault name, by the channel-credential rule.
+
+    Always ``False`` for the machine running the gateway. For any other caller,
+    a name in ``VAULT_CHANNEL_CREDENTIAL_KEYS`` or one a channel key's ``.env``
+    line or environment value references; an unreadable ``.env`` reserves every
+    name. The ``.env`` is read once, so the predicate itself never blocks.
+    """
+    if is_direct_local_request(request):
+        return lambda _name: False
+    referenced = await asyncio.to_thread(_channel_referenced_names)
+    return lambda name: (
+        name in VAULT_CHANNEL_CREDENTIAL_KEYS or referenced is None or name in referenced
+    )
+
+
+def _connected_computers_state_names() -> frozenset[str]:
+    """The vault entries connected computers keeps its own state in."""
+    from kiro_crew.connected_computers.devices import DEVICES_ENTRY
+    from kiro_crew.connected_computers.local_store import LOCAL_ENTRY
+
+    return frozenset({LOCAL_ENTRY, DEVICES_ENTRY})
+
+
+def _connected_computers_state_owned(name: str) -> web.Response | None:
+    """Refuse a generic vault write or delete of connected computers' own state.
+
+    ``CONNECTED_COMPUTERS_LOCAL`` holds this computer's grants, its install
+    identity and the queued remote revokes; ``CONNECTED_COMPUTERS_DEVICES`` holds
+    a gateway's enrolled computers. Each is one JSON document written by
+    compare-and-swap (``connected_computers.vault_doc``). Replacing it here would
+    destroy that state, and a value that is not the document makes Off fail
+    before it stops anything, so the routes neither edit nor list these entries.
+    Returns the 409 to send, or ``None`` when the name is not one of them.
+    """
+    if name not in _connected_computers_state_names():
+        return None
+    return web.json_response(
+        {
+            "error": "this entry is connected computers' own state; change it under "
+            "Settings → Connected computers",
+            "code": "managed_by_connected_computers",
+        },
+        status=409,
+    )
+
+
+def _managed_name_owned(name: str) -> web.Response | None:
+    """The 409 for a name a Connections client secret, the WakaTime OAuth tokens or
+    connected computers' state owns."""
+    for owner in (
+        _connections_client_secret_owned,
+        _wakatime_oauth_tokens_owned,
+        _connected_computers_state_owned,
+    ):
+        owned = owner(name)
+        if owned is not None:
+            return owned
+    return None
+
+
 async def _channel_credential_owned(request: web.Request, name: str) -> web.Response | None:
     """Refuse a remote vault write to a name a channel credential resolves from.
 
@@ -184,12 +246,8 @@ async def _channel_credential_owned(request: web.Request, name: str) -> web.Resp
     treated as referencing every name. Returns the 409 to send, or ``None``
     when the write may proceed.
     """
-    if is_direct_local_request(request):
+    if not (await _remote_channel_reserved(request))(name):
         return None
-    if name not in VAULT_CHANNEL_CREDENTIAL_KEYS:
-        referenced = await asyncio.to_thread(_channel_referenced_names)
-        if referenced is not None and name not in referenced:
-            return None
     return web.json_response(
         {
             "error": "this secret holds a channel credential, which a remote session "
@@ -199,6 +257,19 @@ async def _channel_credential_owned(request: web.Request, name: str) -> web.Resp
         },
         status=409,
     )
+
+
+async def reserved_name_check(request: web.Request) -> Callable[[str], bool]:
+    """Whether a vault name is one this route's write would refuse, for *request*.
+
+    The same three guards ``api_secrets_set`` applies (a Connections client
+    secret, the WakaTime OAuth tokens, and, for a remote caller, a channel
+    credential), as one blocking-free predicate a writer that picks its own name
+    can test candidates with, inside the store lock. A ``.env`` that cannot be
+    read reserves every name for a remote caller, as the route does.
+    """
+    channel = await _remote_channel_reserved(request)
+    return lambda name: _managed_name_owned(name) is not None or channel(name)
 
 
 def _managed_secret_config() -> tuple[list[str], bool, bool, bool, list[str]]:
@@ -289,7 +360,7 @@ def _managed_secret_catalog(
             name = GERRIT_GLOBAL_CREDENTIAL_NAME
         catalog.append({"name": name, "kind": _MANAGED_KIND_GERRIT_HTTP_CREDENTIAL, "host": host})
     # Connections OAuth client secrets. Listed only when STORED: the entry field
-    # lives on Settings → OAuth Apps, so the Secrets panel's job is to label an
+    # lives on Settings → Connections, so the Secrets panel's job is to label an
     # existing entry with its owner (not offer an empty slot), and keep a cleanup
     # from reading it as a stray user secret. ``host`` carries the provider slug,
     # the same way the Jira rows carry their host.
@@ -342,8 +413,10 @@ async def _owner_only(request: web.Request, operation: str) -> web.Response | No
     same predicate the sibling secret-adjacent handlers use
     (`agents.py`, `aws_consent.py`, `messaging.py`), and — matching those
     handlers — write a SEL audit record on the denial so a non-owner attempt on
-    the vault is not silent. Returns the 403 to send, or ``None`` when the
-    caller is the owner.
+    the vault is not silent. Returns the refusal to send, or ``None`` when the
+    caller is the owner. The refusal is the 403 ``owner_only``, except for a
+    session signed in before an owner was configured, which gets the 401
+    ``stale_session_reauth`` every other owner gate gives it.
     """
     if is_owner_dashboard_request(request):
         return None
@@ -361,10 +434,9 @@ async def _owner_only(request: web.Request, operation: str) -> web.Response | No
         )
     except Exception:  # pragma: no cover — audit must never change the outcome
         logger.debug("SEL audit for non-owner %s failed", operation, exc_info=True)
-    return web.json_response(
-        {"error": "owner authorization required", "code": "owner_only"},
-        status=403,
-    )
+    # Deny decision made above; only the response label changes for a signed
+    # pre-owner bootstrap subject (see stale_owner_session_response).
+    return _owner_denial_response(request)
 
 
 def _sanitize_for_log(value: str) -> str:
@@ -394,8 +466,45 @@ def _sanitize_for_log(value: str) -> str:
     return _CONTROL_CHAR_RE.sub(_escape, value)
 
 
+def _list_items(vault: SecretVault) -> list[dict[str, object]]:
+    """Every stored item with its type, revision and public fields, sorted by name.
+
+    A ``login`` carries its username and URLs (:func:`items.public_view`);
+    those sit inside the ciphertext, so the typed entries are decrypted here,
+    on the gateway, for the owner. No password, notes, note text or secret
+    value is ever in the response.
+    Blocking file IO: call via ``asyncio.to_thread``.
+    """
+    rows = sorted(vault.list_items(), key=lambda row: row["name"])
+    typed = [row["name"] for row in rows if row["type"] != items.ITEM_TYPE_SECRET]
+    # One entry that fails to decrypt must not hide the rest, nor itself: it
+    # is listed as corrupt, so it can be deleted. A missing or unreadable key
+    # still raises (the listing fails as before), because then every entry is
+    # fine and the fix is restoring the key, not deleting anything.
+    contents, unreadable = vault.get_items_readable(typed)
+    out: list[dict[str, object]] = []
+    for row in rows:
+        item: dict[str, object] = dict(row)
+        found = contents.get(row["name"])
+        if row["name"] in unreadable:
+            item["fields"] = {}
+            item["corrupt"] = True
+        elif found is not None:
+            item_type, plaintext = found
+            try:
+                item["fields"] = items.public_view(item_type, plaintext.reveal())
+            except items.ItemError:
+                # The ciphertext authenticated but its content is not the
+                # object its type promises: list the row so it can be deleted,
+                # with nothing to show for it.
+                item["fields"] = {}
+                item["corrupt"] = True
+        out.append(item)
+    return out
+
+
 async def api_secrets_list(request: web.Request) -> web.Response:
-    """GET /api/secrets — list stored secret names (values are never exposed)."""
+    """GET /api/secrets — list stored items (credential values are never exposed)."""
     denied = await _owner_only(request, "secrets_list")
     if denied is not None:
         return denied
@@ -405,7 +514,29 @@ async def api_secrets_list(request: web.Request) -> web.Response:
     # duration of that read, stalling every other request. `SecretVault.set` and
     # `.delete` already offload internally via `asyncio.to_thread`; this is the
     # one read path that does not, so it is wrapped here.
-    names = sorted(await asyncio.to_thread(vault.list_names))
+    try:
+        listed = await asyncio.to_thread(_list_items, vault)
+    except (OSError, ValueError) as exc:
+        # The key (or the store) cannot be read, so no typed item can be
+        # shown. One typed error, not every item marked corrupt: the fix is
+        # restoring the key, and nothing should be deleted. The OS message
+        # names a local path, so it is logged and never returned.
+        logger.warning("Vault listing failed: %s", exc)
+        return web.json_response(
+            {
+                "error": (
+                    "The vault could not be read. If you restored a backup, "
+                    "restore its .vault_key file too, then reload."
+                ),
+                "code": "vault_unreadable",
+            },
+            status=500,
+        )
+    # Connected computers' own state is not a secret anyone edits here: it is
+    # neither listed nor writable (_connected_computers_state_owned).
+    hidden = _connected_computers_state_names()
+    listed = [item for item in listed if item["name"] not in hidden]
+    names = [str(item["name"]) for item in listed]
     (
         jira_hosts,
         jira_global_applicable,
@@ -415,6 +546,7 @@ async def api_secrets_list(request: web.Request) -> web.Response:
     ) = await asyncio.to_thread(_managed_secret_config)
     payload: dict[str, object] = {
         "names": names,
+        "items": listed,
         "managed": _managed_secret_catalog(
             names,
             jira_hosts,
@@ -438,9 +570,15 @@ async def api_secrets_list(request: web.Request) -> web.Response:
 
 
 async def api_secrets_set(request: web.Request) -> web.Response:
-    """POST /api/secrets — store or update a secret.
+    """POST /api/secrets — store or update a secret or a typed item.
 
-    Body: {"name": "...", "value": "..."}
+    Body: ``{"name": "...", "value": "..."}`` stores a plain ``secret``.
+    ``{"name": "...", "type": "login" | "note" | "secret", "fields": {...}}``
+    stores a typed item; the field set per type and its validation are
+    :func:`items.validate_item`. Updating an item of the same type, a field
+    the listing never shows (:data:`items.KEPT_WHEN_ABSENT`) that the body
+    leaves out keeps its stored value. Both write the same kind of vault entry for a
+    ``secret``.
     """
     denied = await _owner_only(request, "secrets_set")
     if denied is not None:
@@ -462,16 +600,46 @@ async def api_secrets_set(request: web.Request) -> web.Response:
 
     name = body.get("name")
     value = body.get("value")
+    item_type = body.get("type", items.ITEM_TYPE_SECRET)
+    fields = body.get("fields")
 
     if not isinstance(name, str):
         return web.json_response(
             {"error": "Secret name must be a string", "code": "invalid_name_type"},
             status=400,
         )
-    if not isinstance(value, str):
+    if not isinstance(item_type, str) or item_type not in items.ITEM_TYPES:
         return web.json_response(
-            {"error": "Secret value must be a string", "code": "invalid_value_type"},
+            {
+                "error": f"Item type must be one of {sorted(items.ITEM_TYPES)}",
+                "code": "invalid_type",
+            },
             status=400,
+        )
+    if fields is None:
+        # The plain-secret body: ``value`` is the one field.
+        if not isinstance(value, str):
+            return web.json_response(
+                {"error": "Secret value must be a string", "code": "invalid_value_type"},
+                status=400,
+            )
+        # Reject a value that is empty or whitespace-only, but store the ORIGINAL
+        # value unchanged: a credential can legitimately contain leading/trailing
+        # whitespace, and trimming it before storage would corrupt the secret and
+        # break downstream authentication. Only the emptiness *check* strips.
+        if not value.strip():
+            return web.json_response(
+                {"error": "Secret value is required", "code": "missing_value"}, status=400
+            )
+        if item_type != items.ITEM_TYPE_SECRET:
+            return web.json_response(
+                {"error": f"A {item_type} item needs 'fields'", "code": "missing_fields"},
+                status=400,
+            )
+        fields = {items.FIELD_VALUE: value}
+    elif not isinstance(fields, dict):
+        return web.json_response(
+            {"error": "Item fields must be an object", "code": "invalid_fields"}, status=400
         )
 
     name = name.strip()
@@ -480,15 +648,18 @@ async def api_secrets_set(request: web.Request) -> web.Response:
         return web.json_response(
             {"error": "Secret name is required", "code": "missing_name"}, status=400
         )
-    # Reject a value that is empty or whitespace-only, but store the ORIGINAL
-    # value unchanged: a credential can legitimately contain leading/trailing
-    # whitespace, and trimming it before storage would corrupt the secret and
-    # break downstream authentication. Only the emptiness *check* strips.
-    if not value.strip():
+    # ``#`` separates the name from a field in ``secret://NAME#FIELD``, so a
+    # name carrying one could never be referenced.
+    if items.REFERENCE_FIELD_SEPARATOR in name:
         return web.json_response(
-            {"error": "Secret value is required", "code": "missing_value"}, status=400
+            {
+                "error": "Secret name must not contain '#' (it separates the field in a "
+                "secret://NAME#FIELD reference)",
+                "code": "invalid_name",
+            },
+            status=400,
         )
-    owned = _connections_client_secret_owned(name) or _wakatime_oauth_tokens_owned(name)
+    owned = _managed_name_owned(name)
     if owned is not None:
         return owned
     owned = await _channel_credential_owned(request, name)
@@ -500,7 +671,11 @@ async def api_secrets_set(request: web.Request) -> web.Response:
     # The revision names THIS write (a digest of its ciphertext, never the
     # value), so a caller that may delete it later can delete exactly it.
     try:
-        revision = await vault.set_with_revision(name, value)
+        revision = await vault.set_item_with_revision(name, item_type, fields)
+    except items.ItemError as exc:
+        # Validated inside the vault write, after a field the request left
+        # out has been filled from the stored item (items.KEPT_WHEN_ABSENT).
+        return web.json_response({"error": str(exc), "code": exc.code}, status=400)
     except OSError as exc:
         # The vault write can fail for two different reasons, and the page must
         # not be told the wrong fix. ``atomic_write`` refuses to write through a
@@ -541,7 +716,7 @@ async def api_secrets_set(request: web.Request) -> web.Response:
             status=500,
         )
     logger.info("Vault entry '%s' stored via dashboard", _sanitize_for_log(name))
-    return web.json_response({"ok": True, "name": name, "revision": revision})
+    return web.json_response({"ok": True, "name": name, "type": item_type, "revision": revision})
 
 
 async def api_secrets_delete(request: web.Request) -> web.Response:
@@ -554,7 +729,7 @@ async def api_secrets_delete(request: web.Request) -> web.Response:
         return web.json_response(
             {"error": "Secret name is required", "code": "missing_name"}, status=400
         )
-    owned = _connections_client_secret_owned(name) or _wakatime_oauth_tokens_owned(name)
+    owned = _managed_name_owned(name)
     if owned is not None:
         return owned
     owned = await _channel_credential_owned(request, name)
@@ -587,6 +762,10 @@ async def api_secrets_delete(request: web.Request) -> web.Response:
 
 def setup_secrets_routes(app: web.Application) -> None:
     """Register /api/secrets routes on the dashboard app."""
+    # Imported here: that module imports this one for the owner gate.
+    from kiro_crew.dashboard.handlers.secrets_usage import api_secrets_usage
+
     app.router.add_get("/api/secrets", api_secrets_list)
+    app.router.add_get("/api/secrets/usage", api_secrets_usage)
     app.router.add_post("/api/secrets", api_secrets_set)
     app.router.add_delete("/api/secrets/{name}", api_secrets_delete)

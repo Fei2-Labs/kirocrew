@@ -5,11 +5,12 @@ import json
 import struct
 import zlib
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from conftest import make_dir_link, requires_symlinks
-from kiro_crew import platform_compat
+from kiro_crew import platform_compat, snapshot_build
 from kiro_crew.apps.manifest import AppManifest
 from kiro_crew.apps.scaffold import (
     _placeholder_icon_png,
@@ -17,6 +18,10 @@ from kiro_crew.apps.scaffold import (
     _write_sites,
     scaffold_app,
 )
+
+
+def _no_os_login() -> str:
+    raise OSError("no login name")
 
 
 class TestPlaceholderIcon:
@@ -675,6 +680,20 @@ class TestScaffold:
         assert m.description == "A custom description"
         assert m.author == "testuser"
 
+    @pytest.mark.parametrize(
+        ("env", "expected"),
+        [({"USERNAME": "alice"}, "alice"), ({"USER": "bob", "USERNAME": "alice"}, "bob"), ({}, "developer")],
+        ids=["windows-shell", "user-wins", "nothing-resolves"],
+    )
+    def test_default_author_is_the_account_running_it(self, tmp_path, monkeypatch, env, expected):
+        for var in ("LOGNAME", "USER", "LNAME", "USERNAME"):
+            monkeypatch.delenv(var, raising=False)
+        for var, value in env.items():
+            monkeypatch.setenv(var, value)
+        monkeypatch.setattr(snapshot_build, "getpass", SimpleNamespace(getuser=_no_os_login))
+        app_dir = scaffold_app(tmp_path, "author-app")
+        assert AppManifest.from_json_file(app_dir / "app.json").author == expected
+
     def test_agent_is_valid_json(self, tmp_path):
         app_dir = scaffold_app(tmp_path, "json-check")
         agent = json.loads((app_dir / "agents" / "sample-agent.json").read_text(encoding="utf-8"))
@@ -740,6 +759,29 @@ class TestScaffold:
         # refusal wording, which differs by escape shape.
         assert captured.err.startswith("\u274c ")
         assert not (tmp_path / "evil").exists()
+
+    def test_scaffold_cli_dir_that_is_a_file_prints_clean_error(self, tmp_path, monkeypatch, capsys):
+        """A --dir that is a file exits 1 with one clean line, not an OSError traceback."""
+        home = tmp_path / "kirocrew-home"
+        home.mkdir()
+        monkeypatch.setenv("KIROCREW_HOME", str(home))
+
+        import argparse
+
+        from kiro_crew.cli_commands import _handle_app
+        afile = tmp_path / "afile.txt"
+        afile.write_text("x", encoding="utf-8")
+        ns = argparse.Namespace(app_action="init", name="demo", dir=str(afile), backend=False)
+        try:
+            _handle_app(ns)
+        except SystemExit as exc:
+            code = exc.code
+        except OSError as exc:
+            pytest.fail(f"the OSError escaped as a traceback: {exc!r}")
+        assert code == 1
+        captured = capsys.readouterr()
+        assert captured.err.startswith("\u274c cannot write ")
+        assert captured.out == ""
 
     def test_scaffold_with_ui(self, tmp_path):
         """--ui generates ui/ directory with package.json, vite config, and App.tsx."""

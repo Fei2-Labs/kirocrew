@@ -21,6 +21,7 @@ import sys
 import types
 
 import pytest
+from conftest_floor_guards import floor_guard
 
 
 @pytest.fixture(scope="session")
@@ -35,13 +36,14 @@ def _xdg_config_root(tmp_path_factory):
     return tmp_path_factory.mktemp("xdg")
 
 
-@pytest.fixture(autouse=True)
+@floor_guard
 def _isolate_xdg_config_home(_xdg_config_root, _floor_monkeypatch):
     """Point ``$XDG_CONFIG_HOME`` at a tmp dir so no test writes a real unit file.
 
     ``dev_fleet._dropin_path()`` resolves the make-live systemd drop-in as
-    ``$XDG_CONFIG_HOME/systemd/user/kirocrew-gateway.service.d/make-live.conf``,
-    falling back to ``~/.config`` when the variable is unset — which is the
+    ``$XDG_CONFIG_HOME/systemd/user/<live unit>.d/make-live.conf``, where the live
+    unit is ``kirocrew.service`` or ``kirocrew-gateway.service``, and falls back to
+    ``~/.config`` when the variable is unset — which is the
     default on most developer machines and in CI. So a test that reaches the
     cutover path without stubbing ``_dropin_path`` writes the operator's real
     drop-in. That is how a test once took the gateway down.
@@ -49,8 +51,8 @@ def _isolate_xdg_config_home(_xdg_config_root, _floor_monkeypatch):
     Redirecting the variable fixes the whole class rather than one call site,
     because the production code already honours it (its docstring notes a literal
     ``~/.config`` would be the wrong directory on a host that sets XDG). It is
-    also not dev-fleet-specific: ``pptx_maker/backend/paths.py`` resolves against
-    the same variable, so its tests stop touching the real config dir too.
+    also not dev-fleet-specific: any module that resolves against the same
+    variable stops touching the real config dir in its tests too.
 
     A test that wants its own value still wins — it sets XDG later, and reverts
     independently.
@@ -59,7 +61,7 @@ def _isolate_xdg_config_home(_xdg_config_root, _floor_monkeypatch):
     monkeypatch.setenv("XDG_CONFIG_HOME", str(_xdg_config_root))
 
 
-@pytest.fixture(autouse=True)
+@floor_guard
 def _isolate_kiro_cli_sign_in_store(_xdg_config_root, _floor_monkeypatch):
     """Point the shared sign-in resolver's kiro-cli store at a path that is not there.
 
@@ -74,7 +76,7 @@ def _isolate_kiro_cli_sign_in_store(_xdg_config_root, _floor_monkeypatch):
     )
 
 
-@pytest.fixture(autouse=True)
+@floor_guard
 def _isolate_launchd_paths(_xdg_config_root, _floor_monkeypatch):
     """Pin the launchd install paths, which ``$XDG_CONFIG_HOME`` cannot reach.
 
@@ -97,12 +99,12 @@ def _isolate_launchd_paths(_xdg_config_root, _floor_monkeypatch):
     ``test_install_writes_plist_and_loads`` does. Raised in review of the drop-in fix.
 
     Every binding is patched rather than just the canonical one, because both
-    consumers import by value: ``dev_fleet.gateway_service`` holds its own
+    consumers import by value: ``service.gateway_backends`` holds its own
     ``PLIST_PATH`` and its own ``launchd_live_program`` reference, and
     ``LaunchdBackend.live_program()`` calls that function fresh on each use instead
     of reading the constant.
 
-    ``gateway_service`` is patched only when it is already imported. It is a heavy
+    ``service.gateway_backends`` is patched only when it is already imported. It is a heavy
     module and forcing it in for all ~31k tests would cost more than it protects; a
     test that imports it later binds from the already-patched ``service.macos``, so
     it inherits the tmp paths anyway.
@@ -130,7 +132,7 @@ def _isolate_launchd_paths(_xdg_config_root, _floor_monkeypatch):
         "kiro_crew.service.common": {"launchd_live_program": lambda: launcher},
     }
     lazy: dict[str, dict[str, object]] = {
-        "kiro_crew.apps.builtins.dev_fleet.gateway_service": {
+        "kiro_crew.service.gateway_backends": {
             "PLIST_PATH": plist_path,
             "launchd_live_program": lambda: launcher,
         },
@@ -176,7 +178,7 @@ def _sandbox_mount_source_root(tmp_path_factory):
     return tmp_path_factory.mktemp("sb-mount-src")
 
 
-@pytest.fixture(autouse=True)
+@floor_guard
 def _isolate_sandbox_mount_source_roots(_sandbox_mount_source_root, _floor_monkeypatch):
     """Point the sandbox mount-source sweep away from the host's real tmpfs.
 
@@ -263,7 +265,7 @@ def _isolate_sandbox_mount_source_roots(_sandbox_mount_source_root, _floor_monke
     monkeypatch.setattr(sandbox_mod, "_bound_source_basenames", _unproven_bound_sources)
 
 
-@pytest.fixture(autouse=True)
+@floor_guard
 def _pin_kill_and_reap_group_probe(_floor_monkeypatch):
     """Stop ``kill_and_reap``'s group-kill skip from reading host process state.
 
@@ -345,7 +347,7 @@ def _pin_fork_revision(monkeypatch):
     monkeypatch.setattr(fork_version, "_cached", ("", False))
 
 
-@pytest.fixture(autouse=True)
+@floor_guard
 def _no_credential_env_residue():
     """Restore the credential env vars a test may have had INJECTED into it.
 
@@ -378,7 +380,8 @@ def _no_credential_env_residue():
     def _is_credential(key: str) -> bool:
         return key in fixed or _JIRA_TOKEN_RE.match(key) is not None
 
-    before = {key: value for key, value in os.environ.items() if _is_credential(key)}
+    # Keys first: only a credential's value is read, not every variable's.
+    before = {key: os.environ[key] for key in os.environ if _is_credential(key)}
     try:
         yield
     finally:
@@ -390,7 +393,7 @@ def _no_credential_env_residue():
                 os.environ[key] = before[key]
 
 
-@pytest.fixture(autouse=True)
+@floor_guard
 def _no_model_download(_floor_monkeypatch, _isolation_dirs):
     """Never let a test download model weights over the network.
 
@@ -428,10 +431,13 @@ def _no_model_download(_floor_monkeypatch, _isolation_dirs):
     monkeypatch.setenv("KIROCREW_TELEMETRY", "0")
     # A developer's ambient DO_NOT_TRACK would outrank every per-test opt-in
     # (off wins), so tests that turn recording on would fail only on their machine.
+    # An ambient KIROCREW_TELEMETRY_DISABLED holds the unwritten default off the
+    # same way. Tests that exercise either variable set it themselves.
     monkeypatch.delenv("DO_NOT_TRACK", raising=False)
+    monkeypatch.delenv("KIROCREW_TELEMETRY_DISABLED", raising=False)
 
 
-@pytest.fixture(autouse=True)
+@floor_guard
 def _no_default_builtin_skills_sync(request, _floor_monkeypatch):
     """Stop a bare ``SkillsLoader()`` / ``ContextBuilder()`` from syncing builtins.
 
@@ -480,7 +486,7 @@ def _no_default_builtin_skills_sync(request, _floor_monkeypatch):
     monkeypatch.setattr(SkillsLoader, "__init__", _init_without_builtins_by_default)
 
 
-@pytest.fixture(autouse=True)
+@floor_guard
 def _no_central_policy_fetch(_floor_monkeypatch):
     """Keep every test off the operator's fleet policy endpoint, and stop the poller.
 
@@ -565,7 +571,7 @@ def _reset_platform_context(_floor_monkeypatch):
     _reset_boot_state()
 
 
-@pytest.fixture(autouse=True)
+@floor_guard
 def _isolate_pre_exec_stops(_floor_monkeypatch):
     """Give every test its own registry of pre-exec stops.
 
@@ -579,7 +585,7 @@ def _isolate_pre_exec_stops(_floor_monkeypatch):
     _floor_monkeypatch.setattr(pre_exec_stops, "_stops", {})
 
 
-@pytest.fixture(autouse=True)
+@floor_guard
 def _isolate_agent_state_sidecar(_isolation_dirs, _floor_monkeypatch):
     """Pin the agent_state sidecar to a tmp dir for the whole suite.
 
@@ -611,7 +617,7 @@ def _pin_agent_state_sidecar(monkeypatch, sidecar_root) -> None:
 _MEMBER_EVENTLOG_DRAIN_SECONDS = 30.0
 
 
-@pytest.fixture(autouse=True)
+@floor_guard
 def _reset_member_eventlog_singleton(_isolate_kirocrew_home):
     """Drain the member event-log queue a test filled, and reset the service singleton.
 

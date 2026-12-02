@@ -43,6 +43,7 @@ import math
 import re
 import threading
 import time
+from dataclasses import replace
 from hashlib import sha256
 from typing import Any, Mapping, Sequence
 
@@ -324,12 +325,21 @@ _unconsented_warned: set[str] = set()
 _capability_denied_warned = False
 
 
-def _capability_denied(session_key: str | None, *, local: bool = False) -> bool:
+def _capability_denied(
+    session_key: str | None, *, local: bool = False, provider: str | None = None
+) -> bool:
     """Whether the governance ceiling withdraws the seam. Filesystem IO.
 
     *local* adds ``capabilities.decisions_local`` to ``capabilities.decisions``:
     true when the configured provider is a local preset, so a fleet that permits
     the hosted endpoint can still withdraw a model on this machine. A hosted deny covers it.
+
+    *provider* is the configured decision model's allow-list id
+    (``capability.provider_id``), asked as ``providers:<id>`` with the rows, so a
+    model the list refuses sends nothing even though consent stands for it. A
+    hand-written endpoint has none, and only the rows are asked for it. The
+    recorded consent is left in place: it starts counting again if a later policy
+    allows the model, and never covers a model it was not given for.
 
     *session_key* is the turn's own identity (runtime state, not caller input like the
     ``X-Session-Key`` header), so a profile bound to THIS surface is consulted. With no
@@ -341,7 +351,9 @@ def _capability_denied(session_key: str | None, *, local: bool = False) -> bool:
     global _capability_denied_warned
     from kiro_crew.decisions.capability import DASHBOARD_SURFACE_KEY, is_decisions_denied
 
-    if not is_decisions_denied(session_key or DASHBOARD_SURFACE_KEY, local=local):
+    if not is_decisions_denied(
+        session_key or DASHBOARD_SURFACE_KEY, local=local, provider=provider
+    ):
         return False
     if not _capability_denied_warned:
         _capability_denied_warned = True
@@ -349,9 +361,9 @@ def _capability_denied(session_key: str | None, *, local: bool = False) -> bool:
             "decisions: the seam is withdrawn by governance (%s); nothing is sent "
             "even though consent is on",
             (
-                "capabilities.decisions or capabilities.decisions_local"
+                "capabilities.decisions, capabilities.decisions_local or its providers list"
                 if local
-                else "capabilities.decisions"
+                else "capabilities.decisions or its providers list"
             ),
         )
     return True
@@ -431,7 +443,11 @@ def _consented_for(
             return False
         if not _request_scopes_consented(scopes, state):
             return False
-        from kiro_crew.decisions.capability import is_local_preset, names_local_preset
+        from kiro_crew.decisions.capability import (
+            is_local_preset,
+            names_local_preset,
+            provider_id,
+        )
 
         model = configured_provider_model(config)
         local = is_local_preset(endpoint, model)
@@ -440,7 +456,12 @@ def _consented_for(
         # the port -- whatever listens there is not known to be ours.
         if not local and names_local_preset(endpoint, model):
             return False
-        return not _capability_denied(session_key, local=local)
+        # The configured model's own allow-list entry is asked with the rows, so a
+        # model the ceiling's ``providers`` list refuses is inert on every path that
+        # funnels through here, whichever writer named it in config.json.
+        return not _capability_denied(
+            session_key, local=local, provider=provider_id(endpoint, model)
+        )
     if _consent.is_enabled(state) and endpoint not in _unconsented_warned:
         _unconsented_warned.add(endpoint)
         logger.warning(
@@ -448,6 +469,13 @@ def _consented_for(
             "nothing is sent until the owner consents again in Settings"
         )
     return False
+
+
+#: (point, exception class) pairs whose provider failure was already logged at
+#: WARNING, so the cause shows on the shipped WARNING level once per pair rather
+#: than once per decision. Bounded: points are a fixed set and so, in practice,
+#: are the classes a provider raises.
+_provider_error_warned: set[tuple[str, str]] = set()
 
 
 #: Points already warned about for a missing scope, so a consented install that has
@@ -458,8 +486,9 @@ _unscoped_warned: set[str] = set()
 #: Which KEYSTONE FIELD each scoped point's consent is recorded in, as
 #: ``point -> state key``. The dashboard's per-point panel writes this exact key back
 #: through ``PUT /api/decisions/consent``. Built from the same sets as the enforcement
-#: table below, so a point is both enforced and listed; ``test_decisions_gate.py``
-#: pins the two against each other.
+#: table below, so a point is both enforced and listed;
+#: ``test_decisions_memory_text_scope.py`` and ``test_decisions_consent.py`` pin the two
+#: against each other.
 POINT_SCOPE_KEYS: dict[str, str] = {
     **{p: _consent.STATE_KEY_TOOL_ARGS for p in POINTS_NEEDING_TOOL_ARGS},
     **{p: _consent.STATE_KEY_COMPACTION for p in POINTS_NEEDING_COMPACTION},
@@ -758,11 +787,24 @@ def judge_evidence_scope_granted(
     alone. A loop whose owner armed no brief lacks the ``judge`` spec half of that
     lane's authorization, so screening it asks whether this point's own egress scope
     was granted. Fail-closed: anything unreadable answers False.
+
+    In an LTS build an endpoint the build refuses (hosted Jev, or one written by hand,
+    :func:`capability.edition_refuses`) can never be armed, so the judge falls to the
+    LLM lane, which sends to no decision endpoint. For that endpoint the consent
+    recorded for it, its scope and the row decide, not the endpoint's eligibility.
     """
     try:
         cfg = config if config is not None else _snapshot()
         if cfg is None:
             return False
+        from kiro_crew.decisions.capability import edition_refuses, provider_id
+
+        endpoint = configured_endpoint(cfg)
+        if edition_refuses(provider_id(endpoint, configured_provider_model(cfg))):
+            state = _consent.load_state()
+            if not _consent.permits(endpoint, state) or _capability_denied(session_key):
+                return False
+            return _point_scope_granted(JUDGE_POINT, state)
         if not _consented_for(cfg, session_key, JUDGE_POINT):
             return False
         return _point_scope_granted(JUDGE_POINT, _consent.load_state())
@@ -901,13 +943,14 @@ def scrub_reason(
     if warnings:
         return ERROR_SCRUBBED_CREDENTIAL
     try:
-        from kiro_crew.security import redact_exfiltration_urls
+        # The blocking scan, not the redaction pass: a URL is judged here, never rewritten.
+        from kiro_crew.security import scan_exfiltration_urls
 
-        _cleaned, warnings = redact_exfiltration_urls(text)
+        flagged = scan_exfiltration_urls(text)
     except Exception:
         logger.warning("decisions: exfiltration URL scan failed; refusing the state")
         return ERROR_SCRUBBED_SCAN_FAILED
-    return ERROR_SCRUBBED_URL if warnings else None
+    return ERROR_SCRUBBED_URL if flagged else None
 
 
 def _request_needs(
@@ -950,18 +993,26 @@ def capabilities(config: Any | None = None) -> _provider.Capabilities | None:
     A caller that adapts its pace or its inputs (the browser's ``reflex`` loop)
     reads this instead of a provider's name. Grants nothing: every request still
     goes through :func:`decide`, which re-checks support, consent and scopes.
+
+    One spec serves every local preset, so a preset's measured median
+    (``LocalModel.p50_secs``) replaces the spec's ``latency_ms`` when it is
+    slower; it never lowers it.
     """
     try:
+        from kiro_crew.decisions import local_models
+
         cfg = config if config is not None else _snapshot()
         provider = getattr(_decisions_config(cfg), "provider", None)
-        spec = _provider.select(
-            LANE_ENDPOINT,
-            endpoint=_consent.normalize_endpoint(getattr(provider, "endpoint", "")),
-            model=str(getattr(provider, "model", "") or ""),
-        )
+        endpoint = _consent.normalize_endpoint(getattr(provider, "endpoint", ""))
+        model = str(getattr(provider, "model", "") or "")
+        spec = _provider.select(LANE_ENDPOINT, endpoint=endpoint, model=model)
     except Exception:
         return None
-    return spec.capabilities()
+    caps = spec.capabilities()
+    preset = local_models.get(local_models.active_id(endpoint, model))
+    if preset is None:
+        return caps
+    return replace(caps, latency_ms=max(caps.latency_ms, round(preset.p50_secs * 1000)))
 
 
 async def warm(point: str, *, session_key: str | None = None) -> bool:
@@ -1313,9 +1364,14 @@ async def decide(
     except Exception as exc:
         # The class, and no traceback: a provider message -- and the locals a
         # traceback renders -- can quote the request back. The class still
-        # separates a transport failure from a protocol one. INFO, so the cause of
-        # a provider error is readable in the gateway log without DEBUG.
-        logger.info("decisions: %s provider call failed (%s)", point, type(exc).__name__)
+        # separates a transport failure from a protocol one. WARNING the first time
+        # a point fails with a class, so the cause is in the gateway log on the
+        # shipped WARNING level; INFO after that, so a failing provider is not one
+        # warning per decision.
+        cause = (point, type(exc).__name__)
+        level = logging.INFO if cause in _provider_error_warned else logging.WARNING
+        _provider_error_warned.add(cause)
+        logger.log(level, "decisions: %s provider call failed (%s)", *cause)
         await _write(latency_ms=_elapsed_ms(started), answers=None, error=ERROR_PROVIDER)
         return None
 

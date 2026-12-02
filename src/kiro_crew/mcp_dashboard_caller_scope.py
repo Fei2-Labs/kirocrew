@@ -15,7 +15,7 @@ from kiro_crew.constants import CHANNEL_SESSION_NAMESPACES
 from kiro_crew.mcp_dashboard_references import _get_rows
 from kiro_crew.mcp_tools.table import ToolContext
 from kiro_crew.sel import sel
-from kiro_crew.validation import SLACK_THREAD_TS_RE
+from kiro_crew.validation_parts.input_bounds import SLACK_THREAD_TS_RE
 
 SERVER_NAME = "kirocrew-dashboard"
 
@@ -126,7 +126,7 @@ def _caller_app_scope(caller_key: str, rows: list[dict]) -> str | None:
 
 #: What a folder argument becomes for a Crew Mode session: nothing, said once.
 CREW_MODE_FOLDER_NOTE = (
-    " (folder ignored: this session is part of an Ultra Mode chat, which keeps its "
+    " (folder ignored: this session is part of a conductor mode chat, which keeps its "
     "sessions out of the person's folders)"
 )
 

@@ -17,7 +17,6 @@ such as guarded reset and queue retirement.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import logging
 import time
 from collections.abc import Callable
@@ -25,6 +24,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Protocol
 
+from kiro_crew import session_compaction_mark
 from kiro_crew.agent_sdk import stale_compaction
 from kiro_crew.agent_sdk.capabilities import UNKNOWN_BACKEND_CAPABILITIES, capabilities_of
 from kiro_crew.messaging.commands import compact_unsupported_backend as _compact_unsupported_backend
@@ -36,7 +36,6 @@ from kiro_crew.metrics.sessions import (
     record_session_started,
     started_trigger_of,
 )
-from kiro_crew.runtime_ownership import chat_turn_gate_hold
 from kiro_crew.session_idle_compaction import (
     COMPACT_TRIGGER_IDLE,
     IdleCompaction,
@@ -153,7 +152,6 @@ class CompactionDeps:
     """
 
     logger: logging.Logger
-    is_claude_backend: Callable[[Any], bool]
     is_cc_managed: Callable[[Any], bool]
     get_recorder: Callable[[], Any]
     context_pct_is_unknown: Callable[[LLMProvider], bool]
@@ -647,10 +645,16 @@ class CompactionCoordinator:
         return "cancelled"
 
     def mark_needs_reinjection(self, key: str) -> None:
-        """Flag the live session to restore skill context on its next turn."""
-        session = self._owner._sessions.get(self._owner._fold_key(key))
+        """Flag the live session to restore skill context on its next turn.
+
+        The flag is kept in the session map too (``session_compaction_mark``),
+        so a resume after a restart still restores it.
+        """
+        folded = self._owner._fold_key(key)
+        session = self._owner._sessions.get(folded)
         if session is not None:
             session.needs_context_reinjection = True
+            session_compaction_mark.persist(self._owner._session_map, folded)
 
     def consume_needs_reinjection(self, key: str) -> bool:
         """Consume the one-shot post-compaction reinjection flag.
@@ -659,15 +663,27 @@ class CompactionCoordinator:
         abandoned idle compaction's terminal, and once after a reader dropped
         such a ``completed`` (``take_provider_context_reinjection``). That drop
         reaches no session, so the flag alone would miss a native compaction.
+        And True once per session record when only the session map's copy
+        survived a restart (``session_compaction_mark.take``).
         """
-        session = self._owner._sessions.get(self._owner._fold_key(key))
+        folded = self._owner._fold_key(key)
+        session = self._owner._sessions.get(folded)
         if session is None:
             return False
         owed = stale_compaction.take_provider_context_reinjection(session.provider)
-        if not (session.needs_context_reinjection or owed):
+        persisted = session_compaction_mark.take(session, self._owner._session_map, folded)
+        if not (session.needs_context_reinjection or owed or persisted):
             return False
         session.needs_context_reinjection = False
+        session.compaction_mark_taken = True
         return True
+
+    def note_reinjection_landed(self, key: str) -> None:
+        """Clear the session map's copy of the mark once a turn has landed."""
+        folded = self._owner._fold_key(key)
+        session = self._owner._sessions.get(folded)
+        if session is not None:
+            session_compaction_mark.settle(session, self._owner._session_map, folded)
 
     def set_autocompact_pct(self, key: str, pct: float | None) -> None:
         """Set or clear (``None``) this session's compaction-threshold override.
@@ -991,8 +1007,8 @@ class CompactionCoordinator:
                 # ``compact_if_idle`` checked both in the step it committed; a
                 # change since then is activity, and the idle trigger yields to it.
                 return "absent" if session is None else "busy"
-            if session and self._deps.is_claude_backend(session.provider):
-                # Claude keeps the same native session across its compact
+            if session and capabilities_of(session.provider).keeps_session_across_compaction:
+                # The harness keeps the same native session across its compact
                 # boundary, so the durable mapping remains untouched.
                 claude_session = session
 
@@ -1281,7 +1297,11 @@ class CompactionCoordinator:
         if session.retire_on_identity_change:
             return  # a retiring session must not re-point the key at itself
         if sid:
-            self._owner._session_map.set(key, sid)
+            self._owner._session_map.set(
+                key,
+                sid,
+                kas_memory=getattr(session.provider, "kas_memory_mode", ""),
+            )
 
     def _wake_drains(self, key: str) -> None:
         """Wake each channel with a message queued on *key*, read after the release.
@@ -1427,30 +1447,11 @@ class CompactionCoordinator:
                 if status != "completed":
                     raise RuntimeError(f"compaction reported {status or 'no result'}")
 
-            # On a shared chat runtime, hold the per-process chat turn gate across
-            # the whole compaction (the /compact turn AND the deferred receipt), so
-            # a co-tenant cannot start a turn between them into which this
-            # session's ownerless compaction terminal is fanned. Taken OUTSIDE the
-            # compaction budget, under its own bound: a co-tenant's long turn is
-            # not a failed compaction, so a gate that stays busy answers "busy".
-            gate = contextlib.AsyncExitStack()
-            try:
-                async with asyncio.timeout(timeout):
-                    await gate.enter_async_context(chat_turn_gate_hold(session.provider))
-            except TimeoutError:
-                await gate.aclose()
-                return "busy"
-            # The compaction's own clock starts once the gate is held: time spent
-            # waiting for a co-tenant must not shrink the deferred receipt's budget.
-            started = time.monotonic()
-            try:
-                # The inner status wait spends the full remainder; margin keeps its
-                # graceful no-result diagnostic ahead of the outer backstop.
-                await asyncio.wait_for(
-                    _run_compaction(), timeout=timeout + self._deps.compact_result_wait_margin_secs
-                )
-            finally:
-                await gate.aclose()
+            # The inner status wait spends the full remainder; margin keeps its
+            # graceful no-result diagnostic ahead of the outer backstop.
+            await asyncio.wait_for(
+                _run_compaction(), timeout=timeout + self._deps.compact_result_wait_margin_secs
+            )
         except (Exception, asyncio.TimeoutError):
             if self._stop_generation(key) > stop_gen:
                 # A user Stop ended the ``/compact`` turn. That is not the harness
@@ -1719,6 +1720,7 @@ class CompactionCoordinator:
         # replacement while the old provider is being reaped.
         if success and key not in self._owner._recycling:
             self._owner.mark_needs_reinjection(key)
+            await session_compaction_mark.aflush(self._owner._session_map, key)
         callback = self.state.on_compacted
         if callback is None:
             return

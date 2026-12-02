@@ -22,11 +22,14 @@ import logging
 import re
 import threading
 import time as _time
+import unicodedata
+from bisect import bisect_right
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Sequence
 from typing import NamedTuple
 
 from kiro_crew._sqlite_compat import is_cjk_char, is_kana_char, script_runs
+from kiro_crew.search_fold import fold_clusters, fold_text
 
 SEARCH_MAX_TOKENS = 12  # distinct REQUIRED needles per query — see parse_search_query
 _SEARCH_MAX_SCORING_EXTRAS = 12  # distinct scoring-only needles (CJK bigrams) per query
@@ -159,6 +162,12 @@ class SearchNeedle(NamedTuple):
     such a split came from: scoring-only, it neither gates nor adds score, and a
     session holding it ranks ahead of every session that does not (see
     :meth:`SessionCatalogProjection._search_parsed`).
+
+    ``quoted`` marks a required needle the user wrote in double quotes: its text
+    must appear exactly as typed, and it anchors the snippet ahead of every
+    other term. ``excluded`` marks a term written after a leading ``-``: it never
+    gates or scores, and a session whose title or content holds it is left out
+    (see :func:`split_query_operators`).
     """
 
     text: str
@@ -170,6 +179,8 @@ class SearchNeedle(NamedTuple):
     saturate_body: bool = False
     word: bool = False
     verbatim: bool = False
+    quoted: bool = False
+    excluded: bool = False
 
 
 def _is_short_term(term: str) -> bool:
@@ -206,7 +217,7 @@ def count_needle(needle: SearchNeedle, folded_text: str) -> int:
 
     The single counter every matcher and ranker shares, so the alternation and
     the digit boundary cannot be honored by one caller and dropped by another.
-    *folded_text* must already be casefolded (needle spellings are).
+    *folded_text* must already be folded by :func:`fold_text` (needle spellings are).
 
     An ordinary needle (no alts, unbounded) costs exactly one :meth:`str.count`,
     the same as before spellings existed — the scan cost that
@@ -417,14 +428,15 @@ def _forge_spellings(ref: _ForgeRef) -> tuple[str, tuple[str, ...]]:
     )
 
 
-def _forge_lead_in(parts: list[str], index: int) -> tuple[str, ...]:
-    """The contiguous run of reference-vocabulary words before ``parts[index]``.
+def _forge_lead_in(parts: list[str], index: int, floor: int) -> tuple[str, ...]:
+    """Reference-vocabulary words before ``parts[index]``, bounded by ``floor``.
 
     Raw material for :func:`_forge_type_suffix`, which decides how much of the
-    run is actually part of the reference.
+    run is actually part of the reference. ``floor`` is the first plain word
+    after the most recent query operator, which a lead-in cannot cross.
     """
     back = index - 1
-    while back >= 0 and parts[back] in _FORGE_REF_WORDS:
+    while back >= floor and parts[back] in _FORGE_REF_WORDS:
         back -= 1
     return tuple(parts[back + 1 : index])
 
@@ -607,7 +619,7 @@ def _provider_search_ref(token: str) -> tuple[str, tuple[str, ...]] | None:
     if isinstance(alts, str) or not isinstance(alts, Iterable):
         logger.debug("search ref resolver %r returned invalid alts %r", resolve, alts)
         return None
-    folded = canonical.casefold()
+    folded = fold_text(canonical)
     try:
         # islice, not tuple(alts): a resolver ignoring the `Sequence` contract can
         # hand back an endless iterable, and materializing it would hang the parse.
@@ -622,14 +634,14 @@ def _provider_search_ref(token: str) -> tuple[str, tuple[str, ...]] | None:
     spellings: dict[str, None] = {}
     for alt in candidates:
         if isinstance(alt, str) and alt.strip():
-            spellings[alt.casefold()] = None
+            spellings[fold_text(alt)] = None
         else:
             logger.debug("search ref resolver %r returned an invalid alt %r", resolve, alt)
     spellings.pop(folded, None)
     # Containment: at least one spelling must actually carry the token the user
     # typed, or the answer describes some other item and would gate (or rank) a
     # query on text it never named.
-    typed = token.casefold()
+    typed = fold_text(token)
     if typed not in folded and not any(typed in spelling for spelling in spellings):
         logger.debug("search ref resolver %r answered %r without the typed token", resolve, folded)
         return None
@@ -763,7 +775,118 @@ def _cjk_words(runs: list[str]) -> dict[str, tuple[str, ...]]:
     return out
 
 
-def parse_search_query(query: str) -> tuple[list[SearchNeedle], str, bool]:
+class QueryOperators(NamedTuple):
+    """A query split into its plain words, its quoted phrases and its exclusions.
+
+    ``positive`` holds the words and phrases in the order typed, which is the
+    order the whole-query phrase bonus and the snippet read them in. Every
+    phrase and exclusion has its whitespace collapsed; nothing is casefolded.
+    ``word_run_starts`` holds indices into ``words`` where a phrase or exclusion
+    ended the preceding contiguous run of plain words; index zero is implicit.
+    """
+
+    words: tuple[str, ...]
+    phrases: tuple[str, ...]
+    excluded: tuple[str, ...]
+    positive: tuple[str, ...]
+    word_run_starts: tuple[int, ...] = ()
+
+
+def _excludes(query: str, start: int) -> bool:
+    """Whether the ``-`` at *start* begins an exclusion rather than literal text.
+
+    A ``-`` excludes when a quote follows it, or a word that starts with a letter
+    and is longer than :data:`_SHORT_NEEDLE_MAX_CHARS`. Everything else stays text
+    a person can search for: ``--force``, a lone ``-``, a negative number such as
+    ``-32603``, and short command flags such as ``-k`` or ``-rf``. Excluding one of
+    those would drop every session holding that one or two letters anywhere,
+    which is nearly all of them. A longer flag (``-name``) does exclude; quoting
+    it (``"-name"``) searches for it as text.
+    """
+    following = query[start + 1 : start + 2]
+    if following == '"':
+        return True
+    end = start + 1
+    while end < len(query) and not query[end].isspace():
+        end += 1
+    word = query[start + 1 : end]
+    return following.isalpha() and not _is_short_term(word)
+
+
+def exclusion_needles(operators: QueryOperators) -> list[SearchNeedle]:
+    """The weightless ``excluded`` needles for *operators*' ``-exclusions``, deduplicated."""
+    excluded = dict.fromkeys(fold_text(text) for text in operators.excluded)
+    return [
+        SearchNeedle(text, 0.0, False, excluded=True) for text in list(excluded)[:SEARCH_MAX_TOKENS]
+    ]
+
+
+def split_query_operators(query: str) -> QueryOperators:
+    """Split *query* into words, ``"quoted phrases"`` and ``-exclusions``.
+
+    A double quote opens a phrase only at the start of a token, and the phrase
+    runs to the next double quote. A quote with no closing partner is dropped and
+    the rest of the query is read as plain words, so a half-typed phrase still
+    searches while it is being typed; after a ``-`` that rest is excluded instead. ``-word`` and ``-"a phrase"`` are
+    exclusions (see :func:`_excludes` for which hyphens count). A query with no
+    quote and no such hyphen comes back as its whitespace-split words alone,
+    which is exactly the parse it always had.
+    """
+    words: list[str] = []
+    phrases: list[str] = []
+    excluded: list[str] = []
+    positive: list[str] = []
+    # Where the next plain word would land each time an operator is read.
+    operator_positions: list[int] = []
+    index, length = 0, len(query)
+    while index < length:
+        if query[index].isspace():
+            index += 1
+            continue
+        negate = query[index] == "-" and _excludes(query, index)
+        body = index + 1 if negate else index
+        if query[body : body + 1] == '"':
+            close = query.find('"', body + 1)
+            if close < 0:
+                rest = query[body + 1 :].split()
+                if negate:
+                    # A half-typed exclusion still excludes what is typed so far:
+                    # read as plain words it would require the very text the person
+                    # is asking to leave out.
+                    if rest:
+                        excluded.append(" ".join(rest))
+                else:
+                    # The dropped quote is no operator, so its words continue the run.
+                    words.extend(rest)
+                    positive.extend(rest)
+                break
+            inner = " ".join(query[body + 1 : close].split())
+            if inner:
+                (excluded if negate else phrases).append(inner)
+                if not negate:
+                    positive.append(inner)
+            operator_positions.append(len(words))
+            index = close + 1
+            continue
+        end = body
+        while end < length and not query[end].isspace():
+            end += 1
+        if negate:
+            excluded.append(query[body:end])
+            operator_positions.append(len(words))
+        else:
+            words.append(query[index:end])
+            positive.append(query[index:end])
+        index = end
+    word_run_starts = sorted({at for at in operator_positions if 0 < at < len(words)})
+    return QueryOperators(
+        tuple(words), tuple(phrases), tuple(excluded), tuple(positive), tuple(word_run_starts)
+    )
+
+
+def parse_search_query(
+    query: str, *, operators: bool = True
+) -> tuple[list[SearchNeedle], str, bool]:
     """Return ``(needles, phrase, adjacency_floor)`` for a search *query*, casefolded.
 
     ``phrase`` is the whole normalized query. ``needles`` are derived from the
@@ -854,13 +977,38 @@ def parse_search_query(query: str) -> tuple[list[SearchNeedle], str, bool]:
     direction when the alternative is a keystroke-driven search stalling for
     seconds.
 
+    Two operators come out of :func:`split_query_operators` first. A
+    ``"quoted phrase"`` becomes one required ``quoted`` needle, matched as typed
+    and placed ahead of the words so a token cap never drops it. An ``-exclusion``
+    becomes an ``excluded`` needle after every other one: it carries no weight and
+    leaves out any session holding it. A query left with no word and no phrase
+    (only exclusions) matches nothing, like an empty one, rather than every
+    session. ``operators=False`` reads quotes and hyphens as plain text, for a
+    caller whose term is already one literal token, such as a ``title:`` term.
+
     A whitespace-only query yields ``([], "", False)``; callers treat that as
     "matches nothing" rather than "matches everything".
     """
-    parts = query.casefold().split()
-    if not parts:
+    split = (
+        split_query_operators(query)
+        if operators
+        else QueryOperators(tuple(query.split()), (), (), tuple(query.split()))
+    )
+    # One part per word, so the operator split's word indices are the parts'
+    # indices too. A fold can add whitespace inside a word (NFKC turns ``´`` into a
+    # space and a combining acute), which stays inside its part.
+    parts = [fold_text(word) for word in split.words]
+    word_run_starts = set(split.word_run_starts)
+    quoted_texts = list(dict.fromkeys(fold_text(text) for text in split.phrases))
+    if not parts and not quoted_texts:
         return ([], "", False)
-    phrase = " ".join(parts)
+    phrase = " ".join(fold_text(" ".join(split.positive)).split())
+    quoted_needles = [
+        SearchNeedle(text, 1.0, True, saturate_body=_is_short_term(text), quoted=True)
+        for text in quoted_texts
+    ]
+    # Quoted literals stay outside the mutable reference ledger so a later
+    # reference cannot widen their alternatives or remove them as lead-in text.
     required: dict[str, SearchNeedle] = {}
     extras: dict[str, SearchNeedle] = {}
     ranking: dict[str, SearchNeedle] = {}
@@ -881,8 +1029,11 @@ def parse_search_query(query: str) -> tuple[list[SearchNeedle], str, bool]:
     # the cap. Keyed rather than counted so the order the two forms appear in
     # cannot change the outcome.
     charged: set[str] = set()
+    run_floor = 0
     for index, part in enumerate(parts):
-        lead = _forge_lead_in(parts, index)
+        if index in word_run_starts:
+            run_floor = index
+        lead = _forge_lead_in(parts, index, run_floor)
         ref = _parse_forge_ref(part, lead)
         if ref is None and not part.isdigit():
             # Built-ins always win: only a token no forge shape recognized is
@@ -1056,10 +1207,16 @@ def parse_search_query(query: str) -> tuple[list[SearchNeedle], str, bool]:
             del ranking[key]
         elif spellings != (needle.text, *needle.alts):
             ranking[key] = needle._replace(text=spellings[0], alts=spellings[1:])
-    needles = list(required.values())[:SEARCH_MAX_TOKENS]
+    # Collapse only a plain required term whose matching and scoring semantics
+    # are identical to the quoted needle. A forge reference may share its text
+    # while still carrying bounded alternative spellings that must remain.
+    quoted_equivalents = {needle._replace(quoted=False) for needle in quoted_needles}
+    required_needles = [needle for needle in required.values() if needle not in quoted_equivalents]
+    needles = (quoted_needles + required_needles)[:SEARCH_MAX_TOKENS]
     needles.extend(list(extras.values())[:_SEARCH_MAX_SCORING_EXTRAS])
     needles.extend(list(verbatim.values())[:_SEARCH_MAX_SCORING_EXTRAS])
     needles.extend(ranking.values())
+    needles.extend(exclusion_needles(split))
     # Bigrams arm the floor; a verbatim run is not adjacency evidence, and
     # counting one here would arm a floor that no session could meet. A REQUIRED
     # word of 2+ characters that survived the cut already proves adjacency in
@@ -1117,9 +1274,15 @@ def snippet_needle_tiers(query: str) -> list[list[str]]:
 
 def _snippet_tiers(needles: Sequence[SearchNeedle], phrase: str) -> list[list[str]]:
     """:func:`snippet_needle_tiers` from an already-parsed query."""
+    # An excluded term is absent from every matching session, and a quoted phrase
+    # is what the person asked to see, so it gets a tier of its own above the rest.
+    needles = [n for n in needles if not n.excluded]
+    quoted = [n.text for n in needles if n.quoted]
     # Stable sort on weight only: within a weight class the parse's insertion
     # order (required terms first-seen, then bigrams) is the display order.
-    ordered = sorted((n for n in needles if not n.verbatim), key=lambda n: -n.weight)
+    ordered = sorted(
+        (n for n in needles if not n.verbatim and not n.quoted), key=lambda n: -n.weight
+    )
     # A one- or two-character ASCII term is a substring of so much incidental text
     # (``is`` in ``this``, ``at`` in ``that``) that an early message holding only it
     # would take the snippet from the message about the query's real words, so it
@@ -1143,6 +1306,8 @@ def _snippet_tiers(needles: Sequence[SearchNeedle], phrase: str) -> list[list[st
         # Nothing better to wait for, so the first message holding any of them
         # still ends the read.
         tiers = [[phrase, *spellings(short)]]
+    if quoted:
+        tiers.insert(0, [phrase, *quoted])
     seen: set[str] = set()
     out: list[list[str]] = []
     for tier in tiers:
@@ -1159,19 +1324,23 @@ def _snippet_tiers(needles: Sequence[SearchNeedle], phrase: str) -> list[list[st
 def _source_offset(text: str, folded: str, folded_pos: int) -> int:
     """The index in *text* of the character whose fold holds ``folded[folded_pos]``.
 
-    ``folded`` is ``text.casefold()``. A fold can be longer than its character
-    (``ß`` is ``ss``), so past the first such character an offset into the
-    folded text points further along than the same offset into *text*. Each
-    character folds on its own, so summing their fold lengths walks both.
+    ``folded`` is :func:`fold_text` of *text*. A fold can be longer than its
+    character (``ß`` is ``ss``) or shorter (``e`` plus U+0301 is ``é``), so past
+    the first such character an offset into the folded text points somewhere else
+    than the same offset into *text*. :func:`fold_clusters` walks both.
     """
-    if len(folded) == len(text):
+    cased = text.casefold()
+    if (
+        len(cased) == len(text)
+        and unicodedata.is_normalized("NFKC", text)
+        and unicodedata.is_normalized("NFKC", cased)
+    ):
+        # Both normalizations are no-ops and the case fold keeps the length, so each
+        # character folds to exactly one. Equal total length alone proves nothing:
+        # ``ß`` plus U+0307 folds to ``ss`` plus U+0307, which recomposes to two.
         return folded_pos
-    seen = 0
-    for index, char in enumerate(text):
-        seen += len(char.casefold())
-        if seen > folded_pos:
-            return index
-    return len(text)
+    _folded, source_starts, folded_starts = fold_clusters(text, folded_pos)
+    return source_starts[bisect_right(folded_starts, folded_pos) - 1]
 
 
 def tiered_first_hit(
@@ -1181,7 +1350,7 @@ def tiered_first_hit(
 
     The anchor is the first text holding a needle of the best tier any text
     holds; within that text the tier's needles are tried in order, as the flat
-    list always was. The needle is found in ``text.casefold()``, and the
+    list always was. The needle is found in ``fold_text(text)``, and the
     position is the index in ``text`` of the character it starts in, which is
     where both callers cut their window. Reading stops at the first tier-0 hit,
     so a one-tier query reads exactly as far as its first match. An ``OSError``
@@ -1190,7 +1359,7 @@ def tiered_first_hit(
     best: tuple[int, str, int, str] | None = None
     try:
         for text in texts:
-            folded = text.casefold()
+            folded = fold_text(text)
             for rank in range(best[0] if best is not None else len(tiers)):
                 hit = next(
                     ((pos, needle) for needle in tiers[rank] if (pos := folded.find(needle)) >= 0),
@@ -1221,19 +1390,22 @@ def needles_match_text(
     ``False`` when the bigram set was truncated, which WAIVES the floor here
     exactly as in ``search_sessions`` (a partial bigram set cannot prove
     "no adjacency anywhere"), and when a required dictionary word of two or
-    more characters already proves it. *folded_text* must already be casefolded
+    more characters already proves it. *folded_text* must already be folded by :func:`fold_text`
     (needle texts are).
 
     Satisfaction is per NEEDLE, not per literal: a needle carrying alternative
     spellings (a forge reference) is satisfied by any one of them, via the
-    shared :func:`count_needle`.
+    shared :func:`count_needle`. A text holding an ``excluded`` needle fails.
     """
     if not needles:
         return False
     adjacency_hit = False
     has_adjacency = False
     for needle in needles:
-        if needle.required:
+        if needle.excluded:
+            if count_needle(needle, folded_text):
+                return False
+        elif needle.required:
             if not count_needle(needle, folded_text):
                 return False
         elif needle.adjacency:
@@ -1271,9 +1443,10 @@ class TitleScope(NamedTuple):
         if not term:
             return lambda _title: False
         if self.quoted:
-            return lambda title: term in " ".join(title.split()).casefold()
-        needles, _phrase, adjacency_floor = parse_search_query(term)
-        return lambda title: needles_match_text(needles, title.casefold(), adjacency_floor)
+            return lambda title: term in fold_text(" ".join(title.split()))
+        # The term is one literal token: a leading hyphen is part of the title text.
+        needles, _phrase, adjacency_floor = parse_search_query(term, operators=False)
+        return lambda title: needles_match_text(needles, fold_text(title), adjacency_floor)
 
 
 def split_title_scope(query: str) -> TitleScope | None:
@@ -1293,7 +1466,7 @@ def split_title_scope(query: str) -> TitleScope | None:
     after = text[len(_TITLE_SCOPE_PREFIX) :].lstrip()
     if after.startswith('"'):
         inner, _quote, rest = after[1:].partition('"')
-        return TitleScope(" ".join(inner.split()).casefold(), True, rest.strip())
+        return TitleScope(fold_text(" ".join(inner.split())), True, rest.strip())
     parts = after.split(None, 1)
-    term = parts[0].casefold() if parts else ""
+    term = fold_text(parts[0]) if parts else ""
     return TitleScope(term, False, parts[1].strip() if len(parts) > 1 else "")

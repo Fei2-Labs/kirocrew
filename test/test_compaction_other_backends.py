@@ -45,11 +45,13 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from session_handle_helpers import bare_session_handle
 
 from kiro_crew.acp.session_handle import AcpSessionHandle
 from kiro_crew.acp.session_provider import AcpSessionProvider
 from kiro_crew.acp.types import STOP_REASON_END_TURN
 from kiro_crew.acp_backends import (
+    ACP_BACKEND_ANTIGRAVITY,
     ACP_BACKEND_CLAUDE,
     ACP_BACKEND_COPILOT,
     ACP_BACKEND_DEEPSEEK,
@@ -263,14 +265,17 @@ class TestEveryKnownBackendIsClassified:
 
     #: Known backends deliberately outside all three compaction sets, each with why.
     #:
-    #: ``strands``: the Strands CLI's project mode sends no compaction status and no
-    #: ``usage_update`` (``test/fixtures/acp_frames/strands/``), so neither Crew's
-    #: ``/compact`` nor a recycle at a measured fill can be driven, and whether the
+    #: ``strands``: the Strands CLI's project mode sends no compaction status
+    #: (``test/fixtures/acp_frames/strands/``), so Crew's ``/compact`` cannot be
+    #: driven and the usage 0.6.0 reports is not read for a recycle, and whether the
     #: context is bounded is the PROJECT's choice (strands-harness's
     #: ``context_manager`` defaults to ``"auto"``, an operator's project may pass
     #: ``"off"``). Claiming harness-managed would be true for the bundled project
     #: only, so it declines and the gate's WARNING says so.
-    UNCLASSIFIED: frozenset = frozenset({"strands"})
+    #:
+    #: ``antigravity``: Antigravity 1.4.4 has no verified manual-compaction command
+    #: or status frame; declining is safer than claiming Crew can compact it.
+    UNCLASSIFIED: frozenset = frozenset({"strands", ACP_BACKEND_ANTIGRAVITY})
 
     def test_every_known_backend_is_classified_or_listed(self) -> None:
         classified = (
@@ -563,7 +568,7 @@ class TestTheInlineCompletionLivesOnTheSeam:
         compaction completed that nothing ever ran; withholding it leaves them on
         the arm they were on before the capability existed.
         """
-        handle = AcpSessionHandle.__new__(AcpSessionHandle)
+        handle = bare_session_handle(runtime=None)
         assert handle._compacts_inline() is False
 
     def test_the_arm_is_on_the_wait_not_on_compact(self) -> None:

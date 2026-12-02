@@ -272,6 +272,10 @@ class TestAsyncCallersOffload:
             async def json(self):
                 return {"level": "DEBUG"}
 
+            def get(self, _key, default=None):
+                # No app claim, as on the internal transport: the owner gate passes.
+                return default
+
         resp = await updates.api_log_level(_Req())
         assert resp.status == 200
         assert (
@@ -360,7 +364,7 @@ class TestNoInlineSaveOnTheEventLoop:
                 continue
             offenders.extend(self._offenders_in(tree, path.name))
         assert not offenders, (
-            "KiroCrewConfig.save() holds the sidecar advisory flock (#4767); a "
+            "KiroCrewConfig.save() holds the sidecar advisory flock; a "
             "coroutine must never call it inline on the event loop. Offload via "
             "dashboard/chat_utils.run_config_write (preferred) or "
             "asyncio.to_thread when the asyncio config lock is already held.\n  "

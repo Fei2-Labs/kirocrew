@@ -10,6 +10,7 @@ patch; this module never imports it.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import logging
 import re
@@ -80,6 +81,9 @@ _BYPASS_EXACT = {
     # without this entry every `kirocrew logout` is denied 403 by the middleware
     # before the handler (and its audit events) ever run.
     "/api/logout",
+    # `kirocrew logout --link`: the same caller and the same two checks, re-run by
+    # api_logout_link before it revokes anything.
+    "/api/logout/link",
     "/api/theme/boot",
     # Liveness/readiness probes (rec #6): orchestrators / load balancers carry
     # no auth cookie, so these must be reachable without a token. Each exposes
@@ -168,14 +172,65 @@ CREW_OAUTH_CALLBACK_PATH = "/api/connections/oauth/callback"
 #: verified host process, the /api/token/local admission. POST only.
 RELAY_VIEWER_TOKEN_PATH = "/api/relay-viewer/token"
 
+#: A connected computer's connector socket (the WebSocket upgrade, GET only). It
+#: skips token auth only while the ``connected_computers`` preview is on in the live
+#: configuration (:func:`_exact_method_bypass`); with it off the path goes through
+#: the ordinary token gate and then answers the router's 404, exactly as a path no
+#: route serves. With it on, the handler
+#: (``connected_computers.ws_route.api_connector_connect``) refuses the upgrade
+#: unless Session Environments is reachable too, no ``Origin`` and no
+#: ``Authorization`` header came, and the named device has a record here: an
+#: active one, or, when the connector names a credential generation no newer than
+#: the record's (``protocol.GENERATION_HEADER``), a revoked or removed one too, so
+#: that computer still hears an authenticated refusal; it is never admitted. On the
+#: socket the gateway proves itself first (``hello``); the connector's OWN scoped
+#: credential arrives only after that proof and is verified in full --
+#: signature, expiry, revocation generation, audience, this gateway's id, the
+#: device record, its credential generation and its owner -- before any tool
+#: channel opens, else the socket closes. A dashboard cookie or token is never
+#: accepted there, and a connector credential is never accepted anywhere else
+#: (it is not a session).
+CONNECTOR_CONNECT_PATH = "/api/connected-computers/connect"
+
+#: The four local authorization routes (``routes/local_authorization.py``): an app on
+#: this machine asks for a grant before it holds any credential. Each handler admits
+#: only a direct loopback request and gives nothing by itself: the owner answers the
+#: request through the Owner tier, and a code is redeemed only with the asking app's
+#: PKCE verifier. One method each; every other method stays behind the token gate.
+LOCAL_AUTH_METADATA_PATH = "/.well-known/oauth-authorization-server"
+LOCAL_AUTH_AUTHORIZE_PATH = "/oauth/authorize"
+LOCAL_AUTH_TOKEN_PATH = "/oauth/token"
+LOCAL_AUTH_REVOKE_PATH = "/oauth/revoke"
+
 _BYPASS_EXACT_METHODS: dict[str, frozenset[str]] = {
     AGENT_HOOK_PATH: _SELF_AUTH_WEBHOOK_METHODS,
+    LOCAL_AUTH_METADATA_PATH: frozenset({"GET"}),
+    LOCAL_AUTH_AUTHORIZE_PATH: frozenset({"GET"}),
+    LOCAL_AUTH_TOKEN_PATH: frozenset({"POST"}),
+    LOCAL_AUTH_REVOKE_PATH: frozenset({"POST"}),
     AGENT_HOOK_STATUS_PATH: frozenset({"GET"}),
     CREW_OAUTH_CALLBACK_PATH: frozenset({"GET"}),
     RELAY_VIEWER_TOKEN_PATH: frozenset({"POST"}),
     TEAMS_WEBHOOK_PATH: _SELF_AUTH_WEBHOOK_METHODS,
     UPDATE_REVALIDATE_PATH: _SELF_AUTH_WEBHOOK_METHODS,
 }
+
+
+def _exact_method_bypass(path: str, method: str) -> bool:
+    """Whether *path* + *method* skips token auth by an exact, method-scoped grant.
+
+    :data:`_BYPASS_EXACT_METHODS` grants unconditionally. The connector socket's
+    GET is granted only while its preview is on in the live configuration; off,
+    or before a configuration is loaded, it meets the token gate like any path.
+    """
+    if method in _BYPASS_EXACT_METHODS.get(path, frozenset()):
+        return True
+    if path != CONNECTOR_CONNECT_PATH or method != "GET":
+        return False
+    from kiro_crew.connected_computers.flag import live_preview_on
+
+    return live_preview_on()
+
 
 # Exact-path exemptions from the CSRF **Origin** check, path -> allowed methods.
 # A separate map from the token-auth bypass above, deliberately: skipping the
@@ -364,6 +419,22 @@ def _is_spa_shell_request(request: web.Request) -> bool:
     return not _APPS_SPA_EXCLUDED_RE.match(path)
 
 
+# The sign-in page's one script. It is fixed text (``{reason}`` lands only in the
+# heading), so the page's own policy names it by hash and allows no other script; the
+# button is wired here rather than by an ``onclick`` attribute, which a hash cannot
+# allow.
+_403_SCRIPT = (
+    "function go(){var v=document.getElementById('u').value.trim();if(!v)return;"
+    "var t;try{var u=new URL(v);t=u.searchParams.get('token')}"
+    "catch(_){t=v}if(t){var d=new URL(window.location.href);"
+    "d.searchParams.set('token',t);window.location.href=d.toString()}"
+    "else{document.getElementById('e').style.display='block'}}"
+    "document.getElementById('b').addEventListener('click',go);"
+    "document.getElementById('u').addEventListener('keydown',"
+    "function(e){if(e.key==='Enter')go()});"
+)
+_403_SCRIPT_HASH = base64.b64encode(hashlib.sha256(_403_SCRIPT.encode()).digest()).decode()
+
 _403_HTML = (
     "<!DOCTYPE html><html><head><meta charset='UTF-8'><meta name='viewport' "
     "content='width=device-width,initial-scale=1'><title>Access Denied</title>"
@@ -398,20 +469,32 @@ _403_HTML = (
     "then send the sign-in link to this device. Or paste a sign-in link below.</p>"
     "<p>No other signed-in device? Run <code>kirocrew token</code> in your terminal, then paste the URL below.</p>"
     "<input id='u' type='text' placeholder='Paste sign-in link or token…' autofocus>"
-    "<button onclick='go()'>Connect</button>"
+    "<button id='b'>Connect</button>"
     "<div class='err' id='e'>Invalid URL</div>"
     "</div>"
-    "<script>"
-    "function go(){{var v=document.getElementById('u').value.trim();if(!v)return;"
-    "var t;try{{var u=new URL(v);t=u.searchParams.get('token')}}"
-    "catch(_){{t=v}}if(t){{var d=new URL(window.location.href);"
-    "d.searchParams.set('token',t);window.location.href=d.toString()}}"
-    "else{{document.getElementById('e').style.display='block'}}}}"
-    "document.getElementById('u').addEventListener('keydown',"
-    "function(e){{if(e.key==='Enter')go()}});"
-    "</script>"
+    "<script>" + _403_SCRIPT.replace("{", "{{").replace("}", "}}") + "</script>"
     "</body></html>"
 )
+
+
+def _403_csp(request: web.Request) -> str:
+    """The sign-in page's own policy: its one script by hash, nothing else to load.
+
+    It replaces the shell's policy, which still allows inline script. ``frame-ancestors``
+    is built the way every framed dashboard response builds it, so the Instances embed
+    still shows this page inside its parent.
+    """
+    # Function-local: ``server`` imports this module through the token_auth facade,
+    # and the facade serves every module-level name of its owners.
+    from kiro_crew.dashboard.origin import frame_ancestors_value
+    from kiro_crew.dashboard.server import _extra_frame_ancestors
+
+    ancestors = frame_ancestors_value(_extra_frame_ancestors(request, request.app))
+    return (
+        f"default-src 'none'; script-src 'sha256-{_403_SCRIPT_HASH}'; "
+        "style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; "
+        f"frame-ancestors {ancestors}"
+    )
 
 
 def _credential_fingerprint(value: str) -> str:
@@ -455,11 +538,38 @@ def _deny(request: web.Request, reason: str, code: str = "") -> web.Response:
         return web.json_response(
             {"error": reason, "code": code or "forbidden"}, status=403, headers=headers
         )
+    # Function-local: the token_auth facade mirrors every module-level name of its
+    # owners, and these are not part of its surface.
+    from kiro_crew.dashboard.crew_api_errors import (
+        contract_error,
+        is_crew_api_path,
+        request_id_for,
+    )
+
+    if is_crew_api_path(request.path):
+        # The Crew API's own error body, on every /v1/ path but the frozen
+        # /v1/chat/completions. ``owner_only`` is the one
+        # refusal about what a known caller may do, so it is the one 403. Every other
+        # refusal here is a credential this layer could not accept, the contract's
+        # 401: ``invalid_token`` unless the refusal names its own reason.
+        return contract_error(
+            403 if code == "owner_only" else 401,
+            code or "invalid_token",
+            reason,
+            request_id_for(request),
+            headers,
+        )
+    from kiro_crew.dashboard.headless import HEADLESS_KEY
+
+    if request.app.get(HEADLESS_KEY, False) is True:
+        return web.json_response(
+            {"error": reason, "code": code or "forbidden"}, status=403, headers=headers
+        )
     return web.Response(
         text=_403_HTML.format(reason=reason),
         status=403,
         content_type="text/html",
-        headers=headers,
+        headers={**headers, "Content-Security-Policy": _403_csp(request)},
     )
 
 
@@ -475,3 +585,21 @@ def _log_auth(request: web.Request, user_id: str, outcome: str, error: str) -> N
         )
     except Exception:
         logger.warning("Failed to log auth event to SEL", exc_info=True)
+
+
+def _log_query_token_refused(request: web.Request, user_id: str, reason: str) -> None:
+    """Record why a ``?token=`` was refused when the session cookie beside it authenticated.
+
+    That request still succeeds on the cookie, so without this row a link that did
+    not work looks exactly like one that did: the page loads signed in, and a link
+    whose exchange opens something (a Slack challenge window) silently opens nothing.
+    *reason* is the fixed refusal string from token validation; the token itself is
+    never logged.
+    """
+    _log_auth(request, user_id, "query_token_rejected", reason)
+    # The path is decoded from the URL, so a ``%0D%0A`` (or ``%E2%80%A8``) in a
+    # crafted link would otherwise start a forged-looking line in gateway.log;
+    # ``%r`` escapes every line breaker ``str.splitlines`` honours.
+    logger.info(
+        "dashboard link refused (%s); trying the session cookie on %r", reason, request.path
+    )

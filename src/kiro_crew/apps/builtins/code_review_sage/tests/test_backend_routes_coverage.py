@@ -6,10 +6,10 @@ read/write path, namespace create/delete, the learnings view, the
 comment-posting background task, and the notification helpers a finished run
 pushes to the bell feed.
 
-Harness matches the app suite's ``test_run_endpoints.py`` exactly: the routes
-module is loaded by file path (the app dir is hyphenated and cannot be imported
-as a package), ``KIROCREW_HOME`` is pointed at a per-test tmp dir so nothing
-touches the operator's real data root, and the handlers are driven with a
+Harness matches the app suite's ``test_run_endpoints.py`` exactly: each test
+runs a private copy of the routes module (``backend_routes_helpers``), so its
+in-memory run registry starts empty, ``KIROCREW_HOME`` is pointed at a per-test
+tmp dir so nothing touches the operator's real data root, and the handlers are driven with a
 minimal fake request rather than a live aiohttp client -- they only read
 ``request.method`` / ``request.query`` / ``request.match_info`` /
 ``request.json()``, so no socket is ever bound.
@@ -21,37 +21,27 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import importlib.util
 import json
 import os
-import shutil
 import sys
-import tempfile
 import unittest
 import unittest.mock
 from pathlib import Path
 
+import pytest
 from aiohttp import web
 
+from kiro_crew.apps.builtins.code_review_sage.tests.backend_routes_helpers import (
+    _load_routes_module,
+)
 from kiro_crew.apps.builtins.code_review_sage.tests.fixtures import OwnerRequest
 
 _APP_ROOT = Path(__file__).resolve().parent.parent
-_ROUTES = _APP_ROOT / "backend" / "routes.py"
 if str(_APP_ROOT) not in sys.path:
     sys.path.insert(0, str(_APP_ROOT))
 
 from sage_lib import learning  # noqa: E402  (app root added to sys.path above)
 from sage_lib import store  # noqa: E402
-
-
-def _load_routes_module():
-    """Fresh module instance so the in-memory run registry starts empty."""
-    spec = importlib.util.spec_from_file_location(
-        "sage_backend_routes_cov_under_test", str(_ROUTES))
-    assert spec and spec.loader
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
 
 
 class _Req(OwnerRequest):
@@ -108,8 +98,13 @@ def _body(resp) -> dict:
 class _SageRoutesBase(unittest.IsolatedAsyncioTestCase):
     """Per-test tmp data root + a freshly loaded routes module."""
 
+    @pytest.fixture(autouse=True)
+    def _per_test_dirs(self, tmp_path):
+        """Hand ``setUp`` pytest's per-test directory for the data home."""
+        self._tmp_path = tmp_path
+
     def setUp(self):
-        self.tmp = tempfile.mkdtemp()
+        self.tmp = str(self._tmp_path)
         self._old_home = os.environ.get("KIROCREW_HOME")
         os.environ["KIROCREW_HOME"] = self.tmp
         # config_dir() memoizes the resolved data home for the process; reset it
@@ -137,7 +132,6 @@ class _SageRoutesBase(unittest.IsolatedAsyncioTestCase):
             os.environ.pop("KIROCREW_HOME", None)
         else:
             os.environ["KIROCREW_HOME"] = self._old_home
-        shutil.rmtree(self.tmp, ignore_errors=True)
 
     def _cfg_path(self) -> Path:
         return store.data_dir() / "config.json"

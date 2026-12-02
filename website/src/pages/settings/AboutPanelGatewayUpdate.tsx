@@ -6,7 +6,7 @@
  * controls it places come from `AboutPanelUpdateFlow.tsx`; `AboutPanel.tsx` derives the
  * verdicts it shares with the hero card and passes them in.
  */
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useMutation, type QueryClient } from '@tanstack/react-query'
 import { RefreshCw, CheckCircle2, GitBranch, ArrowUp, Package, X, Copy } from 'lucide-react'
 import { Btn } from '../../components/ui'
@@ -18,10 +18,14 @@ import { dirtyWorktreeChanged } from '../../utils/dirtyWorktree'
 import { CopyCommand } from '../../components/agentHarness/CopyCommand'
 import { i18nT } from '../../i18n/t'
 import { WorkConfirmDeclined } from '../../utils/workInFlight'
-import { useAppSelector } from '../../store'
+import { useAppSelector, useAppStore } from '../../store'
+import { selectUpdateInstalling } from '../../components/UpdatePill'
 import { fmtRelative } from '../../i18n/format'
-import { InAppUpdateFlow, RestartGatewayButton, copyCommand } from './AboutPanelUpdateFlow'
+import { InAppUpdateFlow, RestartGatewayButton, copyCommand, useInstalledAndWaiting } from './AboutPanelUpdateFlow'
+import { AboutPanelUpdateChanges } from './AboutPanelUpdateChanges'
 import { useDialogFocusTrap } from '../../hooks/useDialogFocusTrap'
+import { useRestartRefusal } from '../../hooks/useRestartRefusal'
+import { reportForError, type ErrorReport } from '../../utils/errorReport'
 
 // AboutPanel.tsx owns this dialog's Escape (it refuses while an apply or
 // restart is in flight), so the trap is wired with Escape off and a stable
@@ -76,7 +80,7 @@ export function useAboutPanelGatewayUpdate(queryClient: QueryClient, background:
   const [gwChanges, setGwChanges] = useState('')
   const [gwTarget, setGwTarget] = useState('')
   // Display-only sibling of gwTarget, folded to the clean release version on
-  // stable. Never fed to InAppUpdateFlow or /api/update/arm.
+  // stable. Never used for raw status matching or as the installed build target.
   const [gwTargetDisplay, setGwTargetDisplay] = useState('')
   const [gwFound, setGwFound] = useState(false)
   // Commit distance from the tracked upstream, straight from the check payload.
@@ -96,20 +100,27 @@ export function useAboutPanelGatewayUpdate(queryClient: QueryClient, background:
   // switch, which re-runs the check): when it finished, on the backend's own
   // clock, and whether it failed. Null = this tab has not checked. A later
   // background check (a newer status-frame stamp) supersedes it.
-  const [local, setLocal] = useState<{ at: number; failed: boolean } | null>(null)
+  // `report` is the failed request's own report when the answer is one: it goes
+  // with the answer, so a newer answer (a channel switch's check) never hands
+  // the agent an older request's failure.
+  const [local, setLocal] = useState<{ at: number; failed: boolean; report?: ErrorReport } | null>(null)
   // An answer with no stamp of its own (a request that failed outright, an
   // older gateway, a check superseded by a channel switch) is dated at the
   // newest stamp seen so far, this tab's previous answer included: newer than
   // every answer already known, older than any later one.
-  const recordLocal = (failed: boolean, d?: { last_checked_at?: unknown }) => {
+  const recordLocal = (failed: boolean, d?: { last_checked_at?: unknown }, report?: ErrorReport) => {
     const stamp = typeof d?.last_checked_at === 'number' ? d.last_checked_at : null
-    setLocal(prev => ({ at: stamp ?? Math.max(prev?.at ?? 0, background.checkedAt ?? 0), failed }))
+    setLocal(prev => ({ at: stamp ?? Math.max(prev?.at ?? 0, background.checkedAt ?? 0), failed, report }))
   }
   // Why there is no verdict when nothing FAILED: this gateway is not the update
   // surface for the install it runs inside. Separate from `gwError` because
   // rendering a deferral under "Couldn't check for updates" would be its own
   // lie — nothing broke, the update arrives through a different surface.
   const [gwUnavailableReason, setGwUnavailableReason] = useState('')
+  // A container's newer release, named only when the gateway confirmed its
+  // image can be pulled. Availability only: nothing here can apply it.
+  const [gwImageVersion, setGwImageVersion] = useState('')
+  const [gwImageNotesUrl, setGwImageNotesUrl] = useState('')
   // Null = not yet known from a check; the redux status flag AboutPanel.tsx reads carries the
   // same fact for the pre-check case.
   const [gwSelfUpdatable, setGwSelfUpdatable] = useState<boolean | null>(null)
@@ -121,12 +132,19 @@ export function useAboutPanelGatewayUpdate(queryClient: QueryClient, background:
   const [gwCommandCopyFailed, setGwCommandCopyFailed] = useState(false)
   const [showConfirm, setShowConfirm] = useState(false)
   const [applyError, setApplyError] = useState('')
+  // The report behind a refusal the notice words from the catalog, kept with the
+  // text it belongs to: the transport filed it under the gateway's own message,
+  // which `ErrorNotice` cannot find by the text it shows. Other writers of
+  // `applyError` outside this hook leave it as is, and a text it does not match
+  // ignores it; the restart failures below clear it.
+  const [applyReport, setApplyReport] = useState<{ message: string; report?: ErrorReport } | null>(null)
   // The apply was refused because the checkout has uncommitted changes: the
   // error then carries guided copy, and a stash command renders beneath it.
   const [applyDirty, setApplyDirty] = useState(false)
   const [restarting, setRestarting] = useState(false)
   const gwCheck = useMutation({
-    mutationFn: () => api.checkUpdate(),
+    // Only ever run from a click, so it is the manual check.
+    mutationFn: () => api.checkUpdate({ manual: true }),
     // Where the saved switch's entry stood, so a late answer cannot overwrite a newer read.
     onMutate: () => configReads(queryClient),
     onSuccess: (d, _vars, readsWhenSent) => {
@@ -156,6 +174,13 @@ export function useAboutPanelGatewayUpdate(queryClient: QueryClient, background:
       setGwUnavailableReason(
         typeof d?.unavailable_reason === 'string' ? d.unavailable_reason : ''
       )
+      setGwImageVersion(typeof d?.image_available_version === 'string' ? d.image_available_version : '')
+      setGwImageNotesUrl(
+        typeof d?.image_release_notes_url === 'string'
+          && d.image_release_notes_url.startsWith('https://github.com/kirodotdev/KiroCrew/releases/tag/')
+          ? d.image_release_notes_url
+          : ''
+      )
       setGwChannel(typeof d?.channel === 'string' ? d.channel : '')
       setGwCommand(
         typeof d?.remediation?.command === 'string' ? d.remediation.command : ''
@@ -169,14 +194,16 @@ export function useAboutPanelGatewayUpdate(queryClient: QueryClient, background:
     },
     // The request itself failed: that is now the newest answer, so an earlier
     // check's verdict and reason must not outlive it.
-    onError: () => {
+    onError: (e: unknown) => {
       setGwChecked(false)
       setGwFound(false)
       setGwAhead(0)
       setGwBehind(0)
       setGwError('')
       setGwUnavailableReason('')
-      recordLocal(true)
+      setGwImageVersion('')
+      setGwImageNotesUrl('')
+      recordLocal(true, undefined, reportForError(e))
     },
   })
   // Update ARMS the update for the next start (`POST /api/update`): nothing
@@ -192,8 +219,11 @@ export function useAboutPanelGatewayUpdate(queryClient: QueryClient, background:
     onError: (e: unknown) => {
       const changed = dirtyWorktreeChanged(e)
       setApplyDirty(changed !== null)
-      if (changed !== null) setApplyError(i18nT('pages.settings.aboutPanel.update_refused_dirty_worktree', { changed }))
-      else setApplyError(e instanceof ApiError ? (e.message || i18nT('pages.settings.aboutPanel.update_failed')) : i18nT('pages.settings.aboutPanel.update_failed'))
+      const message = changed !== null
+        ? i18nT('pages.settings.aboutPanel.update_refused_dirty_worktree', { changed })
+        : e instanceof ApiError ? (e.message || i18nT('pages.settings.aboutPanel.update_failed')) : i18nT('pages.settings.aboutPanel.update_failed')
+      setApplyError(message)
+      setApplyReport({ message, report: reportForError(e) })
     },
   })
   // Take the armed update back: the next start applies nothing.
@@ -202,18 +232,29 @@ export function useAboutPanelGatewayUpdate(queryClient: QueryClient, background:
   // After the user runs the copied installer command in a terminal, the running
   // gateway is still executing the old code and had no in-app way to reload.
   //
-  // Same error shape as gwApply: os.execv kills the connection, so a bare
-  // network failure after the POST is the expected path, and only an ApiError
-  // (a real server rejection) is a failure worth showing.
+  // The gateway answers the restart before it restarts, so a request that fails
+  // while this tab's socket is still connected means no restart is coming: it
+  // is a failure like an ApiError. Only a failure after the socket dropped is
+  // the restart itself. Read at failure time, not from this render's closure.
+  const appStore = useAppStore()
+  const restartRefusal = useRestartRefusal(detail => {
+    setRestarting(false)
+    setApplyReport(null)
+    setApplyError(detail || i18nT('pages.settings.aboutPanel.restart_failed'))
+  })
   const gwRestart = useMutation({
     mutationFn: () => api.restartGateway(),
+    onMutate: () => restartRefusal.begin(),
     onSuccess: () => setRestarting(true),
     onError: (e: unknown) => {
       setApplyDirty(false)
       // The person declined the "work is running" confirmation: a quiet cancel.
-      if (e instanceof WorkConfirmDeclined) return
-      if (e instanceof ApiError) setApplyError(e.message || i18nT('pages.settings.aboutPanel.restart_failed'))
-      else setRestarting(true)
+      if (e instanceof WorkConfirmDeclined) return restartRefusal.end()
+      if (e instanceof ApiError || appStore.getState().dashboard.connected) {
+        restartRefusal.end()
+        setApplyReport(null)
+        setApplyError((e instanceof ApiError && e.message) || i18nT('pages.settings.aboutPanel.restart_failed'))
+      } else setRestarting(true)
     },
   })
   // Gateway channel switch (stable | insider | nightly). Unlike the desktop
@@ -266,17 +307,52 @@ export function useAboutPanelGatewayUpdate(queryClient: QueryClient, background:
   const newestCheckFailed = newestIsLocal ? local.failed : background.status === 'failed'
   const newestCheckSucceeded = newestIsLocal ? gwChecked : background.status === 'succeeded'
 
+  // Discard the whole local answer when a newer background check supersedes it.
+  // In particular, cached notes must not skip the Update button's fresh check
+  // or appear in a confirmation naming the background check's target.
+  const resetCheck = gwCheck.reset
+  useEffect(() => {
+    if (local === null || newestIsLocal) return
+    setLocal(null)
+    setGwChanges('')
+    setGwTarget('')
+    setGwTargetDisplay('')
+    setGwFound(false)
+    setGwAhead(0)
+    setGwBehind(0)
+    setGwChecked(false)
+    setGwError('')
+    setGwUnavailableReason('')
+    setGwSelfUpdatable(null)
+    setGwChannel('')
+    setGwCommand('')
+    setGwCommandCopied(false)
+    setGwCommandCopyFailed(false)
+    resetCheck()
+  }, [local, newestIsLocal, resetCheck])
+
   return {
     newestIsLocal, newestCheckFailed, newestCheckSucceeded,
     gwChanges, gwTarget, gwTargetDisplay, gwFound, gwAhead, gwBehind, gwChecked, gwError,
-    gwUnavailableReason, gwSelfUpdatable, gwChannel, gwChannelError, gwCommand, gwCommandCopied,
+    gwUnavailableReason, gwImageVersion, gwImageNotesUrl, gwSelfUpdatable, gwChannel, gwChannelError, gwCommand, gwCommandCopied,
     setGwCommandCopied, gwCommandCopyFailed, setGwCommandCopyFailed, showConfirm, setShowConfirm,
     applyError, setApplyError, applyDirty, restarting, setRestarting, gwCheck, gwApply, gwRestart,
     gwChannelMutation, gwCancelArm,
+    applyErrorReport: applyReport !== null && applyReport.message === applyError ? applyReport.report : undefined,
+    checkErrorReport: newestIsLocal ? local?.report : undefined,
   }
 }
 
 export type AboutPanelGatewayUpdateState = ReturnType<typeof useAboutPanelGatewayUpdate>
+
+/** The raw version this page offers: this tab's own check while it is the newest
+ * answer, else the background check's from the status frame. */
+export function offeredGatewayTarget(gwUpdate: AboutPanelGatewayUpdateState, gwStatusLatest: string): string {
+  return gwUpdate.newestIsLocal ? gwUpdate.gwTarget : gwStatusLatest
+}
+
+// Defined beside the flow, which reads the same rule to leave its `done` phase.
+export { useInstalledAndWaiting }
 
 /**
  * The Updates card body for a gateway install (no Electron shell): the update offer or
@@ -330,22 +406,51 @@ export function AboutPanelGatewayUpdates({
   restartControls?: boolean
 }) {
   const {
-    gwChanges, gwTarget, gwTargetDisplay, gwChecked, gwError, gwUnavailableReason, gwCommandCopied,
+    gwChanges, gwTargetDisplay: localTargetDisplay, gwChecked, gwError, gwUnavailableReason,
+    gwImageVersion, gwImageNotesUrl, gwCommandCopied,
     setGwCommandCopied, gwCommandCopyFailed, setGwCommandCopyFailed, setShowConfirm, applyError,
     setApplyError, restarting, setRestarting, gwCheck, gwRestart, newestIsLocal, newestCheckFailed,
   } = gwUpdate
+  const gwTarget = offeredGatewayTarget(gwUpdate, gwStatusLatest)
+  const gwTargetDisplay = newestIsLocal ? localTargetDisplay : gwStatusLatestDisplay
   // A git checkout that is only behind its upstream reports the version it
   // already runs as the target, so the text names no version then.
   const namedTarget = gwTarget && gwTarget !== runningVersion ? gwTarget : ''
+  // The version the update brings, from this tab's check or the background one.
+  const shownTarget = namedTarget
+    ? (gwTargetDisplay || namedTarget)
+    : (gwStatusLatestDisplay || gwStatusLatest) !== runningVersion ? (gwStatusLatestDisplay || gwStatusLatest) : ''
   // The update a person armed (applies at the next start) and the error the last
   // boot-time apply left, from the status frame.
   const armedVersion = useAppSelector(s => s.dashboard.status?.update_armed_version) || ''
   const pendingApplyError = useAppSelector(s => s.dashboard.status?.pending_apply_error) || ''
+  // A restart brings in a new build: one is staged, or the served bundle is gone.
+  const restartReady = useAppSelector(s => s.dashboard.status?.update_restart_ready === true)
+  // Installed or armed for the next start: either way only a restart starts it,
+  // so neither offers Update again. The armed note above explains an arm.
+  const offerWaiting = useInstalledAndWaiting(gwTarget)
+  const installedWaiting = offerWaiting === 'installed'
+  const restartReadyVersion = installedWaiting ? gwTarget : ''
+  const installing = useAppSelector(selectUpdateInstalling)
+  // The version the In-app Update button names, and whether the step's one
+  // button names a version at all: when it does, the button is the step's
+  // whole statement and no "is available" line repeats it.
+  const armLabelVersion = gwTargetDisplay || gwStatusLatestDisplay || gwTarget || gwStatusLatest
+  const buttonNamesVersion = showManualUpdate
+    ? effectiveGwCanArm && !!armLabelVersion
+    : !!namedTarget
+  // Whether the update card below draws its own Restart: the installed and
+  // armed steps, and the installer card with a command. The in-app flow, the
+  // policy note and a command-less installer card draw none.
+  const cardHasRestart = showManualUpdate
+    && (effectiveGwCanArm ? !!offerWaiting : !gwManagedByCommand && !!effectiveCommand)
   return (
     <div className="flex flex-col gap-2.5">
       {armedVersion && (
-        <p className="text-[13px] text-muted" data-testid="about-update-armed-note">
-          {i18nT('components.updateFoundModal.update_armed_note')}
+        <p className="text-[13px] text-muted" data-testid={effectiveGwCanArm && offerWaiting === 'armed' ? 'about-update-armed-restart' : 'about-update-armed-note'}>
+          {effectiveGwCanArm && offerWaiting === 'armed'
+            ? i18nT('pages.settings.aboutPanel.update_armed_restart', { version: gwTargetDisplay || armedVersion })
+            : i18nT('components.updateFoundModal.update_armed_note')}
           <button
             type="button"
             data-testid="about-update-cancel-armed"
@@ -359,6 +464,7 @@ export function AboutPanelGatewayUpdates({
       )}
       <ErrorNotice
         message={gwUpdate.gwCancelArm.isError ? i18nT('components.updateFoundModal.cancel_update_failed') : null}
+        report={gwUpdate.gwCancelArm.isError ? reportForError(gwUpdate.gwCancelArm.error) : undefined}
         askAgent
         testId="about-update-cancel-armed-error"
       />
@@ -371,16 +477,60 @@ export function AboutPanelGatewayUpdates({
       )}
       {(showUpdate || channelMovePending) ? (
         <>
-          {showUpdate && (
+          {/* The available step's one line, only where its button names no
+              version (an installer command, a policy-managed install). The
+              installing step has its own progress line in the flow below. */}
+          {showUpdate && !buttonNamesVersion && !(effectiveGwCanArm && (offerWaiting || installing)) && (
             <p className="text-sm text-muted flex items-center gap-1.5">
-              <ArrowUp size={13} className="lucide-inline text-accent" /> {i18nT('pages.settings.aboutPanel.a_new_version')}{namedTarget ? ` (v${gwTargetDisplay || namedTarget})` : ''} {i18nT('pages.settings.aboutPanel.is_available')}
+              {/* Named from the background check too, so the reader learns which
+                  version before running a check of their own. */}
+              <ArrowUp size={13} className="lucide-inline text-accent" /> {shownTarget
+                ? i18nT('pages.settings.aboutPanel.named_update_available', { name: botName || 'Kiro Crew', version: shownTarget })
+                : <>{i18nT('pages.settings.aboutPanel.a_new_version')} {i18nT('pages.settings.aboutPanel.is_available')}</>}
             </p>
           )}
           {showManualUpdate ? (
-            effectiveGwCanArm ? (
+            effectiveGwCanArm && installedWaiting ? (
+              <div className="flex flex-col gap-2" data-testid="in-app-update-installed">
+                {restartControls && (
+                  <>
+                    <div>
+                      {/* The installed step is its one button, which names the
+                          version; what a restart costs is said on the confirm
+                          step, beside it. */}
+                      <RestartGatewayButton
+                        primary
+                        pending={gwRestart.isPending}
+                        restarting={restarting}
+                        onConfirm={() => { setApplyError(''); gwRestart.mutate() }}
+                        testId="gateway-restart-installed"
+                        armedNote={i18nT('pages.settings.aboutPanel.restart_stops_replies')}
+                        label={i18nT('pages.settings.aboutPanel.restart_to_use_version', { version: gwTargetDisplay || restartReadyVersion })}
+                      />
+                    </div>
+                    <ErrorNotice message={applyError} report={gwUpdate.applyErrorReport} askAgent testId="gateway-restart-installed-error" />
+                  </>
+                )}
+              </div>
+            ) : effectiveGwCanArm && offerWaiting === 'armed' ? (
+              restartControls ? (
+                <div className="flex flex-col gap-2">
+                  <div>
+                    <RestartGatewayButton
+                      primary
+                      pending={gwRestart.isPending}
+                      restarting={restarting}
+                      onConfirm={() => { setApplyError(''); gwRestart.mutate() }}
+                      testId="gateway-restart-armed"
+                    />
+                  </div>
+                  <ErrorNotice message={applyError} report={gwUpdate.applyErrorReport} askAgent testId="gateway-restart-armed-error" />
+                </div>
+              ) : null
+            ) : effectiveGwCanArm ? (
               <InAppUpdateFlow
-                version={gwTargetDisplay || gwStatusLatestDisplay || gwTarget || gwStatusLatest}
-                manualCommand={effectiveCommand || ''}
+                version={armLabelVersion}
+                rawVersion={gwTarget}
                 isChannelMove={gwChannelMovePending}
               />
             ) : gwManagedByCommand ? (
@@ -456,7 +606,7 @@ export function AboutPanelGatewayUpdates({
                   </p>
                   {/* askAgent on: a refused restart leaves nothing unsaved —
                       the installer already ran in the user's terminal. */}
-                  <ErrorNotice message={applyError} askAgent testId="manual-update-restart-error" />
+                  <ErrorNotice message={applyError} report={gwUpdate.applyErrorReport} askAgent testId="manual-update-restart-error" />
                 </>
               )}
             </div>
@@ -471,6 +621,19 @@ export function AboutPanelGatewayUpdates({
                   : i18nT('pages.settings.aboutPanel.update_when_i_restart')}
               </Btn>
             </div>
+          )}
+          {showUpdate && (
+            <AboutPanelUpdateChanges
+              notes={newestIsLocal ? gwChanges : ''}
+              sinceBuild
+              checked={!showManualUpdate && !gwManagedByCommand && newestIsLocal && gwCheck.isSuccess}
+              version={gwTargetDisplay || gwStatusLatestDisplay || namedTarget || gwStatusLatest}
+              // A checkout that applies its own update: its check carries the
+              // changelog lines, and this tab has not run the newest one yet.
+              // A command-managed install's provider check carries none.
+              onLoad={!showManualUpdate && !gwManagedByCommand && (!newestIsLocal || !gwCheck.isSuccess) ? () => gwCheck.mutate() : undefined}
+              loading={gwCheck.isPending}
+            />
           )}
         </>
       ) : (
@@ -489,11 +652,7 @@ export function AboutPanelGatewayUpdates({
                 })
               : <>{botName || 'Kiro Crew'} {i18nT('pages.settings.aboutPanel.checks_for_updates_automatically_you_can_also_ch')}</>}
           </p>
-          <div>
-            <Btn onClick={() => gwCheck.mutate()} disabled={gwCheck.isPending}>
-              <RefreshCw size={13} className={`lucide-inline ${gwCheck.isPending ? 'animate-spin' : ''}`} /> {i18nT('pages.settings.aboutPanel.check_for_updates')}
-            </Btn>
-          </div>
+          {/* The Check for updates button sits in the install card above. */}
           {/* A 200 is transport success, NOT a verdict: `checked` is the
               verdict. Gating the success line on it is the fix for the
               original bug, where a wheel install's no-op check rendered
@@ -519,6 +678,17 @@ export function AboutPanelGatewayUpdates({
               <span className="text-ok text-[13px] flex items-center gap-1.5" data-testid="up-to-date"><CheckCircle2 size={13} className="lucide-inline" /> {i18nT('pages.settings.aboutPanel.you_re_on_the_latest_version')}</span>
             )
           )}
+          {gwCheck.isSuccess && newestIsLocal && !!gwUnavailableReason && gwImageVersion && (
+            <span className="text-sm text-muted flex items-center gap-1.5 flex-wrap" data-testid="container-image-available">
+              <ArrowUp size={13} className="lucide-inline text-accent" aria-hidden />
+              {i18nT('pages.settings.aboutPanel.update_check_image_available', { version: gwImageVersion })}
+              {gwImageNotesUrl && (
+                <a href={gwImageNotesUrl} target="_blank" rel="noopener noreferrer" className="underline hover:text-text">
+                  {i18nT('pages.settings.aboutPanel.update_check_image_release_notes')}
+                </a>
+              )}
+            </span>
+          )}
           {gwCheck.isSuccess && newestIsLocal && !!gwUnavailableReason && (
             <span className="text-muted text-[13px] flex items-center gap-1.5" data-testid="check-not-applicable"><Package size={13} className="lucide-inline" /> {gwCheckErrorText(gwUnavailableReason)}</span>
           )}
@@ -530,6 +700,8 @@ export function AboutPanelGatewayUpdates({
             <ErrorNotice
               variant="inline"
               message={`${i18nT('pages.settings.aboutPanel.couldn_t_check_for_updates_2')}${newestIsLocal && gwError ? `: ${gwCheckErrorText(gwError)}` : ''}`}
+              // The text is the catalog's, so a request that failed passes its report.
+              report={gwUpdate.checkErrorReport}
               askAgent
               testId="check-failed"
             />
@@ -547,11 +719,11 @@ export function AboutPanelGatewayUpdates({
           when needed and one that only appears when an update happens to
           be offered.
 
-          Hidden while the manual-update card is on screen: that card
-          already renders a Restart button wired to the same mutation, and
-          two identical buttons a few rows apart read as two different
-          actions. */}
-      {restartControls && !showManualUpdate && (
+          Hidden only while the update card draws its own Restart wired to
+          the same mutation: two identical buttons a few rows apart read as
+          two different actions. Every other update card draws none, and a
+          restart is the next step there. */}
+      {restartControls && !cardHasRestart && (
         <div className="flex items-center justify-between gap-3 pt-2.5 border-t border-border"
           data-testid="gateway-restart-row">
           {/* One label, not a title + note pair: the button already names the
@@ -559,7 +731,15 @@ export function AboutPanelGatewayUpdates({
               button says the same thing twice. This mirrors the auto-update
               row above — a single explanatory label plus its control — and
               spends the space on the consequence instead. */}
-          <span className="text-sm text-muted">{i18nT('pages.settings.aboutPanel.restart_row_note')}</span>
+          {/* When this restart brings in an update (armed, or ready to
+              start), the note says so and its cost; the button keeps its
+              label, so only the card's reads as an update. No version: the
+              armed and staged ones are raw build strings. */}
+          <span className="text-sm text-muted" data-testid="gateway-restart-row-note">
+            {armedVersion || restartReady
+              ? i18nT('pages.settings.aboutPanel.restart_loads_waiting_update')
+              : i18nT('pages.settings.aboutPanel.restart_row_note')}
+          </span>
           <div className="shrink-0">
             <RestartGatewayButton
               pending={gwRestart.isPending}
@@ -578,8 +758,8 @@ export function AboutPanelGatewayUpdates({
           user no feedback whatsoever. */}
       {/* askAgent on: a refused restart of a standing action; nothing on
           this card is a draft. */}
-      {restartControls && !showManualUpdate && (
-        <ErrorNotice message={applyError} askAgent testId="gateway-restart-error" />
+      {restartControls && !cardHasRestart && (
+        <ErrorNotice message={applyError} report={gwUpdate.applyErrorReport} askAgent testId="gateway-restart-error" />
       )}
     </div>
   )
@@ -599,8 +779,10 @@ export function AboutPanelUpdateConfirm({
   runningVersion: string
 }) {
   const {
-    gwChanges, gwTarget, setShowConfirm, applyError, applyDirty, restarting, gwCheck, gwApply,
+    gwChanges, gwTarget: localTarget, setShowConfirm, applyError, applyDirty, restarting, gwCheck, gwApply, newestIsLocal,
   } = gwUpdate
+  const gwStatusLatest = useAppSelector(s => s.dashboard.status?.update_latest_version) || ''
+  const gwTarget = newestIsLocal ? localTarget : gwStatusLatest
   // Focus moves in on open, Tab stays inside, focus returns on close.
   const dialogRef = useRef<HTMLDivElement>(null)
   useDialogFocusTrap(dialogRef, NO_ESCAPE, { handleEscape: false })
@@ -650,7 +832,7 @@ export function AboutPanelUpdateConfirm({
             tree, a 400) and this dialog holds no draft. `ErrorNotice` exposes
             no onHandoff, but the hand-off navigates away and unmounts this
             panel — modal included — so nothing is left sitting over the chat. */}
-        <ErrorNotice className="mb-3" message={applyError} askAgent testId="update-apply-error" />
+        <ErrorNotice className="mb-3" message={applyError} report={gwUpdate.applyErrorReport} askAgent testId="update-apply-error" />
         {applyDirty && applyError && (
           <div className="mb-3" data-testid="update-dirty-stash-command">
             <CopyCommand><code>git stash push -u -m "before kirocrew update"</code></CopyCommand>

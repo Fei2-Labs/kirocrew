@@ -8,9 +8,13 @@ from __future__ import annotations
 import logging
 import math
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
-from kiro_crew.config.fields import _meta
+from kiro_crew.config.fields import _meta, _safe_int
 from kiro_crew.config.sections_agent import AgentConfig
+
+if TYPE_CHECKING:  # pragma: no cover - typing only
+    from kiro_crew.config.sections_defaults import SectionReader
 
 logger = logging.getLogger("kiro_crew.config.loader")
 
@@ -145,8 +149,8 @@ class AutocompactPctError(ValueError):
 def parse_autocompact_pct(value: int | float, *, name: str = "pct") -> float:
     """``value`` as a per-session threshold, or :class:`AutocompactPctError`.
 
-    The one finite and range check shared by the slot's "Auto-compact at" route
-    and ``session_create``. The caller has already refused a non-number (and a
+    The one finite and range check shared by the slot's "Auto-compact at" route,
+    ``session_create`` and a crew's ``PUT /api/agents/{name}``. The caller has already refused a non-number (and a
     bool) with its own code. Refused rather than clamped: a caller that asked
     for 95 learns it instead of silently running at 90.
     """
@@ -163,6 +167,25 @@ def parse_autocompact_pct(value: int | float, *, name: str = "pct") -> float:
             "pct_out_of_range",
         )
     return pct
+
+
+def crew_autocompact_pct_refusal(value: object) -> str | None:
+    """Why *value* is not a crew compaction threshold ``PUT /api/agents/{name}`` may
+    store, or ``None``.
+
+    0 inherits the global; any other value takes :func:`parse_autocompact_pct`, so a
+    refusal says what is wrong instead of the loader clamping it on the next read. A
+    bool is refused although it is an ``int``.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return "autocompact_pct must be a number: 0 inherits session.autocompact_pct"
+    if value == 0:
+        return None
+    try:
+        parse_autocompact_pct(value, name="autocompact_pct")
+    except AutocompactPctError as exc:
+        return str(exc)
+    return None
 
 
 # ``session.compact_wait_secs``: 0 is the sentinel for "use the built-in
@@ -182,12 +205,10 @@ COMPACT_WAIT_SECS_MAX = 3600.0
 # the same load/write asymmetry the security-relevant knobs also close.
 #
 # Defined HERE and imported by `_EDITABLE_CONFIG` rather than spelled twice, so
-# the write gate and the load clamp cannot drift. Three fields already clamped on
-# load but duplicated their literals across the two files; those now read from
-# these names too, which is the "two-literal drift" half of the same problem.
+# the write gate and the load clamp cannot drift.
 #
-# Bounds are the ones the write path already declared. This change does not
-# re-litigate any range; it makes the load path honour what the API promised.
+# Bounds are the ones the write path declares; the load path honours what the
+# API promises.
 COMPLETION_KEEP_CHARS_MIN = 0
 # Mirrors ``context_management.RESULT_FILE_MAX_BYTES`` (500 KB) rather than importing
 # it: ``context_management`` does ``from kiro_crew.config.loader import config_dir``, so
@@ -224,10 +245,12 @@ RECENT_TINT_COUNT_MAX = 10
 FOLDER_SORT_MODES: tuple[str, ...] = ("custom", "name", "created")
 FOLDER_SORT_DEFAULT = "custom"
 # The sidebar's session sort keys: last activity, creation time or title, each
-# both ways, and ``manual``, the person's own drag order (kept by
-# ``dashboard.pinned_session_order``). The loader normalizes to this set and the
-# PATCH allowlist accepts exactly it; the frontend's ``SortKey`` mirrors this
-# list. A build without ``manual`` reads it as the default, ``date-desc``.
+# both ways, ``manual``, the person's own drag order (kept by
+# ``dashboard.pinned_session_order``), and ``active-then-date``, the running
+# sessions first and then the rest, each part newest activity first. The loader
+# normalizes to this set and the PATCH allowlist accepts exactly it; the
+# frontend's ``SortKey`` mirrors this list. A build without a key reads it as
+# the default, ``date-desc``.
 SESSION_SORT_MODES: tuple[str, ...] = (
     "date-desc",
     "date-asc",
@@ -236,6 +259,7 @@ SESSION_SORT_MODES: tuple[str, ...] = (
     "name-asc",
     "name-desc",
     "manual",
+    "active-then-date",
 )
 # The "Translucent panels" (Liquid Glass) switch as the workspace stores it: a
 # string like ``theme_mode``, with ``""`` for "never chosen here" so the browser's
@@ -252,9 +276,10 @@ SOFT_STOP_BUDGET_MAX = 60.0
 EXTRACTION_POOL_SIZE_MIN = 1
 EXTRACTION_POOL_SIZE_MAX = 10
 # Load-only bounds. Unlike the parity block above these are NOT consumed by
-# `_EDITABLE_CONFIG` — the field is config-file-only (no dashboard write path),
-# so the only clamp site is the loader. Kept out of the shared block so its
-# "every bound is shared with the write gate" claim stays true.
+# `_EDITABLE_CONFIG`, so the loader is their only clamp site. Kept out of the
+# shared block so its "every bound is shared with the write gate" claim stays
+# true. Settings -> Advanced's generic rule can write `session.kas_delete_delay_secs`
+# without these bounds, and the loader clamps a stored value outside them.
 EMPTY_RESPONSE_MAX_CONTINUES_MIN = 1
 EMPTY_RESPONSE_MAX_CONTINUES_MAX = 10
 # Also load-only, and a floor only: 0 keeps every turn's copies, so a negative
@@ -313,6 +338,41 @@ EMBED_RATE_LIMIT_MAX = 10000
 # folder/sweep budgets above: clamp a negative to 0 (0 == unbounded) and cap an
 # absurd hand-edited value so it cannot load verbatim into real work.
 IMPORT_CHUNK_BUDGET_MAX = 50000
+
+# dashboard.chat_entry_cache_max_entries / chat_entry_cache_max_bytes -- bounds
+# on the persisted-message entry memo in ``dashboard/chat_persistence.py``. The
+# right entry count is host-dependent: the cache's working set is roughly
+# ``active_slots x window_size``, so a gateway with many concurrent chat slots
+# overflows the entry bound while the byte bound still has headroom, and the LRU
+# then evicts each slot's window just before its next save (a zero-hit cliff,
+# every save re-paying redaction plus key derivation). The defaults match the
+# previous hardcoded values; raising the entry bound on a many-slot host is the
+# operator's call, with the byte ceiling still bounding memory.
+CHAT_ENTRY_CACHE_ENTRIES_MIN = 256
+CHAT_ENTRY_CACHE_ENTRIES_MAX = 262144
+CHAT_ENTRY_CACHE_ENTRIES_DEFAULT = 4096
+CHAT_ENTRY_CACHE_BYTES_MIN = 4 * 1024 * 1024
+CHAT_ENTRY_CACHE_BYTES_MAX = 512 * 1024 * 1024
+CHAT_ENTRY_CACHE_BYTES_DEFAULT = 32 * 1024 * 1024
+
+# dashboard.warm_task_brief_away_minutes -- how long a crewmate thread or Crew
+# Mode chat must be off screen before a return posts the "Since you left" brief.
+# The floor is the minimum docs/request-for-change/rfc-delayed-task-brief.md
+# section 3.2 accepts; the RFC sets no ceiling, so one day bounds a hand-edited value.
+WARM_TASK_BRIEF_AWAY_MINUTES_MIN = 30
+WARM_TASK_BRIEF_AWAY_MINUTES_MAX = 1440
+WARM_TASK_BRIEF_AWAY_MINUTES_DEFAULT = 30
+
+
+def read_warm_task_brief_away_minutes(section: "SectionReader") -> int:
+    """The stored away time, clamped to its bounds; unreadable reads as the default."""
+    return section.read(
+        "warm_task_brief_away_minutes",
+        _safe_int,
+        WARM_TASK_BRIEF_AWAY_MINUTES_MIN,
+        WARM_TASK_BRIEF_AWAY_MINUTES_MAX,
+    )
+
 
 # Keys whose out-of-domain value has already been reported, so a knob read once
 # per spawn warns once per process instead of once per agent launch. Same shape

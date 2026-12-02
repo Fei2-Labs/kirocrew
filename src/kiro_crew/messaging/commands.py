@@ -45,7 +45,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -54,7 +54,7 @@ from kiro_crew.agent_sdk.backends import (
     ACP_BACKENDS_CONTEXT_RECYCLE,
     ACP_BACKENDS_HARNESS_MANAGED_COMPACTION,
 )
-from kiro_crew.apps.manager import TASK_RUNNER_APP, TASK_RUNNER_DISABLED_MESSAGE, app_disabled
+from kiro_crew.config.paths import data_home
 from kiro_crew.config.sections import CONTEXT_WARN_MARGIN_PCT
 from kiro_crew.cron import (
     CronStoreBusy,
@@ -63,7 +63,9 @@ from kiro_crew.cron import (
     format_schedule,
     get_local_tz,
     job_zone_name,
+    never_fires,
 )
+from kiro_crew.cron_inflight import running_note, running_since_by_job
 from kiro_crew.messaging.queue_drain import entries_queued_by
 from kiro_crew.messaging.queue_receipt import ReceiptQueue, ReceiptSurface
 from kiro_crew.messaging.turn_bracket import arm_cancelled_turn
@@ -78,6 +80,7 @@ from kiro_crew.session_lifecycle import (
     force_stop_keeping_others,
 )
 from kiro_crew.subagent_wait_reasons import DEFERRED_QUEUED_REASONS, stopped_before_start
+from kiro_crew.taskrunner_switch import task_runner_off
 
 if TYPE_CHECKING:  # pragma: no cover - typing only, no runtime import edge
     from kiro_crew.cron import CronService
@@ -103,16 +106,25 @@ STOP_REPLY_IDLE = "🛑 Nothing was running — queue cleared."
 STOP_REPLY_COMPACTING = STOP_DECLINED_COMPACTING_TEXT
 
 
-def note_user_stop(sessions: Any, session_key: str) -> None:
-    """Record a user Stop for *session_key* on the session manager.
+async def note_user_stop(sessions: Any, session_key: str, owner: str) -> None:
+    """Record a user Stop for *session_key*, and end the caller's waiting messages.
 
     Every channel Stop path that cancels the provider directly (rather than
     through ``SessionManager.stop_turn``, which records on its own) calls this
-    FIRST, before checking whether anything is running: a turn that is between
-    its abandoned attempt and its replay (``drive_turn``'s transient-compaction
-    retry) has no live session at that moment, reads as idle, and would
+    BEFORE its busy check: a turn whose attempt was abandoned after a transient
+    compaction failure is between attempts at that moment (no session, nothing
+    running), and the replay reads this record to stay dropped -- it would
     otherwise replay the very prompt this Stop was aimed at. The manager keeps
     the record only for keys that have a session or sit in such a replay gap.
+
+    A message still waiting for Shared Crew fair admission holds no session
+    either, so it is ended here at once, ``cancelled_by_user``
+    (``turn_gate.cancel_waiting_channel_turns``). **That is the CALLER's, not
+    the session's**, like :func:`stop_running_turn`'s queue clear: *owner* is
+    the token :func:`kiro_crew.messaging.queue_drain.owner_token` builds for
+    the person who typed the Stop, the one their channel's queue clear uses,
+    and only waiting messages carrying it end. REQUIRED, with no default; a
+    channel that cannot name its principal passes ``""``, which ends none.
 
     Probed with ``getattr`` like the rest of this seam: ``sessions`` is typed
     ``Any`` and the focused doubles in the channel suites predate the method.
@@ -120,6 +132,10 @@ def note_user_stop(sessions: Any, session_key: str) -> None:
     note = getattr(sessions, "note_stop", None)
     if callable(note):
         note(session_key)
+    # Imported here: the gate module loads the admission service.
+    from kiro_crew.shared_crew.turn_gate import cancel_waiting_channel_turns
+
+    await cancel_waiting_channel_turns(session_key, owner)
 
 
 async def stop_running_turn(
@@ -199,7 +215,7 @@ async def stop_running_turn(
             await decline_stop(session_key, owner, _say_declined)
             return STOP_REPLY_COMPACTING
         force = True
-    note_user_stop(sessions, session_key)
+    await note_user_stop(sessions, session_key, owner)
     cancelled_turn = False
     if force:
         if getattr(sessions, "stop_turn", None) is not None:
@@ -291,11 +307,39 @@ def parse_yolo_action(arg: str) -> str:
     return words[0] if words else ""
 
 
+#: The reply to someone other than the owner who tries to change the grant.
+YOLO_OWNER_ONLY = "⛔ Only the owner can change YOLO."
+
+
+def is_channel_owner(
+    identities: Iterable[object], *, owner: object, allowed: Iterable[object]
+) -> bool:
+    """Whether any of *identities* is this channel's owner. Case-insensitive.
+
+    The owner is the identity the channel's own owner setting names
+    (``telegram.owner_user_id``, ``teams.owner_id``, ``webex.owner_email``). With
+    that unset, it is the one identity on the allow-list, the rule the channels'
+    session resume already uses; with several and none named, nobody is.
+    """
+
+    def _norm(value: object) -> str:
+        return "" if value in (None, 0) else str(value).strip().lower()
+
+    named = _norm(owner)
+    if not named:
+        roster = {v for v in map(_norm, allowed) if v}
+        if len(roster) != 1:
+            return False
+        named = next(iter(roster))
+    return named in {v for v in map(_norm, identities) if v}
+
+
 async def run_yolo_command(
     arg: str,
     *,
     source: str,
     caller: str,
+    caller_is_owner: bool,
     phrasing: YoloPhrasing,
 ) -> str:
     """Report or change the process-wide auto-approve grant; return the reply.
@@ -315,6 +359,10 @@ async def run_yolo_command(
     latency on the gateway's single event loop and stall every other
     conversation and heartbeat task on a slow disk.
 
+    Only the owner changes the grant: *caller_is_owner* is the channel's answer
+    (see :func:`is_channel_owner`), and anyone else is refused and audited. Any
+    allow-listed caller may still read the status.
+
     The SEL row is written HERE so its shape cannot drift per channel. A caller
     that wants the outcome should read the reply rather than re-audit.
     """
@@ -324,6 +372,17 @@ async def run_yolo_command(
     if action not in YOLO_ACTIONS:
         status = f"ON 🟢 ({describe_grant_lifetime()})" if so.is_active() else "OFF 🔴"
         return f"YOLO is {status}.\nUsage: {phrasing.usage}"
+
+    if not caller_is_owner:
+        sel().log_api_access(
+            caller=caller,
+            operation=f"{source}.yolo_mode",
+            outcome="denied",
+            source=source,
+            resources=f"yolo_{action}",
+            error="not_owner",
+        )
+        return YOLO_OWNER_ONLY
 
     outcome = "allowed"
     if action == YOLO_ON:
@@ -338,12 +397,16 @@ async def run_yolo_command(
             reply = "❌ Couldn't turn YOLO on (audit system unavailable)."
             outcome = "denied"
     elif action == YOLO_OFF:
+        from kiro_crew import kept_grants
+
         # Unconditional: deactivate() also zeroes the deadline of a grant that
         # already lapsed, which closes the renew grace window so a later
         # "/yolo renew" cannot resurrect it, and records the operator's decision
         # either way.
         await asyncio.to_thread(so.deactivate, source)
         reply = "🔴 YOLO OFF — tools ask for approval again."
+        if not await kept_grants.settle():  # the answer waits for the disk
+            reply = f"{reply}\n⚠️ {kept_grants.NOT_SAVED}"
     else:
         renewed = (await asyncio.to_thread(so.renew, source)).renewed
         reply = (
@@ -430,6 +493,24 @@ def format_ttl(ttl_secs: int) -> str:
     if hours:
         return f"{hours}h"
     return f"{mins}m"
+
+
+COMPACT_FOCUS_LIMIT = 500
+
+
+def clean_compact_focus(text: str, limit: int = COMPACT_FOCUS_LIMIT) -> str:
+    """One clean line of what a person typed after ``/compact``, or ``""`` when nothing.
+
+    Every channel reads the words after its command token and hands them to
+    ``provider.compact(...)`` as the focus the compaction should keep. Runs of
+    whitespace (newlines and tabs included) collapse to single spaces, other
+    control characters are dropped, and the result is cut at *limit* characters
+    so a pasted wall of text cannot become the compaction prompt. An empty result
+    means a bare ``/compact``: the caller then calls ``provider.compact()`` with
+    no argument, exactly as before.
+    """
+    line = " ".join(text.split())
+    return "".join(ch for ch in line if ch.isprintable())[: max(limit, 0)].rstrip()
 
 
 def compact_unsupported_backend(provider: Any) -> str | None:
@@ -555,13 +636,13 @@ def compact_unsupported_reply(backend: str) -> str:
     arm = compact_refusal_arm(backend)
     if arm == COMPACT_ARM_HARNESS_MANAGED:
         return (
-            f"ℹ️ The `{backend}` backend manages compaction automatically — it "
+            f"Note: The `{backend}` backend manages compaction automatically — it "
             "summarizes the conversation on its own as context fills, so manual "
             "`/compact` isn't needed (and isn't supported) here."
         )
     if arm == COMPACT_ARM_RECYCLED:
         return (
-            f"ℹ️ The `{backend}` backend has no way to compact a conversation — "
+            f"Note: The `{backend}` backend has no way to compact a conversation — "
             "there is no `/compact` to run, and it summarizes nothing on its own. "
             "BECAUSE of that, Kiro Crew starts a fresh session for you when the context "
             "fills up: there is nothing else that can keep it from overflowing. The chat "
@@ -569,7 +650,7 @@ def compact_unsupported_reply(backend: str) -> str:
             "to start fresh on your own terms before that happens."
         )
     return (
-        f"ℹ️ Manual `/compact` isn't available on the `{backend}` backend, and "
+        f"Note: Manual `/compact` isn't available on the `{backend}` backend, and "
         "Kiro Crew can't compact it for you either. Start a new chat with `/new` before "
         "the context fills up."
     )
@@ -922,7 +1003,7 @@ def _relative(delta: float) -> str:
     return "now"
 
 
-def _cron_list(cron_service: "CronService | Any") -> str:
+def _cron_list(cron_service: "CronService | Any", running: dict[str, float]) -> str:
     jobs = cron_service.list_jobs(include_disabled=True)
     if not jobs:
         return "No cron jobs scheduled."
@@ -930,15 +1011,26 @@ def _cron_list(cron_service: "CronService | Any") -> str:
     tz_name, _ = get_local_tz()
     lines = ["*Your cron jobs:*"]
     for job in jobs:
-        status = "✅" if job.enabled else "⏸️"
+        # A cron that matches no calendar date (`0 0 31 2 *`) saves as given and
+        # never runs: ⚠ in place of ✅, as `kirocrew cron list` shows it.
+        dateless = job.enabled and never_fires(job.schedule)
+        status = "⏸️" if not job.enabled else "⚠" if dateless else "✅"
         schedule = _redact(format_schedule(job.schedule, tz_name=job_zone_name(job) or tz_name))
         last = ""
         if job.last_status == "ok":
             last = " ✓"
         elif job.last_status == "error":
             last = " ❌"
-        nxt = compute_next_run_ts(job, now=now)
-        next_part = f" | ⏭ {_relative(nxt - now)}" if nxt is not None else ""
+        started = running.get(job.id)
+        if started:
+            last += f" {running_note(started)}"
+        if dateless:
+            # Not compute_next_run_ts: it would repeat the failed date search
+            # and log the no-next-run line a second time.
+            next_part = " | never runs: cron matches no calendar date"
+        else:
+            nxt = compute_next_run_ts(job, now=now)
+            next_part = f" | ⏭ {_relative(nxt - now)}" if nxt is not None else ""
         message = _redact(job.message)[:_CRON_MESSAGE_PREVIEW_CHARS]
         lines.append(f"{status} `{job.id}` | `{schedule}` | {message}{last}{next_part}")
     return "\n".join(lines)
@@ -1013,7 +1105,9 @@ async def cron_command_reply(
         return None
     action = parts[1]
     if action == "list":
-        return _cron_list(cron_service)
+        # The run markers are files on disk: read them off the gateway loop.
+        running = await asyncio.to_thread(running_since_by_job, data_home())
+        return _cron_list(cron_service, running)
     if len(parts) < 3:
         return None
     job_id = parts[2]
@@ -1128,9 +1222,9 @@ async def task_arg_reply(
         runner.cancel()
         return "🛑 Task cancelled."
 
-    # Same switch as POST /api/taskrunner: disabled in Library means no new runs.
-    if await asyncio.to_thread(app_disabled, TASK_RUNNER_APP):
-        return f"❌ {TASK_RUNNER_DISABLED_MESSAGE}"
+    # Same switch as POST /api/taskrunner: turned off means no new runs.
+    if (refusal := await asyncio.to_thread(task_runner_off)) is not None:
+        return f"❌ {refusal}"
     if runner.running:
         return "⚠️ Task runner is already running. Use `task run cancel` first."
     # The spec is READ and its contents reach the model, so an arbitrary path is

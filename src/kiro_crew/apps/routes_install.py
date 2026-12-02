@@ -65,7 +65,19 @@ async def handle_update_app(request: web.Request) -> web.Response:
     that source) is the consent proof from an ``app_trust_local_only`` refusal:
     the app's local-only grant is switched to that repository for the update and
     put back if the update fails (:mod:`kiro_crew.apps.local_trust_switch`).
+
+    A Bot chat whose app tools the update takes away or adds catches up on its next
+    turn (``bot_chat_app_tools``).
     """
+    from kiro_crew import bot_chat_app_tools
+
+    resp = await _update_app(request)
+    await bot_chat_app_tools.after_app_change(request.app.get("state"))
+    return resp
+
+
+async def _update_app(request: web.Request) -> web.Response:
+    """:func:`handle_update_app` itself."""
     # Deferred like the gate below: the switch reaches the trust writer in the
     # dashboard handlers package, which imports this route family.
     from kiro_crew.apps import local_trust_switch
@@ -79,7 +91,8 @@ async def handle_update_app(request: web.Request) -> web.Response:
     if denied is not None:
         return denied
     name = request.match_info["name"]
-    info = get_app(name)
+    # Off-loop: the row reads the app's provenance (``agent_tools_grant_row``).
+    info = await asyncio.to_thread(get_app, name)
     if not info:
         return web.json_response({"error": f"app {name!r} not installed"}, status=404)
 
@@ -95,7 +108,7 @@ async def handle_update_app(request: web.Request) -> web.Response:
 
     try:
         body = await request.json()
-    except json.JSONDecodeError:
+    except (LookupError, RecursionError, ValueError):
         body = {}
     not_object = body_not_object_error(body)
     if not_object is not None:
@@ -125,6 +138,26 @@ async def handle_update_app(request: web.Request) -> web.Response:
                 ),
                 "code": "invalid_repository_consent",
             },
+            status=400,
+        )
+
+    # A marketplace app is never updated from a folder, whether the request names
+    # its recorded source (``market:<ref>@<n>``, what the Update button and
+    # ``kirocrew app update`` send) or a ``--source`` folder: refuse before anything
+    # is stopped or deregistered. ``update_app`` refuses the same way.
+    from kiro_crew.apps.market_source import MARKET_OVERWRITE_HINT, is_market_source
+
+    if is_market_source(source) or is_market_source(info.get("source")):
+        error = f"{name!r} cannot be updated from a folder. {MARKET_OVERWRITE_HINT}"
+        sel().log_api_access(
+            caller="dashboard",
+            operation="provenance",
+            outcome="rejected",
+            resources=name,
+            error=error,
+        )
+        return web.json_response(
+            {"ok": False, "name": name, "error": error, "code": "app_update_market_source"},
             status=400,
         )
 
@@ -273,7 +306,7 @@ async def handle_update_app(request: web.Request) -> web.Response:
 
     # Per-app lifecycle lock: the stop → deregister → copy → re-register
     # sequence must not interleave with another update/install/uninstall of
-    # the same app — update_app moves user data through a shared
+    # the same app — install and uninstall move user data through a shared
     # ``.{name}-data-tmp`` path, so an interleaving can destroy it.
     # (The registry branch above holds the same lock around the same sequence.)
     async with app_lifecycle_lock(name):
@@ -423,8 +456,8 @@ async def handle_register_external(request: web.Request) -> web.Response:
         return denied
     try:
         body = await request.json()
-    except json.JSONDecodeError:
-        return web.json_response({"error": "invalid JSON"}, status=400)
+    except (LookupError, RecursionError, ValueError):
+        return web.json_response({"error": "invalid JSON", "code": "invalid_json"}, status=400)
     not_object = body_not_object_error(body)
     if not_object is not None:
         return not_object
@@ -455,6 +488,7 @@ async def handle_register_external(request: web.Request) -> web.Response:
     # sourceUrl/provenance snapshot over a concurrent registry transition.
     # The manager call performs blocking filesystem and secret-store I/O, so it
     # belongs in the subprocess executor while the loop owns the lock.
+    ui_copy_error = ""
     async with app_lifecycle_lock(name):
         result = await asyncio.get_running_loop().run_in_executor(
             subprocess_executor(),
@@ -477,6 +511,28 @@ async def handle_register_external(request: web.Request) -> web.Response:
             await asyncio.get_running_loop().run_in_executor(
                 subprocess_executor(), refresh_app_config_keys
             )
+            # The scripts the dashboard runs for this app are the ones in its folder
+            # now, at the owner's registration (``protected_app_ui``). Imported here
+            # so the routes facade, which serves this module's names, gains none.
+            from kiro_crew.apps import protected_app_ui
+            from kiro_crew.apps.manager import apps_dir
+
+            try:
+                await asyncio.get_running_loop().run_in_executor(
+                    subprocess_executor(),
+                    partial(protected_app_ui.record_folder, apps_dir(), name),
+                )
+            except (OSError, ValueError) as exc:
+                # The registration itself is committed, so it still answers as one;
+                # only the scripts are not served until the copy succeeds.
+                logger.warning("could not copy app %s's UI scripts", name, exc_info=True)
+                ui_copy_error = (
+                    f"registered {name}, but could not keep a copy of its UI scripts "
+                    f"({exc}); its UI does not load until it is registered again"
+                )
+            else:
+                # Its scripts were just replaced: an open dashboard reloads them.
+                _announce_app_ui_changed(request, name)
     if not result.ok:
         sel().log_api_access(
             caller="dashboard",
@@ -493,6 +549,9 @@ async def handle_register_external(request: web.Request) -> web.Response:
     # Include the generated app secret so the caller can use it for auth
     if result.secret:
         resp["secret"] = result.secret
+    if ui_copy_error:
+        resp["code"] = "app_ui_copy_failed"
+        resp["warning"] = ui_copy_error
     return web.json_response(resp, status=201)
 
 
@@ -509,8 +568,8 @@ async def handle_install_app(request: web.Request) -> web.Response:
         return denied
     try:
         body = await request.json()
-    except json.JSONDecodeError:
-        return web.json_response({"error": "invalid JSON"}, status=400)
+    except (LookupError, RecursionError, ValueError):
+        return web.json_response({"error": "invalid JSON", "code": "invalid_json"}, status=400)
     not_object = body_not_object_error(body)
     if not_object is not None:
         return not_object
@@ -522,8 +581,12 @@ async def handle_install_app(request: web.Request) -> web.Response:
         return web.json_response({"error": "source path required"}, status=400)
 
     # Check minKiroCrewVersion before installing
-    source_path = await asyncio.to_thread(Path(source).expanduser().resolve)
-    if not await asyncio.to_thread(source_path.is_dir):
+    try:
+        source_path = await asyncio.to_thread(Path(source).expanduser().resolve)
+        source_is_dir = await asyncio.to_thread(source_path.is_dir)
+    except (OSError, RuntimeError, ValueError):  # NUL byte, unknown ~user, symlink loop, stat error
+        source_path, source_is_dir = Path(source), False
+    if not source_is_dir:
         detail = f"source is not a directory: {source_path}"
         sel().log_api_access(
             caller="dashboard",
@@ -570,7 +633,12 @@ async def handle_install_app(request: web.Request) -> web.Response:
                 )
             ver_err = _check_min_version(manifest_data)
             if ver_err:
-                return web.json_response({"error": ver_err}, status=400)
+                # Call-time import: the ``routes`` facade mirrors this module's names.
+                from kiro_crew.apps.version import MIN_VERSION_REFUSAL_CODE
+
+                return web.json_response(
+                    {"error": ver_err, "code": MIN_VERSION_REFUSAL_CODE}, status=400
+                )
             raw_name = manifest_data.get("name")
             if isinstance(raw_name, str) and raw_name:
                 lock_name = raw_name
@@ -647,4 +715,8 @@ async def handle_install_app(request: web.Request) -> web.Response:
     if backend_refused:
         install_body["backend_refused"] = backend_refused
     _announce_app_ui_changed(request, result.name)
+    # As every other lifecycle route: a Bot chat whose app tools this moves catches up.
+    from kiro_crew import bot_chat_app_tools
+
+    await bot_chat_app_tools.after_app_change(request.app.get("state"))
     return web.json_response(install_body, status=201)

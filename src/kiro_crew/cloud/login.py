@@ -48,6 +48,7 @@ from kiro_crew.cloud.login_target import (
     identity_matches_target,
     parse_whoami_output,
 )
+from kiro_crew.platform_compat import browser_open_with_user_lookup
 
 logger = logging.getLogger(__name__)
 
@@ -79,8 +80,8 @@ _LOGIN_FIFO_PATH = "$KC_LOGIN_DIR/kiro-login.stdin"
 # resolves to a path whose basename is `kiro-cli` (see `_KIRO_BIN_RESOLVE`), so
 # the launched command line contains this fragment whether or not `stdbuf` wraps
 # it and whatever flags follow. It does not match `kiro-cli logout` or `kiro-cli
-# acp`. `test_cloud_signin_recovery.py` asserts the coupling against the real
-# builders, so a rename on either side fails a test rather than silently
+# acp`. `test_cloud_signin_recovery.py` asserts the device-login form against the
+# real builder, so a rename on that side fails a test rather than silently
 # matching nothing on the box.
 _LOGIN_PROCESS_PATTERN = "kiro-cli login"
 # Printed (and the launch skipped) when the pty driver could not be staged in a
@@ -394,11 +395,30 @@ def is_logged_in(
     caller that passes no target at all asks the legacy question "is there
     some session".
     """
-    if _auth_probe(instance_id, profile, region) is not True:
-        return False
-    if target is None:
-        return True
-    return remote_identity_state(instance_id, profile, region, target=target) == "match"
+    return signin_state(instance_id, profile, region, target=target) is True
+
+
+def signin_state(
+    instance_id: str,
+    profile: str = "",
+    region: str = "",
+    *,
+    target: Optional[KiroLoginTarget] = None,
+) -> Optional[bool]:
+    """:func:`is_logged_in` without folding "could not tell" into "signed out".
+
+    ``True`` signed in (as *target* when given), ``False`` a POSITIVE answer that
+    it is not (signed out, or a session for another identity), ``None`` when the
+    box could not answer: SSM unreachable, no sentinel, a box that has neither
+    sign-in program (a crew on another harness with no kiro-cli), or an identity
+    that did not read. A caller that SHOWS the answer must keep ``None`` apart,
+    or it tells the owner a crew it never reached is signed out.
+    """
+    probe = _auth_probe(instance_id, profile, region)
+    if probe is not True or target is None:
+        return probe
+    state = remote_identity_state(instance_id, profile, region, target=target)
+    return None if state == "unknown" else state == "match"
 
 
 def remote_identity(
@@ -627,19 +647,31 @@ def resume_login_daemon(
     )
 
 
+SIGNIN_WAIT_ATTEMPTS = 30
+SIGNIN_POLL_SECONDS = 5
+
+
+def signin_wait_limit() -> str:
+    """How long :func:`wait_until_logged_in` waits by default, worded for the user.
+
+    The polling pauses add up to 2.5 min; each remote sign-in check adds its own time.
+    """
+    return f"about {SIGNIN_WAIT_ATTEMPTS * SIGNIN_POLL_SECONDS / 60:g} min plus check time"
+
+
 def wait_until_logged_in(
     instance_id: str,
     profile: str = "",
     region: str = "",
     *,
-    attempts: int = 30,
+    attempts: int = SIGNIN_WAIT_ATTEMPTS,
     target: Optional[KiroLoginTarget] = None,
 ) -> bool:
     """Poll :func:`is_logged_in` (against *target* when given) until true or attempts exhausted."""
     for _ in range(max(1, attempts)):
         if is_logged_in(instance_id, profile, region, target=target):
             return True
-        ssm._sleep(5)
+        ssm._sleep(SIGNIN_POLL_SECONDS)
     return False
 
 
@@ -1220,7 +1252,7 @@ def _open_browser(url: str) -> bool:
     if not _browser_open_supported():
         return False
     try:
-        return bool(webbrowser.open(url, new=2))
+        return browser_open_with_user_lookup(webbrowser.open, url, new=2)
     except Exception:  # pragma: no cover - headless/no browser
         # Redact any token-like query value before the persisted log ring;
         # the full URL is already printed on the terminal for the user.

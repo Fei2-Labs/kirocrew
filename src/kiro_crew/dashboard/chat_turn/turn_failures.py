@@ -12,10 +12,24 @@ A new arm that ends the turn goes here; one that retries, resets or replays it g
 from __future__ import annotations
 
 import functools
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from kiro_crew.agent_capabilities import CapabilityError
-from kiro_crew.dashboard.chat_utils import MODEL_UNAVAILABLE_KIND, TRANSIENT_RETRY_KIND
+from kiro_crew.dashboard.chat_delivery import attachment_meta
+from kiro_crew.dashboard.chat_utils import (
+    MODEL_UNAVAILABLE_KIND,
+    TRANSIENT_RETRY_KIND,
+    payload_for_replay,
+)
+from kiro_crew.dashboard.chat_utils_injected_rows import (
+    AUTH_REQUIRED_KIND,
+    KIRO_CLI_SIGN_IN_KIND,
+    TEXT_INJECTED_META_KEY,
+)
+from kiro_crew.dashboard.host_sandbox_refusal import host_sandbox_refusal
+from kiro_crew.dashboard.host_sandbox_refusal import row_meta as host_sandbox_row_meta
+from kiro_crew.dashboard.host_sandbox_refusal import row_text as host_sandbox_row_text
+from kiro_crew.dashboard.slot_queue_repository import PROMPT_HOOKS_RAN_META
 from kiro_crew.security import redact
 from kiro_crew.session_capabilities import CapabilityStartupError
 
@@ -33,7 +47,12 @@ if TYPE_CHECKING:
     )
     from kiro_crew.dashboard.chat_turn.account_identity import _mark_kiro_signed_out
     from kiro_crew.dashboard.chat_turn.eager_spawn import _is_pre_spawn_refusal
-    from kiro_crew.dashboard.chat_turn.recipient import _deliver_linked_slack_message
+    from kiro_crew.dashboard.chat_turn.recipient import (
+        MIRROR_ECHO_OWED_META_KEY,
+        _deliver_linked_slack_message,
+        _mirror_echo_owed,
+        _prompt_typed_in_dashboard,
+    )
     from kiro_crew.dashboard.chat_turn.recovery import (
         _note_cycle_failure,
         _note_cycle_start_failure,
@@ -44,7 +63,7 @@ if TYPE_CHECKING:
         _turn_retry_outcomes,
     )
     from kiro_crew.dashboard.chat_turn.turn_entry import _session_stop_generation, _stop_pressed
-    from kiro_crew.dashboard.chat_turn.turn_ledgers import _queue_recovery
+    from kiro_crew.dashboard.chat_turn.turn_ledgers import _prompt_hooks_ran, _queue_recovery
     from kiro_crew.dashboard.chat_turn.turn_locals import _ChatTurn
     from kiro_crew.dashboard.chat_turn.turn_reply_seams import _persist_partial_reply
 
@@ -60,7 +79,7 @@ async def _on_cancelled(turn: _ChatTurn) -> None:
     # ``cancelled`` — or an involuntary cancel (tab close, idle-slot sweep,
     # shutdown, or the turn ceiling, which `_bounded_turn` converts to a
     # TimeoutError one frame above _run_chat). The involuntary cases share a neutral
-    # ``error: cancelled``: recording the credits is this change's goal,
+    # ``error: cancelled``: recording the credits is what matters here,
     # and telling the ceiling apart from the other involuntary
     # cancels is a separate concern no row consumer here needs.
     if _stop_pressed(turn):
@@ -203,7 +222,6 @@ async def _on_acp_error_card(turn: _ChatTurn, exc) -> None:
     _directive_self_wake = turn._directive_self_wake
     _escalation = turn._escalation
     _message_without_merge_cards = turn._message_without_merge_cards
-    _msg = turn._msg
     _prompt_depth = turn._prompt_depth
     _turn_emitted = turn._turn_emitted
     _turn_priority = turn._turn_priority
@@ -385,7 +403,15 @@ async def _on_acp_error_card(turn: _ChatTurn, exc) -> None:
         # The verbatim requeue carries the retry identity forward via
         # _queue_recovery itself (one mechanism for every recovery
         # family), so this site needs no site-local re-stamp.
-        _queue_recovery(turn, 0, _message_without_merge_cards, kind=SYNTHETIC_RECOVERY_KIND)
+        _queue_recovery(
+            turn,
+            0,
+            _message_without_merge_cards,
+            kind=SYNTHETIC_RECOVERY_KIND,
+            # Verbatim replay, tagged like its siblings: ORIGINAL for the
+            # person's words, CONTINUATION for the runner's own text.
+            payload=payload_for_replay(turn._is_synthetic),
+        )
         # Fresh conversation ⇒ fresh ladder for the recovery cycle.
         slot._transient_5xx_retries = 0
         slot._infra_retries = 0
@@ -429,17 +455,30 @@ async def _on_acp_error_card(turn: _ChatTurn, exc) -> None:
         # Stays English: ``_err_text`` is the entitlement/startup formatter's own
         # output (the provider's rejection story), which a token cannot localize
         # without dropping that text.
+        _card_text = f"Error: {_err_text}"
+        _host_refusal = host_sandbox_refusal(exc)
+        if _host_refusal is not None:
+            # The sandbox launcher failed as the agent started: the same typed row
+            # as a host with no backend, so a non-owner reads one plain line.
+            _card_text = host_sandbox_row_text(_card_text)
+            _unentitled_meta = {**(_unentitled_meta or {}), **host_sandbox_row_meta(_host_refusal)}
         slot.append(
             "error",
-            f"⏱️ {_err_text}" if "timed out" in _msg else f"❌ {_err_text}",
+            _card_text,
             "msg msg-err",
             meta=_unentitled_meta,
         )
         # The turn ended on a terminal provider/runtime error the user
         # must act on (a 5xx/throttle timeout, an unentitled model, a
         # malformed-request rejection). Ring the bell so an operator in
-        # another session is not left to find the inline card.
-        turn.died_notice = "chat_stopped_error"
+        # another session is not left to find the inline card. A row the
+        # sign-in fix is offered on rings the ``AcpAuthRequired`` arm's
+        # signed-out note, not an unexplained error.
+        turn.died_notice = (
+            "chat_stopped_signed_out"
+            if (_unentitled_meta or {}).get("kind") in (AUTH_REQUIRED_KIND, KIRO_CLI_SIGN_IN_KIND)
+            else "chat_stopped_error"
+        )
         # Record a STRUCTURAL terminal outcome for this slot's last turn,
         # but ONLY for a self-driven nudge fire (``_directive_self_wake``).
         # A malformed-request rejection is deterministic in the payload's
@@ -467,16 +506,16 @@ async def _on_acp_error_card(turn: _ChatTurn, exc) -> None:
             slot._last_turn_structural_terminal_loop_id = _directive_loop_id
             slot._last_turn_structural_terminal_loop_gen = _directive_loop_gen
         # A cycle that never obtained a model session. Only the loop's own
-        # cycle counts, a recovery it queued for itself included
-        # (``_wake_cycle``); a human turn that happened to be starved would
-        # otherwise spend an unrelated loop's stand-down budget. The streak
+        # cycle counts, a recovery it queued for itself or a turn carrying its
+        # steered wake included (``_wake_cycle``); any other human turn that
+        # happened to be starved would otherwise spend an unrelated loop's
+        # stand-down budget. The streak
         # itself lives on the loop (``notify_cycle_start_failed``), which backs
         # the loop off and eventually stands it down instead of firing cycle
         # after cycle that can only fail the same way. Read with getattr: the
         # two ACP exception families tag this fact independently and share no base.
-        _wake_cycle = turn._wake_cycle
-        _wake_id, _wake_gen = _wake_cycle or ("", 0)
-        _note_cycle_start_failure(slot.key, exc, self_wake=_wake_cycle is not None)
+        _wake_id, _wake_gen = turn._wake_cycle or ("", 0)
+        _note_cycle_start_failure(slot.key, exc, self_wake=turn._wake_cycle is not None)
         # A cycle that DID reach a model session and dispatched but then
         # died terminally here -- a backend error after retries were spent,
         # a persistent tool error, a prompt timeout. The gate (self-wake
@@ -490,7 +529,7 @@ async def _on_acp_error_card(turn: _ChatTurn, exc) -> None:
         await _note_cycle_failure(
             slot.key,
             exc,
-            self_wake=_wake_cycle is not None,
+            self_wake=turn._wake_cycle is not None,
             loop_id=_wake_id,
             expected_generation=_wake_gen,
         )
@@ -524,6 +563,7 @@ async def _on_acp_error_card(turn: _ChatTurn, exc) -> None:
         slot._fallback_candidate_idx = 0
         slot._fallback_walked = []
         slot._fallback_walk_refused = False
+        slot._fallback_walk_server_error = False
 
 
 async def _on_session_closing(turn: _ChatTurn) -> None:
@@ -652,11 +692,67 @@ def _chat_harness_name(session_key: str) -> str:
     return harness_label(backend_to_stored(backend))
 
 
+def _unsent_resend(turn: _ChatTurn) -> tuple[str, dict[str, Any]] | None:
+    """The text and queue meta Resume may resend for this failed turn, or None.
+
+    Recorded with a ``memory_unavailable`` error row in the slot's
+    ``_unsent_resends`` so the Continue endpoint resends that message instead of
+    asking the agent to finish "the most recent request", which in its own
+    session is the one before. Only a person's own dashboard prompt qualifies,
+    or a verbatim replay of one that Resume queued, because the resend runs as
+    the presser's own turn. A turn the agent already consumed records nothing.
+
+    Everything is taken from what this process handed the runner, never from a
+    transcript row: the text is ``_incoming_message``, the ``message`` argument
+    bound before the turn's first await, and the attachment lists are the
+    runner's own ``_attachment_meta`` / ``_attachments`` arguments, which the
+    send handler and the queue drain build from the request and the queue entry.
+    A row can be rewritten, or rebuilt from disk under the same ``mid``; these
+    cannot.
+    """
+    if turn._consumed_reported or turn._commands_off or turn._prompt_depth != 0:
+        return None
+    slot = turn.slot
+    if getattr(slot, "_handoff_generation", None) == getattr(slot, "_turn_generation", None):
+        # The prompt stream already opened, so the agent's session may hold it.
+        return None
+    verbatim_user_resend = (
+        turn._synthetic_recovery_turn
+        and not turn._synthetic_payload
+        and turn._directive_user_origin
+        and not turn._directive_channel_origin
+        and turn._crew_log_actor == "user"
+        and not turn._turn_provenance_restored
+    )
+    if not (verbatim_user_resend or _prompt_typed_in_dashboard(turn)):
+        return None
+    text = getattr(turn, "_incoming_message", None)
+    # A turn with no triggering row (an expanded /prompts body) is not one message's words.
+    if getattr(turn, "_current_replay_message", None) is None:
+        return None
+    if not isinstance(text, str) or not text.strip():
+        return None
+    if turn._attachment_meta:
+        meta: dict[str, Any] = dict(attachment_meta(turn._attachment_meta))
+    else:
+        meta = dict(attachment_meta({"files": list(turn._attachments or ())}))
+    if _mirror_echo_owed(turn):
+        # Without the echo flag the linked channel gets the answer with no question.
+        meta[MIRROR_ECHO_OWED_META_KEY] = True
+    if _prompt_hooks_ran(turn):
+        # A re-send whose earlier attempt ran the prompt hooks is still a replay to them.
+        meta[PROMPT_HOOKS_RAN_META] = True
+    if turn._text_injected:
+        # The turn's text went out as context, not the person's words: so does its re-send.
+        meta[TEXT_INJECTED_META_KEY] = True
+    return text, meta
+
+
 async def _on_error(turn: _ChatTurn, exc) -> None:
     """Any other error the turn raised."""
-    # As in _on_acp_error_card: a recovery the loop's cycle queued is that cycle.
-    _wake_cycle = turn._wake_cycle
-    _wake_id, _wake_gen = _wake_cycle or ("", 0)
+    # As in _on_acp_error_card: a recovery the loop's cycle queued, or a turn that
+    # carries its steered wake, is that cycle.
+    _wake_id, _wake_gen = turn._wake_cycle or ("", 0)
     slot = turn.slot
     state = turn.state
     _memory_preparation_admitted = turn._memory_preparation_admitted
@@ -682,8 +778,18 @@ async def _on_error(turn: _ChatTurn, exc) -> None:
     from kiro_crew.memory_stores import UnknownMemoryStore  # noqa: F811
 
     _err_meta: dict | None = None
+    _unsent: tuple[str, dict[str, Any]] | None = None
+    _host_refusal = host_sandbox_refusal(exc)
     if isinstance(exc, (_MemoryUnavailable, UnknownMemoryStore)):
         _err_meta = {"code": "memory_unavailable"}
+        _unsent = _unsent_resend(turn)
+    elif _host_refusal is not None:
+        # The host cannot build an OS sandbox, so no agent can start. Checked before
+        # the capability arms, which a wrapped refusal would otherwise reach untyped.
+        # The row keeps the owner's whole diagnostic and is typed, so a reader who
+        # is not the machine owner gets one plain line instead (``host_sandbox_refusal``).
+        _err_text = host_sandbox_row_text(redact(str(_host_refusal)))
+        _err_meta = host_sandbox_row_meta(_host_refusal)
     elif isinstance(exc, CapabilityError) and exc.code in _SESSION_START_REFUSAL_TEXT:
         # A session-start capability refusal a retry repeats unchanged. The
         # row names the code's own fix, and the card offers that fix (or
@@ -732,7 +838,9 @@ async def _on_error(turn: _ChatTurn, exc) -> None:
         # returns False and counts nothing. Every other exception reaching
         # this arm carries none of the tags and keeps its plain row.
         _err_meta = _terminal_error_meta(exc)
-    slot.append("error", _err_text, "msg msg-err", meta=_err_meta)
+    _err_row = slot.append("error", _err_text, "msg msg-err", meta=_err_meta)
+    # Bound to this exact row object: a window rebuilt from disk holds new ones.
+    slot._unsent_resends = None if _unsent is None else (_err_row, *_unsent)
     # Ring the dead-turn bell for a GENUINE runtime death that lands here -- a
     # shared-runtime prompt timeout / session-start timeout (AcpRequestTimeout /
     # AcpSessionStartTimeout, which descend from AcpRuntimeError, not AcpError,
@@ -740,8 +848,9 @@ async def _on_error(turn: _ChatTurn, exc) -> None:
     # deterministic config refusal: a memory-unavailable end and a
     # capability/session-start refusal (`_err_meta["code"]`) carry their own
     # guided-fix card and a retry repeats them unchanged, so they are not the
-    # "work silently stopped" case the bell exists for.
-    if not (isinstance(_err_meta, dict) and _err_meta.get("code")):
+    # "work silently stopped" case the bell exists for. A host that cannot build a
+    # sandbox still rings it: the owner is the one who can fix it.
+    if _host_refusal is not None or not (isinstance(_err_meta, dict) and _err_meta.get("code")):
         turn.died_notice = "chat_stopped_error"
     # The SIBLING of the tagged-start report in the AcpError branch (_on_acp_error_card).
     # A session start on the SHARED runtime raises AcpRequestTimeout /
@@ -749,7 +858,7 @@ async def _on_error(turn: _ChatTurn, exc) -> None:
     # AcpError, so they land here -- and a member slot is exactly the
     # population that runs there. Reporting only in the AcpError branch would
     # leave the loops this bound exists for never backing off.
-    _note_cycle_start_failure(slot.key, exc, self_wake=_wake_cycle is not None)
+    _note_cycle_start_failure(slot.key, exc, self_wake=turn._wake_cycle is not None)
     # The SIBLING of the failed-cycle report in the AcpError branch (_on_acp_error_card),
     # for the same reason the start-failure report is duplicated here: a
     # cycle that reached a session and dispatched but then died does not
@@ -773,7 +882,7 @@ async def _on_error(turn: _ChatTurn, exc) -> None:
     await _note_cycle_failure(
         slot.key,
         exc,
-        self_wake=_wake_cycle is not None,
+        self_wake=turn._wake_cycle is not None,
         loop_id=_wake_id,
         expected_generation=_wake_gen,
         err_meta=_err_meta,

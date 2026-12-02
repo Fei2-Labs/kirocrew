@@ -8,6 +8,10 @@ copy. A run held before a tool call stays held until the text after it shows
 where the run ends, unless it is one plain word ending a sentence, which goes
 out before the tool card or approval prompt. After a ``wait``, once the joined text is cleared, the run
 goes back to the end of the message it ended, in that message's own blocks.
+
+The ``[OPTIONS: ...]`` hold is settled the same way: a marker line split across edits
+is withheld whole, and a hold still open at a ``wait`` is settled on the message the
+wait ends instead of being carried to the next one.
 """
 
 from __future__ import annotations
@@ -17,6 +21,7 @@ import importlib
 import json
 
 import pytest
+from redaction_structured_cases import github_classic
 
 from conftest import MockSlackClient
 from kiro_crew.acp.client import AcpProcessDied
@@ -83,6 +88,9 @@ def test_a_one_word_answer_is_delivered_and_counted():
 
 
 _OPAQUE = "q7Rk2LmZ9xWv4TbN8sYc1HdJ6pFe3GaU"
+#: A synthetic GitHub classic token (valid checksum). An AWS key ID is kept visible
+#: once the structured detectors run, so it cannot stand for the credential here.
+_K = github_classic(seed=71)
 
 
 @pytest.mark.parametrize(
@@ -104,10 +112,10 @@ def test_a_value_split_around_a_tool_call_is_filtered_as_one(boundary):
 
 
 def test_a_held_run_is_replaced_by_the_final_copy_when_the_whole_text_redacts():
-    slack, _sessions = _run([_text("The access key is AKIA"), _text("IOSFODNN7"), _text("EXAMPLE")])
+    slack, _sessions = _run([_text("The access key is " + _K[:4]), _text(_K[4:20]), _text(_K[20:])])
 
     streamed = "".join(text for _ts, text in _appends(slack))
-    assert "IOSFODNN7EXAMPLE" not in streamed
+    assert _K[4:] not in streamed
     final = [
         payload.get("text", "") for name, payload in slack.actions if name in ("update", "post")
     ]
@@ -283,7 +291,7 @@ def test_the_next_message_keeps_its_own_opening_word_in_its_final_copy(
             _text("Checking now 42"),
             _wait_call(),
             _text("42 tasks completed. "),
-            _text("key AKIAIOSFODNN7EXAMPLE done"),
+            _text(f"key {_K} done"),
         ],
     )
 
@@ -291,7 +299,7 @@ def test_the_next_message_keeps_its_own_opening_word_in_its_final_copy(
     assert [edit["text"] for edit in _updates(slack) if edit["ts"] == first] == given_back
     [final] = [edit["text"] for edit in _updates(slack) if edit["ts"] == second]
     assert final.startswith(opening)
-    assert "IOSFODNN7EXAMPLE" not in _seen(slack)
+    assert _K[4:] not in _seen(slack)
 
 
 def test_a_word_held_across_two_waits_goes_back_to_the_message_it_ended():
@@ -357,10 +365,10 @@ def test_a_given_back_word_is_not_repeated_when_the_next_message_is_refused():
 @pytest.mark.parametrize(
     ("before", "after", "hidden"),
     [
-        ("Here it is key=AKI", "AIOSFODNN7EXAMPLE and more", "IOSFODNN7EXAMPLE"),
-        ("bot 12345", "67890:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw then more", "AAHdqTcvCH1v"),
-        ("see x", "AKIAIOSFODNN7EXAMPLE then more", "IOSFODNN7EXAMPLE"),
-        ("The key is AKIA", "IOSFODNN7EXAMPLE and more", "IOSFODNN7EXAMPLE"),
+        (f"Here it is key={_K[:3]}", f"{_K[3:]} and more", _K[4:]),
+        ("bot 12345", "67890:" + "AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsawQ then more", "AAHdqTcvCH1v"),
+        ("see x", f"{_K} then more", _K[4:]),
+        (f"The key is {_K[:4]}", f"{_K[4:]} and more", _K[4:]),
         ("Header: Authorization: Bearer ", f"{_OPAQUE} then more", _OPAQUE),
     ],
     ids=["after-a-name", "inside-digits", "no-break-inside-a-value", "after-a-prefix", "bearer"],
@@ -426,9 +434,9 @@ def test_a_value_split_by_a_wait_and_a_tool_line_stays_filtered():
 @pytest.mark.parametrize(
     ("before", "after", "hidden"),
     [
-        ("Here it is key=AKI", "AIOSFODNN7EXAMPLE and more", "IOSFODNN7EXAMPLE"),
-        ("bot 12345", "67890:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw then more", "AAHdqTcvCH1v"),
-        ("see x", "AKIAIOSFODNN7EXAMPLE then more", "IOSFODNN7EXAMPLE"),
+        (f"Here it is key={_K[:3]}", f"{_K[3:]} and more", _K[4:]),
+        ("bot 12345", "67890:" + "AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsawQ then more", "AAHdqTcvCH1v"),
+        ("see x", f"{_K} then more", _K[4:]),
     ],
     ids=["after-a-name", "inside-digits", "no-break-inside-a-value"],
 )
@@ -440,10 +448,10 @@ def test_a_value_split_by_a_wait_stays_filtered(before, after, hidden):
 
 def test_a_key_split_after_its_prefix_by_a_wait_is_filtered_as_one():
     slack, _sessions = _run(
-        [_text("The key is AKIA"), _wait_call(), _text("IOSFODNN7EXAMPLE and more")]
+        [_text("The key is " + _K[:4]), _wait_call(), _text(_K[4:] + " and more")]
     )
 
-    assert "IOSFODNN7EXAMPLE" not in _every_text(slack)
+    assert _K[4:] not in _every_text(slack)
 
 
 class _LastSendRefusedSlack(_StreamingSlack):
@@ -511,10 +519,10 @@ def test_a_key_split_by_a_wait_and_another_tool_call_is_filtered_as_one():
         kind=EVENT_TOOL_CALL, title="Running: read", tool_name="read", tool_call_id="t1"
     )
     slack, _sessions = _run(
-        [_text("The key is AKIA"), _wait_call(), tool, _text("IOSFODNN7EXAMPLE and more")]
+        [_text("The key is " + _K[:4]), _wait_call(), tool, _text(_K[4:] + " and more")]
     )
 
-    assert "IOSFODNN7EXAMPLE" not in _every_text(slack)
+    assert _K[4:] not in _every_text(slack)
 
 
 # A sentence's last word before a tool card or an approval prompt.
@@ -614,3 +622,58 @@ def test_the_last_word_of_a_sentence_stays_on_the_message_a_wait_ends():
     assert _messages(slack) == ["Checking now.", "Results are in."]
     # Nothing was held across the wait, so no message is edited afterwards.
     assert _updates(slack) == []
+
+
+def test_a_wrapped_marker_line_split_across_edits_is_withheld_whole(monkeypatch):
+    # Each chunk is its own edit, so the wrapper would go out before the marker
+    # behind it arrived unless its line is held.
+    monkeypatch.setattr(slack_handler, "_EDIT_INTERVAL", 0.0)
+    slack, _sessions = _run(
+        [_text("Pick one:\n"), _text("**[OPTIONS: Retry"), _text(" | Abort]**")]
+    )
+
+    assert "".join(text for _ts, text in _appends(slack)) == "Pick one:\n"
+
+
+def test_a_marker_in_the_chunk_that_opens_the_stream_is_withheld():
+    slack, _sessions = _run([_text("Pick one:\n[OPTIONS: Retry | Abort]")])
+
+    assert "".join(text for _ts, text in _appends(slack)) == "Pick one:\n"
+    assert "options_choice_0" in json.dumps(slack.actions, default=str)
+
+
+def test_where_an_edit_falls_does_not_change_what_streams(monkeypatch):
+    # After an edit the buffer is empty, so only the stream's memory of whether
+    # its text ends a line tells this mid-line wrapper from a line-leading one.
+    monkeypatch.setattr(slack_handler, "_EDIT_INTERVAL", 0.0)
+    marker = "**[OPTIONS: Retry | Abort]**"
+    whole, _sessions = _run([_text("Hi.\n"), _text(f"Pick one {marker}")])
+    split, _sessions = _run([_text("Hi.\n"), _text("Pick one "), _text(marker)])
+
+    assert "".join(text for _ts, text in _appends(split)) == "".join(
+        text for _ts, text in _appends(whole)
+    )
+
+
+def test_the_message_after_a_wait_opens_on_a_new_line():
+    slack = _StoredSlack()
+    _run_on(slack, [_text("Checking."), _wait_call(), _text("**[OPTIONS: Retry | Abort]**")])
+
+    assert _messages(slack) == ["Checking."]
+
+
+@pytest.mark.parametrize(
+    ("before", "first"),
+    [
+        (["Waiting on CI ", "[OPTIONS: none yet."], "Waiting on CI [OPTIONS: none yet."),
+        (["Pick one:\n", "[OPTIONS: Retry | Abort]Thanks."], "Pick one:\nThanks.\n"),
+    ],
+    ids=["open-head", "glued-tail"],
+)
+@pytest.mark.parametrize("after", ["Results are in.", ""], ids=["text-follows", "turn-ends"])
+def test_an_options_hold_open_at_a_wait_is_settled_on_the_message_it_ends(before, first, after):
+    slack = _StoredSlack()
+    events = [*map(_text, before), _wait_call(), *([_text(after)] if after else [])]
+    _run_on(slack, events)
+
+    assert _messages(slack) == [first, *([after] if after else [])]

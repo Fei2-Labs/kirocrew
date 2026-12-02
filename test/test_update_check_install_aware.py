@@ -67,8 +67,8 @@ def _init_repo(path) -> None:
 def _pin_probe_git(monkeypatch, tmp_path):
     """Resolve the worktree probe's git to a fake under ``tmp_path``.
 
-    ``update_capability._git_toplevel`` finds git through ``trusted_system_bin``
-    (fixed system directories, never PATH) and asks ``rev-parse --show-toplevel``
+    ``update_capability._git_toplevel`` finds git through ``trusted_git_bin``
+    (fixed install directories, never PATH) and asks ``rev-parse --show-toplevel``
     about the install root. Left alone, that is the HOST's git running from the
     test process -- and on a host that keeps git outside those directories the
     probe silently degrades to the on-disk fallback, so which branch a test
@@ -115,9 +115,7 @@ def _pin_probe_git(monkeypatch, tmp_path):
             encoding="utf-8",
         )
         fake.chmod(0o755)
-    monkeypatch.setattr(
-        "kiro_crew.platform.update_capability.trusted_system_bin", lambda _name: str(fake)
-    )
+    monkeypatch.setattr("kiro_crew.platform.update_capability.trusted_git_bin", lambda: str(fake))
     return fake
 
 
@@ -1123,7 +1121,12 @@ class TestExternallyManagedInstalls:
         def _boom(url: str):  # pragma: no cover - must not be called
             raise AssertionError(f"{dist} must not read the CLI release feed")
 
-        monkeypatch.setattr(updates, "_fetch_feed_bytes", _boom)
+        if dist == "docker":
+            # A container reads the feed only to NAME a newer pullable image
+            # (test_update_check_container_image.py); its verdict still defers.
+            _stub_feed(monkeypatch, body=_manifest(version="0.0.1"))
+        else:
+            monkeypatch.setattr(updates, "_fetch_feed_bytes", _boom)
         monkeypatch.setattr(update_capability, "distribution", lambda: dist)
         asyncio.run(updates._do_update_check())
 
@@ -1321,7 +1324,7 @@ class TestCheckIsRateLimitedEvenOnFailure:
         # The derivation runs before any branch is chosen, so a raise there is the
         # one that can escape ordinary result containment. A leaked task owner
         # makes later callers join a dead worker instead of checking again.
-        def _boom() -> object:
+        def _boom(**_kw: object) -> object:
             raise RuntimeError("git exploded")
 
         monkeypatch.setattr(updates, "derive_capability", _boom)

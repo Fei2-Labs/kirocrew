@@ -20,10 +20,12 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable
+from dataclasses import dataclass
 from enum import Enum
 from typing import FrozenSet
 
 from kiro_crew.agent_sdk.backends import (
+    ACP_BACKEND_ANTIGRAVITY,
     ACP_BACKEND_CLAUDE,
     ACP_BACKEND_CODEX,
     ACP_BACKEND_COPILOT,
@@ -31,6 +33,7 @@ from kiro_crew.agent_sdk.backends import (
     ACP_BACKEND_GOOSE,
     ACP_BACKEND_KAS,
     ACP_BACKEND_KIRO,
+    ACP_BACKEND_MIMOCODE,
     ACP_BACKEND_OPENCODE,
     ACP_BACKEND_PI,
     ACP_BACKEND_STRANDS,
@@ -64,7 +67,7 @@ from kiro_crew.agent_sdk.backends import (
 #   paths, pinned to ``default`` mode (``AcpClient._claude_session_meta``,
 #   ``_pin_claude_starting_mode``). No write tool exists for an allow rule to
 #   pre-approve, and the ``ask`` rules override ``default`` mode's silent in-cwd
-#   reads. Captured on claude-agent-acp 0.94.0
+#   reads. Captured on claude-agent-acp 0.107.0
 #   (``test/fixtures/acp_frames/claude/side-read-no-ask-live.jsonl`` and
 #   ``side-read-ask-live.jsonl``): without the rules four in-cwd reads ran unasked;
 #   with them all five asked. Its routing (``Routing.SEEDED_SETTINGS``) is declared
@@ -73,8 +76,8 @@ from kiro_crew.agent_sdk.backends import (
 #   ``user.always_allow`` tools run unasked in ``approve`` mode. The side session
 #   gets its own goose home (``GOOSE_PATH_ROOT``,
 #   ``acp.harness.goose.build_side_goose_root``): the user's config linked in except
-#   ``permission.yaml``, ``config.yaml`` copied without ``extensions``, no MCP
-#   server. Measured on goose 1.50.1: with ``permission.yaml`` allowing ``shell``,
+#   ``permission.yaml``, ``config.yaml`` copied with ``extensions`` replaced by
+#   ``summon`` and ``extensionmanager`` switched off, no MCP server. Measured on goose 1.50.1: with ``permission.yaml`` allowing ``shell``,
 #   ``tree``, ``analyze`` and ``read_image``, every tool called on the separate home
 #   asked and a rejected ``shell`` write left no file; on the user's home the same
 #   call ran unasked. A read is proved only from the (extension, tool) pairs
@@ -94,7 +97,7 @@ from kiro_crew.agent_sdk.backends import (
 #   unknown, shadowed, MCP and command tools fail closed.
 # * strands: no pre-approval store in project mode. Crew's gate module
 #   (``agent_sdk/gate_extensions/strands``) raises one interrupt per tool call,
-#   naming the tool's owner. Captured on Strands CLI 0.2.3
+#   naming the tool's owner. Captured on Strands CLI 0.6.0
 #   (``test/fixtures/acp_frames/strands/side-read-only-live.jsonl``): the built-in
 #   ``read`` of an absolute path ran; ``shell`` running ``ls`` and ``write`` were
 #   refused and left no file. No MCP server is mounted, only that built-in ``read``
@@ -109,6 +112,9 @@ from kiro_crew.agent_sdk.backends import (
 #   reads no kiro agent spec, so the derived spec cannot express a read-only posture.
 # * pi: Crew's gate extension asks about every call but expresses no read-only
 #   posture.
+# * mimocode: for opencode's reason, and one of its own: its ``memory``, ``history``
+#   and ``task`` tools run without asking (``ACP_BACKENDS_UNASKED_NATIVE_TOOLS``), so
+#   a side turn could not be confined to reads even if every asked call were.
 ACP_BACKENDS_SIDE_READONLY = frozenset(
     {
         ACP_BACKEND_KIRO,
@@ -196,11 +202,11 @@ ACP_BACKENDS_DIRECT_CLIENT_CHILD_CALLS_MARKED: FrozenSet[str] = frozenset(
 
 # The same question for the shared runtime's ``AcpSessionHandle``
 # (``acp.session_handle_permissions._build_permission_event``): a frame under a
-# foreign ``sessionId``, or a native KAS sub-agent's call, told apart by the id its
-# ``agentSubtaskId`` frame recorded. It reads no Claude parent stamp, so Claude is
-# not a member here; kiro-cli and KAS are.
+# foreign ``sessionId``, a native KAS sub-agent's call, told apart by the id its
+# ``agentSubtaskId`` frame recorded, or a Claude child's call on the parent's
+# session, told apart by its ``parentToolUseId`` stamp, as the direct client reads it.
 ACP_BACKENDS_SHARED_RUNTIME_CHILD_CALLS_MARKED: FrozenSet[str] = frozenset(
-    {ACP_BACKEND_KIRO, ACP_BACKEND_KAS}
+    {ACP_BACKEND_KIRO, ACP_BACKEND_KAS, ACP_BACKEND_CLAUDE}
 )
 
 # Backends whose child may ask THIS host for an access token over the
@@ -302,6 +308,17 @@ ACP_BACKENDS_NATIVE_WORKFLOWS = frozenset({ACP_BACKEND_KAS})
 #: matchers meet the Strands built-in names through
 #: :data:`kiro_crew.acp.harness_tool_names.STRANDS_TOOL_IDS_BY_KIRO_TOOL`, for a
 #: call the gate proved is that built-in only.
+#:
+#: mimocode is NOT a member, although it asks under the same seed opencode does: several
+#: of its own tools never reach its permission service at all (``memory``,
+#: ``history``, ``task``, and an edit under its memory directory; ``cron`` too,
+#: which the launch pins off), so a PreToolUse hook would be skipped on exactly
+#: those calls, the claude and codex ground.
+#:
+#: antigravity is NOT a member, on the same ground: under the ``default`` mode Crew
+#: writes, Antigravity ACP 1.4.4 runs its file reads with no permission request
+#: (``test/fixtures/acp_frames/antigravity/turn-live-tools.jsonl``), so a PreToolUse
+#: hook would be skipped on every read.
 ACP_BACKENDS_CREW_FIRES_SPEC_HOOKS = frozenset(
     {ACP_BACKEND_KAS, ACP_BACKEND_GOOSE, ACP_BACKEND_OPENCODE, ACP_BACKEND_STRANDS}
 )
@@ -329,10 +346,14 @@ ACP_BACKENDS_CREW_FIRES_SPEC_HOOKS = frozenset(
 #: spec, and codex-acp's ``session/new`` has no hooks field, so Crew firing the
 #: spec's hooks runs none of them twice.
 #:
+#: antigravity is a member of this set alone for the same reason: it is handed no
+#: spec, and its file reads run with no permission request, so its ``preToolUse``
+#: entries get the same notice.
+#:
 #: kiro-cli is NOT a member and must never become one: it runs the field itself,
 #: so membership would run every spec hook twice.
 ACP_BACKENDS_CREW_FIRES_SPEC_OBSERVER_HOOKS = ACP_BACKENDS_CREW_FIRES_SPEC_HOOKS | frozenset(
-    {ACP_BACKEND_CLAUDE, ACP_BACKEND_CODEX}
+    {ACP_BACKEND_ANTIGRAVITY, ACP_BACKEND_CLAUDE, ACP_BACKEND_CODEX}
 )
 
 #: Backends on the direct ``AcpClient`` whose session never reads the agent spec's
@@ -344,16 +365,39 @@ ACP_BACKENDS_CREW_FIRES_SPEC_OBSERVER_HOOKS = ACP_BACKENDS_CREW_FIRES_SPEC_HOOKS
 #: rows refuse what they do not cover, ``AUTO_APPROVE`` included. KAS gets the same
 #: stamps from the shared runtime's session handle, so it is not a member here.
 #:
-#: claude is the member. Its settings seed adds ``permissions.ask`` rules for the
+#: claude is a member. Its settings seed adds ``permissions.ask`` rules for the
 #: shell and the file-write tools while either allowlist is set, so a call the
 #: harness would approve on its own (a read-only command, an edit under
 #: ``acceptEdits``) still raises the request the gate answers.
+#:
+#: opencode is a member. Its seed (``ACP_BACKEND_PERMISSION_SETTING``) puts
+#: ``"*": "ask"`` last in its resolved ``permission`` rules, which the read-back
+#: confirms before the session starts, and denies its ``task`` sub-agent. Measured
+#: on 1.18.30: every ``bash``, ``write`` and ``edit`` call then sent
+#: ``session/request_permission``, a project config allowing ``bash`` and ``edit``
+#: included. Its own allow-always would stop it asking, so the client answers it
+#: once only (``client_permissions.approve_tool``).
+#:
+#: goose is a member. Its seed is ``GOOSE_MODE=approve``, and every chat session
+#: runs on a goose home Crew builds for the spawn
+#: (``acp.harness.goose.build_session_goose_root``): no ``permission.yaml``, so no
+#: ``user.always_allow`` entry skips the request, and ``summon`` (``delegate``,
+#: whose sub-agent asks for nothing) and ``extensionmanager`` switched off.
+#: Measured on goose 1.50.1 on that home, with the user's ``permission.yaml``
+#: allowing ``shell`` and ``write``: every ``shell`` and ``write`` call sent
+#: ``session/request_permission``. A session restored from before still carries
+#: ``delegate``; its own request names the ``summon`` extension, which the client
+#: refuses as a server it never placed. goose's allow-always would stop it asking
+#: for the rest of the process, so the client answers it once only. Windows hosts
+#: refuse a goose chat session, since no such home is built there.
 #:
 #: kiro-cli is NOT a member and must never become one: it reads ``toolsSettings``
 #: off disk and enforces it itself, and Crew's narrower pattern subset would refuse
 #: commands kiro-cli allows. The other backends stay out until their seed is shown
 #: to make every shell and write call ask.
-ACP_BACKENDS_CREW_ENFORCES_SPEC_TOOLS_SETTINGS: FrozenSet[str] = frozenset({ACP_BACKEND_CLAUDE})
+ACP_BACKENDS_CREW_ENFORCES_SPEC_TOOLS_SETTINGS: FrozenSet[str] = frozenset(
+    {ACP_BACKEND_CLAUDE, ACP_BACKEND_GOOSE, ACP_BACKEND_OPENCODE}
+)
 
 #: Backends whose session never reads the agent spec's ``resources``, so Crew puts
 #: the steering documents its ``file://`` entries name into the prompt, with the
@@ -363,21 +407,28 @@ ACP_BACKENDS_CREW_ENFORCES_SPEC_TOOLS_SETTINGS: FrozenSet[str] = frozenset({ACP_
 #: chat that is not a crew member's. Context assembly asks it by provider label
 #: (``agent_sdk.drivers.acp.crew_loads_spec_steering``).
 #:
-#: claude and codex are the members: each is handed no spec, and Crew's prompt text
-#: reaches each one. kiro-cli is NOT a member and must never become one: it reads
-#: the spec off disk, so membership would send every document twice. KAS is not
-#: either: it reports ``native_steering`` and loads the trees itself. The other
-#: harnesses stay out until their prompt is shown to carry the documents.
+#: claude, codex, opencode and pi are the members: each is handed no spec, reads
+#: no ``.kiro/steering`` tree of its own, and Crew's prompt text reaches each one.
+#: kiro-cli is NOT a member and must never become one: it reads the spec off disk,
+#: so membership would send every document twice. KAS is not either: it reports
+#: ``native_steering`` and loads the trees itself. The other harnesses stay out
+#: until their prompt is shown to carry the documents.
 ACP_BACKENDS_CREW_LOADS_SPEC_STEERING: FrozenSet[str] = frozenset(
-    {ACP_BACKEND_CLAUDE, ACP_BACKEND_CODEX}
+    {ACP_BACKEND_CLAUDE, ACP_BACKEND_CODEX, ACP_BACKEND_OPENCODE, ACP_BACKEND_PI}
 )
 
 #: Backends that read the project's ``AGENTS.md`` themselves from the session's
 #: working directory, so Crew's steering load leaves that file out
-#: (``agent_sdk.drivers.acp.reads_project_agents_md``). codex is the member: Crew
-#: sends the project as the ACP ``cwd``, and Codex's project-doc discovery reads
-#: ``AGENTS.md`` from it. claude is not: Crew's load is how the file reaches it.
-ACP_BACKENDS_NATIVE_PROJECT_AGENTS_MD: FrozenSet[str] = frozenset({ACP_BACKEND_CODEX})
+#: (``agent_sdk.drivers.acp.reads_project_agents_md``). Crew sends the project as
+#: the ACP ``cwd``. codex is a member: its project-doc discovery reads ``AGENTS.md``
+#: from it. opencode and pi are members: each loads ``AGENTS.md`` from its working
+#: directory and the folders above it into its system prompt. claude is not: it reads
+#: the file only through a project ``CLAUDE.md`` that imports or links to it, and only
+#: when its session loads the project's memory files, so the load leaves it out there
+#: per session (``context_assembly.agent_spec.harness_reads_agents_md``), not by label.
+ACP_BACKENDS_NATIVE_PROJECT_AGENTS_MD: FrozenSet[str] = frozenset(
+    {ACP_BACKEND_CODEX, ACP_BACKEND_OPENCODE, ACP_BACKEND_PI}
+)
 
 
 # ── How a harness is made to ask ──
@@ -497,6 +548,12 @@ ACP_BACKEND_ROUTING: dict = {
     # pi's and deepseek's member. Live capture:
     # ``test/fixtures/acp_frames/strands/permission-deny-allow-live.jsonl``.
     ACP_BACKEND_STRANDS: Routing.VERIFIED_GATE_EXTENSION,
+    # opencode's mechanism under MiMo Code's own variable: ``permission: "ask"`` in
+    # ``MIMOCODE_CONFIG_CONTENT``, read back from ``mimo debug config`` before the
+    # session spawns. Measured on 0.1.15: every shell and MCP call then sends
+    # ``session/request_permission`` (``test/fixtures/acp_frames/mimocode``).
+    ACP_BACKEND_MIMOCODE: Routing.VERIFIED_SEEDED_SETTINGS,
+    ACP_BACKEND_ANTIGRAVITY: Routing.SESSION_CONFIG,
 }
 
 
@@ -522,6 +579,7 @@ ACP_BACKEND_PERMISSION_CONFIG: dict = {
     # the session's directory run without asking, which is the same residual Codex
     # has and the same OS credential mask compensates for.
     ACP_BACKEND_COPILOT: ("allow_all", "off"),
+    ACP_BACKEND_ANTIGRAVITY: ("mode", "default"),
 }
 
 
@@ -532,11 +590,13 @@ ACP_BACKEND_PERMISSION_CONFIG: dict = {
 #:
 #: Codex's ``read-only`` mode makes Codex build its own OS sandbox (bubblewrap,
 #: Seatbelt) inside Crew's, which Crew's seccomp filter and macOS both refuse, so
-#: every shell command fails. ``external-sandbox`` (offered only
-#: when the harness sets ``CODEX_ACP_EXTERNAL_SANDBOX=true``) runs commands inside
-#: Crew's wrap with Codex's ``untrusted`` approvals, so commands and edits still
-#: ask. ``resolve_spawn_masks`` refuses every unwrapped tier, so the host sandbox
-#: this mode relies on is always there.
+#: no command runs inside Codex's own sandbox; one runs only when Codex asks to
+#: leave that sandbox and Crew's gate approves the ask, still inside Crew's wrap.
+#: ``external-sandbox`` (offered only when the harness sets
+#: ``CODEX_ACP_EXTERNAL_SANDBOX=true``) runs commands inside Crew's wrap with
+#: Codex's ``untrusted`` approvals, so commands and edits still ask.
+#: ``resolve_spawn_masks`` refuses every unwrapped tier, so the host sandbox this
+#: mode relies on is always there.
 ACP_BACKEND_PREFERRED_PERMISSION_CONFIG: dict = {
     ACP_BACKEND_CODEX: ("mode", "external-sandbox"),
 }
@@ -565,6 +625,7 @@ ACP_BACKEND_PREFERRED_PERMISSION_CONFIG: dict = {
 #: ``UNVERIFIED`` instead.
 ACP_BACKEND_PERMISSION_SETTING: dict = {
     ACP_BACKEND_OPENCODE: ("permission", "ask"),
+    ACP_BACKEND_MIMOCODE: ("permission", "ask"),
     ACP_BACKEND_GOOSE: ("GOOSE_MODE", "approve"),
 }
 
@@ -656,6 +717,10 @@ ACP_BACKEND_GATE_READBACK: dict = {
 #: ``allow_all`` write at session start (``ACP_BACKEND_PERMISSION_CONFIG``) is the
 #: other half: it is what undoes a value a restored session was left in.
 ACP_BACKEND_PROMPT_COMMAND_ALLOWLIST: dict = {
+    # Antigravity's /plan and /usage are read-only session commands. /logout
+    # clears the operator's credential, so a command-shaped prompt from a channel
+    # or subagent must not reach it.
+    ACP_BACKEND_ANTIGRAVITY: frozenset({"plan", "usage"}),
     ACP_BACKEND_COPILOT: frozenset(
         {
             "compact",
@@ -687,6 +752,7 @@ ACP_BACKEND_FORBIDDEN_MODES: dict = {
     ACP_BACKEND_COPILOT: frozenset(
         {"https://agentclientprotocol.com/protocol/session-modes#autopilot"}
     ),
+    ACP_BACKEND_ANTIGRAVITY: frozenset({"auto_edit", "yolo"}),
 }
 
 
@@ -819,17 +885,101 @@ def permission_value_for(backend: str, config_options: object) -> str:
     """
     option_id, required = permission_config_for(backend)
     preferred_id, preferred = ACP_BACKEND_PREFERRED_PERMISSION_CONFIG.get(backend, ("", ""))
-    if not preferred or preferred_id != option_id or not isinstance(config_options, list):
+    if not preferred or preferred_id != option_id:
         return required
+    return preferred if offers_config_value(config_options, option_id, preferred) else required
+
+
+def offers_config_value(config_options: object, option_id: str, value: str) -> bool:
+    """Whether ``session/new``'s *config_options* list *value* among *option_id*'s choices.
+
+    Anything unreadable is False: the adapter is not known to offer it.
+    """
+    if not isinstance(config_options, list):
+        return False
     for option in config_options:
         if not isinstance(option, dict) or option.get("id") != option_id:
             continue
         values = option.get("options")
         if isinstance(values, list) and any(
-            isinstance(entry, dict) and entry.get("value") == preferred for entry in values
+            isinstance(entry, dict) and entry.get("value") == value for entry in values
         ):
-            return preferred
-    return required
+            return True
+    return False
+
+
+@dataclass(frozen=True)
+class KnownLimitation:
+    """A harness problem a newer adapter release fixes, as plain data.
+
+    Read today by :func:`known_limitation_issue` for a new chat's notice; kept free
+    of any surface so a Settings card row can read the same entries later.
+    """
+
+    #: Stable handle for tests and a later card row's label key.
+    id: str
+    #: The ``agent.acp_backend`` id this applies to.
+    harness: str
+    #: The condition: the session is affected while ``session/new`` does NOT offer
+    #: this ``(option_id, value)`` (:func:`offers_config_value`).
+    missing_config_value: tuple[str, str]
+    #: What the user reads, in English like every other new-chat notice.
+    message: str
+    #: The package the fix ships in.
+    needs_adapter: str
+    #: The first ``needs_adapter`` release with the fix; ``""`` while none exists.
+    fixed_in: str
+
+
+#: Every known limitation, in the order a chat shows them.
+#:
+#: codex: Crew writes ``mode=external-sandbox`` only when the adapter offers it
+#: (:data:`ACP_BACKEND_PREFERRED_PERMISSION_CONFIG`); without it the session keeps
+#: ``read-only``, whose own OS sandbox Crew's sandbox refuses, so no command runs
+#: inside Codex's own sandbox; one runs only when Codex asks to leave that sandbox
+#: and Crew's gate approves the ask, still inside Crew's wrap. The condition is
+#: that same offer, so the notice cannot disagree with what the session writes. No
+#: codex-acp release offers it yet (agentclientprotocol/codex-acp#732 is
+#: unmerged), so ``fixed_in`` is empty.
+KNOWN_LIMITATIONS: tuple[KnownLimitation, ...] = (
+    KnownLimitation(
+        id="codex_shell_in_crew_sandbox",
+        harness=ACP_BACKEND_CODEX,
+        missing_config_value=ACP_BACKEND_PREFERRED_PERMISSION_CONFIG[ACP_BACKEND_CODEX],
+        message=(
+            "Shell commands, git included, cannot run inside Codex's own sandbox in "
+            "this codex chat: this codex-acp does not offer the external-sandbox "
+            "mode Kiro Crew's sandbox needs. Codex may then ask to run a command "
+            "outside its own sandbox. Kiro Crew answers that request as it answers "
+            "any other command: it asks you unless this chat already lets the "
+            "command run, and the command still runs inside Kiro Crew's sandbox. "
+            "No codex-acp release adds the mode yet "
+            "(agentclientprotocol/codex-acp#732). "
+            "Once one does, a Kiro Crew update will name the release to install."
+        ),
+        # ``ACP_BACKEND_NODE_ADAPTER_PACKAGES[codex]``, spelled out: this leaf may not
+        # import ``backends_launch``; a test holds the two equal.
+        needs_adapter="@agentclientprotocol/codex-acp",
+        fixed_in="",
+    ),
+)
+
+
+def known_limitation_issue(backend: str, config_options: object) -> str:
+    """The notice for each :data:`KNOWN_LIMITATIONS` entry this session has, else ``""``.
+
+    *config_options* is the session's ``session/new`` ``configOptions``. Silent
+    while there are none (both drivers start from ``[]``), as the other new-chat
+    notices are before the handshake: no options is no evidence of a missing offer.
+    """
+    if not isinstance(config_options, list) or not config_options:
+        return ""
+    return " ".join(
+        entry.message
+        for entry in KNOWN_LIMITATIONS
+        if entry.harness == backend
+        and not offers_config_value(config_options, *entry.missing_config_value)
+    )
 
 
 def permission_setting_for(backend: str) -> tuple:

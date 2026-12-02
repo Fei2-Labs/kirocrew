@@ -43,7 +43,7 @@ from kiro_crew.feishu.transport import (
     SPOOL_DM_ROUTE_PREFIX,
     SPOOL_GROUP_ROUTE_PREFIX,
 )
-from kiro_crew.history import mint_row_mid
+from kiro_crew.history import _redact_at_write_boundary, mint_row_mid
 from kiro_crew.messaging.attachments import (
     IngestResult,
     append_attachment_context,
@@ -338,6 +338,8 @@ class FeishuDispatcher:
                 ChannelTurn(
                     start_priority=person_priority(inbound.person_origin),
                     channel_type="feishu",
+                    # The token ``/stop`` names this sender by.
+                    owner=owner_token("feishu", (open_id,)),
                     session_key=session_key,
                     inbound_route=inbound_route,
                     # Session-directive consumer: monitor_start /
@@ -491,6 +493,7 @@ class FeishuDispatcher:
         assert self.client is not None
         client = self.client
         presser = inbound.open_id
+        owner = owner_token("feishu", (presser,))
         session_key = self._session_key(self._route(inbound))
         # Before the Stop record: a Stop the session's own automatic compaction
         # declines ends nothing and must record nothing.
@@ -506,7 +509,7 @@ class FeishuDispatcher:
                     lambda: client.send_reply(inbound.message_id, STOP_DECLINED_COMPACTING_TEXT),
                 )
                 return
-            note_user_stop(self.sessions, session_key)
+            await note_user_stop(self.sessions, session_key, owner)
             try:
                 # Through the queue-keeping helper: Feishu queues nothing, but
                 # under a unified ``dm_scope`` the key is shared with channels
@@ -515,7 +518,7 @@ class FeishuDispatcher:
                 forced = await force_stop_keeping_others(
                     self.sessions,
                     session_key,
-                    entries_queued_by(owner_token("feishu", (presser,))),
+                    entries_queued_by(owner),
                 )
             except Exception:
                 logger.warning("feishu /stop: force stop failed for %s", session_key, exc_info=True)
@@ -525,7 +528,7 @@ class FeishuDispatcher:
         # Recorded before the busy check, so a Stop landing while the session is
         # between an abandoned attempt and its replay still counts (see
         # ``note_user_stop``).
-        note_user_stop(self.sessions, session_key)
+        await note_user_stop(self.sessions, session_key, owner)
         ack = _NOTHING_RUNNING
         if self.sessions.is_busy(session_key):
             # Branch on the RETURNED outcome: ``cancel`` reports its own failures
@@ -694,7 +697,10 @@ class FeishuDispatcher:
                 session_key, "assistant", reply_text, agent=agent, mid=mint_row_mid()
             )
         if is_new:
-            title = (user_text or "").strip().replace("\n", " ")[:40] or "Feishu"
+            title = (
+                _redact_at_write_boundary("user", user_text or "").strip().replace("\n", " ")[:40]
+            )
+            title = title or "Feishu"
             self.conv_log.set_title(session_key, title)
 
     async def _maybe_notice(self, inbound: "LarkInbound", session_key: str, provider: Any) -> None:

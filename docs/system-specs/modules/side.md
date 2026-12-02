@@ -185,7 +185,7 @@ second time.
 
 | Endpoint | Method | Path | Effect |
 |----------|--------|------|--------|
-| state | GET | `/api/chat/slots/{slot}/side` | The side conversation the gateway holds in memory, `{open, created_at, last_run_id, running, messages, queue}`, which a reloaded panel restores from. Each row carries the `id` its frame announced and its `run_id`; every text is redacted as the frames redact it. Owner-only for every caller (`chat.side_state`), the audience the side frames reach, so an app is refused even on a slot it owns; an app on a slot it does not own gets the uniform 404 |
+| state | GET | `/api/chat/slots/{slot}/side` | The side conversation the gateway holds in memory, `{open, created_at, last_run_id, running, messages, queue}`, which a reloaded panel restores from. Each row carries the `id` its frame announced and its `run_id`; every text is redacted as the frames redact it, and an answer carries `link_blocks` and its bounded `redactions` as its final frame does (see Wire Protocol). Owner-only for every caller (`chat.side_state`), the audience the side frames reach, so an app is refused even on a slot it owns; an app on a slot it does not own gets the uniform 404 |
 | open | POST | `/api/chat/slots/{slot}/side/open` | Initialise sidecar (idempotent) |
 | turn | POST | `/api/chat/slots/{slot}/side/turn` | Submit question; starts a turn, steers the running one, or queues. A dashboard-user caller must be the owner (`chat.side_turn`); app tokens keep slot scoping |
 | queue cancel | DELETE | `/api/chat/slots/{slot}/side/queue/{queue_id}` | Drop a queued entry; echoes its text back for the composer |
@@ -311,14 +311,23 @@ unaccepted when it was sent, since the read is older than both. A read that land
 after its conversation was closed and replaced in this tab changes nothing
 (`sideResync` checks the conversation's `createdAt`).
 
+**After an Allow or its Undo.** A Blocked link card's Allow or Undo on this slot
+(`mc:redaction-hosts-changed` naming the slot) changes which links the gateway
+serves as blocked, so the panel reads `GET .../side` again for that slot alone,
+through the same read and newest-wins rule (`resyncWaitingSideConversations(slot)`).
+On every read, a settled answer the panel holds by id takes the read's text,
+`link_blocks` and `redactions`; its other fields stay the panel's.
+
 ## Wire Protocol
 
 Event name: `chat.side_result`  
 Kind field: `"side"` (translated from upstream `"btw"`)
 
 Payload shape (broadcast per chunk and per final response, built by
-`dashboard/ws.py`, which owns the wire). `final`, `steer` and `message_id` are
-optional, and `is_error` is present only when true:
+`dashboard/ws_side_frames.py` and re-exported by `dashboard/ws.py`). `final`,
+`steer` and `message_id` are optional, `is_error` is present only when true, and
+a final assistant frame whose text holds blocked links also carries their records
+under `link_blocks`:
 
 ```json
 {
@@ -333,10 +342,28 @@ optional, and `is_error` is present only when true:
     "is_error": true,
     "final": true,
     "steer": true,
-    "message_id": "<sidecar row id>"
+    "message_id": "<sidecar row id>",
+    "link_blocks": [ ... ],
+    "redactions": [ ... ]
   }
 }
 ```
+
+A final assistant frame carries `link_blocks`, the blocked-link records of its
+text under the hosts allowed in the slot's workspace, computed as it is sent
+(`shown_link_blocks`). A stored answer's final frame also carries `redactions`,
+the credential records of its `[REDACTED: credential]` placeholders, bounded as a
+chat row's are (`chat_utils.with_bounded_redaction_records`); a streamed delta, a
+notice and an answer the sidecar did not store carry none. The records come from
+the main chat's own credential pass (`_redact_segment_text`, through
+`chat_runner`): `_run_side_turn` stores that pass's text, which is `redact()` of the
+marker-stripped answer
+(both splice one plan), the text it had without records, with the records beside
+it. The removed values are kept for the owner's
+reveal (`_commit_reveals`, scoped to the parent slot) only when the row is
+stored, before it is appended. The prompt-busy partial answer gets the same credential pass and reveal rule, without
+the marker strip.
+Nothing is persisted.
 
 `message_id` names the `SideState.messages` row the frame announces: a question,
 a consumed steer, a final answer or the stop row. Streaming deltas, and the error
@@ -354,6 +381,14 @@ A run broadcasts its frames only while its sidecar is still the slot's
 (`_run_side_turn`'s `_broadcast`). A close drops the sidecar and every tab clears
 the conversation, and a reopen makes a new sidecar, so a later frame of the old
 run would land in a conversation it does not belong to.
+
+Admission can hold a turn after `_dispatch_side_turn` hands it off, and
+`_run_side_turn` reads `slot._side` when its body starts. So the dispatcher
+checks, once admitted, that the slot still holds the sidecar it dispatched for.
+A turn whose sidecar was closed in that window is dropped: it does not take a
+reopened sidecar's session, binding or transcript, and sends no frame. A turn
+refused at admission after such a close sends no error frame either
+(`test_side_close_broadcast.py`).
 
 `chat.side_closed` (`{kind, slot, origin_client?, dropped?}`) says the slot's
 side conversation was closed. `dropped` is present only when the close dropped
@@ -417,10 +452,11 @@ tab, shows nothing new.
 
 ## Backend Modules
 
-### `dashboard/ws.py` — `broadcast_side_queue`
+### `dashboard/ws_side_frames.py` — `broadcast_side_queue`
 
-Emits `chat.side_queue` frames — `{kind, slot, action, queue_id, content?, depth,
-ts, front?, steer_id?, origin_client?}` where `action` is `push` | `edit` |
+Defined in `ws_side_frames.py` and re-exported by `dashboard/ws.py`, like the two
+broadcasts below. Emits `chat.side_queue` frames — `{kind, slot, action, queue_id, content?, depth,
+ts, front?, rev?, steer_id?, origin_client?}` where `action` is `push` | `edit` |
 `cancel` | `drain`, to owner sockets only (`broadcast_ws_owners`). Held apart from
 `chat.side_result` so a queue mutation never enters the transcript reducer, and
 apart from the main chat's `queue_push` so a side entry can never be mistaken for
@@ -434,7 +470,8 @@ a parent-slot turn.
 under), `task` (the running side turn's asyncio task handle, so `/side/stop` can
 cancel it; `None` when idle) and `is_stopping` (the stop-in-progress busy flag).
 Helpers: `append_user` (with a `steer` marker), `append_assistant` (with an
-`is_error` marker, set on the stop row so a restored panel draws it as a notice),
+`is_error` marker, set on the stop row so a restored panel draws it as a notice,
+and the answer's credential records as `redactions`),
 `clear`, `queue_append` / `queue_insert_front` / `queue_pop` / `queue_remove` /
 `queue_edit`, `steer_can_accept`, and the ledger's `steer_register` /
 `steer_state` / `steer_mark` / `steer_pending` / `steer_settle`. Both append
@@ -452,7 +489,7 @@ echo splits one way and settling compares the escaped text.
 
 ### `dashboard/side_prompts.py`
 
-Four prompt constants, two lifted from the upstream protocol:
+Six prompt constants, two lifted from the upstream protocol:
 
 - `SIDE_BOUNDARY_PROMPT` — establishes ephemeral context and the read-only
   tool boundary the `READ_ONLY` policy enforces, in the footer's words:
@@ -474,8 +511,11 @@ Four prompt constants, two lifted from the upstream protocol:
 - `SIDE_BOUNDARY_PROMPT_LISTING` — the read-only boundary for a session that
   can list folders and view images but has no shell and no tool that reads a
   file's text (goose).
-  `side_boundary_prompt(tools_available=, shell_available=, file_reads_available=)`
-  picks one of the four.
+- `SIDE_BOUNDARY_PROMPT_FILE_READS` — the read-only boundary for a session
+  whose one tool reads a file's text by its absolute path, with no shell,
+  search or web tool (strands).
+  `side_boundary_prompt(tools_available=, shell_available=, file_reads_available=,
+  searches_available=)` picks one of the five.
 - `SIDE_DEVELOPER_INSTRUCTIONS` — marks the main-thread/side-thread boundary.
 - `build_side_system_prompt(tools_available=...)` — concatenates the developer
   instructions and the matching boundary prompt into the first-turn envelope;
@@ -578,7 +618,7 @@ decision row, while `pwd` under `execute_bash` raised one the gate approved); a
 native read runs outside the gate, and the guarantee holds because it is a
 read. kiro-cli trusts it only inside the session cwd; a read outside it raises
 a permission request. So the derived spec also adds `deniedPaths` under
-`toolsSettings` `fs_read`, `read`, `grep` and `glob`, built from
+`toolsSettings` `grep`, `glob` and one read key (`read`, else `fs_read`), built from
 `security.sandbox_credential_targets()` (the list the claude side session
 denies), and kiro-cli refuses those reads itself even inside the cwd
 (`side_readonly_spec.credential_denied_paths`). FAIL CLOSED: a turn whose spec
@@ -590,10 +630,10 @@ value or entry that is neither an object nor `null`,
 `credential_paths_unresolved`). The code is logged and SEL-audited (`chat.side_turn`, `denied`); the
 panel shows a generic message without it. The turn never runs under the base agent.
 
-**Orphaned derived specs are reaped.** kiro-cli lists every file in the
-registry as a selectable agent, so a derived spec whose base was deleted, or
-whose checkout was removed or does not declare the agent, would otherwise
-stay selectable for good. `side_readonly_spec.reap_orphaned_readonly_specs`
+**Orphaned derived specs are reaped; stale ones are doctor's.** kiro-cli lists
+every file in the registry as a selectable agent, so a derived spec whose base
+was deleted, or whose checkout was removed or does not declare the agent, would
+otherwise stay selectable for good. `side_readonly_spec.reap_orphaned_readonly_specs`
 runs in the gateway's boot agents-dir janitor task and on the hourly sweep
 wake, off the event loop and skipped in test mode. It removes a file only when
 all of these hold: it is a regular `.json` file directly in the registry
@@ -601,7 +641,30 @@ all of these hold: it is a regular `.json` file directly in the registry
 hardened reader refuses a hardlink); its declared `name` equals its stem and is
 the derived name of the base its owner-marked `description` names; no provider
 in the session registry was spawned under it; and the base does not resolve
-where publication looks. A user-scope base resolves while any
+where publication looks. A derived spec whose base is live but whose
+`mcpServers` still name a previous install's commands (publication rewrites the
+file only on a side turn) is NOT the reaper's: judging it means stat-ing paths
+the spec text names, which the gateway never does unprompted on a shared,
+user-writable registry. `kirocrew doctor` removes it instead, through
+`side_readonly_spec.remove_stale_readonly_spec` (`cli.md` § doctor item 29),
+after doctor's own managed rebuild, so a path the rebuild just cleared from the
+base counts as stale in the copy. That removal re-reads the file under the
+publication lock and judges the owner shape and the staleness again before
+unlinking the inode it judged: the copy's dead paths
+(`doctor_deadpath.spec_dead_paths`, the walk doctor runs) must not be named by
+the current base, compared by text (`doctor_deadpath.server_path_rows`, no path
+of the base is probed), because a dead path the base itself carries (the user's
+MCP file sets it) would be derived straight back on the next side turn, so the
+copy is kept and the base's own doctor row is the finding; a base that cannot
+be read keeps the copy too. On Windows a copy holding a UNC spelling outside
+the shares `hooks.unc_probe_allowed` admits is kept with no path probed
+(`os.path.exists` on a UNC path opens an SMB connection to the host it names),
+and a project variant's base is read only through the checkout and
+`.kiro/agents` that `hooks.validate_file_path` and `_project_scope_denied`
+admit, the same two screens the orphan check applies (`_screened_checkout`).
+Doctor recognises the derived spec by the owner marker, never by the
+`--readonly` name, so a user's own agent called that stays a foreign spec it
+never touches. A user-scope base resolves while any
 `<agent>.json`/`.md` entry exists, `agent.agent_spec_path` finds a spec
 declaring it (two declaring it still resolves), or
 `member_essential_context.linked_global_template_spec` finds a linked entry
@@ -615,7 +678,9 @@ it), and one whose `.kiro/agents` holds a spec-named link (never followed) are
 kept. The base is judged
 again under the lock publication holds from its base read to its write, with
 an `lstat` identity check, just before the unlink, so a racing publication
-either keeps its file or writes it again. A removal calls
+either keeps its file or writes it again; against a publication from another
+process (the gateway, while doctor runs) the lock holds nothing and the inode
+check is the guard, and a copy a side turn rewrote healthy meanwhile is kept. A removal calls
 `clear_list_agents_cache` (moving the spec generation every agents-dir memo
 revision carries) and refreshes the materialized-agent snapshot. Nothing
 removed could serve a turn: a side turn whose base does not resolve is refused
@@ -671,7 +736,7 @@ Any other composition, unknown owner, or shadow makes each DeepSeek side turn
 `REJECT_ALL` (`deepseek_read_only_issue`, refused in `llm_helpers`). strands
 has no pre-approval store in project mode: Crew's gate module makes every Strands
 `Agent` ask once per tool call, and its envelope names the tool's owner, read off
-the tool object Strands resolved. Captured live on Strands CLI 0.2.3 through a real
+the tool object Strands resolved. Captured live on Strands CLI 0.6.0 through a real
 `side_read_only` session under `READ_ONLY` (`acp_frames/strands/side-read-only-live.jsonl`):
 the built-in `read` ran, `shell` running `ls` and `write` were refused.
 A side session (`side_read_only`) launches with no MCP server. Only the
@@ -692,7 +757,11 @@ empty-output fallback and the footer
 `SideChat.tsx` from `GET /api/chat/side/tools`) say tools are unavailable there. Never
 `not is_claude_backend`: a harness joins by demonstrating that every tool call
 it serves either runs natively as a read or reaches `session/request_permission`,
-under a confinement the harness itself enforces.
+under a confinement the harness itself enforces. On every posture a finished reply loses
+each line that only quotes a directive tool's marker
+(`session_directive.strip_quoted_markers`) before it is redacted, stored and sent as
+the final frame: under the `REJECT_ALL` fallback the base agent's spec runs, and a
+directive tool it pre-grants runs without a permission request.
 
 **On claude the confinement is the session's own options.** claude-agent-acp
 reads no kiro agent spec, and its settings (the user's allow rules and default
@@ -703,7 +772,7 @@ so it still loads. `_run_side_turn` requests the base agent's session with
 `AcpProvider` to `AcpClient`. A pooled child was started without that shape, and
 none can serve the session: a `side:` (or `thread:`) key is stateless, so it never
 claims from the warm pool (`bypass_stateless`). The claude client then starts the
-session confined (`AcpClient._claude_session_meta`):
+session confined (`ClaudeAcpClient._claude_session_meta`):
 
 - `tools` holds only the read built-ins (`Read`, `Grep`, `Glob`, `WebFetch`,
   `WebSearch`; `acp/harness_tool_names.CLAUDE_READ_ONLY_BUILTINS`), so no write
@@ -737,7 +806,7 @@ session confined (`AcpClient._claude_session_meta`):
 
 In `default` mode Claude Code runs Read, Grep and Glob inside the work dir
 without asking; the `ask` rules above override that, so each such call reaches
-the gate and gets an SEL row (captured on claude-agent-acp 0.94.0,
+the gate and gets an SEL row (captured on claude-agent-acp 0.107.0,
 `test/fixtures/acp_frames/claude/side-read-ask-live.jsonl` and
 `side-read-no-ask-live.jsonl`). A call under a denied path is refused
 by claude before it asks. A call that reaches the gate is proven read-only by `harness_builtin_tool`: the kiro-cli
@@ -759,7 +828,8 @@ named on every session instead (`harness_tool_id`, through
 refuse a call. The shape rides
 `_meta.claudeCode.options`, which only an adapter at
 `CLAUDE_ACP_SETTING_SOURCES_MIN_VERSION` or newer is verified to honour. Below it
-(read from the installed package by `claude_adapter_honours_session_options`) the
+(read by `claude_adapter_honours_session_options` from the adapter's package.json,
+or for a wrapper script from the version it reported at its latest handshake) the
 turn runs `REJECT_ALL` and a warning names the upgrade, and a handshake that
 reports an older version stops the session before its first prompt. The session
 has no shell, so its boundary prompt is `SIDE_BOUNDARY_PROMPT_NO_SHELL`, which
@@ -794,9 +864,10 @@ it (measured on goose 1.50.1: with `shell` listed, a `touch` ran unasked).
   a `Permission.yaml` on case-insensitive storage stays out too. A side session
   with no scratch window, a home that cannot be built, or a `config.yaml` that
   does not parse as a mapping, is refused rather than started on the user's home.
-  POSIX only (`side_home_supported`): on Windows goose keeps its secrets under
-  `%APPDATA%`, outside the credential leaf the sensitive-path deny names, so a
-  goose side turn there keeps running `REJECT_ALL`, and the footer says so.
+  POSIX only (`side_home_supported`): on Windows goose keeps its config under
+  `%APPDATA%`, which `goose_config_dir` does not resolve, and linking needs a
+  symlink privilege, so a goose side turn there keeps running `REJECT_ALL`, and
+  the footer says so.
 - places no MCP server on the session array (`_goose_session_mcp_servers`), as
   on claude. A server named `developer` would also replace goose's builtin
   read tools.
@@ -858,7 +929,7 @@ call (`read_only_policy_no_hooks`). The gate runs its deny floor and
 governance first; then only the
 read-only classifier may auto-approve, and its verdict carries
 `ToolHookResult.read_only`. The gate is asked `classifier_only`, so the
-operator's `auto_approve_tools` globs and the app-own-server rule are skipped
+operator's `auto_approve_tools` globs and the app-own-server and app-own-tools rules are skipped
 rather than honoured (they vouch for the caller, not for the call's effect),
 and an auto-approve without the tag is rejected. A grant that shadows a read
 therefore still gets the read approved; a grant that shadows a write approves
@@ -939,13 +1010,13 @@ egress from the side chat denies the two tools with an `auto_deny_tools` rule
 or a governance profile — both bind on this surface exactly as on the main
 chat.
 
-### `dashboard/ws.py` — `broadcast_side_result`
+### `dashboard/ws_side_frames.py` — `broadcast_side_result`
 
 Module-level helper emitting `chat.side_result` frames to owner sockets only
 (`broadcast_ws_owners`), never to app sockets, matching `_check_slot_ownership`.
 Deliberately separate from `broadcast_ws` main-channel events.
 
-### `dashboard/ws.py` — `broadcast_side_closed`
+### `dashboard/ws_side_frames.py` — `broadcast_side_closed`
 
 Emits `chat.side_closed` to owner sockets only, from `api_side_close`, whether or
 not a conversation was open: a tab can still show one the gateway lost in a
@@ -1027,6 +1098,33 @@ memo on the second pass and eats the user's punctuation).
 because the IME defect was in the WIRING and a hook test cannot see it. A
 source-level guard fails if this file re-grows a local copy of any of them.
 
+A side question can carry attachments the way a main-composer message can: the
+attach control, Sketch, paste and drop all upload.
+`pages/chat/useSideChatUploads.ts` runs the main composer's upload flow
+(`useChatPaneUploads`, imported through the `components/ChatPane` facade; it uploads
+through `api.uploadFiles`) under a side key of its own (`sideUploadKey(slot)`), so
+the `composerSendHolds` hold, the cancel registry and the arrivals inbox of a side
+upload never touch the main composer's Send for the same slot, and the other way
+round. Finished paths are staged in the slot's `sideChatDrafts` entry (`files`),
+beside the text, so a chip survives an unmount. An upload that finishes while the
+panel is gone waits in the arrivals inbox (mirrored to `sessionStorage`, so a chip
+waiting there outlives a reload) until the panel is back. An upload failure while
+the panel shows another slot, or none, is held for the side key
+(`slotUploadFailures`) and enters the side composer's banner when the panel shows
+that slot again. Send waits while an upload runs. On submit, `buildOutgoingTurn`
+turns the staged images into leading `![image](path)` lines of the question (other
+files become `[attached_file N]` markers) and the paths clear with the text. A
+refused or unconfirmed send hands them back as chips beside the typed text
+(`restoreSideChatDraft`), never as the wire lines. The backend needs nothing extra:
+`build_side_message` returns a plain string, a single user segment, so
+`build_prompt_blocks` sends the picture as an ACP image block within the same
+`_MAX_QUESTION_BYTES` limit. A follow-up chip carries its own text and no
+attachments. `website/src/test/SideChat.attachImage.test.tsx` pins the attach
+control, the upload, the side-only Send hold, the image line on the wire and the
+hand-back. A steer into a running turn sends text only, so a steered question's
+image reaches the model as its path, not as a block, and a cancelled queued question
+comes back as its wire text, image line included.
+
 The transcript is the shared `app-sdk/ChatMessageList`, and `SideChat` takes two
 of the host's openers as props — `onFileOpen` and `onArtifactOpen`, the ones
 `SidePanel` already hands `ActivityViewer` for its Git and Artifacts tabs — and
@@ -1039,6 +1137,28 @@ one, copies the path and says so; a path link stays a plain link; an artifact
 link navigates away).
 `website/src/test/SideChat.fileOpen.test.tsx` pins both the wired and the
 unwired behaviour.
+
+Selected text in a side reply offers the main chat's Quote: `SideChat` binds the
+shared `chat-core/composer/selectionActions` seam to its own composer and hands
+its `onQuote` to the transcript, so the quote lands in the Side Chat draft as the
+same blockquote with the same flight, unsent. It offers no Ask, which would seed
+the panel the reader is already in, and its renderer passes the bubble a
+`quoteHint` that names the Side Chat composer, since the main-chat hint says the
+reply goes to the main chat. `website/src/test/SideChat.quoteSelection.test.tsx`
+pins the action, its hint, the missing Ask and the unsent quote.
+
+An answer's `link_blocks` and `redactions` ride in the row's `meta`, where the
+shared bubble reads a main chat row's, and `SideChat` draws `assistant` and
+`streaming` rows through one host renderer, `renderAssistantBubble` with
+`redactionSlot: slot`: the side routes always serve this gateway's own slot, the
+local-slot rule the chat page uses (`pages/chat/transcriptRenderers.tsx`). So a
+flagged link draws as the Blocked link chip whose card offers Allow for this
+host, and a removed credential as the lock tag whose card offers the owner's
+reveal, as in the main chat. A settled row passes its `ts` as `messageTs`; a
+streaming row passes none, since its `ts` moves with each delta and would
+re-version its local image URLs. `website/src/test/SideChat.redactionRecords.test.tsx`
+pins the lock tag from a final frame and from a read, the card's Allow, the
+re-read after an Allow or Undo on this slot only, and the steady image URL.
 
 ### `store/chat/side.ts` — Side State
 
@@ -1080,7 +1200,7 @@ Wire Protocol), alongside the existing subagent/tool dispatch cases.
 
 | Concern | Mitigation |
 |---------|-----------|
-| Tool execution | System prompt prohibition + READ_ONLY approval policy: only the read-only classifier's verdict approves, and under `classifier_only` that verdict rests on host-trusted facts alone (`is_read_only_bash` on the recovered shell command, or a `_HOST_READ_ONLY_BUILTIN_TOOLS` name on the non-model-authored `_meta.kiro.toolName` — or, on claude, mapped from the adapter-stamped `_meta.claudeCode.toolName` of the call's `tool_call` frame — with no MCP server); the agent-influenced ACP `kind` and title may narrow but never prove; operator `auto_approve_tools` globs and app-own-server grants are skipped and an unclassified auto-approve is rejected |
+| Tool execution | System prompt prohibition + READ_ONLY approval policy: only the read-only classifier's verdict approves, and under `classifier_only` that verdict rests on host-trusted facts alone (`is_read_only_bash` on the recovered shell command, or a `_HOST_READ_ONLY_BUILTIN_TOOLS` name on the non-model-authored `_meta.kiro.toolName` — or, on claude, mapped from the adapter-stamped `_meta.claudeCode.toolName` of the call's `tool_call` frame — with no MCP server); the agent-influenced ACP `kind` and title may narrow but never prove; operator `auto_approve_tools` globs and app-own-server and app-own-tools grants are skipped and an unclassified auto-approve is rejected |
 | Governance identity | The gate runs under the side session's own key `side:<slot>:<gen>`, which `sel._infer_source` classifies as the `dashboard` surface, so a profile bound to `surface: dashboard` binds side turns exactly as it binds the parent slot |
 | Memory pollution | No calls to memory/learn/save; sidecar never serialised |
 | Context leak to main | The side envelope is built by `side_context.build_side_message`, never through `ContextBuilder.build_message`, and the side path never writes `slot.messages` (a review-time rule, see Testing) |
@@ -1145,7 +1265,11 @@ reading before it asks and holding the question when the read fails),
 steer routing), and the `sseSideResult` block in `chatSlice.messages.test.ts`.
 The read route itself is pinned in `test/test_side_state_route.py` (rows under
 their frames' ids, the queue, `running`, an interrupted turn read back with its
-notice, redaction, owner-only).
+notice, redaction, owner-only), and an answer's credential records in
+`test/test_side_redaction_records.py` (the stored text is `redact(raw)`, its record
+on the row, the final frame and the read, none on a delta, the reveal kept only for
+a stored row, none on the frame of a turn admitted after a close and reopen, the
+prompt-busy partial).
 
 Nothing enforces invariant 2 (separate envelope) mechanically. It is a
 review-time rule, held by the backend and frontend suites above plus the
@@ -1169,5 +1293,5 @@ exists this file does not claim one.
   `side:` prefix is registered in `session._STATELESS_PREFIXES`, so the
   isolated kiro-cli ACP session is never resumed across gateway restarts;
   its on-disk transcript at `~/.kiro/sessions/cli/<sid>.jsonl` exists
-  only while the side is open and is destroyed by `/side close` via
-  `state.sessions.destroy(side_key)`.
+  only while the side is open and is destroyed by the close route
+  (`POST .../side/close`) via `state.sessions.destroy(side_key)`.

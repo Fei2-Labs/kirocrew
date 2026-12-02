@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import logging
 import time
+from collections.abc import Mapping
 from typing import Any
 
 from kiro_crew.context_assembly import budget as _budgets
@@ -91,6 +92,21 @@ def _emit_context_section_timings(
         logger.debug("Context section metric emission failed", exc_info=True)
 
 
+def current_date_block() -> str:
+    """The ``[CURRENT DATE]`` line: now, in ``KiroCrewConfig.timezone``, naming that zone.
+
+    The gateway host is often UTC, which would make "today" wrong for the user.
+    ``%Z`` alone is ambiguous (``CST`` is Chicago and Shanghai), so the IANA name
+    follows it; a zone whose abbreviation is already its name (``UTC``) gets none.
+    """
+    from kiro_crew import context as ctx  # circular import: the facade imports this owner
+
+    tz_name, tz = ctx.get_local_tz()
+    now = ctx.datetime.now(tz)
+    named = "" if tz_name == now.strftime("%Z") else f" ({tz_name})"
+    return f"[CURRENT DATE] {now.strftime('%A, %Y-%m-%d %H:%M %Z')}{named}\n\n"
+
+
 def build_session_context(
     self,
     session_key: str | None = None,
@@ -113,10 +129,14 @@ def build_session_context(
     member: str = "",
     execution_context: Any = None,
     steering_dirs: tuple[str, ...] = (),
+    steering_off: frozenset[str] = frozenset(),
     _v2_essentials: str | None = None,
     member_dispatch_mounted: bool | None = None,
     served_model: str = "",
     conversation_reset: bool = False,
+    native_documents: Mapping[str, str] | None = None,
+    _keeps_stored_context: bool | None = None,
+    loads_project_memory: bool = False,
 ) -> str:
     """Build context for a new session (memory + skills + history).
 
@@ -140,11 +160,20 @@ def build_session_context(
     kiro-cli loads an agent's ``resources`` itself when spawned with
     ``--agent`` (acp/client_start.py ``_spawn``), claude-agent-acp does not.
 
+    *native_documents* is the live session's launch record, passed only on a
+    fresh session start. ``[CRITICAL RULES]`` and ``[TOOL NAMES]`` are left out
+    when the session head (:mod:`kiro_crew.session_head`) holds
+    that exact text; otherwise they are sent as always.
+
     *served_model* is the model id the live session reports serving, passed only
     for a harness whose own system prompt names no model
     (:func:`kiro_crew.agent_sdk.served_model_identity.crew_states_served_model`);
     it becomes the ``[ACTIVE MODEL]`` block, in a minimal start too. Empty adds
     nothing.
+
+    *loads_project_memory* is the live provider's record that this session's harness
+    loads the project's own memory files (``LLMProvider.loads_project_memory``); it
+    only decides whether the steering load leaves ``AGENTS.md`` out on Claude Code.
 
     *context_groups* selects which switchable groups are injected (see
     ``SWITCHABLE_CONTEXT_GROUPS``). ``None`` injects all of them. An omitted
@@ -156,15 +185,28 @@ def build_session_context(
     Custom agents (non-kirocrew) skip workspace identity and get skills only
     when the injection plan says so. Critical rules and the dashboard tool nudges
     go to every agent unless it
-    sets ``includeCrewContext: false``. Memory, lessons and hooks go to all.
+    sets ``includeCrewContext: false``. Hooks go to all, and so do memory and
+    lessons unless the agent sets ``includeCrossSessionContext: false``.
     """
     from kiro_crew import context as ctx  # circular import: the facade imports this owner
+    from kiro_crew import session_head as _session_head
     from kiro_crew.agent_files import is_kirocrew_default_agent
 
     execution_context, desk_member, member, memory_store, blocks_reads = _member.resolve_turn_owner(
         execution_context, session_key, member, memory_store, blocks_reads
     )
     is_custom = bool(agent) and not is_kirocrew_default_agent(agent)
+    # ``includeCrossSessionContext: false`` on the agent's spec drops the memory and
+    # lessons groups before any builder below reads a store. The caller's
+    # ``context_groups`` is kept for the project group and for [CONTEXT SCOPE].
+    # ``build_message`` hands in its own reading of the spec, which also knows the
+    # template directory; a direct caller gets one taken here.
+    keeps_stored = (
+        _inclusion._agent_includes_cross_session_context(agent, project, session_key)
+        if _keeps_stored_context is None
+        else _keeps_stored_context
+    )
+    store_groups = _inclusion._spec_scoped_groups(keeps_stored, context_groups)
     # A harness that is not named is not assumed to be kiro-cli: the
     # essentials builder, the folder dedup and the ``is_cc`` gate all read
     # the value as given.
@@ -183,19 +225,18 @@ def build_session_context(
             project=project,
             workspace=workspace,
             blocks_reads=blocks_reads,
-            context_groups=context_groups,
+            context_groups=store_groups,
             member_template=execution_context.template_id if execution_context else "",
             steering_dirs=steering_dirs,
             desk_withheld=ctx._desk_withheld(execution_context, desk_member),
             provider_type=provider_type,
+            dispatch_mounted=member_dispatch_mounted,
         )
 
     # Minimal V1 is date/time + agent identity (~30-50k tokens less per cron
     # run). Private V2 also carries the full essential envelope.
     if minimal_context:
-        _, tz = ctx.get_local_tz()
-        now = ctx.datetime.now(tz)
-        parts.append(f"[CURRENT DATE] {now.strftime('%A, %Y-%m-%d %H:%M %Z')}\n\n")
+        parts.append(current_date_block())
         agent_label = agent or "kirocrew"
         parts.append(f"[CURRENT AGENT] {agent_label}\n")
         if session_key:
@@ -212,7 +253,7 @@ def build_session_context(
             )
         )
         # A minimal run still calls Kiro Crew's tools, so it gets the same
-        # spelling rule; nothing at all on a harness that needs none.
+        # naming and loading rule for its harness.
         parts.append(_tool_names.tool_names_block(provider_type))
         # A cron run can be asked which model it is too; nothing when no id came.
         parts.append(_sections.active_model_block(served_model))
@@ -236,7 +277,11 @@ def build_session_context(
     )
     if is_custom:
         logger.info(
-            "Custom agent %r: injecting memory/lessons/rules, %s",
+            (
+                "Custom agent %r: injecting memory/lessons/rules, %s"
+                if keeps_stored
+                else "Custom agent %r: injecting rules, no memory/lessons (spec opt-out), %s"
+            ),
             agent,
             "injecting skills" if inject_skills else "skipping skills",
         )
@@ -251,33 +296,26 @@ def build_session_context(
         _marks.append((label, time.monotonic()))
 
     # Critical rules (diff rendering, OPTIONS buttons, absolute-path file
-    # links). These are the built-in kirocrew assistant's dashboard/Slack UI
-    # contracts and apply to ALL providers — including Claude Code. The
-    # dashboard renders clickable input-box options only from the
-    # [OPTIONS: ...] text tag (see dashboard/state_parts/slot_transcript.py and the frontend
-    # AssistantMessage), so CC must be told to emit it too or the options
-    # never render.
+    # links): the built-in assistant's dashboard/Slack UI contracts, for ALL
+    # providers including Claude Code. The dashboard renders input-box options
+    # only from the [OPTIONS: ...] tag (dashboard/state_parts/slot_transcript.py
+    # and the frontend AssistantMessage), so every backend must be told to emit it.
     #
-    # A CUSTOM app agent can OPT OUT: it ships its own system prompt that
-    # defines its own output contract (e.g. an agent that writes prose
-    # through its own MCP tools, with no diff block or [OPTIONS:] footer),
-    # and injecting the kirocrew assistant's mandates on top both
-    # conflicts with that contract and — on a safety-tuned model — reads as
-    # an attempt to override the agent's identity, which the model then
-    # refuses as prompt injection. The opt-out is per-agent via
-    # ``includeCrewContext: false``; DEFAULT is to inject (a plain custom
-    # agent with no flag still gets the rules, same as the built-in). The
-    # tags still RENDER for any agent that emits them (the dashboard parses
-    # them regardless); this only stops the host from MANDATING them where an
-    # agent has declared it does not want them.
+    # A CUSTOM app agent can OPT OUT with ``includeCrewContext: false``: its own
+    # system prompt defines its output contract, and these mandates on top
+    # conflict with it and, on a safety-tuned model, read as prompt injection.
+    # DEFAULT is to inject, even for a custom agent with no flag. The tags still
+    # RENDER for any agent that emits them; the opt-out only stops MANDATING them.
+    held = native_documents or {}
     if ctx._agent_includes_crew_context(agent):
-        append_required(ctx._critical_rules_for(session_key, runtime_source))
+        rules = ctx._critical_rules_for(session_key, runtime_source)
+        if _session_head.holds(held, _session_head.RULES_KEY, rules):
+            blocks.charge_held(rules)
+        else:
+            append_required(rules)
 
-    # Date/time for ALL agents, in KiroCrewConfig.timezone: the gateway host
-    # is often UTC, which would make "today" wrong for the user.
-    _, tz = ctx.get_local_tz()
-    now = ctx.datetime.now(tz)
-    append_required(f"[CURRENT DATE] {now.strftime('%A, %Y-%m-%d %H:%M %Z')}\n\n")
+    # Date/time for ALL agents.
+    append_required(current_date_block())
 
     # Agent identity and runtime for ALL agents; without it the model may tell
     # a dashboard user to "go to the dashboard". The dispatcher's trusted
@@ -287,11 +325,13 @@ def build_session_context(
         runtime = ctx._runtime_display_name(session_key, runtime_source)
         append_required(_sections.runtime_identity_block(agent_label, runtime))
 
-    # How to spell an MCP tool call on a harness that resolves only qualified
-    # names (KAS). Required, not budgeted: without it a worker's first
-    # ``work_brief`` call fails and it never reports.
+    # How this harness names and loads an MCP tool; prompts and skills point
+    # here instead of naming a loader. Required, not budgeted: without it a
+    # worker's first ``work_brief`` call can fail and it never reports.
     tool_names = _tool_names.tool_names_block(provider_type)
-    if tool_names:
+    if tool_names and _session_head.holds(held, _session_head.TOOL_NAMES_KEY, tool_names):
+        blocks.charge_held(tool_names)
+    elif tool_names:
         append_required(tool_names)
 
     # The model serving the session, on a harness whose own prompt names none.
@@ -314,7 +354,7 @@ def build_session_context(
     # surface's context build passes through. [CONTEXT SCOPE] below still reads
     # the caller's ``context_groups``: its "Your parent withheld" text is about
     # a parent's per-spawn choice, not the operator's standing config.
-    effective_groups = ctx._config_scoped_groups(context_groups, _cfg)
+    effective_groups = ctx._config_scoped_groups(store_groups, _cfg)
 
     from kiro_crew.crewmate_harness import crewmate_for_session
 
@@ -365,6 +405,7 @@ def build_session_context(
             member,
             include_briefing=not blocks_reads,
             desk_withheld=ctx._desk_withheld(execution_context, desk_member),
+            dispatch_mounted=member_dispatch_mounted,
         )
         if _member_section:
             append_required(_member_section)
@@ -412,7 +453,7 @@ def build_session_context(
     max_context_chars = caps.max_context
 
     # Steering files from agent config resources: only on a harness that reads
-    # no agent ``resources`` (Claude Code, Codex), since kiro-cli loads them
+    # no agent ``resources`` (Claude Code, Codex, OpenCode, Pi), since kiro-cli loads them
     # natively. The gate is shared with post-compaction re-injection.
     steering_ctx = _inclusion.steering_resources_part(
         agent=agent,
@@ -420,6 +461,8 @@ def build_session_context(
         essentials=essentials,
         context_groups=context_groups,
         project=project,
+        steering_off=steering_off,
+        loads_project_memory=loads_project_memory,
     )
     if steering_ctx:
         append_required(
@@ -448,11 +491,11 @@ def build_session_context(
         )
         if compressed_history:
 
-            compressed_history, _ = ctx.redact_exfiltration_urls(compressed_history)
-            compressed_history, _ = ctx.redact_credentials(compressed_history)
+            with ctx.redaction_seams.output_seam(ctx.redaction_seams.ACP_PROMPT):
+                compressed_history, _ = ctx.redact_credentials(compressed_history)
             compressed_history = ctx._MODE_IDENTITY_RE.sub("", compressed_history)
             logger.info(
-                "🔍 build_session_context: session_key=%s LLM-compressed " "history (%d chars)",
+                "build_session_context: session_key=%s LLM-compressed " "history (%d chars)",
                 session_key,
                 len(compressed_history),
             )
@@ -465,7 +508,7 @@ def build_session_context(
                 exclude_last_n=exclude_last_n,
             )
             logger.info(
-                "🔍 build_session_context: session_key=%s resumed=%s "
+                "build_session_context: session_key=%s resumed=%s "
                 "conv_log_entries=%d (fallback truncation)",
                 session_key,
                 resumed,
@@ -474,12 +517,12 @@ def build_session_context(
             if recent:
                 history_block = _replay.thread_history_text(recent, caps)
                 if history_block:
-                    history_block, _ = ctx.redact_exfiltration_urls(history_block)
-                    history_block, _ = ctx.redact_credentials(history_block)
+                    with ctx.redaction_seams.output_seam(ctx.redaction_seams.ACP_PROMPT):
+                        history_block, _ = ctx.redact_credentials(history_block)
                     parts.append(_history_header + history_block + "\n[End of thread history]\n\n")
     elif session_key and resumed:
         logger.info(
-            "🔍 build_session_context: session_key=%s RESUMED — "
+            "build_session_context: session_key=%s RESUMED — "
             "skipping thread history (kiro-cli has native history)",
             session_key,
         )
@@ -492,10 +535,11 @@ def build_session_context(
             append_required(_stop_notes)
     _mark("stop_notes")
 
-    # Memory and lessons go to ALL agents, custom included; temporary sessions
-    # skip memory reads. Store and workspace are separate arguments, not one
-    # key: they are separate namespaces, and one key would let store "acme" and
-    # workspace "acme" share a cache slot.
+    # Memory and lessons go to ALL agents, custom included, unless the agent's
+    # spec opted out (``store_groups`` above); temporary sessions skip memory
+    # reads. Store and workspace are separate arguments, not one key: they are
+    # separate namespaces, and one key would let store "acme" and workspace
+    # "acme" share a cache slot.
     from kiro_crew.member_essential_context import member_context_identity  # noqa: F811
 
     private = bool(
@@ -503,18 +547,38 @@ def build_session_context(
             member, member_is_id=bool(execution_context and execution_context.member_id)
         )[0]
     )
-    memory, member_vectors, activity_ranked = _store_admission.session_memory_parts(
-        self,
-        blocks,
-        private=private,
-        blocks_reads=blocks_reads,
-        effective_groups=effective_groups,
-        workspace=workspace,
-        memory_store=memory_store,
-        caps=caps,
-        essentials=essentials,
-        cfg=_cfg,
-        query_text=query_text,
+    # Which memory answers: Crew's own (the path below, unchanged) or a provider
+    # that replaces it. ``route_for`` is the only selection point
+    # (``kiro_crew.memory_provider``); on a default config it answers builtin
+    # without reading anything.
+    from kiro_crew.memory_provider import chokepoints as _memory_provider
+
+    # A read-blocked (temporary) build reads no memory at all, so it asks nothing.
+    memory_route = (
+        _memory_provider.BUILTIN_ROUTE
+        if blocks_reads
+        else _memory_provider.session_route(memory_store, session_key)
+    )
+    # Test recall's preview (``session_start_store_preview``) runs these same
+    # route helpers, so the two cannot take different branches.
+    memory, member_vectors, activity_ranked, provider_lesson_span = (
+        _store_admission.routed_memory_parts(
+            self,
+            blocks,
+            memory_route,
+            private=private,
+            blocks_reads=blocks_reads,
+            effective_groups=effective_groups,
+            workspace=workspace,
+            memory_store=memory_store,
+            session_key=session_key,
+            execution_context=execution_context,
+            project=project,
+            caps=caps,
+            essentials=essentials,
+            cfg=_cfg,
+            query_text=query_text,
+        )
     )
     _mark("memory")
 
@@ -539,7 +603,11 @@ def build_session_context(
         for required_skill in required_skills:
             append_required(required_skill)
         if skills_ctx:
-            append_required(skills_ctx)
+            # The index is bounded by its own allowance (``caps.skills``, applied
+            # by the loader), not by the pool: a large skill library must not
+            # crowd the memory blocks out, and the memory blocks must not hide
+            # skill names. Pinned bodies above stay pooled, as before.
+            blocks.append_authored(skills_ctx)
     _mark("skills")
 
     # Lessons: injected for ALL agents (skipped for temporary sessions), gated
@@ -560,6 +628,21 @@ def build_session_context(
         query_text=query_text,
     )
     # V2 essential rules are query-free; V1 retains its query-ranked lessons.
+    if memory_route.replaces:
+        lessons_part_index = provider_lesson_span.rules_index
+    # A read-only provider adds one background block after Crew's own blocks.
+    _store_admission.augment_memory_part(
+        blocks,
+        memory_route,
+        blocks_reads=blocks_reads,
+        effective_groups=effective_groups,
+        memory_store=memory_store,
+        session_key=session_key,
+        execution_context=execution_context,
+        project=project,
+        caps=caps,
+        query_text=query_text,
+    )
     _mark("lessons")
 
     # Source snippets may exist only in this conversation's log, not in the
@@ -598,10 +681,12 @@ def build_session_context(
         renderer=lessons_renderer,
         part_index=lessons_part_index,
     )
-    if session_key and _cfg.memory.inject_lessons_per_turn:
+    if session_key and _cfg.memory.inject_lessons_per_turn != "off":
         # The block as sent, after any trim: per-message lessons skip what it holds.
         self._remember_startup_lessons(
-            session_key, parts[lessons_part_index] if lessons_part_index is not None else ""
+            session_key,
+            parts[lessons_part_index] if lessons_part_index is not None else "",
+            shadow=_cfg.memory.inject_lessons_per_turn == "shadow",
         )
 
     # Admit background as whole source blocks, never by slicing the joined

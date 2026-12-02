@@ -8,9 +8,14 @@ These exercise the acceptance criteria EB-1, EB-3, EB-4, EB-5, EB-7b from
 from __future__ import annotations
 
 import pytest
+from redaction_structured_cases import github_classic
 
 from kiro_crew import mcp_core
 from kiro_crew.history import ConversationLog
+from kiro_crew.testing.synthetic_credentials import SAMPLE_SLACK_BOT_TOKEN
+
+#: A credential the rule table masks (an AWS key ID is an identifier and stays visible).
+_TOKEN = github_classic(seed=11)
 
 
 @pytest.fixture(autouse=True)
@@ -36,6 +41,38 @@ class TestHelpers:
         snip = mcp_core._extract_history_snippet([{"role": "user", "content": long}], "needle")
         assert len(snip) <= mcp_core._SNIPPET_MAX_LEN
 
+    def test_a_phrase_anchor_cut_by_the_cap_still_ends_in_an_ellipsis(self):
+        # The window is three times the anchor wide, so a 26-character phrase builds a
+        # snippet past the cap. The cap cuts text; it must not cut the mark that the
+        # message goes on.
+        phrase = "deploy the staging cluster"
+        content = "release notes. " * 12 + phrase + " before Friday. " * 20
+        snip = mcp_core._extract_history_snippet([{"role": "user", "content": content}], phrase)
+        assert f"<<<{phrase}>>>" in snip
+        assert len(snip) <= mcp_core._SNIPPET_MAX_LEN
+        assert snip.endswith("…"), f"len={len(snip)} tail={snip[-30:]!r}"
+
+    def test_the_cap_never_cuts_the_ellipsis_or_the_closing_marker(self):
+        # Whatever the anchor's length, the snippet stays in the cap and ends in "…" (a
+        # cut in the text after the match) or in ">>>" (a cut inside the match).
+        for length in range(1, 260):
+            anchor = "q" * length
+            content = "before " * 30 + anchor + " after" * 200
+            snip = mcp_core._extract_history_snippet([{"role": "user", "content": content}], anchor)
+            where = (length, len(snip), snip[-20:])
+            assert len(snip) <= mcp_core._SNIPPET_MAX_LEN, where
+            assert snip.count("<<<") == snip.count(">>>") == 1, where
+            assert snip.endswith(("…", ">>>")), where
+
+    def test_the_cap_marks_a_cut_even_when_the_window_reaches_the_message_end(self):
+        # No "…" is built when the window reaches the message's last character, but the
+        # cap can still drop text, and the reader must see that.
+        anchor = "q" * 150
+        content = "before " * 30 + anchor + " after" * 10
+        snip = mcp_core._extract_history_snippet([{"role": "user", "content": content}], anchor)
+        assert f"<<<{anchor}>>>" in snip
+        assert snip.endswith("…"), f"len={len(snip)} tail={snip[-30:]!r}"
+
     def test_snippet_truncation_never_leaves_open_delimiter(self):
         # A long query whose match + delimiters exceed the cap must not produce
         # a dangling "<<<" without its ">>>" (review-bot f-8cbcdff3).
@@ -44,6 +81,28 @@ class TestHelpers:
         snip = mcp_core._extract_history_snippet([{"role": "user", "content": content}], needle)
         if "<<<" in snip:
             assert ">>>" in snip
+
+    def test_a_prompt_in_the_content_does_not_count_as_the_closing_delimiter(self):
+        # A ">>>" before the match (a Python REPL prompt) is content, not the
+        # marker's close: a capped snippet must still end the match with ">>>".
+        needle = "z" * 330
+        content = ">>> run\n" + needle + " tail" * 50
+        snip = mcp_core._extract_history_snippet([{"role": "user", "content": content}], needle)
+        assert "<<<" in snip
+        assert snip.rfind(">>>") > snip.rfind("<<<")
+
+    def test_a_marker_inside_the_match_does_not_count_as_the_close(self):
+        needle = "z" * 100 + ">>>" + "z" * 227
+        content = "pre " + needle + " post"
+        snip = mcp_core._extract_history_snippet([{"role": "user", "content": content}], needle)
+        assert snip.startswith("pre <<<") and snip.endswith(">>>")
+
+    def test_a_here_string_after_the_match_is_left_as_text(self):
+        # A "<<<" after the closed match is the transcript's own (a shell
+        # here-string): the snippet must not gain a ">>>" that marks nothing.
+        content = "match here then cat <<< word"
+        snip = mcp_core._extract_history_snippet([{"role": "user", "content": content}], "match")
+        assert snip == "<<<match>>> here then cat <<< word"
 
     def test_snippet_empty_needle_guarded(self):
         # Empty/whitespace needle must not match-at-0 and wrap garbage.
@@ -118,6 +177,18 @@ class TestSearchChatHistoryHandler:
         assert "dashboard_chat-1" in out  # EB-1
         assert "<<<redis>>>" in out or "redis" in out  # EB-3
 
+    def test_a_long_phrase_hit_shows_that_the_message_goes_on(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("KIROCREW_HOME", str(tmp_path))
+        sessions = tmp_path / "sessions"
+        sessions.mkdir(parents=True, exist_ok=True)
+        phrase = "deploy the staging cluster"
+        content = "release notes. " * 12 + phrase + " before Friday. " * 20
+        ConversationLog(base_dir=sessions).append("dashboard_chat-deploy", "user", content)
+        out = mcp_core._call_tool_inner("search_chat_history", {"query": phrase})
+        snippet_line = out.rstrip("\n").splitlines()[-1]
+        assert f"<<<{phrase}>>>" in snippet_line
+        assert snippet_line.endswith("…"), f"tail={snippet_line[-30:]!r}"
+
     def test_no_match_returns_message_not_error(self, tmp_path, monkeypatch):
         monkeypatch.setenv("KIROCREW_HOME", str(tmp_path))
         _seed_sessions(tmp_path)
@@ -143,10 +214,10 @@ class TestSearchChatHistoryHandler:
         cl.append(
             "dashboard_chat-leak",
             "user",
-            "the widget deploy used key AKIAIOSFODNN7EXAMPLE today",
+            f"the widget deploy used key {SAMPLE_SLACK_BOT_TOKEN} today",
         )
         out = mcp_core._call_tool_inner("search_chat_history", {"query": "widget"})
-        assert "AKIAIOSFODNN7EXAMPLE" not in out  # redacted
+        assert SAMPLE_SLACK_BOT_TOKEN not in out  # redacted
         assert "REDACTED" in out
 
     def test_get_chat_session_returns_transcript(self, tmp_path, monkeypatch):
@@ -154,6 +225,17 @@ class TestSearchChatHistoryHandler:
         _seed_sessions(tmp_path)
         out = mcp_core._call_tool_inner("get_chat_session", {"session_key": "dashboard_chat-1"})
         assert "redis.timeout" in out
+
+    def test_get_chat_session_shows_a_blank_message_as_blank(self, tmp_path, monkeypatch):
+        # A null or missing content is an empty message, never the text "None".
+        monkeypatch.setenv("KIROCREW_HOME", str(tmp_path))
+        cl = _seed_sessions(tmp_path)
+        path = cl._path("dashboard_chat-1")
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write('{"role": "assistant", "content": null}\n{"role": "user"}\n')
+        out = mcp_core._call_tool_inner("get_chat_session", {"session_key": "dashboard_chat-1"})
+        assert "redis.timeout" in out
+        assert "None" not in out
 
     def test_get_chat_session_reads_recall_roles(self, tmp_path, monkeypatch):
         """An inject-role breadcrumb is readable here, and a system-role one is not.
@@ -200,6 +282,170 @@ class TestSearchChatHistoryHandler:
         assert cl.get_metadata("dashboard_chat-legacy") == {}  # no metadata line
         out = mcp_core._call_tool_inner("search_chat_history", {"query": "legacy widget"})
         assert "dashboard_chat-legacy" in out
+
+    def _seed_tool_row(self, tmp_path):
+        import json
+
+        cl = _seed_sessions(tmp_path)
+        cl.append(
+            "dashboard_chat-1",
+            "tool",
+            "\U0001f527 Run the tests",
+            extra_meta={
+                "tool_call_id": "toolu_round1",
+                "input": json.dumps({"command": "pytest -q"}),
+                "output": f"41 passed, 1 failed: test_widget {_TOKEN}",
+            },
+        )
+        return cl
+
+    def test_a_trim_pointer_round_trips_to_its_tool_output(self, tmp_path, monkeypatch):
+        """The id a trimmed seed lists returns that call's stored output, redacted."""
+        from kiro_crew.context import build_tool_pointers
+        from kiro_crew.security import redaction_switch
+
+        monkeypatch.setenv("KIROCREW_HOME", str(tmp_path))
+        monkeypatch.setattr(
+            redaction_switch, "_path", lambda: tmp_path / "credential_redaction.json"
+        )
+        monkeypatch.setattr(redaction_switch, "DEFAULT_REDACTION_ENABLED", True)
+        cl = self._seed_tool_row(tmp_path)
+        pointers = build_tool_pointers(cl, "dashboard_chat-1")
+        call_id = pointers.splitlines()[-1].split(" | ")[0]
+
+        out = mcp_core._call_tool_inner(
+            "get_chat_session", {"session_key": "dashboard_chat-1", "tool_call_id": call_id}
+        )
+
+        assert call_id == "toolu_round1"
+        assert "41 passed, 1 failed: test_widget" in out
+        assert _TOKEN not in out
+        assert "redis.timeout" not in out, "only the one call, not the transcript"
+
+    def test_a_rotated_tool_result_is_still_listed_and_fetched(self, tmp_path, monkeypatch):
+        """A tool row a size rotation moved to the archive keeps its pointer and its output."""
+        from kiro_crew.context import build_tool_pointers
+
+        monkeypatch.setenv("KIROCREW_HOME", str(tmp_path))
+        cl = _seed_sessions(tmp_path)
+        cl.append(
+            "dashboard_chat-1",
+            "tool",
+            "\U0001f527 Old call",
+            extra_meta={"tool_call_id": "toolu_old", "output": "archived output"},
+        )
+        monkeypatch.setattr("kiro_crew.history._SESSION_MAX_BYTES", 400)
+        monkeypatch.setattr("kiro_crew.history._SESSION_KEEP_LINES", 3)
+        for i in range(20):
+            cl.append("dashboard_chat-1", "user", f"later row {i:02d} padded to rotate the file")
+        assert "toolu_old" not in str(cl.read_messages_chained("dashboard_chat-1"))
+
+        assert "toolu_old | Old call" in build_tool_pointers(cl, "dashboard_chat-1")
+        out = mcp_core._call_tool_inner(
+            "get_chat_session", {"session_key": "dashboard_chat-1", "tool_call_id": "toolu_old"}
+        )
+        assert "archived output" in out
+
+    def test_a_private_transcript_lists_no_pointers(self, tmp_path, monkeypatch):
+        from kiro_crew.context import build_tool_pointers
+
+        monkeypatch.setenv("KIROCREW_HOME", str(tmp_path))
+        cl = _seed_sessions(tmp_path)
+        cl.append(
+            "dashboard_chat-secret",
+            "tool",
+            "\U0001f527 Secret call",
+            extra_meta={"tool_call_id": "toolu_secret", "output": "x"},
+        )
+        assert build_tool_pointers(cl, "dashboard_chat-secret") == ""
+
+    def test_an_approved_call_is_listed_once(self):
+        """The call row and its approval row share one id; the list names it once."""
+        from kiro_crew.context_assembly.replay import TOOL_POINTER_MAX_ROWS, tool_pointer_text
+
+        rows = []
+        for i in range(TOOL_POINTER_MAX_ROWS + 1):
+            meta = {"tool_call_id": f"toolu_{i}", "output": "x"}
+            rows.append({"role": "tool", "content": "\U0001f527 Run", "meta": meta})
+            rows.append({"role": "tool", "content": "\u2705 Run", "meta": dict(meta)})
+        text = tool_pointer_text(rows, "s")
+        listed = [line.split(" | ")[0] for line in text.splitlines()[2:]]
+        assert listed == [f"toolu_{i}" for i in range(1, TOOL_POINTER_MAX_ROWS + 1)]
+        assert "(1 older results not listed.)" in text
+
+    @pytest.mark.parametrize(
+        "content",
+        ["\U0001f527 Run: ls", "Tool: Run: ls", "\u2705 Run: ls", "Approved: Run: ls"],
+    )
+    def test_the_listed_tool_drops_either_lead(self, content):
+        """Saved rows keep the old glyph lead and new rows write the word; both list the bare title."""
+        from kiro_crew.context_assembly.replay import tool_pointer_text
+
+        rows = [{"role": "tool", "content": content, "meta": {"tool_call_id": "toolu_1"}}]
+        (line,) = [
+            ln for ln in tool_pointer_text(rows, "s").splitlines() if ln.startswith("toolu_1")
+        ]
+        assert line.split(" | ")[1] == "Run: ls"
+
+    def test_a_large_tool_output_is_cut_to_the_promised_length(self, tmp_path, monkeypatch):
+        """Storage keeps up to 1M chars; one read returns at most the 8,000 it promises."""
+        from kiro_crew.mcp_tools.sessions import TOOL_CALL_OUTPUT_MAX_CHARS
+
+        monkeypatch.setenv("KIROCREW_HOME", str(tmp_path))
+        cl = _seed_sessions(tmp_path)
+        cl.append(
+            "dashboard_chat-1",
+            "tool",
+            "\U0001f527 Print a big log",
+            extra_meta={"tool_call_id": "toolu_big", "output": "a" * 20_000 + "TAIL"},
+        )
+        out = mcp_core._call_tool_inner(
+            "get_chat_session", {"session_key": "dashboard_chat-1", "tool_call_id": "toolu_big"}
+        )
+        assert TOOL_CALL_OUTPUT_MAX_CHARS == 8_000
+        assert "a" * 8_000 in out and "a" * 8_001 not in out
+        assert "TAIL" not in out and "12,004 more chars not shown" in out
+
+    def test_a_tool_call_id_outside_the_id_characters_is_refused(self):
+        from kiro_crew.validation import (
+            GET_CHAT_SESSION_SCHEMA,
+            ValidationError,
+            validate_tool_args,
+        )
+
+        ok = validate_tool_args(
+            {"session_key": "s", "tool_call_id": "toolu_A1.b:c-d"}, GET_CHAT_SESSION_SCHEMA
+        )
+        assert ok["tool_call_id"] == "toolu_A1.b:c-d"
+        for bad in ("", "toolu x", "toolu/../x", "toolu\nx", "tóolu"):
+            with pytest.raises(ValidationError):
+                validate_tool_args(
+                    {"session_key": "s", "tool_call_id": bad}, GET_CHAT_SESSION_SCHEMA
+                )
+
+    def test_an_unknown_tool_call_id_says_so(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("KIROCREW_HOME", str(tmp_path))
+        self._seed_tool_row(tmp_path)
+        out = mcp_core._call_tool_inner(
+            "get_chat_session", {"session_key": "dashboard_chat-1", "tool_call_id": "toolu_nope"}
+        )
+        assert out == "No tool call with that tool_call_id in that conversation."
+
+    def test_a_call_without_tool_call_id_is_unchanged(self, tmp_path, monkeypatch):
+        """The old call still returns the conversation and still leaves tool rows out."""
+        monkeypatch.setenv("KIROCREW_HOME", str(tmp_path))
+        self._seed_tool_row(tmp_path)
+        out = mcp_core._call_tool_inner("get_chat_session", {"session_key": "dashboard_chat-1"})
+        assert "redis.timeout" in out and "configure the redis timeout" in out
+        assert "41 passed" not in out and "Run the tests" not in out
+
+    def test_tool_call_id_refuses_an_incognito_session(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("KIROCREW_HOME", str(tmp_path))
+        _seed_sessions(tmp_path)
+        out = mcp_core._call_tool_inner(
+            "get_chat_session", {"session_key": "dashboard_chat-secret", "tool_call_id": "toolu_x"}
+        )
+        assert "private" in out.lower() and "hunter2" not in out
 
     def test_get_chat_session_refuses_incognito(self, tmp_path, monkeypatch):
         monkeypatch.setenv("KIROCREW_HOME", str(tmp_path))
@@ -303,8 +549,8 @@ class TestSessionKeySafety:
         # a crafted credential-bearing key must not appear in the output.
         monkeypatch.setenv("KIROCREW_HOME", str(tmp_path))
         _seed_sessions(tmp_path)
-        out = mcp_core._call_tool_inner("get_chat_session", {"session_key": "AKIAIOSFODNN7EXAMPLE"})
-        assert "AKIAIOSFODNN7EXAMPLE" not in out
+        out = mcp_core._call_tool_inner("get_chat_session", {"session_key": SAMPLE_SLACK_BOT_TOKEN})
+        assert SAMPLE_SLACK_BOT_TOKEN not in out
         assert "fp:" in out  # not-found now returns a fingerprint, not the raw/echoed key
 
 
@@ -460,9 +706,9 @@ class TestPostMergeHardening:
     # Redact BEFORE inserting <<<>>> markers so a query that is a substring
     # of a secret in stored content can't split the token and defeat redaction.
     def test_snippet_redacts_credential_even_when_query_is_prefix(self):
-        content = "the cred AKIAIOSFODNN7EXAMPLE was rotated"
-        snip = mcp_core._extract_history_snippet([{"role": "user", "content": content}], "AKIA")
-        assert "AKIAIOSFODNN7EXAMPLE" not in snip
+        content = f"the cred {SAMPLE_SLACK_BOT_TOKEN} was rotated"
+        snip = mcp_core._extract_history_snippet([{"role": "user", "content": content}], "xoxb")
+        assert SAMPLE_SLACK_BOT_TOKEN not in snip
         assert "REDACTED" in snip
 
     # Casefold length expansion (ß→ss) must not misalign the wrap.

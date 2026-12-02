@@ -296,6 +296,33 @@ class TestRecordedSource:
         )
         assert self._update_for(_installed_from(REG_B_URL, "reg-b")) is None
 
+    @pytest.mark.parametrize(
+        "listed",
+        [REG_B_URL.removesuffix(".git"), REG_B_URL + "/"],
+        ids=["suffix-dropped", "slash-added"],
+    )
+    def test_a_respelled_row_offers_no_update(self, monkeypatch, no_catalog, listed):
+        # Its Update refuses that row as another source, so the badge must not offer it.
+        _registries(
+            monkeypatch, {"reg-b": [{"name": "demo", "version": "9.0.0", "gitUrl": listed}]}
+        )
+        assert self._update_for(_installed_from(REG_B_URL, "reg-b")) is None
+
+    def test_a_seed_install_the_catalog_respelled_shows_the_catalog_version(self, monkeypatch):
+        # Installed from the bundled seed (no .git), registry "". The catalog lists
+        # the same app as .git with a newer version; the Update installs that release
+        # (via _seed_respelled_by_catalog), so the badge must show it.
+        seed_url = "https://github.com/acme/demo"
+        monkeypatch.setattr(
+            update_status, "_load_registry_file", lambda: [{"name": "demo", "gitUrl": seed_url}]
+        )
+        _catalog(monkeypatch, [_catalog_entry("demo", "2.0.0", url=seed_url + ".git")])
+        monkeypatch.setattr(update_status, "_effective_registries", lambda: [])
+        update = self._update_for(_installed_from(seed_url))
+        assert update is not None
+        assert update["available"] is True
+        assert update["latestVersion"] == "2.0.0"
+
     def test_credentials_in_the_recorded_url_do_not_break_the_match(self, monkeypatch, no_catalog):
         _registries(
             monkeypatch, {"reg-b": [{"name": "demo", "version": "1.1.0", "gitUrl": REG_B_URL}]}
@@ -630,3 +657,20 @@ class TestBothRoutesAnswerTheSame:
         request = make_mocked_request("GET", "/api/apps/nope", match_info={"name": "nope"})
         response = await routes.handle_get_app(request)
         assert response.status == 404
+
+
+class TestKiroSpaceInstall:
+    """A ``market:`` install shares only its name with a catalog row: no claim."""
+
+    def test_the_catalog_does_not_answer_for_a_market_install(self, monkeypatch):
+        _catalog(monkeypatch, [{"name": "demo", "version": "9.0.0"}])
+        record = {"name": "demo", "version": "1.0.0", "source": "market:acme/demo@2"}
+        assert update_status.attach_update("demo", dict(record)).get("update") is None
+        rows = update_status.attach_updates([dict(record), {"name": "other", "version": "1"}])
+        assert "update" not in rows[0]
+        # The same name from the catalog's own source still gets its answer.
+        assert _update("demo", "1.0.0") == {
+            "available": True,
+            "latestVersion": "9.0.0",
+            "checkedAt": FIXED_ISO,
+        }

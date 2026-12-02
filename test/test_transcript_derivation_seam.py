@@ -55,6 +55,8 @@ PLAIN_READS = frozenset(
         "sliding_window",
         "read_file_change_messages",
         "get_unconsolidated",
+        "read_newest_first",
+        "read_oldest_first",
     }
 )
 
@@ -70,18 +72,17 @@ PLUMBING: frozenset[tuple[str, str]] = frozenset(
             "kiro_crew/apps/builtins/auto_improvement/tests/test_auto_improvement_members.py",
             "recent",
         ),
-        # An app reading its own slot's conversation for the user.
-        ("kiro_crew/apps/builtins/spec_builder/backend/runtime.py", "read_messages"),
+        # The same read through the App Kit seam: an app's own saved slot rows
+        # (ChatSlotSDK.transcript), only when the transcript records that app as owner.
+        ("kiro_crew/apps/chat_slot_sdk.py", "read_messages"),
         # Channel file migration: moves rows between stems, derives nothing.
         ("kiro_crew/channel_transcript_migration.py", "read_messages"),
-        # SEL audit log `recent`, not a transcript.
-        ("kiro_crew/cli_commands_security.py", "recent"),
         # `kirocrew consolidate`: a yes/no sensitive-session check on a tail
         # consolidate_now left, to report the skip; no rows leave.
         ("kiro_crew/cli_knowledge.py", "_read_messages"),
         # The live session's OWN rows into its OWN prompt / compaction.
-        ("kiro_crew/context.py", "read_messages"),
-        ("kiro_crew/context.py", "read_messages_chained"),
+        ("kiro_crew/context.py", "read_newest_first"),
+        ("kiro_crew/context.py", "read_oldest_first"),
         ("kiro_crew/context.py", "recent"),
         ("kiro_crew/context_assembly/turn_message.py", "recent"),
         ("kiro_crew/dashboard/channel_slots.py", "read_messages"),
@@ -104,6 +105,11 @@ PLUMBING: frozenset[tuple[str, str]] = frozenset(
         ("kiro_crew/dashboard/chat_turn/decisions_hooks.py", "recent"),
         ("kiro_crew/dashboard/chat_threads.py", "read_messages_chained"),
         ("kiro_crew/dashboard/cron_inject.py", "read_messages"),
+        # A job tab's fresh reopen copying the rows it hides to their History chat,
+        # as a fork copies them, under the same memory mode.
+        ("kiro_crew/dashboard/cron_inject.py", "read_messages_chained_full"),
+        # Counting the rows a tab's display floor hides; no row leaves.
+        ("kiro_crew/dashboard/display_floor.py", "read_messages"),
         # Rendering the transcript's own artifacts / rows to its user.
         ("kiro_crew/dashboard/handlers/artifacts_parts/session_documents.py", "read_messages"),
         # The Files tab listing the paths this session edited, to its user.
@@ -112,18 +118,27 @@ PLUMBING: frozenset[tuple[str, str]] = frozenset(
         ("kiro_crew/dashboard/session_files.py", "read_messages"),
         # SEL audit log `recent`, not a transcript.
         ("kiro_crew/dashboard/handlers/core_security.py", "recent"),
-        ("kiro_crew/dashboard/handlers/cron_runs.py", "read_messages"),
         ("kiro_crew/dashboard/handlers/session_control.py", "read_messages"),
         # The History browser showing the user their own transcript. Its
         # list_sessions(summarize=true) leg goes through the seam (derive_recent).
         ("kiro_crew/dashboard/handlers/sessions_parts/app_scope.py", "read_messages"),
         ("kiro_crew/dashboard/handlers/sessions_parts/history_reads.py", "read_messages"),
+        # Search all chats: excerpts of the owner's own transcripts on the same
+        # dashboard history surface, read in the paging corpus the jump addresses.
+        (
+            "kiro_crew/dashboard/handlers/sessions_parts/message_search.py",
+            "read_messages_chained_full",
+        ),
         ("kiro_crew/decisions/points/compaction_keep.py", "read_messages"),
         # Thread diagnostics probe `recent`, not a transcript.
         ("kiro_crew/diag/threads.py", "recent"),
         ("kiro_crew/discord/session_resume.py", "recent"),
         # SEL `recent`, not a transcript.
         ("kiro_crew/feature_videos.py", "recent"),
+        # SEL audit log `recent` (the recurring-failure scan), not a transcript.
+        ("kiro_crew/failure_recurrence.py", "recent"),
+        # SEL audit log `recent` (the security events field filters), not a transcript.
+        ("kiro_crew/sel_filter.py", "recent"),
         # The log and its read projection ARE the plain reads.
         ("kiro_crew/history.py", "_read_messages"),
         ("kiro_crew/history.py", "_read_messages_locked"),
@@ -132,6 +147,8 @@ PLUMBING: frozenset[tuple[str, str]] = frozenset(
         ("kiro_crew/history.py", "read_messages"),
         ("kiro_crew/history.py", "read_messages_chained"),
         ("kiro_crew/history.py", "read_messages_chained_full"),
+        ("kiro_crew/history.py", "read_newest_first"),
+        ("kiro_crew/history.py", "read_oldest_first"),
         ("kiro_crew/history.py", "recent"),
         ("kiro_crew/history.py", "recent_chained"),
         ("kiro_crew/history.py", "sliding_window"),
@@ -146,13 +163,14 @@ PLUMBING: frozenset[tuple[str, str]] = frozenset(
         # Scheduling counts only (`len(...)`); the rows it consolidates come from
         # the gated snapshot and skill detection goes through derive_messages.
         ("kiro_crew/history_consolidation.py", "_read_messages"),
+        # The session-end sensitive check: a yes/no, no rows leave.
+        ("kiro_crew/history_consolidation.py", "read_newest_first"),
         ("kiro_crew/history_projection_reads.py", "_read_messages"),
         ("kiro_crew/history_projection_reads.py", "_read_messages_locked"),
         ("kiro_crew/history_projection_reads.py", "_recent_via_tail"),
         ("kiro_crew/history_projection_reads.py", "read_messages_chained"),
         # SEL audit log `recent` (the class binds sel_reader's), not a transcript.
         ("kiro_crew/sel.py", "recent"),
-        ("kiro_crew/slack/gateway_runtime/cron_delivery.py", "read_messages"),
         ("kiro_crew/slack/gateway_runtime/nudge_wiring.py", "read_messages"),
         # A yes/no "does this session already have turns" check on its OWN
         # transcript, gating a write to that transcript; no rows leave.

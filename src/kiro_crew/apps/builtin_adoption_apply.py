@@ -4,9 +4,12 @@ APPLY, per pin in name order, under the app's lifecycle lock:
 
 0. recovery of a hard-killed swap, then the crash windows a ``granting`` marker names;
 1. eligibility of the record (E2); a ledger that is ``staged`` for the pin commit;
+   the app's core-owned legacy state move, if it has one, sealed
+   (``legacy_state_moves``), else the swap waits for the next boot;
 2. the staged artifact copied into a private temp dir and ``treeSha256`` verified
    on that copy; the tree checks (E7, E8, E10), host (E3, E5), admission (E4) and
-   permission parity (E9);
+   permission parity (E9), against the pin row's frozen copy once the wheel copy is
+   gone (``builtin_adoption_baseline``);
 3. the trust plan (E6) and ONE trust-writer transaction: grant plus ``granting``
    marker;
 4. the swap (``manager.adopt_builtin_record``); on failure exactly what step 3 wrote
@@ -24,12 +27,14 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import shutil
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from kiro_crew.apps.builtin_adoption_baseline import no_copy_baseline, no_copy_limit_input
 from kiro_crew.apps.builtin_adoption_checks import (
     NEVER_RETRIED_CODES,
     RECHECKED_CODES,
@@ -66,6 +71,7 @@ from kiro_crew.apps.builtin_adoption_state import (
     write_grant_and_marker,
     write_ledger,
 )
+from kiro_crew.apps.legacy_state_moves import seal_adopted, sealed_for_adoption
 from kiro_crew.sandbox import SandboxUnavailableError
 
 logger = logging.getLogger("kiro_crew.apps.builtin_adoption")
@@ -156,6 +162,7 @@ def _tree_checks(pin: AdoptionPin, tree: Path) -> str | None:
         tree,
         shipped_manifest=_shipped_manifest(pin.name),
         record_version=record.version if record is not None else "",
+        frozen_servers=no_copy_limit_input(pin, "mcpServers"),
     )
 
 
@@ -340,7 +347,7 @@ async def staging_loop(
 
 
 def _record_eligible(name: str) -> bool:
-    """E2: a safe builtin-owned record whose directory the swap may move."""
+    """E2: a safe builtin-owned record whose files the update may replace in place."""
     from kiro_crew.apps.manager import (
         _builtin_owns_install,
         _check_path_safety,
@@ -365,10 +372,51 @@ def _record_eligible(name: str) -> bool:
     tmp_data = path.parent / f".{name}-data-tmp"
     if _owned_data_dir(tmp_data) and _owned_data_dir(path / "data"):
         # Data in two places: ``update_app`` refuses it, since the moved-aside
-        # copy may be the only one a killed swap preserved.
+        # copy may be the only one a killed install or uninstall preserved.
         logger.warning("Adoption of %s skipped: its data is in two places", name)
         return False
     return not _temp_data_name_obstruction(tmp_data)
+
+
+def _nothing_beside_the_manifest(name: str, tree: Path) -> bool:
+    """Whether the swap of *name* onto *tree* would retire only what is rebuilt. Blocking.
+
+    The swap carries ``data/`` and ``.app_secret`` and rewrites the record and the
+    manifest copy; the approved-grants file left from before the protected store
+    is never read again; the gateway rewrites ``app-crons.json`` from the manifest
+    at its next registration; and an entry *tree* ships at its root replaces the
+    old one, as an update replaces it (files an app renders from its own package
+    at that name, such as agent configs). Anything else at the root is the app's
+    or the operator's, and the swap would delete it with the old tree, so the
+    record keeps running the built-in until that state is in ``data/``.
+    """
+    from kiro_crew.apps.bridges import _CRON_MANIFEST_NAME
+    from kiro_crew.apps.manager import (
+        APP_MANIFEST_FILENAME,
+        APPROVED_GRANTS_FILENAME,
+        INSTALLED_META_FILENAME,
+        app_dir,
+    )
+
+    kept = {INSTALLED_META_FILENAME, APP_MANIFEST_FILENAME, APPROVED_GRANTS_FILENAME}
+    kept |= {"data", ".app_secret", _CRON_MANIFEST_NAME}
+    try:
+        with os.scandir(tree) as shipped:
+            kept |= {entry.name for entry in shipped}
+        with os.scandir(app_dir(name)) as entries:
+            beside = sorted(entry.name for entry in entries if entry.name not in kept)
+    except OSError:
+        logger.warning("Adoption of %s skipped: its directory cannot be listed", name)
+        return False
+    if beside:
+        logger.warning(
+            "Adoption of %s skipped: the swap would delete %s beside app.json; "
+            "the built-in keeps running until that is in data/",
+            name,
+            ", ".join(beside[:5]),
+        )
+        return False
+    return True
 
 
 def _record_matches_pin(name: str, pin: AdoptionPin) -> bool:
@@ -407,11 +455,15 @@ def _prepare_tree(pin: AdoptionPin, staged: StagedArtifact) -> tuple[Path, Path,
 
 
 def _config_refusals(pin: AdoptionPin, manifest: Any) -> str | None:
-    """E3, E5, E4 and E9, in that order, re-run every boot. Blocking."""
+    """E3, E5, E4 and E9, in that order, re-run every boot. Blocking.
+
+    E9 compares with the pin row's frozen copy once the wheel copy is gone, as the
+    swap does (:func:`_apply_verified`).
+    """
     return (
         host_refusal(pin, manifest)
         or admission_refusal(pin.name, manifest)
-        or permission_refusal(pin.name, manifest)
+        or permission_refusal(pin.name, manifest, no_copy_baseline(pin))
     )
 
 
@@ -469,6 +521,11 @@ async def _apply_one(pin: AdoptionPin, marker: AdoptionMarker | None) -> str:
     if needs_newer_sdk(pin):
         await _release_reused(name, pin, reused)
         return await _block(ledger, pin, "host_sdk_too_old", ledger.staged.get("kind", "-"))
+    if not await asyncio.to_thread(sealed_for_adoption, name):
+        # The built-in's state is still on its way into ``data/``: the swap would leave
+        # it where the adopted app never reads it. The ledger stays ``staged``.
+        await _release_reused(name, pin, reused)
+        return "state_move_pending"
     staged = await asyncio.to_thread(_staged_artifact, pin, ledger)
     if staged is None:
         await asyncio.to_thread(_set_ledger, ledger, "pending")
@@ -484,6 +541,9 @@ async def _apply_one(pin: AdoptionPin, marker: AdoptionMarker | None) -> str:
         await asyncio.to_thread(_set_ledger, ledger, "pending")
         return "not_staged"
     try:
+        if not await asyncio.to_thread(_nothing_beside_the_manifest, name, tree):
+            await _release_reused(name, pin, reused)
+            return "skipped"
         return await _apply_verified(pin, ledger, reused, tree, manifest, staged.kind)
     finally:
         await asyncio.to_thread(shutil.rmtree, tmp, True)
@@ -531,8 +591,14 @@ async def _apply_verified(
             if code is None:
                 raise
             return await _block(ledger, pin, code, kind)
+    baseline = await asyncio.to_thread(no_copy_baseline, pin)
     result = await asyncio.to_thread(
-        adopt_builtin_record, name, tree, repository=pin.repository, commit=pin.commit
+        adopt_builtin_record,
+        name,
+        tree,
+        repository=pin.repository,
+        commit=pin.commit,
+        baseline=baseline,
     )
     if not result.ok:
         await _rollback(name, pin, written)
@@ -609,18 +675,30 @@ async def _record_missing_nav(
         return
     from kiro_crew.apps.builtin_adoption import record_is_adopted_from
     from kiro_crew.apps.manager import _read_installed
+    from kiro_crew.config.loader import PendingEditBlocksSave
 
     try:
         record = await asyncio.to_thread(_read_installed, pin.name)
         if record_is_adopted_from(record, pin.repository):
             await record_legacy_nav(pin.name, pin)
+    except PendingEditBlocksSave:
+        # Expected while a change made outside Kiro Crew waits for review, which the
+        # person is already shown; the next boot tries again.
+        logger.debug("Legacy nav of %s not recorded: review pending", pin.name, exc_info=True)
     except Exception:  # noqa: BLE001 - display state; the next boot tries again
         logger.warning("Could not record the legacy nav of %s", pin.name, exc_info=True)
 
 
 async def apply_all() -> dict[str, str]:
-    """APPLY every pin in name order: ``{name: outcome}``."""
+    """APPLY every pin in name order: ``{name: outcome}``.
+
+    A pin whose ``config.json`` write is refused because the file has a change made
+    outside Kiro Crew pending review is ``waiting_for_review``: its ledger is left as
+    it was, so the next boot tries again, and the whole pass logs one warning naming
+    the pending file, with each refusal's trace at DEBUG.
+    """
     from kiro_crew.apps.manager import app_lifecycle_lock
+    from kiro_crew.config.loader import PendingEditBlocksSave
     from kiro_crew.platform import PlatformCompositionError
 
     active = await asyncio.to_thread(_active)
@@ -628,15 +706,30 @@ async def apply_all() -> dict[str, str]:
         return {}
     pins, markers, navs = active
     outcomes: dict[str, str] = {}
+    pending_leaves: set[str] = set()
     for name in sorted(pins):
         try:
             async with app_lifecycle_lock(name):
                 outcomes[name] = await _apply_one(pins[name], markers.get(name))
                 if outcomes[name] == "skipped":
                     await _record_missing_nav(pins[name], markers.get(name), navs.get(name))
+                    await asyncio.to_thread(seal_adopted, name)
         except (asyncio.CancelledError, PlatformCompositionError):
             raise
+        except PendingEditBlocksSave as exc:
+            logger.debug("Adoption of %s waits for a pending review", name, exc_info=True)
+            pending_leaves.add(exc.leaf)
+            outcomes[name] = "waiting_for_review"
         except Exception:  # noqa: BLE001 - one pin must not stop the boot
             logger.exception("Adoption of %s failed; the built-in keeps running", name)
             outcomes[name] = "error"
+    waiting = sorted(name for name, outcome in outcomes.items() if outcome == "waiting_for_review")
+    if waiting:
+        logger.warning(
+            "Adoption of %s waits: %s has a change made outside Kiro Crew. Apply or "
+            "discard it in Settings > Security; until then each keeps running as it "
+            "is, and the next start tries again.",
+            ", ".join(waiting),
+            ", ".join(sorted(pending_leaves)),
+        )
     return {name: outcome for name, outcome in outcomes.items() if outcome != "skipped"}

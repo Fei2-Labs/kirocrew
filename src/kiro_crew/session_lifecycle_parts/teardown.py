@@ -131,6 +131,7 @@ async def reset(
     clear_conversation: bool = False,
     ends_conversation: bool = False,
     stop_shared_children: bool = False,
+    forget_unused_start: bool = False,
     scope: _TeardownScope | None = None,
 ) -> bool:
     """Kill a live session while preserving the exact reset semantics.
@@ -181,6 +182,15 @@ async def reset(
     run ends through its own teardown. Runs on a dedicated process keep running.
     Ignored with ``ends_conversation``, which stops every run of the parent.
 
+    ``forget_unused_start=True`` drops the resume sid too, but only when the session
+    popped here still holds its fresh first-turn observation (``FirstTurnState.FRESH``):
+    a fresh start, an eager prewarm above all, that no turn ever prompted. Its native
+    session holds no turn, so the pointer can only cost the successor a refused
+    ``session/load`` and make a speculative start refuse the key as resumable. Decided
+    from the popped session in the pop's lock hold, so a turn that claimed it first
+    keeps the pointer. Unlike ``clear_conversation`` it arms no replay suppression:
+    nothing is being thrown away.
+
     ``refuse_only_on_active_turn`` narrows ``skip_if_busy`` to a DECLARED turn, which a
     caller acting on an explicit user request needs: a channel member holds its lease for
     its whole listening life, so refusing on the lease alone refuses that caller forever
@@ -189,6 +199,9 @@ async def reset(
     owner = self._owner
     logger = self._deps.logger
     key = owner._fold_key(key)
+    # Set when a cancel reached the end record's hop and was absorbed there so
+    # the cleanup below still runs; re-raised once it has.
+    end_cancelled = False
     async with owner._lock:
         current = owner._sessions.get(key)
         if expect_session is not None and current is not expect_session:
@@ -233,6 +246,13 @@ async def reset(
         if scope is not None and current is not None:
             scope.note_pop(key, current)
         session = owner._sessions.pop(key, None)
+        drop_sid = session is not None and (
+            clear_conversation
+            or (
+                forget_unused_start
+                and session.first_turn is self._deps.constants().first_turn_fresh
+            )
+        )
         # Snapshotted in the SAME lock hold as the pop, and only when the caller says
         # the conversation is ending: every await below is a window a cold start can
         # register a successor under this key in, and a selection made after one would
@@ -310,8 +330,8 @@ async def reset(
                 crew_log_emit.session_id_of(session.provider),
                 END_REASON_RESET,
             )
-            await record_session_ended(key, end_reason=END_REASON_RESET)
-    if clear_conversation and session is not None:
+            end_cancelled = await record_session_ended(key, end_reason=END_REASON_RESET)
+    if drop_sid:
         # The registry lock, not an absence of suspension points, is what makes
         # this safe: the end record above awaits, but it awaits while this
         # coroutine still holds ``owner._lock`` -- the lock a racing cold start
@@ -458,6 +478,11 @@ async def reset(
         # The caller still sees what went wrong; it just sees it after this parent's
         # children have been dealt with rather than instead of that.
         raise shutdown_error
+    if end_cancelled:
+        # The cleanup the end record absorbed the cancel for has run. Raising it
+        # now lets a timeout around this reset end its caller, which otherwise
+        # runs on unbounded after the timeout already fired.
+        raise asyncio.CancelledError
     return session is not None
 
 
@@ -575,12 +600,18 @@ async def remove_if_unclaimed(self: SessionLifecycleService, key: str) -> bool:
     (``has_unfinished_report_for``) is asked at both points, because the
     pending-work signal stops seeing a run once its task ends. Any child, an
     unfinished report, a failed read, or a pending injection keeps the parent.
+
+    A removed session still holding its fresh first-turn observation drops its
+    resume sid as ``reset(forget_unused_start=True)`` does: its native session holds
+    no turn, so restoring it would run the first message as a resume without the
+    agent prompt. A resumed prefetch keeps its pointer.
     """
     owner = self._owner
     constants = self._deps.constants()
     requested_key = key
     key = owner._fold_key(key)
     handler = self._child_teardown
+    drop_sid = False
     async with owner._lock:
         session = owner._sessions.get(key)
         if (
@@ -618,6 +649,7 @@ async def remove_if_unclaimed(self: SessionLifecycleService, key: str) -> bool:
                     return False
             committed = True
             del owner._sessions[key]
+            drop_sid = session.first_turn is constants.first_turn_fresh
             # Select the runs this key owns in the SAME lock hold as the pop: every
             # await below is a window a cold start can register a successor under
             # this key in, and a selection made after one would name the
@@ -645,6 +677,10 @@ async def remove_if_unclaimed(self: SessionLifecycleService, key: str) -> bool:
         # tentative fence has no consumer; a commit promoted it instead.
         if not committed and handler is not None and fence is not None:
             handler.release_teardown_fence(key, fence)
+    if drop_sid:
+        # Before any await, for the reason ``reset``'s clear gives: no successor can
+        # have mapped a sid for the key since the lock was released.
+        owner._session_map.clear_sid(key)
     await asyncio.to_thread(self._deps.get_unlink_session_queue(), session)
     try:
         await session.provider.shutdown()
@@ -843,12 +879,20 @@ async def discard_conversation(
     refuse_only_on_active_turn: bool = False,
     refuse_if: Callable[[], bool] | None = None,
     teardown_reason: str = "",
+    confirm_teardown: bool = False,
+    unconfirmed_handle_out: list | None = None,
 ) -> bool:
     """Drop only the native conversation while preserving channel linkage.
 
-    Returns whether a session was actually torn down. False means
+    Returns whether a session was actually torn down. ``False`` means
     ``skip_if_busy`` made it a no-op; nothing was changed, including the
-    replay flag and the session map.
+    replay flag and the session map.  When ``confirm_teardown=True``,
+    ``False`` is also returned when the session was popped and shutdown was
+    called but the shared-KAS ``session/close`` did not get a confirmation
+    from the host (timed out or refused): the local record is gone, but the
+    session may still be resident.  Other callers should leave
+    ``confirm_teardown`` at its default ``False``: for them an unconfirmed
+    close is equivalent to a confirmed one (best-effort semantics).
 
     ``teardown_reason`` is appended to the verb the stopped sub-agents' records
     name ("parent conversation ended (discard_conversation: <reason>)"), so a
@@ -936,6 +980,40 @@ async def discard_conversation(
         if session:
             await asyncio.to_thread(self._deps.get_unlink_session_queue(), session)
             await session.provider.shutdown()
+            if getattr(session.provider, "_kas_shutdown_unconfirmed", False):
+                rt = getattr(session.provider, "_kas_unconfirmed_runtime", None)
+                sid = getattr(session.provider, "_kas_unconfirmed_session_id", None)
+                # Always fire any registered hook so callers that need to persist the
+                # handle (e.g. bot_chat_app_tools' reset/fresh-start path) are notified
+                # even when confirm_teardown is False.
+                if rt is not None and sid is not None:
+                    # Only call note_unconfirmed_close when this session key is
+                    # recorded as having a mounted app server.  Calling it for
+                    # every discarded session would register close-retry timers
+                    # (30-480 s backoff) for sessions that never mounted any app
+                    # server, which is wasteful and an undeclared side-effect of
+                    # discard_conversation.
+                    try:
+                        from kiro_crew.bot_chat_app_tools import (
+                            _MOUNTED_SESSION_KEYS,
+                            note_unconfirmed_close,
+                        )
+
+                        if key in _MOUNTED_SESSION_KEYS.values():
+                            note_unconfirmed_close(key, rt, sid)
+                    except Exception:  # noqa: BLE001
+                        logging.getLogger(__name__).warning(
+                            "discard_conversation: note_unconfirmed_close failed for %s",
+                            key,
+                            exc_info=True,
+                        )
+                if confirm_teardown:
+                    # The KAS session/close was not confirmed: the session may still be
+                    # resident on the shared engine.  Return False so security-critical
+                    # callers (bot app stop) can treat this as a stop failure.
+                    if unconfirmed_handle_out is not None and rt is not None and sid is not None:
+                        unconfirmed_handle_out.append((rt, sid))
+                    return False
     finally:
         # See ``destroy``: in the finally because a shutdown that raises must not
         # carry the exception past the cancel, and cancel before release.
@@ -1020,7 +1098,12 @@ async def swap_conversation(self: SessionLifecycleService, key: str) -> str:
         # Re-pointed only where a sid was mapped, as the cold start would map it.
         if still_live and owner._session_map.clear_sid(key) and new_sid:
             # ``provider=""`` keeps the entry's recorded provider: the process is the same.
-            owner._session_map.set(key, new_sid, provider="")
+            owner._session_map.set(
+                key,
+                new_sid,
+                provider="",
+                kas_memory=getattr(session.provider, "kas_memory_mode", ""),
+            )
     finally:
         session.semaphore.release()
     self._deps.logger.info("Swapped native conversation on the live process: %s", key)

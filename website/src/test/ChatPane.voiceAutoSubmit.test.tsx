@@ -73,7 +73,7 @@ vi.mock('../hooks/useVoiceInput', () => ({
       recording: voice.recording, transcribing: false, sessionOwner: null, streamEnabled: true,
       toggle: () => { voice.recording = !voice.recording }, start: on, stop: off, cancel: off, prewarm: vi.fn(),
       error: null, level: 0, deviceLabel: '', clearError: vi.fn(), partial: '',
-      sampleRef: { current: { level: 0, centroid: 0.5, onset: 0 } },
+      sampleRef: { current: { level: 0, onset: 0 } },
     }
   },
   voiceInputSupported: true,
@@ -90,7 +90,6 @@ Object.defineProperty(window, 'matchMedia', {
 
 import ChatPane from '../components/ChatPane'
 import { api } from '../api/client'
-import { crewModePreviewOn } from './crewModePreview'
 
 const SLOT = 'pane-slot'
 
@@ -258,6 +257,3 @@ describe('pane voice auto-submit follows the busy-send mode', { timeout: 20_000 
     expect(input.value).toBe('dictated words')
   })
 })
-
-// Last, after the file's own hooks that clear localStorage: Crew Mode is a feature preview.
-crewModePreviewOn()

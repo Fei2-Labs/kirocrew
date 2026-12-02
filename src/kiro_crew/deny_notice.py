@@ -29,10 +29,12 @@ from kiro_crew.constants import (
     DENY_CAUSE_AUDIT_UNAVAILABLE,
     DENY_CAUSE_BATCH_CASCADE,
     DENY_CAUSE_BATCH_READ_WRITE,
+    DENY_CAUSE_BATCH_WRITE_RUN,
     DENY_CAUSE_HOOK_ERROR,
     DENY_CAUSE_INVALID_NAME,
     DENY_CAUSE_POLICY,
     DENY_CAUSE_PROVENANCE_UNRETAINED,
+    DENY_CAUSE_REUSED_CALL_ID,
     DENY_CAUSE_SURFACE_POLICY,
     DENY_CAUSE_UNREADABLE_IDENTITY,
     STEER_NOTICE_BOUND_SECS,
@@ -53,14 +55,22 @@ logger = logging.getLogger(__name__)
 #: them, which is the half doing the actual work of overwriting the model's wrong
 #: conclusion.
 
+#: What to do after a safety-policy block, shared with the dashboard's refusal
+#: recovery prompt (``dashboard.state_parts.injected_turns``): reroute to a path
+#: that does not reach the same effect, else hand over the exact step and go on.
+POLICY_REROUTE_TEXT = (
+    "use an allowed alternative that does not reach the same effect (for a shell "
+    "command, a read-only variant; for a publish, a branch and a pull request), or "
+    "— if none is left — say what you tried, give the exact step a person would "
+    "run, and continue with what you can do without it."
+)
+
 #: cause → (clause completing "The tool call you just made …", what to do next).
 _DENY_CAUSE_TEXT: dict[str, tuple[str, str]] = {
     DENY_CAUSE_POLICY: (
         "was blocked by a Kiro Crew safety policy before any of it ran: if it "
         "chained several shell commands, none of them ran, the earlier ones included",
-        "use an allowed alternative (for a shell command, a read-only variant), use "
-        "a different tool, or — if the block is correct and you genuinely cannot "
-        "proceed — say so and stop with the reason.",
+        POLICY_REROUTE_TEXT,
     ),
     DENY_CAUSE_SURFACE_POLICY: (
         "was refused by the tool policy of the surface this turn runs on, not by a "
@@ -98,6 +108,13 @@ _DENY_CAUSE_TEXT: dict[str, tuple[str, str]] = {
         "that batch to return and check their output, then re-issue this call by "
         "itself in your next step, with values copied from that output. Do not "
         "send it again in a batch that also holds a read.",
+    ),
+    DENY_CAUSE_BATCH_WRITE_RUN: (
+        "was declined by the Kiro Crew batch guard, because the file write in this "
+        "same step has not finished, and the backend runs the calls of one step in "
+        "no fixed order",
+        "the command itself was not judged and nothing ran. Run this command again "
+        "in your next step, once the write has returned.",
     ),
     DENY_CAUSE_APPROVAL_TIMEOUT: (
         "was auto-declined because its approval prompt expired unanswered",
@@ -157,6 +174,13 @@ _DENY_CAUSE_TEXT: dict[str, tuple[str, str]] = {
         "work into smaller calls. If it is refused again, say so and stop with the "
         "reason.",
     ),
+    DENY_CAUSE_REUSED_CALL_ID: (
+        "was refused by the Kiro Crew gateway because its call id was already used "
+        "by an earlier call with different arguments, so which call would run could "
+        "not be told",
+        "nothing judged the action itself. Reissue it as a new call; if it is "
+        "refused again, say so and stop with the reason.",
+    ),
 }
 
 #: Each check that marks a permission event's MCP identity unreadable
@@ -187,6 +211,17 @@ UNREADABLE_IDENTITY_REASONS: dict[str, str] = {
         "the remote workspace call's arguments carry a tool_id for a different call"
     ),
 }
+
+
+def cause_guidance(cause: str) -> str:
+    """What the model should do next after a refusal of *cause*, as a sentence.
+
+    The same guidance the in-band notice gives (:data:`_DENY_CAUSE_TEXT`), for the
+    recovery continuation that delivers a reason when no notice could. An unknown
+    cause gets the policy guidance, as the notice does.
+    """
+    _clause, guidance = _DENY_CAUSE_TEXT.get(cause, _DENY_CAUSE_TEXT[DENY_CAUSE_POLICY])
+    return guidance[:1].upper() + guidance[1:]
 
 
 def unreadable_identity_clause(reason: str) -> str:
@@ -359,7 +394,7 @@ async def steer_notice_into_refused_turn(
 
 #: How many times one sub-agent run resumes a turn its backend ended because the
 #: host refused a call. Each resume is a fresh model turn that may hit the gate
-#: again, so the count is bounded; past it the cancelled ending stands.
+#: again, so the count is bounded; past it the backend's ending stands.
 REFUSED_TURN_RESUME_MAX = 3
 
 
@@ -369,8 +404,11 @@ def build_refused_turn_resume_prompt(title: str, reason: str, *, cause: str) -> 
     Codex answers its only reject option for a shell command (``cancel``,
     ``ReviewDecision::Abort``) by aborting the WHOLE turn, so the steered notice
     never reaches a model inference and the model is left with ``aborted by
-    user``. The sub-agent run sends this as the next prompt on the same session
-    instead: the same notice, plus the fact that the turn was stopped. *title*
+    user``. opencode answers a reject by closing the call with its stock "user
+    rejected permission" text and ending the turn ``end_turn``, so the model
+    never reads the reason either. The sub-agent run sends this as the next
+    prompt on the same session instead: the same notice, plus the fact that the
+    turn was stopped. *title*
     and *reason* are redacted here, as :func:`steer_refusal_notice` does.
     Returns ``""`` when there is nothing to say.
     """

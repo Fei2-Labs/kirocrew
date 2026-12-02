@@ -17,6 +17,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from kas_agents_helpers import without_own_agents_deny
 
 from kiro_crew import agent as agent_mod
 from kiro_crew import sandbox as sandbox_mod
@@ -35,7 +36,10 @@ from kiro_crew.acp.harness import kas as kas_mod
 from kiro_crew.acp.harness._common import KIRO_FAMILY_ALIASES
 from kiro_crew.acp.kas_transport import METHOD_KAS_AUTH_GET_ACCESS_TOKEN
 from kiro_crew.acp.types import (
+    ACP_BACKEND_CLAUDE,
     ACP_BACKEND_CODEX,
+    ACP_BACKEND_DEEPSEEK,
+    ACP_BACKEND_GOOSE,
     ACP_BACKEND_KAS,
     ACP_BACKEND_KIRO,
     ACP_CLIENT_CAPABILITIES,
@@ -48,7 +52,18 @@ from kiro_crew.agent_sdk.backends import ACP_BACKEND_LAUNCH
 from kiro_crew.config import paths as paths_mod
 from kiro_crew.mcp_gateway import session_servers as session_servers_mod
 
-ALL_BACKENDS = [ACP_BACKEND_KIRO, ACP_BACKEND_KAS, ACP_BACKEND_CODEX]
+ALL_BACKENDS = [
+    ACP_BACKEND_KIRO,
+    ACP_BACKEND_KAS,
+    ACP_BACKEND_CODEX,
+    ACP_BACKEND_CLAUDE,
+    ACP_BACKEND_GOOSE,
+    ACP_BACKEND_DEEPSEEK,
+]
+
+#: Hosts with a shared-runtime harness that no session is routed to yet: they keep
+#: their per-process adapter until the routing change names them.
+REGISTERED_AHEAD_OF_ROUTING = {ACP_BACKEND_CLAUDE, ACP_BACKEND_GOOSE, ACP_BACKEND_DEEPSEEK}
 
 #: The hosts reached through kiro-cli's own binary and ACP relay. They share a
 #: notification vocabulary, an agent-spec permission routing and a spawn-time effort
@@ -265,6 +280,24 @@ async def test_kiro_spawn_refuses_a_workspace_overlapping_the_agents_tree(
 
 
 @pytest.mark.asyncio
+async def test_kiro_spawn_refuses_a_managed_spec_kiro_cli_cannot_load(
+    found_binary, kiro_gates_pass, monkeypatch, tmp_path
+):
+    """A ``kirocrew.json`` the self-heal left damaged is refused before kiro-cli runs,
+    naming Kiro CLI and a remedy. Red before: kiro-cli started and the chat got no reply."""
+    from kiro_crew.acp.session_handle import AcpRuntimeError
+
+    agents = tmp_path / "agents"
+    agents.mkdir()
+    (agents / "kirocrew.json").write_text("{ this is not json", encoding="utf-8")
+    monkeypatch.setattr(agent_mod, "kiro_agents_dir_path", lambda: agents)
+    monkeypatch.setattr(agent_mod, "ensure_agent_materialized", lambda agent: True)
+    monkeypatch.setattr(agent_mod, "_decline_shared_agent_home", lambda audit=True: None)
+    with pytest.raises(AcpRuntimeError, match="cannot start agent 'kirocrew' on Kiro CLI: "):
+        await harness_for(ACP_BACKEND_KIRO).resolve_spawn(_ctx(tmp_path, agent="kirocrew"))
+
+
+@pytest.mark.asyncio
 async def test_kiro_spawn_survives_a_failed_materialization(
     found_binary, kiro_gates_pass, monkeypatch, tmp_path
 ):
@@ -326,12 +359,24 @@ async def test_a_missing_binary_aborts_the_spawn(monkeypatch, tmp_path, backend)
     # no harness may return an argv for a binary that is not there -- and narrowing
     # it to one family would leave the next host's spawn unasserted.
     monkeypatch.setattr(client_mod, "_resolve_codex_acp_bin", lambda: (None, "/nowhere"))
+    from kiro_crew.acp import launch as launch_mod
+    from kiro_crew.acp.harness import claude as claude_harness
+
+    monkeypatch.setattr(claude_harness, "_resolve_claude_acp_bin", lambda: (None, "/nowhere"))
+    monkeypatch.setattr(claude_harness, "_claude_acp_argv_cache", launch_mod._UNRESOLVED)
+    # goose's self-served ladder and cache are emptied too (an installed goose must
+    # still be refused), and the floor passes: DeepSeek checks it before its lookup.
+    monkeypatch.setattr(launch_mod, "_resolve_self_served_bin", lambda b: (None, "/nowhere"))
+    monkeypatch.setattr(launch_mod, "_self_served_bin_caches", {})
+    monkeypatch.setattr(launch_mod, "_sandbox_preflight", lambda backend, mode: ())
     with pytest.raises(AcpRuntimeError, match="not found") as raised:
         await harness_for(backend).resolve_spawn(_ctx(tmp_path))
     # The two kiro-cli hosts tag the refusal so the chat row can offer the
-    # feature-request form; codex-acp is a different binary whose install the
-    # operator chose, and its refusal stays an untagged error row.
-    assert getattr(raised.value, "kiro_cli_missing", False) is (backend != ACP_BACKEND_CODEX)
+    # feature-request form; codex-acp and claude-agent-acp are different binaries
+    # whose install the operator chose, and their refusals stay untagged error rows.
+    assert getattr(raised.value, "kiro_cli_missing", False) is (
+        backend in (ACP_BACKEND_KIRO, ACP_BACKEND_KAS)
+    )
 
 
 def test_kiro_injects_the_api_key_and_kas_strips_it(monkeypatch):
@@ -411,16 +456,29 @@ def test_client_capabilities_are_the_shared_constants():
 
 
 def test_kas_capabilities_open_only_settings_external_urls_and_user_input():
-    """KAS's extra capabilities are the settings channel, ``openExternalUrl`` and
-    ``userInput``.
+    """KAS's extra capabilities are the settings channel, ``openExternalUrl``,
+    ``userInput``, ``approveForMeOption`` and ``sessionScopedMcpStatus``.
 
     Any other ``_meta.kiro`` capability would invite a request with no handler
     (``secretStorage`` would make Crew the MCP token store). ``userInput`` is served
-    by ``acp/elicitation.py``. The settings channel is empty here; the runtime fills
-    it at spawn.
+    by ``acp/elicitation.py``; ``approveForMeOption`` only lists a session option,
+    which ``acp/kas_approve_for_me.py`` sets. ``sessionScopedMcpStatus`` invites no
+    request: it makes each session's ``_kiro/mcp/status`` list only that session's
+    servers, where KAS otherwise merges every session's on the process and a
+    sub-agent's readiness wait reads a sibling's "connecting" as its own. The
+    settings channel carries only ``codeIntelligence`` here; the runtime adds the
+    rest at spawn.
     """
     kas = harness_for(ACP_BACKEND_KAS).client_capabilities
-    assert kas["_meta"] == {"kiro": {"settings": {}, "openExternalUrl": True, "userInput": True}}
+    assert kas["_meta"] == {
+        "kiro": {
+            "settings": {"codeIntelligence": {"enabled": True}},
+            "openExternalUrl": True,
+            "userInput": True,
+            "approveForMeOption": True,
+            "sessionScopedMcpStatus": True,
+        }
+    }
     assert harness_for(ACP_BACKEND_KAS).opens_external_urls is True
     assert harness_for(ACP_BACKEND_KIRO).opens_external_urls is False
     assert {k: v for k, v in kas.items() if k != "_meta"} == ACP_CLIENT_CAPABILITIES
@@ -454,7 +512,33 @@ async def test_kas_projects_the_agent_spec(kas_projection_stubbed, monkeypatch, 
         lambda d, a, spec, *, stub_server_names, member_dispatch, crew_panel=False, session_key="", **_kw: projected,
     )
     extras = await harness_for(ACP_BACKEND_KAS).session_extras("a", work_dir=str(tmp_path))
-    assert extras.custom_agents == projected
+    assert [without_own_agents_deny(a) for a in extras.custom_agents] == projected
+
+
+@pytest.mark.asyncio
+async def test_kas_gives_a_bots_own_chat_on_a_user_agent_the_goal_tools(
+    kas_projection_stubbed, monkeypatch, tmp_path
+):
+    """A Bot bound to a user agent sets goals in its chat, so that chat gains
+    ``kirocrew-mate``; the file on disk and a plain chat on the agent do not."""
+    monkeypatch.setattr(
+        agent_mod, "managed_mcp_spec_entry", lambda name, **_k: {"command": "kirocrew"}
+    )
+    seen: list[dict] = []
+
+    def build(_d, _a, spec, **_kw):
+        seen.append(spec)
+        return [{"id": "a"}]
+
+    monkeypatch.setattr(kas_agents_mod, "build_kas_custom_agents", build)
+    harness = harness_for(ACP_BACKEND_KAS)
+    await harness.session_extras("a", work_dir=str(tmp_path), session_key="dashboard:member-bot")
+    await harness.session_extras("a", work_dir=str(tmp_path), session_key="dashboard:chat-1")
+    bot_chat, plain_chat = seen
+    assert "@kirocrew-mate" in bot_chat["tools"]
+    assert "kirocrew-mate" in bot_chat["mcpServers"]
+    assert "kirocrew-mate" not in (plain_chat.get("mcpServers") or {})
+    assert json.loads((tmp_path / "a.json").read_text())["tools"] == []
 
 
 @pytest.mark.asyncio
@@ -640,6 +724,31 @@ async def test_kas_says_nothing_of_a_muted_servers_glob(
 
 
 @pytest.mark.asyncio
+async def test_kas_leaves_its_own_servers_out_of_the_registry_notice_where_they_are_pointers(
+    kas_projection_stubbed, monkeypatch, tmp_path
+):
+    """Marked as registry pointers, Crew's own servers run once the catalog lists
+    them, so the start says nothing of them; a gateway that does not serve the
+    loopback site keeps the conditional line."""
+    from kiro_crew import kas_registry_loopback
+
+    monkeypatch.setattr(agent_mod, "_KIRO_MCP_JSON", tmp_path / "absent.json")
+
+    def build(*_a, withheld_out, **_kw):
+        withheld_out["kirocrew-core"] = ((), (kas_agents_mod.NOT_RUN_REGISTRY_IF_GOVERNED,), True)
+        return [{"id": "a"}]
+
+    monkeypatch.setattr(kas_agents_mod, "build_kas_custom_agents", build)
+    harness = harness_for(ACP_BACKEND_KAS)
+    monkeypatch.setattr(harness, "bundle_engine_version", "0.66.117", raising=False)
+    extras = await harness.session_extras("a", work_dir=str(tmp_path))
+    assert "• kirocrew-core" in extras.withheld_credentials_notice
+    kas_registry_loopback.set_listening(True)
+    extras = await harness.session_extras("a", work_dir=str(tmp_path))
+    assert not extras.withheld_credentials_notice
+
+
+@pytest.mark.asyncio
 async def test_kas_projects_nothing_without_an_agent(tmp_path):
     """No agent means nothing to register, not an empty registration."""
     extras = await harness_for(ACP_BACKEND_KAS).session_extras("", work_dir=str(tmp_path))
@@ -683,6 +792,25 @@ async def test_kas_projection_refuses_an_untranslatable_spec(
 
 
 @pytest.mark.asyncio
+async def test_kas_projection_of_an_unreadable_spec_file_says_what_to_do(
+    kas_projection_stubbed, monkeypatch, tmp_path
+):
+    """A spec file that cannot be read names the harness and a remedy. Red before:
+    ``cannot project agent 'a' onto KAS: ...`` and nothing to act on."""
+    from kiro_crew.acp.kas_agents import AgentSpecFileError
+    from kiro_crew.acp.session_handle import AcpRuntimeError
+
+    def _boom(d, a, spec, **_kw):
+        raise AgentSpecFileError("agent spec a.json is unreadable: denied", unreadable=True)
+
+    monkeypatch.setattr(kas_agents_mod, "build_kas_custom_agents", _boom)
+    with pytest.raises(AcpRuntimeError) as caught:
+        await harness_for(ACP_BACKEND_KAS).session_extras("a", work_dir=str(tmp_path))
+    assert str(caught.value).startswith("cannot start agent 'a' on Kiro Agent: ")
+    assert "Fix the file's permissions" in str(caught.value)
+
+
+@pytest.mark.asyncio
 async def test_kas_projection_survives_an_unreadable_overlay(
     kas_projection_stubbed, monkeypatch, tmp_path
 ):
@@ -706,7 +834,7 @@ async def test_kas_projection_survives_an_unreadable_overlay(
     monkeypatch.setattr(kas_agents_mod, "build_kas_custom_agents", _build)
 
     extras = await harness_for(ACP_BACKEND_KAS).session_extras("a", work_dir=str(tmp_path))
-    assert extras.custom_agents == [{"name": "a"}]
+    assert [without_own_agents_deny(a) for a in extras.custom_agents] == [{"name": "a"}]
     assert seen == [frozenset()]
 
 
@@ -835,7 +963,11 @@ def test_kiro_keeps_its_legacy_notification_drain():
 
 
 def test_kas_stages_status_and_catalog_and_requires_readiness():
-    from kiro_crew.acp.types import METHOD_KAS_MCP_STATUS, METHOD_KAS_TOOLS_CHANGED
+    from kiro_crew.acp.types import (
+        METHOD_KAS_MCP_GOVERNANCE_DISABLED,
+        METHOD_KAS_MCP_STATUS,
+        METHOD_KAS_TOOLS_CHANGED,
+    )
 
     aliases = harness_for(ACP_BACKEND_KAS).notification_aliases
     assert aliases.session_update == KIRO_FAMILY_ALIASES.session_update
@@ -843,6 +975,10 @@ def test_kas_stages_status_and_catalog_and_requires_readiness():
     assert aliases.mcp_init == KIRO_FAMILY_ALIASES.mcp_init + (
         METHOD_KAS_MCP_STATUS,
         METHOD_KAS_TOOLS_CHANGED,
+        # Staged like the status frames: the host emits it under the session id
+        # during session/new, and the readiness wait reads it to end a
+        # fail-closed start early instead of timing out.
+        METHOD_KAS_MCP_GOVERNANCE_DISABLED,
     )
     assert aliases.mcp_readiness
 
@@ -999,7 +1135,9 @@ def test_reclaim_thresholds_pass_the_operator_configuration_through(backend):
                 f"ceiling through; got {policy.max_rss_mb!r} for {rss!r}"
             )
         else:
-            assert isinstance(depth, int) and depth >= 1
+            # 0 is the launched process alone (claude-agent-acp: the adapter, not the
+            # per-session children below it).
+            assert isinstance(depth, int) and depth >= 0
             assert policy.max_rss_mb == ceiling, (
                 f"{backend!r} measures a bounded scope (depth {depth}) and must state its "
                 f"declared ceiling {ceiling!r} in that unit; got {policy.max_rss_mb!r} for "
@@ -1345,14 +1483,16 @@ def test_an_enforced_host_may_not_spawn_without_a_mask():
     from kiro_crew.acp.harness import _HARNESSES
 
     for backend, harness_cls in _HARNESSES.items():
-        routing = acp_tool_gate.routing_for(backend)
         source = _inspect.getsource(harness_cls.resolve_spawn)
-        if routing is acp_tool_gate.Routing.AGENT_SPEC:
-            # Asks by construction: no mask needed, and none claimed.
+        if not acp_tool_gate.is_enforced(backend):
+            # The gate does not enforce this host, so there is no gate a mask
+            # compensates for: an AGENT_SPEC host asks by construction, and claude
+            # (SEEDED_SETTINGS) is made to ask by the seed Crew writes, with no mask
+            # on its per-process launch either. None claimed.
             assert "extra_hidden_dirs" not in source, backend
             continue
         assert "extra_hidden_dirs=" in source, (
-            f"{backend} is not AGENT_SPEC-routed, so its harness must resolve an "
+            f"{backend} is enforced by the tool gate, so its harness must resolve an "
             f"OS credential mask and put it on the plan"
         )
 
@@ -1453,7 +1593,7 @@ def test_an_enforced_host_must_consult_the_sandbox_tier():
     from kiro_crew.acp.harness import _HARNESSES
 
     for backend, harness_cls in _HARNESSES.items():
-        if acp_tool_gate.routing_for(backend) is acp_tool_gate.Routing.AGENT_SPEC:
+        if not acp_tool_gate.is_enforced(backend):
             continue
         source = inspect.getsource(harness_cls.resolve_spawn)
         assert "sandbox_mode" in source, (
@@ -1500,6 +1640,10 @@ def test_every_per_process_host_has_an_adapter_and_no_runtime_harness():
         adapter = process_adapter_for(backend)
         assert isinstance(adapter, ProcessAdapter)
         assert adapter.backend == backend
+        if backend in REGISTERED_AHEAD_OF_ROUTING:
+            # Its runtime harness exists for its own tests; no session reaches it.
+            assert backend not in ACP_BACKENDS_ACP_RUNTIME
+            continue
         with pytest.raises(ValueError, match="no ACP harness for backend"):
             harness_for(backend)
 
@@ -1509,6 +1653,10 @@ def test_the_client_keeps_its_own_arm_for_every_runtime_served_host():
     from kiro_crew.acp.harness import process_adapter_for
 
     for backend in ALL_BACKENDS:
+        if backend in REGISTERED_AHEAD_OF_ROUTING:
+            # Still launched per process, by its own adapter, until it is routed.
+            assert process_adapter_for(backend) is not None
+            continue
         assert process_adapter_for(backend) is None
 
 
@@ -1619,6 +1767,7 @@ def test_a_missing_self_served_binary_names_its_install_command(
     import asyncio
 
     from kiro_crew.acp import client as acp_client
+    from kiro_crew.acp import launch as launch_mod
     from kiro_crew.acp.harness import process_adapter_for
     from kiro_crew.acp.transport_errors import AcpError
     from kiro_crew.agent_sdk.backends import launch_for
@@ -1629,6 +1778,12 @@ def test_a_missing_self_served_binary_names_its_install_command(
     monkeypatch.delenv(launch.bin_env_var, raising=False)
     monkeypatch.setattr(acp_client, "_mise_which", lambda _name: None)
     monkeypatch.setattr(acp_client, "augmented_path", lambda _path: str(empty))
+    # A host whose sandbox floor passes: a harness that applies the floor before the
+    # binary lookup would otherwise refuse with the floor sentence where no backend exists.
+    monkeypatch.setattr(launch_mod, "_sandbox_preflight", lambda backend, mode: ())
+    # ``tmp_path`` is its own repo, so the Copilot config walk stops there, not in the
+    # host's home, where a real ``.mcp.json`` would refuse the spawn.
+    (tmp_path / ".git").mkdir()
     client = acp_client.AcpClient(work_dir=tmp_path, acp_backend=backend)
 
     with pytest.raises(AcpError) as excinfo:

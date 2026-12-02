@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import time
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Callable
 
 from kiro_crew.dashboard.chat_utils import (
@@ -27,6 +28,7 @@ from kiro_crew.dashboard.chat_utils import (
     _remove_queued_by_id,
     build_recovery_requeue,
     is_synthetic_payload_item,
+    payload_for_replay,
 )
 from kiro_crew.dashboard.poisoned_escalation import PoisonedConversationEscalation
 from kiro_crew.dashboard.state import SUBAGENT_SYNTHESIS_PROMPT
@@ -121,9 +123,13 @@ def _model_unentitled_meta(exc: BaseException) -> dict[str, object] | None:
     rejected = getattr(exc, "rejected_model", None)
     if not isinstance(rejected, str) or not rejected.strip():
         return None
-    # ONE shared predicate (see its docstring): an empty/None advertised list is
-    # "unknowable" and answers False, which is the None this path wants — the
-    # formatter treats that case as transient wording too, so no fix affordance.
+    # ``_raise_acp_error`` stamps the verdict its formatter used (``unentitled``):
+    # the backend's own entitlement token decides with no served list at all.
+    # Without the stamp, ONE shared predicate (see its docstring): an empty/None
+    # advertised list is "unknowable" and answers False, which is the None this
+    # path wants — the formatter treats that case as transient wording too.
+    if getattr(exc, "unentitled", False) is True:
+        return {"kind": MODEL_UNENTITLED_KIND}
     if not model_is_unusable(rejected, getattr(exc, "advertised", None)):
         return None
     return {"kind": MODEL_UNENTITLED_KIND}
@@ -133,9 +139,9 @@ def _note_cycle_start_failure(slot_key: str, exc: BaseException, *, self_wake: b
     """Report a cycle that never obtained a model session to its nudge loop.
 
     ``self_wake`` marks the loop's OWN cycle, a recovery it queued for itself
-    included (``_ChatTurn._wake_cycle``): only that may spend its stand-down
-    budget, or a human turn that happened to be starved on a slot that also
-    carries a loop would stop one the human never drove.
+    and a turn that carries its steered wake included (``_ChatTurn._wake_cycle``):
+    only that may spend its stand-down budget, or a human turn that happened to be
+    starved on a slot that also carries a loop would stop one the human never drove.
 
     Only a start that TIMED OUT or whose reply was dropped as oversize carries the
     tag: the ``session/new`` and ``session/load`` arms in ``acp/runtime`` and the
@@ -196,10 +202,10 @@ async def _note_cycle_failure(
     The gate, in the one place it is defined:
 
     * ``self_wake`` -- only the loop's OWN cycle counts, a recovery it queued
-      for itself included; a human turn
-      that happened to error on a slot that also carries a loop must not spend
-      the loop's stand-down budget. Same marker ``_note_cycle_start_failure``
-      relies on.
+      for itself and a turn that carries its steered wake included; any other
+      human turn that happened to error on a slot that also carries a loop must
+      not spend the loop's stand-down budget. Same marker
+      ``_note_cycle_start_failure`` relies on.
     * NOT a session-start failure -- that has its own streak
       (``notify_cycle_start_failed``); the ``session_start_failed`` tag is read
       with ``getattr`` because the two ACP families carry it independently.
@@ -262,7 +268,7 @@ async def _note_cycle_failure(
 def _terminal_error_meta(exc: BaseException) -> dict[str, object] | None:
     """Row-level kind for a terminal ACP error, or None for a plain error row.
 
-    Ten structural tags, read here without looking at the prose. Four are set
+    Eleven structural tags, read here without looking at the prose. Four are set
     by ``_raise_acp_error`` from the raw frame: a model-entitlement rejection
     (``rejected_model`` / ``advertised``), a sign-in failure (``auth_required``),
     a spent plan allowance (``usage_limit``) and a context overflow
@@ -288,9 +294,11 @@ def _terminal_error_meta(exc: BaseException) -> dict[str, object] | None:
     dedicated client); its row lets a feature-request chat offer the form. The
     ninth, ``windows_spawn_blocked``, is set where Windows policy refused the
     agent binary at spawn (``AcpSpawnBlocked``); its row carries a notice token
-    naming the file. The tenth, ``model_unavailable``, ranks last: it is a
-    capacity or rollout refusal of a served model, so every more specific verdict
-    wins over it.
+    naming the file. The tenth, ``mcp_readiness_timeout``, is set where Crew's
+    managed MCP servers missed the KAS readiness deadline; its row carries a
+    notice token so the card reads plainly. The eleventh, ``model_unavailable``,
+    ranks last: it is a capacity or rollout refusal of a served model, so every
+    more specific verdict wins over it.
 
     Ahead of all but the entitlement verdict, a start the declared-name resolver
     refused over contested specs (an ``AmbiguousAgentSpecError`` anywhere in the
@@ -308,10 +316,29 @@ def _terminal_error_meta(exc: BaseException) -> dict[str, object] | None:
     contested = ambiguity_meta(exc)
     if contested is not None:
         return contested
+    if getattr(exc, "kiro_cli_sign_in", False) is True:
+        from kiro_crew.dashboard.chat_utils_injected_rows import KIRO_CLI_SIGN_IN_KIND
+
+        return {"kind": KIRO_CLI_SIGN_IN_KIND}
+    # The route is the one this error's own sign-in sentence names, so another
+    # chat's later spawn cannot pick the row kind.
+    relay_crew = (
+        _relay_takes_crew_sign_in(str(exc)) if getattr(exc, "auth_required", False) else None
+    )
+    if relay_crew is not None:
+        from kiro_crew.dashboard.chat_utils_injected_rows import KIRO_CLI_SIGN_IN_KIND
+
+        # kiro-cli's sign-in starts the relay; Crew's starts it too unless it is
+        # pinned to kiro-cli's launcher with no vault answer, so only then is the
+        # Sign in button left out.
+        meta: dict[str, object] = {"kind": KIRO_CLI_SIGN_IN_KIND}
+        if relay_crew:
+            meta["crew_sign_in"] = True
+        return {**meta, **_kas_signed_out_notice(str(exc))}
     if getattr(exc, "auth_required", False):
         return {"kind": AUTH_REQUIRED_KIND, **_kas_signed_out_notice(str(exc))}
     if getattr(exc, "usage_limit", False):
-        return {"kind": USAGE_LIMIT_KIND}
+        return {"kind": USAGE_LIMIT_KIND, **_limit_reset_meta(exc)}
     if getattr(exc, "image_dimension_wedge", False) is True:
         return {"kind": IMAGE_REPAIR_KIND}
     if getattr(exc, "context_overflow", False) is True:
@@ -332,6 +359,10 @@ def _terminal_error_meta(exc: BaseException) -> dict[str, object] | None:
             gn.GATEWAY_NOTICE_WINDOWS_SPAWN_BLOCKED,
             binary=binary if isinstance(binary, str) else "",
         )
+    if getattr(exc, "mcp_readiness_timeout", False) is True:
+        from kiro_crew.dashboard import gateway_notice as gn
+
+        return gn.gateway_notice_meta(gn.GATEWAY_NOTICE_TOOLS_NOT_READY)
     # Last, and only on a frame the raise-time classifier tagged: a capacity or
     # rollout refusal of the selected model that reached the terminal card. The
     # ladder already re-sent the turn to that model and the fallback chain had
@@ -341,6 +372,44 @@ def _terminal_error_meta(exc: BaseException) -> dict[str, object] | None:
     if getattr(exc, "model_unavailable", False) is True:
         return {"kind": MODEL_UNAVAILABLE_KIND}
     return None
+
+
+def _limit_reset_meta(exc: BaseException) -> dict[str, object]:
+    """``reset_at``, the ISO instant a usage limit opens again, for the card to show.
+
+    Empty unless the error read one (``AcpError.usage_limit_reset_at``), so a
+    limit row with no readable reset clause keeps exactly ``{"kind": ...}``.
+    """
+    at = getattr(exc, "usage_limit_reset_at", None)
+    if isinstance(at, bool) or not isinstance(at, (int, float)):
+        return {}
+    try:
+        return {"reset_at": datetime.fromtimestamp(at, tz=timezone.utc).isoformat()}
+    except (OverflowError, OSError, ValueError):
+        return {}
+
+
+def _relay_takes_crew_sign_in(text: str) -> bool | None:
+    """Whether the route *text* was written for is kiro-cli's relay, and if so
+    whether Crew's sign-in can start it (``agent_sdk.kas_bundle.relay_takes_crew_sign_in``).
+
+    The route is the one a KAS signed-out sentence names
+    (``host_auth.kas_sentence_route``): the failing runtime's own. Text that is no
+    such sentence reads the last KAS spawn in the process, as before.
+
+    ``None`` with no route and on the bundle route, where only Crew's sign-in
+    fixes it and the row keeps ``auth_required``.
+    """
+    from kiro_crew.agent_sdk import host_auth
+    from kiro_crew.agent_sdk.kas_bundle import (
+        last_relay_takes_crew_sign_in,
+        relay_takes_crew_sign_in,
+    )
+
+    route = host_auth.kas_sentence_route(text)
+    if route is host_auth.NOT_A_KAS_SENTENCE:
+        return last_relay_takes_crew_sign_in()
+    return relay_takes_crew_sign_in(route)
 
 
 def _kas_signed_out_notice(text: str) -> dict[str, object]:
@@ -354,8 +423,9 @@ def _kas_signed_out_notice(text: str) -> dict[str, object]:
     route = kas_signed_out_route(text)
     if route is None:
         return {}
-    # The route rides along so the translated copy names it: every KAS prompt
-    # names the real route (the recorded decision on choosing KAS's engine).
+    # The route rides along so the translated row text names it where the row is
+    # shown as text (a crew window, the CLI); the sign-in prompts name no route
+    # (the recorded decision on signed-out sign-in prompts).
     if not route:
         return gn.gateway_notice_meta(gn.GATEWAY_NOTICE_KAS_SIGNED_OUT)
     return gn.gateway_notice_meta(gn.GATEWAY_NOTICE_KAS_SIGNED_OUT, route=route)
@@ -721,11 +791,11 @@ async def _rearm_turn_episode(
         slot._refusal_fallback_attempted = False
     # The episode ends on a dispatch the drain did not re-queue as recovery.
     # `_synthetic_payload` is true for a CONTINUATION-tagged entry and for an untagged
-    # one (`is_synthetic_payload_item` falls through to the kind), which is why the
-    # auth-required and poisoned-conversation requeues count despite carrying the
-    # user's own text. It is false for an ORIGINAL-tagged verbatim replay, which only
-    # rung 1 queues -- and rung 1 needs the counter below 1 while the flag is only set
-    # with it at 2 or more, so the flag is already clear there.
+    # one (`is_synthetic_payload_item` falls through to the kind). It is false for an
+    # ORIGINAL-tagged verbatim replay of the person's words (rung 1, the
+    # poisoned-conversation and sign-in requeues among them), and each is queued by a
+    # turn that ran those words: rung 1 needs the counter below 1 while the flag is
+    # only set with it at 2 or more, and the others' own dispatch already cleared it.
     # Keyed here, not on the continuation bodies, because three controls discard a
     # queued continuation WITHOUT resetting the counter (the hard-kill Stop's queue
     # clear, a plan Cancel's owner-scoped discard, a rewind commit's rebuild).
@@ -832,11 +902,15 @@ async def _requeue_auth_retry(
     with its delivery provenance.
     """
     _auth_retry_kind = ""
+    _auth_retry_payload = ""
     if _synthetic_recovery_turn or (_synthetic_payload and message == SUBAGENT_SYNTHESIS_PROMPT):
         # A synthesis turn is runner-authored even though its ledger actor is
         # ``subagent``. Preserve inject provenance across login; classifying
         # from the broad actor would drain the internal prompt as user text.
         _auth_retry_kind = SYNTHETIC_RECOVERY_KIND
+        # Verbatim replay, tagged like its siblings: a recovery turn's re-send of
+        # the person's words stays theirs, a continuation or synthesis stays the runner's.
+        _auth_retry_payload = payload_for_replay(_synthetic_payload)
     elif _turn_actor == "subagent":
         _auth_retry_kind = SUBAGENT_COMPLETION_KIND
     if (
@@ -856,6 +930,7 @@ async def _requeue_auth_retry(
             0,
             message,
             kind=_auth_retry_kind,
+            payload=_auth_retry_payload,
             extra_meta=_current_meta,
         )
 

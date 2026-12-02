@@ -23,7 +23,11 @@ import logging
 from typing import TYPE_CHECKING, Any, Callable
 
 from kiro_crew import milestones
-from kiro_crew.cron_service.fields import validate_managed_by
+from kiro_crew.cron_service.fields import (
+    _validate_cron_string_fields,
+    check_delivery_pin,
+    validate_managed_by,
+)
 from kiro_crew.cron_service.identity import bind_cron_memory
 from kiro_crew.cron_service.model import CronJob
 
@@ -54,11 +58,14 @@ def add_job(
     member_id: str = "",
     model: str = "",
     silent: bool = False,
+    header: str | None = None,
     timezone: str = "",
     skip_dates: list[str] | None = None,
     strict_schedule: bool = False,
     hide_in_chat: bool = False,
     new_chat_per_run: bool = False,
+    notify_only: bool = False,
+    on_tab_close: str = "resume",
     folder_id: str = "",
     chat_folder_id: str = "",
     project_path: str = "",
@@ -74,8 +81,12 @@ def add_job(
     auto_pause_after_failures: int | None = None,
     alert_after_failures: int | None = None,
     person_owner: bool = False,
+    owner_grant: tuple[str, str] = ("", ""),
 ) -> CronJob:
     """Add a new job. Provide one of ``every_secs``, ``at_ts``, or ``cron_expr``.
+
+    ``owner_grant`` is ``(member_id, mode)`` of the Bot that made the job through
+    ``cron_add`` (``cron_service.owner_grant.creator_grant``); only that tool knows it.
 
     ``enabled=False`` creates the job already paused (``user_paused=True``,
     as :meth:`enable_job` does) in the FIRST persist, so no crash or
@@ -107,11 +118,14 @@ def add_job(
         member_id=member_id,
         model=model,
         silent=silent,
+        header=header,
         timezone=timezone,
         skip_dates=skip_dates,
         strict_schedule=strict_schedule,
         hide_in_chat=hide_in_chat,
         new_chat_per_run=new_chat_per_run,
+        notify_only=notify_only,
+        on_tab_close=on_tab_close,
         folder_id=folder_id,
         chat_folder_id=chat_folder_id,
         project_path=project_path,
@@ -130,6 +144,7 @@ def add_job(
     # Only MCP ``cron_add`` knows this. A key, not a flag: a moved session_key voids it.
     if person_owner:
         job.person_owner_key = job.session_key
+    job.owner_member_id, job.owner_approval_mode = owner_grant
     self._persist_add_locked(job)
     self._arm_timer()
     logger.info("Added cron job '%s' (%s)", name, job.id)
@@ -344,6 +359,8 @@ async def add_job_async(
     strict_schedule: bool = False,
     hide_in_chat: bool = False,
     new_chat_per_run: bool = False,
+    notify_only: bool = False,
+    on_tab_close: str = "resume",
     folder_id: str = "",
     chat_folder_id: str = "",
     project_path: str = "",
@@ -360,6 +377,8 @@ async def add_job_async(
     alert_after_failures: int | None = None,
     source_preset: str = "",
     source_template_prompt: str = "",
+    channel_type: str = "",
+    target_id: str = "",
 ) -> CronJob:
     """Event-loop-safe :meth:`add_job`: the lock+save runs off the loop.
 
@@ -395,6 +414,8 @@ async def add_job_async(
         strict_schedule=strict_schedule,
         hide_in_chat=hide_in_chat,
         new_chat_per_run=new_chat_per_run,
+        notify_only=notify_only,
+        on_tab_close=on_tab_close,
         folder_id=folder_id,
         chat_folder_id=chat_folder_id,
         project_path=project_path,
@@ -420,6 +441,11 @@ async def add_job_async(
     if source_preset:
         job.source_preset = source_preset
         job.source_template_prompt = source_template_prompt
+    # Dashboard-only too: the Schedule page is the one surface that picks a
+    # channel destination, so it is set here the same way.
+    _validate_cron_string_fields({"channel_type": channel_type, "target_id": target_id})
+    check_delivery_pin(channel, channel_type, target_id)
+    job.channel_type, job.target_id = channel_type, target_id
     await asyncio.to_thread(self._persist_add_locked, job)
     self._arm_timer()
     logger.info("Added cron job '%s' (%s)", name, job.id)
@@ -432,7 +458,8 @@ def update_job(self: CronService, job_id: str, **kwargs: Any) -> CronJob | None:
     """Update fields on an existing job. Returns updated job or None if not found.
 
     Accepted kwargs: name, message, every_secs, cron_expr, agent_id, channel,
-    approval_mode, silent, skip_dates, timezone, thread_ts, model,
+    approval_mode, silent, header (None = the default caption, "" = none),
+    skip_dates, timezone, thread_ts, model,
     project_path ("" clears it; agent jobs only),
     timeout_secs (per-wake execution budget, 1..86400),
     auto_pause_after_failures (0..10000; 0 = never auto-pause),

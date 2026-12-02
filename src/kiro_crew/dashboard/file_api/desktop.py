@@ -148,6 +148,11 @@ async def api_upload(request: web.Request) -> web.Response:
     run with the gateway's environment and outside the sandbox. ``None`` is a
     refusal, never a fallback to the bare name — that would reinstate the hazard.
     """
+    from kiro_crew.dashboard.handlers._shared import require_owner_for_dashboard_caller
+
+    denied = await require_owner_for_dashboard_caller(request, "upload.picker")
+    if denied is not None:
+        return denied
     if sys.platform != "darwin":
         return web.json_response({"error": "File picker is only available on macOS"}, status=400)
 
@@ -175,6 +180,10 @@ async def api_upload(request: web.Request) -> web.Response:
     )
     try:
         stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=120)
+    except asyncio.CancelledError:
+        # A torn-down request must not leave the chooser open with no owner.
+        await platform_compat.kill_and_reap(proc)
+        raise
     except asyncio.TimeoutError:
         try:
             proc.kill()
@@ -234,6 +243,10 @@ async def api_screenshot(request: web.Request) -> web.Response:
     )
     try:
         await asyncio.wait_for(proc.wait(), timeout=120)
+    except asyncio.CancelledError:
+        # A torn-down request must not leave the capture running with no owner.
+        await platform_compat.kill_and_reap(proc)
+        raise
     except asyncio.TimeoutError:
         try:
             proc.kill()

@@ -37,7 +37,9 @@ someone else staged (references/rationale.md):
                                onto the branch by one compare-and-swap.
 --require-single-on-base [-- PATH...]
                                after the fetch: HEAD's only parent is
-                               origin/<base>, and check 5 holds. Then
+                               origin/<base> or an older commit of it, HEAD
+                               merges into origin/<base> without a conflict,
+                               and check 5 holds. Then
                                sweep_check.py checks the class sweep file
                                (warns first; refuses once it is switched on).
 --check-index                  report what is staged here, and why.
@@ -309,6 +311,7 @@ def _stop(proc):
             except subprocess.TimeoutExpired:
                 pass
     else:
+        _free_waitpid_lock(proc)
         try:
             proc.terminate()
             proc.wait(timeout=_KILL_GRACE_S)
@@ -320,6 +323,22 @@ def _stop(proc):
     except OSError:
         pass
     proc.wait()
+
+
+def _free_waitpid_lock(proc):
+    """Release the waitpid lock an interrupted Popen.wait left taken.
+
+    POSIX Popen.wait(timeout) takes its lock with acquire(False) and only then
+    enters the try that releases it, so a SIGHUP/SIGTERM/SIGINT handler raising
+    between the two leaves it taken, and every later wait on ``proc`` (the one
+    below, after the kill) blocks forever.  The guard waits on a child from one
+    thread only, so a lock still taken here is that leak.
+    shortcut: reads Popen's private ``_waitpid_lock``; drop this once CPython
+    releases it on an asynchronous exception.
+    """
+    lock = getattr(proc, "_waitpid_lock", None)
+    if lock is not None and lock.locked():
+        lock.release()
 
 
 def _wait(proc, timeout, stall, out, errf):
@@ -931,7 +950,7 @@ def _parse_args(argv=None):
     parser.add_argument(
         "--base",
         default="",
-        help="Base branch name (without origin/ prefix). "
+        help="Base branch name; a leading origin/ or refs/remotes/origin/ is dropped. "
         "Auto-detected from PR or origin/HEAD if omitted.",
     )
     parser.add_argument(
@@ -984,6 +1003,7 @@ def _parse_args(argv=None):
         "mode but --check-index, paths you vouch for that this script did not commit.",
     )
     args = parser.parse_args(argv)
+    args.base = _base_ref.base_branch(args.base)
     if args.paths_from_file is not None:
         try:
             with open(args.paths_from_file, "rb") as handle:
@@ -1188,6 +1208,8 @@ def _load_owner(stem):
 
 # The absolute-PATH lookup and the cmd.exe metacharacter set, defined in _tool_argv.py.
 _tool_argv = _load_owner("_tool_argv")
+# How --base is read, the same in every prepare-pr script.
+_base_ref = _load_owner("_base_ref")
 _which = _tool_argv.which
 _CMD_META = _tool_argv.CMD_META
 

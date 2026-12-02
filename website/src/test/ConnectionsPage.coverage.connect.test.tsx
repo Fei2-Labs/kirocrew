@@ -2,7 +2,7 @@
 // provider, the mint and its approval link, waiting for approval, relaying the
 // loopback return address, the authorization status feed and the approval tab.
 // ConnectionsPage.coverage.test.tsx covers the rest of the page, and its header
-// explains the seams. The api mock, the McpTab stub and the beforeEach below are
+// explains the seams. The api mock, the OAuthAppPanel stub and the beforeEach below are
 // copied from it word for word; the shared fixtures are in
 // ConnectionsPage.coverageTestUtils.tsx.
 import { describe, it, expect, vi, beforeEach } from 'vitest'
@@ -54,15 +54,16 @@ vi.mock('../api/client', () => ({
     connectionsCancel: (...a: unknown[]) => connectionsCancel(...a),
     connectionsDisconnect: (...a: unknown[]) => connectionsDisconnect(...a),
     connectionsTest: (...a: unknown[]) => connectionsTest(...a),
+    connectionsAppManifests: () => Promise.resolve({ schema_version: 1, apps: {} }),
   },
 }))
 
-// The MCP Servers sub-tab is a page in its own right; the only contract this
-// page has with it is the managed-provider deep link back into the gallery.
-vi.mock('../pages/overview/McpTab', () => ({
-  default: ({ onManagedProviderClick }: { onManagedProviderClick: (slug: string) => void }) => (
-    <button type="button" onClick={() => onManagedProviderClick('stripe')}>deep link to stripe</button>
-  ),
+// The OAuth app part a card opens is its own unit (OAuthAppPanel.test.tsx).
+vi.mock('../pages/connections/OAuthAppPanel', async () => ({
+  OAuthDraftsContext: (await vi.importActual<typeof import('react')>('react')).createContext<(slug: string, dirty: boolean) => void>(() => {}),
+  OAuthClientWrittenContext: (await vi.importActual<typeof import('react')>('react')).createContext<(slugs: string[]) => void>(() => {}),
+  OAuthDraftValuesContext: (await vi.importActual<typeof import('react')>('react')).createContext({ get: () => undefined, set: () => {} }),
+  OAuthAppPanel: ({ settingSlug }: { settingSlug: string }) => <div data-testid={`oauth-app-${settingSlug}`} />,
 }))
 
 import {
@@ -76,6 +77,9 @@ import {
 import ConnectionsPage from '../pages/connections/ConnectionsPage'
 import { ApiError } from '../api/client'
 import { renderWithProviders } from './helpers'
+// At module scope: the first load of every catalog takes seconds, and more under
+// host load, which is too long to spend inside one test's timeout.
+import { i18next } from '../i18n/all'
 
 beforeEach(() => {
   mcpServers.mockReset().mockResolvedValue([])
@@ -115,6 +119,46 @@ beforeEach(() => {
     verdict: 'usable',
     code: 'tools_available',
     toolCount: 2,
+  })
+})
+
+describe('a row at a variant of the registry URL', () => {
+  it.each([
+    ['a trailing slash', `${NOTION_URL}/`],
+    ['another letter case', NOTION_URL.replace('mcp.notion.com', 'MCP.Notion.com')],
+  ])('with %s: Connect writes the registry URL onto the row before it starts the sign-in', async (_case, url) => {
+    mcpServers.mockResolvedValue([server({ url, status: 'needs_auth' })])
+    mcpCustomGet.mockResolvedValue({ name: 'notion', spec: { url }, enabled: true })
+    mount()
+
+    fireEvent.click(await waitFor(() => within(card('notion')).getByRole('button', { name: 'Connect' })))
+
+    await waitFor(() => expect(connectionsMint).toHaveBeenCalledWith('notion'))
+    // The card owns the row, so it never adds a second `notion` entry (the
+    // gateway answers that with 409 "name already in use").
+    expect(mcpCustomAdd).not.toHaveBeenCalled()
+    expect(mcpCustomUpdate).toHaveBeenCalledWith('notion', { url: NOTION_URL })
+    // No sign-in starts against the variant URL: the rewrite comes first.
+    expect(mcpCustomUpdate.mock.invocationCallOrder[0]).toBeLessThan(connectionsMint.mock.invocationCallOrder[0])
+  })
+})
+
+describe('a row the gateway marks unconfigured', () => {
+  it('still belongs to its card: a held grant shows Connected with Disconnect, not a second Connect', async () => {
+    // Slack was connected, then its OAuth Apps record was removed: the grant is
+    // still held, and the gateway marks the row `connectionUnconfigured`.
+    mcpServers.mockResolvedValue([
+      server({ name: 'slack', url: 'https://mcp.slack.com/mcp', status: 'needs_auth', connectionUnconfigured: true }),
+    ])
+    connectionsStatus.mockResolvedValue({
+      schema_version: 1,
+      connections: [{ slug: 'slack', status: 'connected', grantPresent: true }],
+    })
+    mount()
+
+    await waitFor(() => expect(card('slack')).toHaveAttribute('data-state', 'connected'))
+    expect(within(card('slack')).getByRole('button', { name: /Disconnect/ })).toBeInTheDocument()
+    expect(within(card('slack')).queryByRole('button', { name: 'Connect' })).toBeNull()
   })
 })
 
@@ -217,6 +261,11 @@ describe('connecting a new provider', () => {
     },
     {
       reason: 'mint_kiro_cli_missing',
+      state: 'failed',
+      expected: 'Action failed: Connect needs kiro-cli installed and signed in on this machine. Install kiro-cli, run kiro-cli login, then try connecting again.',
+    },
+    {
+      reason: 'mint_kiro_cli_signed_out',
       state: 'failed',
       expected: 'Action failed: Connect needs kiro-cli installed and signed in on this machine. Install kiro-cli, run kiro-cli login, then try connecting again.',
     },
@@ -579,7 +628,7 @@ describe('relaying the loopback return address', () => {
     fireEvent.click(within(card('notion')).getByRole('button', { name: 'Complete' }))
 
     expect(await screen.findByRole('alert')).toHaveTextContent(
-      'Paste the full http://127.0.0.1:PORT/…?code=… address from your browser.',
+      'Paste the full address from your browser. It starts with http://localhost or http://127.0.0.1.',
     )
     expect(relayInput()).toHaveAttribute('aria-invalid', 'true')
     expect(mcpOAuthRelay).not.toHaveBeenCalled()
@@ -1121,6 +1170,32 @@ describe('the authorization status feed', () => {
     expect(screen.getByRole('tooltip')).toHaveTextContent(
       'shares its stored authorization with: atlassian, linear, and jira.',
     )
+  })
+
+  it('joins the shared-grant sentences the way the language does, with no space after 。 in Japanese', async () => {
+    const { i18nT } = await import('../i18n/t')
+    await i18next.changeLanguage('ja')
+    try {
+      mcpServers.mockResolvedValue([server({ status: 'ok' })])
+      connectionsStatus.mockResolvedValue({
+        schema_version: 1,
+        connections: [{ slug: 'notion', status: 'connected', grantPresent: true, grantSharedWith: ['atlassian'] }],
+      })
+      mount()
+
+      await waitFor(() => expect(card('notion')).toHaveAttribute('data-state', 'connected'))
+      fireEvent.mouseEnter(await waitFor(() =>
+        within(card('notion')).getByRole('button', {
+          name: i18nT('pages.connectionsPage.shared_signin_for_provider', { provider: 'Notion' }),
+        }),
+      ))
+      const fact = i18nT('pages.connectionsPage.grant_shared_fact', { names: 'atlassian' })
+      const caveat = i18nT('pages.connectionsPage.grant_shared_caveat')
+      expect(fact.endsWith('。')).toBe(true)
+      expect(screen.getByRole('tooltip').textContent).toContain(fact + caveat)
+    } finally {
+      await i18next.changeLanguage('en')
+    }
   })
 
   it('hedges the shared-grant note when the census is incomplete', async () => {

@@ -20,15 +20,15 @@ from typing import Any
 
 from aiohttp import web
 
-import kiro_crew.config.resolution as _resolution
 from kiro_crew import beacon
 from kiro_crew.config import session_environments as _session_environments
 from kiro_crew.config.loader import KiroCrewConfig
-from kiro_crew.config.sections import merge_strands_env_patch
+from kiro_crew.config.sections import DASHBOARD_KEYED_ENV_MAPS, merge_env_patch
 from kiro_crew.config.sections_tailnet import TAILNET_OPENING_PATHS
 from kiro_crew.config.superseded_defaults import ack_explicit_write
 from kiro_crew.dashboard.body_numbers import body_int
 from kiro_crew.dashboard.handlers._shared import require_owner_dashboard_request
+from kiro_crew.dashboard.handlers.config_all_settings import generic_value_error
 from kiro_crew.dashboard.handlers.core_config_models import (
     _active_provider_and_pin_backend,
     _active_provider_name,
@@ -42,20 +42,24 @@ from kiro_crew.dashboard.handlers.core_config_view import (
     _kas_in_use,
 )
 from kiro_crew.dashboard.handlers.core_security import _sel
-from kiro_crew.metrics import provider as _metrics_provider
+from kiro_crew.metrics import kiro_export as _kiro_export
 from kiro_crew.update_deferral import SkipListFull, merge_update_nudge_record
 
 logger = logging.getLogger("kiro_crew.dashboard.handlers.core")
 
 
 def _str_list_problem(value: object, spec: dict) -> str:
-    """Why *value* is not a list *spec* (``max_items``, ``max_item_len``) allows, or ""."""
+    """Why *value* is not a list *spec* (``max_items``, ``max_item_len``, ``item_pattern``)
+    allows, or ""."""
     if not isinstance(value, list) or any(not isinstance(item, str) for item in value):
         return "must be a list of strings"
     if len(value) > spec["max_items"]:
         return f"must be at most {spec['max_items']} items"
     if any(len(item) > spec["max_item_len"] for item in value):
         return f"each item must be at most {spec['max_item_len']} characters"
+    item_pattern = spec.get("item_pattern")
+    if item_pattern and any(not re.fullmatch(item_pattern, item) for item in value):
+        return "an item has the wrong shape"
     return ""
 
 
@@ -70,6 +74,23 @@ _MOVED_CONFIG_FIELDS: dict[str, str] = {
         "reports anything it could not stop."
     ),
 }
+
+
+def _acp_backend_sandbox_refusal(stored: str) -> str:
+    """The launch's refusal of the harness *stored* names, or ``""`` (blocking).
+
+    ``tool_gate.sandbox_floor_refusal`` at the tier a session of that harness starts
+    at, the predicate a session start runs. Runs in a worker thread: it can probe for
+    a sandbox backend.
+    """
+    from kiro_crew.agent_sdk.backends import backend_from_stored
+    from kiro_crew.agent_sdk.tool_gate import (
+        configured_harness_sandbox_mode,
+        sandbox_floor_refusal,
+    )
+
+    backend = str(backend_from_stored(stored))
+    return sandbox_floor_refusal(backend, configured_harness_sandbox_mode(backend))
 
 
 def _beacon_governance_pinned_off() -> bool:
@@ -295,9 +316,12 @@ async def api_kirocrew_config_patch(request: web.Request) -> web.Response:
             resources=resources,
         )
 
-    def _deny(msg: str, resources: str = "", status: int = 400) -> web.Response:
+    def _deny(
+        msg: str, resources: str = "", status: int = 400, *, code: str | None = None
+    ) -> web.Response:
         _log_sel("denied", resources or msg)
-        return web.json_response({"error": msg}, status=status)
+        payload = {"error": msg} if code is None else {"error": msg, "code": code}
+        return web.json_response(payload, status=status)
 
     denied = await require_owner_dashboard_request(request, "config.patch")
     if denied is not None:
@@ -306,12 +330,30 @@ async def api_kirocrew_config_patch(request: web.Request) -> web.Response:
     try:
         body = await request.json()
     except Exception:
-        return _deny("invalid JSON", "invalid JSON body")
+        return _deny("invalid JSON", "invalid JSON body", code="invalid_json")
     if not isinstance(body, dict):
-        return _deny("invalid JSON", "invalid JSON body")
+        return _deny("invalid JSON", "invalid JSON body", code="body_not_object")
 
     path_key: str = body.get("path", "")
     value: Any = body.get("value")
+    from kiro_crew.dashboard.handlers.source_providers import is_host_owner_dashboard_request
+    from kiro_crew.shared_crew.teammate_access import is_admission_config_key
+
+    if is_admission_config_key(path_key) and not is_host_owner_dashboard_request(request):
+        # A Shared Crew teammate passes the owner gate above, but which listeners run,
+        # which tunnels this machine opens to other crews and who an allow-list lets
+        # in stay the machine owner's to decide.
+        message = (
+            "only the Crew owner can manage remote crews"
+            if path_key == "instances" or path_key.startswith("instances.")
+            else "only the Crew owner can change who may reach this Crew"
+        )
+        return _deny(
+            message,
+            f"admission key {path_key}",
+            status=403,
+            code="owner_only",
+        )
     if_unset = body.get("if_unset", False)
     if not isinstance(if_unset, bool):
         return _deny("if_unset must be a boolean")
@@ -341,8 +383,28 @@ async def api_kirocrew_config_patch(request: web.Request) -> web.Response:
             {"error": LOCKED_BY_POLICY, "code": "locked_by_policy"}, status=409
         )
 
+    # ``unset`` removes the stored value so the field reads its default again,
+    # including a later release's default. Only a schema-derived rule allows it: a
+    # curated key may carry guards (an enable refused under policy) that a removal
+    # would step around.
+    unset = body.get("unset", False)
+    if not isinstance(unset, bool):
+        return _deny("unset must be a boolean")
+    if unset and (if_unset or not spec.get("generic")):
+        return _deny(f"unset is not allowed for {path_key}", path_key)
+    if spec.get("generic") and not unset:
+        reason = await asyncio.to_thread(generic_value_error, path_key, value)
+        if reason:
+            return _deny(reason, f"{path_key}={value}")
+
     # Validate value
-    if spec["type"] == "enum":
+    if unset:
+        pass
+    elif value is None and spec.get("generic"):
+        # The generic check above passes a null only for a nullable key, which
+        # stores it as written: a config saved from the defaults holds one there.
+        pass
+    elif spec["type"] == "enum":
         # ``values_fn`` (the same hook the ``str`` branch already carries) is for an
         # enum whose membership is not knowable at import: it can widen after boot
         # when an edition registers a backend. A static ``values`` list would be
@@ -353,11 +415,20 @@ async def api_kirocrew_config_patch(request: web.Request) -> web.Response:
         # Store the member that matched, not the value sent: ``15.0`` equals the
         # choice ``15``, but the loader reads only the int and would run the default.
         value = allowed[allowed.index(value)]
+    elif spec["type"] == "int" and spec.get("allow_auto") and value == "auto":
+        pass  # the one word an ``int | str`` field takes besides a number
     elif spec["type"] == "int":
+        raw = value
         try:
             value = body_int(value)
         except (TypeError, ValueError):
             return _deny("must be an integer", f"{path_key}={value}")
+        if isinstance(raw, bool) or (isinstance(raw, float) and raw != value):
+            # Saved as before (back-compat), but said: `true` lands as 1 and
+            # 3600.9 as 3600, which no caller meant.
+            logger.warning(
+                "config PATCH %s: %r is not a whole number; read as %d", path_key, raw, value
+            )
         lo, hi = spec.get("min", 0), spec.get("max", 999999)
         if value < lo or value > hi:
             return _deny(f"must be between {lo} and {hi}", f"{path_key}={value}")
@@ -369,9 +440,14 @@ async def api_kirocrew_config_patch(request: web.Request) -> web.Response:
         if clamp_fn is not None and isinstance(value, bool):
             # bool is an int subclass: `true` must not save as a 1 s budget.
             return _deny("must be a number", f"{path_key}={value}")
+        if isinstance(value, bool):
+            # No clamp here, so `true` still saves as 1.0 as before; logged.
+            logger.warning(
+                "config PATCH %s: %r is not a number; read as %r", path_key, value, float(value)
+            )
         try:
             value = float(value)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):  # a 400-digit integer is valid JSON
             return _deny("must be a number", f"{path_key}={value}")
         if not math.isfinite(value):
             return _deny("must be a finite number", f"{path_key}={value}")
@@ -435,9 +511,6 @@ async def api_kirocrew_config_patch(request: web.Request) -> web.Response:
         problem = _str_list_problem(value, spec)
         if problem:
             return _deny(problem, path_key)
-        item_pattern = spec.get("item_pattern")
-        if item_pattern and any(not re.fullmatch(item_pattern, item) for item in value):
-            return _deny(f"an item has the wrong shape for {path_key}", path_key)
     elif spec["type"] == "dict":
         # One-level record written ATOMICALLY as a single value, for settings
         # where multiple scalar fields form one verdict and a partial write is
@@ -484,7 +557,7 @@ async def api_kirocrew_config_patch(request: web.Request) -> web.Response:
                     return _deny(f"{sub_key} must be a number", f"{path_key}={value}")
                 try:
                     sub_val = float(sub_val)
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, OverflowError):
                     return _deny(f"{sub_key} must be a number", f"{path_key}={value}")
                 if not math.isfinite(sub_val):
                     return _deny(f"{sub_key} must be a finite number", f"{path_key}={value}")
@@ -529,6 +602,17 @@ async def api_kirocrew_config_patch(request: web.Request) -> web.Response:
                     "code": "shell_not_executable",
                 },
                 status=400,
+            )
+
+    # A harness every session start refuses on this host (an enforced harness whose
+    # credential mask cannot apply here) is refused with the launch's own sentence,
+    # so a save cannot store a choice that fails only at the next session.
+    if path_key == "agent.acp_backend" and value:
+        refusal = await asyncio.to_thread(_acp_backend_sandbox_refusal, value)
+        if refusal:
+            _log_sel("denied", f"{path_key}={value}")
+            return web.json_response(
+                {"error": refusal, "code": "acp_backend_sandbox_refused"}, status=409
             )
 
     # ── Governance: refuse a write an enterprise ceiling has pinned ──
@@ -579,7 +663,11 @@ async def api_kirocrew_config_patch(request: web.Request) -> web.Response:
             # established, which the handler below turns into a refusal: reading a
             # transient provider error as "no egress" would permit an enable that
             # the recovered provider then turns into egress.
-            egress = await asyncio.to_thread(_metrics_provider.otlp_egress_active, cfg.telemetry)
+            # The built-in Kiro destination does not count: the privacy notice
+            # names it, and it exports only once that notice was shown.
+            egress = await asyncio.to_thread(
+                _kiro_export.egress_needs_written_opt_in, cfg.telemetry
+            )
         except Exception:
             # Unreadable config, or egress posture that could not be resolved:
             # fail closed rather than enabling collection whose egress posture
@@ -626,18 +714,18 @@ async def api_kirocrew_config_patch(request: web.Request) -> web.Response:
     # switch and the trust settings give an overlay-owned key. A whole-section
     # (object) value is left alone: the overlay merges INTO it key by key, so the
     # keys it does not name still take effect.
-    # The Strands provider map is a keyed change (see
-    # ``validate_strands_env_patch``), so the overlay question is asked per key it
-    # names: a reference config.local.json supplies would win over the base file
-    # and keep pointing at whatever the change removed or replaced.
-    if path_key == "agent.strands_env" and isinstance(value, dict):
+    # A harness env map is a keyed change (see ``_validate_env_patch``), so the
+    # overlay question is asked per key it names: a reference config.local.json
+    # supplies would win over the base file and keep pointing at whatever the
+    # change removed or replaced.
+    if path_key in DASHBOARD_KEYED_ENV_MAPS and isinstance(value, dict):
         for env_name in value:
-            if await asyncio.to_thread(overlay_pins, "agent", "strands_env", env_name):
+            if await asyncio.to_thread(overlay_pins, *path_key.split("."), env_name):
                 _log_sel("denied", f"{path_key}.{env_name}=overlay_owned")
                 return web.json_response(
                     {
                         "error": (
-                            f"agent.strands_env entry {env_name!r} is set in "
+                            f"{path_key} entry {env_name!r} is set in "
                             "config.local.json, which overrides this setting. Change "
                             "or remove it there."
                         ),
@@ -686,6 +774,17 @@ async def api_kirocrew_config_patch(request: web.Request) -> web.Response:
             # ("agent.model"), and 3-level ("agent.role_models.background") —
             # instead of special-cases that would clobber a whole section for a
             # 3-level key.
+            if unset:
+                # Remove the leaf only; a missing or non-object parent has nothing
+                # stored to remove. The emptied parent stays: it reads as defaults.
+                parent = data
+                for part in parts[:-1]:
+                    child = parent.get(part)
+                    if not isinstance(child, dict):
+                        return data
+                    parent = child
+                parent.pop(parts[-1], None)
+                return data
             section = data
             for part in parts[:-1]:
                 nxt = section.setdefault(part, {})
@@ -705,9 +804,9 @@ async def api_kirocrew_config_patch(request: web.Request) -> web.Response:
                 _check_default_profile_is_saved(
                     {**section, parts[-1]: value}, section.get("default_profile")
                 )
-            if path_key == "agent.strands_env":
+            if path_key in DASHBOARD_KEYED_ENV_MAPS:
                 # A keyed change, merged under the lock with the map saved now.
-                stored = merge_strands_env_patch(section.get(parts[-1]), value)
+                stored = merge_env_patch(section.get(parts[-1]), value)
             if path_key == "dashboard.update_nudge":
                 # This host's clock beside the browser's ``snoozed_until``: the
                 # unattended-apply hold counts from it (update_deferral.py).
@@ -736,9 +835,6 @@ async def api_kirocrew_config_patch(request: web.Request) -> web.Response:
             # does not adopt it away. A failed ack raises OSError and aborts the
             # write, rather than saving a value the next load would delete.
             ack_explicit_write(path_key, value)
-            # This raw write bypasses save(), which is what drops retired keys;
-            # do it here so the load-time "dropped on the next save" holds.
-            _resolution.drop_retired_section_keys(data)
             return data
 
         try:
@@ -780,7 +876,10 @@ async def api_kirocrew_config_patch(request: web.Request) -> web.Response:
             return web.json_response({"error": "failed to write config file"}, status=500)
 
     # A structured value is audited by path only; a whole record would bloat each line.
-    _log_sel("success", path_key if spec["type"] == "normalized" else f"{path_key}={value}")
+    if unset:
+        _log_sel("success", f"{path_key} unset")
+    else:
+        _log_sel("success", path_key if spec["type"] == "normalized" else f"{path_key}={value}")
 
     # Everything a running gateway does in response to this write lives behind
     # ``config.live.subscribe`` (the provider switch and role-model rebuild are

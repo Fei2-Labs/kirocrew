@@ -31,6 +31,8 @@ import { useAppSelector, useAppDispatch } from '../store'
 import { triggerRefresh } from '../store/dashboardSlice'
 import { SaveCreateLabel, scheduleLabel, scheduleMinutes } from '../utils/cronUtils'
 import { isPartlyBlocked } from '../utils/cronPartlyBlocked'
+import { runWaitingUntil } from '../utils/cronRunWait'
+import { isAutoPaused } from '../appRunState'
 import { useSortableTable } from '../hooks/useSortableTable'
 import { ResizableTableHead, SortableTableHead } from '../components/SortableHeader'
 import ExecutionsView from '../components/ExecutionsView'
@@ -41,7 +43,9 @@ import { groupJobsByFolder, loadCollapsedFolders, saveCollapsedFolders } from '.
 import type { CronFolder } from '../utils/cronFolders'
 import CronFolderHeader from '../components/CronFolderHeader'
 import CronBatchActionsMenu from '../components/CronBatchActionsMenu'
-import { useScheduleBatchActions, BatchRunConfirmDialog } from './SchedulePageBatchActions'
+import { useScheduleBatchActions, BatchRunConfirmDialog, TelegramResultNotice } from './SchedulePageBatchActions'
+import ScheduleCrewmateRosterNotice from './ScheduleCrewmateRosterNotice'
+import { JobRunText } from './SchedulePageJobRunText'
 import CronRowActions from '../components/CronRowActions'
 import AddJobSplitButton from '../components/AddJobSplitButton'
 import {
@@ -78,11 +82,11 @@ const SCHEDULE_COLUMNS = 10
 
 /**
  * The jobs table's declared min-width in px: the number in its
- * `min-w-[1194px]` class. It exists as a constant only so a user's column
+ * `min-w-[1210px]` class. It exists as a constant only so a user's column
  * resize can move it (`JOBS_TABLE_MIN_WIDTH + jobCols.extra`); the class stays
  * the default, and `SchedulePage.columnContract.test.ts` holds the two equal.
  */
-const JOBS_TABLE_MIN_WIDTH = 1194
+const JOBS_TABLE_MIN_WIDTH = 1210
 
 /**
  * The user-resizable jobs columns. Each `base` restates that column's
@@ -104,8 +108,10 @@ const JOB_COLUMNS = {
   type: { base: 116, min: 64, max: 480 },
   schedule: { base: 180, min: 80, max: 480 },
   status: { base: 104, min: 60, max: 240 },
-  lastRun: { base: 82, min: 56, max: 240 },
-  nextRun: { base: 92, min: 56, max: 240 },
+  // Wide enough for the label plus the sort arrow: the jobs open sorted by
+  // Next Run, and a narrower column ellipsized its own header ("Next R…").
+  lastRun: { base: 94, min: 56, max: 240 },
+  nextRun: { base: 96, min: 56, max: 240 },
 } satisfies Record<string, TableColumnSpec>
 
 const JOB_COLUMNS_STORAGE_KEY = 'kc:schedule:jobs-column-widths'
@@ -169,9 +175,9 @@ const fmtAgo = (ts?: number) => {
   if (!ts) return '—'
   const s = Math.floor((Date.now() / 1000) - ts)
   if (s < 60) return i18nT('pages.schedulePage.just_now')
-  if (s < 3600) return i18nT('pages.schedulePage.m_ago', { n: Math.floor(s / 60) })
-  if (s < 86400) return i18nT('pages.schedulePage.h_ago', { n: Math.floor(s / 3600) })
-  return i18nT('pages.schedulePage.d_ago', { n: Math.floor(s / 86400) })
+  // The locale words the past offset in the largest unit that fits, so a run a
+  // year ago reads `1y ago`, not `400d ago`, and matches the Next-run column.
+  return fmtRelative(ts * 1000, { numeric: 'always' })
 }
 
 const fmtIn = (ts?: number | null) => {
@@ -270,13 +276,14 @@ export function EmptyFolderChip({ folder, onRename, onDelete, error }: { folder:
       {confirming && (
         <div className="flex items-center gap-3 px-3 py-1.5 mb-1.5 text-sm rounded-md bg-danger/5 border border-danger/20">
           <span className="text-text">{i18nT('pages.schedulePage.cronFolders.confirm_delete_folder', { name: folder.name })}</span>
-          <Btn danger onClick={() => { setConfirming(false); onDelete() }}>
+          {/* The stock Btn is transparent, so on the danger tint it has no edge until hovered. */}
+          <Btn danger onClick={() => { setConfirming(false); onDelete() }} className="border-border-strong bg-bg-elevated">
             {i18nT('pages.schedulePage.cronFolders.delete_folder_named', { name: folder.name })}
           </Btn>
           {/* Cancel unmounts the row and itself with it, which would drop
               focus to the page: hand it back to the trigger, as the rename
               editor does, a frame later so the row has gone. */}
-          <Btn onClick={() => {
+          <Btn className="border-border-strong bg-bg-elevated" onClick={() => {
             setConfirming(false)
             requestAnimationFrame(() => triggerRef.current?.focus({ preventScroll: true }))
           }}>
@@ -359,7 +366,8 @@ export default function SchedulePage() {
   // "By crewmate": '' lists every job, a crewmate name lists only that
   // crewmate's own schedules (rows whose `member_id` resolves to it).
   const [crewmateFilter, setCrewmateFilter] = useState('')
-  const { data: rosterData, isError: crewmateRosterFailed, error: crewmateRosterError, refetch: reloadCrewmateRoster, isFetching: crewmateRosterReloading } = useQuery(membersRosterQuery)
+  const crewmateRosterRead = useQuery(membersRosterQuery)
+  const rosterData = crewmateRosterRead.data
   const roster = useMemo(() => (Array.isArray(rosterData) ? rosterData : []), [rosterData])
   const [selected, setSelected] = useState<CronJob | null>(null)
   /**
@@ -374,6 +382,8 @@ export default function SchedulePage() {
    * at what it was filtering.
    */
   const [detailOpen, setDetailOpen] = useState(false)
+  // The tab the detail dialog opens on: `logs` when a link asked for the run log.
+  const [detailInitialTab, setDetailInitialTab] = useState<'details' | 'logs'>('details')
   const [creating, setCreating] = useState(false)
   const [prefill, setPrefill] = useState<CronPrefill | null>(null)
   // Whether the seeded preset performs repo/issue writes (shows a notice in the create panel).
@@ -548,6 +558,8 @@ export default function SchedulePage() {
   const handleMoveJob = useCallback(async (jobId: string, folderId: string) => {
     try {
       await api.updateCron(jobId, { folder_id: folderId })
+      // Only this job's own refusal: the slot is shared with other rows' errors.
+      setActionError(prev => (prev?.id === jobId ? null : prev))
       // Auto-expand the target folder so moved job stays visible
       if (folderId) {
         setCollapsedFolders(prev => {
@@ -608,7 +620,7 @@ export default function SchedulePage() {
   }), [sanitizedJobs, cronFilter, activeCrewmate, roster])
   const filterActive = !!cronFilter || !!activeCrewmate
   const scheduleComparators = useMemo(() => ({
-    name: (a: CronJob, b: CronJob) => a.name.localeCompare(b.name),
+    name: (a: CronJob, b: CronJob) => compareText(a.name, b.name),
     // Clock time first, so `9:00 AM` precedes `1:00 PM` -- the label sorts wrongly
     // as text. Rows with no clock (raw fallback, intervals) go last, then by label.
     schedule: (a: CronJob, b: CronJob) => {
@@ -695,7 +707,7 @@ export default function SchedulePage() {
   }, [selectedIds, load])
   const confirmArmed = confirmText.trim().toLowerCase() === BULK_DELETE_TOKEN
 
-  const { batchBusy, runConfirmIds, runSkipped, batchMenuLayer, closeRunConfirm, closeBatchConfirm, applyBatch, onBatchAction } =
+  const { batchBusy, runConfirmIds, runSkipped, batchMenuLayer, closeRunConfirm, closeBatchConfirm, applyBatch, onBatchAction, sendToTelegram, telegramResult } =
     useScheduleBatchActions({ selectedJobs, running, load, setSelectedIds, setActionError, setBatchConfirm })
 
   // Open the create panel blank (from "Create your first job" / "Add Job").
@@ -703,20 +715,22 @@ export default function SchedulePage() {
   // Open the create panel seeded from a pre-canned schedule card.
   const openPreset = useCallback((p: SchedulePreset) => { setSelected(null); setDetailOpen(false); setPrefill({ ...p.prefill, sourcePreset: p.id, sourceTemplatePrompt: presetCanonicalPrompt(p.id) }); setPrefillWrites(!!p.writes); setPrefillNonce(n => n + 1); setCreating(true) }, [])
   // Open the detail dialog on a job (row click / calendar entry click).
-  const openDetail = useCallback((job: CronJob) => { setCreating(false); setPrefill(null); setSelected(job); setDetailOpen(true) }, [])
+  const openDetail = useCallback((job: CronJob, tab: 'details' | 'logs' = 'details') => { setCreating(false); setPrefill(null); setSelected(job); setDetailInitialTab(tab); setDetailOpen(true) }, [])
   // `?job=<id>` opens that job's detail once the list has loaded, then drops the
   // param so a reload or Back does not reopen it. A Crewmate Profile's schedule
   // row links here; an id that no longer exists simply lands on the list.
+  // `&tab=logs` opens the dialog on that job's run log.
   const [searchParams, setSearchParams] = useSearchParams()
   const deepLinkJob = searchParams.get('job')
+  const deepLinkTab = searchParams.get('tab') === 'logs' ? 'logs' : 'details'
   useEffect(() => {
     // A failed list read has not answered whether the requested job exists.
     // Preserve the param so a successful retry can still resolve it.
     if (!deepLinkJob || loading || loadError) return
     const job = jobs.find((j) => j.id === deepLinkJob)
-    if (job) openDetail(job)
-    setSearchParams((prev) => { const next = new URLSearchParams(prev); next.delete('job'); return next }, { replace: true })
-  }, [deepLinkJob, loading, loadError, jobs, openDetail, setSearchParams])
+    if (job) openDetail(job, deepLinkTab)
+    setSearchParams((prev) => { const next = new URLSearchParams(prev); next.delete('job'); next.delete('tab'); return next }, { replace: true })
+  }, [deepLinkJob, deepLinkTab, loading, loadError, jobs, openDetail, setSearchParams])
   // Dismiss the dialog. `selected` survives on purpose — see its declaration.
   const closeDetail = useCallback(() => { setDetailOpen(false); setCreating(false); setPrefill(null); setPrefillWrites(false) }, [])
   // The dialog is bound to `selected` existing, so a job deleted underneath us
@@ -786,22 +800,7 @@ export default function SchedulePage() {
           )}
           {/* Only when a listed job needs the roster: with no crewmate job the
               failed read costs the page nothing worth reporting. */}
-          {crewmateRosterFailed && jobs.some(j => j.member_id) && !detailDialogOpen && (
-            <div className="flex flex-wrap items-center gap-2 mb-3">
-              {/* askAgent on: the job dialog is closed, so no job draft can be lost. */}
-              <ErrorNotice
-                variant="inline"
-                className="flex-1 min-w-0"
-                title={i18nT('pages.membersPage.roster_load_failed')}
-                message={queryErrorMessage(crewmateRosterError)}
-                askAgent
-                testId="schedule-crewmate-roster-error"
-              />
-              <Btn onClick={() => void reloadCrewmateRoster()} disabled={crewmateRosterReloading} aria-busy={crewmateRosterReloading}>
-                {i18nT('pages.schedulePage.retry')}
-              </Btn>
-            </div>
-          )}
+          <ScheduleCrewmateRosterNotice read={crewmateRosterRead} show={jobs.some(j => j.member_id) && !detailDialogOpen} errorMessage={queryErrorMessage} />
           {lateFailures.map(f => (
             <ErrorNotice
               key={f.id}
@@ -932,6 +931,7 @@ export default function SchedulePage() {
                         setActionError({ id: 'batch-move', msg: i18nT('pages.schedulePage.cronFolders.batch_move_failed', { count: failedIds.length, total: ids.length }) })
                       } else {
                         setSelectedIds(new Set())
+                        setActionError(prev => (prev?.id === 'batch-move' ? null : prev))
                       }
                       if (folderId) {
                         setCollapsedFolders(prev => {
@@ -945,6 +945,7 @@ export default function SchedulePage() {
                       await load()
                     }}
                     onNewFolder={handleNewFolder}
+                    onSendToTelegram={sendToTelegram}
                   />
                 </div>
               )}
@@ -985,6 +986,7 @@ export default function SchedulePage() {
             {actionError?.id === 'batch-action' && (
               <ErrorNotice className="mb-2" message={actionError.msg} askAgent testId="schedule-batch-action-error" />
             )}
+            {actionError?.id === 'batch-telegram' && <TelegramResultNotice failed={actionError.msg} result={telegramResult} />}
             {/* `table-fixed`: the column widths below are a CONTRACT, not a
                 hint. With auto layout a single long cell (an agent name, a cron
                 expression) widens the whole table past its container and the
@@ -1026,7 +1028,7 @@ export default function SchedulePage() {
                 column, and restates the rule above mechanically: the px
                 columns moved by `extra`, so min-width moves by the same
                 amount and Message keeps its floor. */}
-            <Table className="table-fixed min-w-[1194px]" style={jobCols.extra ? { minWidth: JOBS_TABLE_MIN_WIDTH + jobCols.extra } : undefined} aria-label={i18nT('pages.schedulePage.jobs_table')} {...uiLocation('schedule.job-list', attachJobsTable)}>
+            <Table className="table-fixed min-w-[1210px]" style={jobCols.extra ? { minWidth: JOBS_TABLE_MIN_WIDTH + jobCols.extra } : undefined} aria-label={i18nT('pages.schedulePage.jobs_table')} {...uiLocation('schedule.job-list', attachJobsTable)}>
               <TableHeader>
                 <TableRow className="hover:bg-transparent">
                   <TableHead className="w-[36px] px-2 text-center">
@@ -1052,8 +1054,8 @@ export default function SchedulePage() {
                   <SortableTableHead label={i18nT('pages.schedulePage.schedule')} sortKey="schedule" sort={schedSort} onToggle={toggleSchedSort} className="w-[180px] relative" style={jobCols.style('schedule')} resizer={jobCols.resizer('schedule')} />
                   <TableHead>{i18nT('pages.schedulePage.message')}</TableHead>
                   <SortableTableHead label={i18nT('pages.schedulePage.status')} sortKey="status" sort={schedSort} onToggle={toggleSchedSort} className="w-[104px] relative" style={jobCols.style('status')} resizer={jobCols.resizer('status')} />
-                  <SortableTableHead label={i18nT('pages.schedulePage.last_run')} sortKey="lastRun" sort={schedSort} onToggle={toggleSchedSort} className="w-[82px] relative" style={jobCols.style('lastRun')} resizer={jobCols.resizer('lastRun')} />
-                  <SortableTableHead label={i18nT('pages.schedulePage.next_run')} sortKey="nextRun" sort={schedSort} onToggle={toggleSchedSort} className="w-[92px] relative" style={jobCols.style('nextRun')} resizer={jobCols.resizer('nextRun')} />
+                  <SortableTableHead label={i18nT('pages.schedulePage.last_run')} sortKey="lastRun" sort={schedSort} onToggle={toggleSchedSort} className="w-[94px] relative" style={jobCols.style('lastRun')} resizer={jobCols.resizer('lastRun')} />
+                  <SortableTableHead label={i18nT('pages.schedulePage.next_run')} sortKey="nextRun" sort={schedSort} onToggle={toggleSchedSort} className="w-[96px] relative" style={jobCols.style('nextRun')} resizer={jobCols.resizer('nextRun')} />
                   {/* 176px, not 164: under `table-fixed` a column width is a
                       CONTRACT, so a cell whose controls need more than it spills
                       OUT of the table instead of widening it. The three inline
@@ -1199,7 +1201,7 @@ export default function SchedulePage() {
                     without it. */}
                 <TableCell className="truncate" title={j.schedule}>{scheduleLabel(j)}{j.timezone && <span className="block truncate text-[11px] text-muted">{jobZoneCaption(j)}</span>}{j.strict_schedule && <span className="flex items-center gap-1 text-[11px] text-muted" title={i18nT('pages.schedulePage.enable_strict_schedule_no_jitter')} data-testid="schedule-strict-badge"><Clock size={11} className="shrink-0" aria-hidden="true" />{i18nT('pages.schedulePage.strict_badge')}</span>}</TableCell>
                 <TableCell className="align-top"><CollapsibleMessage message={j.script ? j.script : j.command ? j.command : j.safeMessage} /></TableCell>
-                <TableCell title={j.last_error ? '' : j.last_result || ''}><span className="block truncate">{j.is_running ? <Badge variant="ok"><span className="inline-block w-1.5 h-1.5 rounded-full bg-ok animate-pulse mr-1 align-middle" />{i18nT('pages.schedulePage.running')}</Badge> : j.enabled ? (j.last_status === 'ok' ? <Badge variant="ok">{i18nT('pages.schedulePage.ok')}</Badge> : isPartlyBlocked(j) ? <Badge variant="warn" title={`${i18nT('pages.schedulePage.partial_hint')}\n${j.last_error || ''}`}>{i18nT('pages.schedulePage.partial')}</Badge> : j.last_status === 'error' ? <Badge variant="err">{i18nT('pages.schedulePage.error')}</Badge> : <Badge variant="ok">{i18nT('pages.schedulePage.ready')}</Badge>) : <Badge variant="warn">{i18nT('pages.schedulePage.paused')}</Badge>}</span></TableCell>
+                <TableCell title={j.last_error ? '' : j.last_result || ''}><span className="block truncate">{runWaitingUntil(j) !== null ? <Badge variant="muted" title={i18nT('pages.schedulePage.waiting_to_start_hint')} data-testid="cron-waiting-badge">{i18nT('pages.schedulePage.waiting_to_start')}</Badge> : j.is_running ? <Badge variant="ok"><span className="inline-block w-1.5 h-1.5 rounded-full bg-ok animate-pulse mr-1 align-middle" />{i18nT('pages.schedulePage.running')}</Badge> : j.enabled ? (j.never_runs ? <Badge variant="warn" className="whitespace-normal max-w-full rounded-lg leading-tight" title={i18nT('pages.schedulePage.never_runs_hint')} data-testid="cron-never-runs-badge">{i18nT('pages.schedulePage.never_runs')}</Badge> : j.last_status === 'ok' ? <Badge variant="ok">{i18nT('pages.schedulePage.ok')}</Badge> : isPartlyBlocked(j) ? <Badge variant="warn" title={`${i18nT('pages.schedulePage.partial_hint')}\n${j.last_error || ''}`}>{i18nT('pages.schedulePage.partial')}</Badge> : j.last_status === 'error' ? <Badge variant="err">{i18nT('pages.schedulePage.error')}</Badge> : <Badge variant="ok">{i18nT('pages.schedulePage.ready')}</Badge>) : isAutoPaused(j) ? <Badge variant="err" className="whitespace-normal max-w-full rounded-lg leading-tight">{i18nT('pages.membersPage.schedule_state_auto_paused', { count: j.consecutive_failures })}</Badge> : <Badge variant="warn">{i18nT('pages.schedulePage.paused')}</Badge>}</span>{runWaitingUntil(j) !== null && <span className="block whitespace-normal text-[11px] leading-tight text-muted" data-testid="cron-waiting-starts-by">{i18nT('pages.schedulePage.starts_by', { time: fmtTime(runWaitingUntil(j)) })}</span>}</TableCell>
                 <TableCell className="text-muted">
                   <span className="block truncate">{fmtAgo(j.last_run_ts)}</span>
                   {/* Retry telemetry for the LAST run only: a job that needed
@@ -1246,6 +1248,11 @@ export default function SchedulePage() {
                       {backoffNote && (
                         <span className="block whitespace-normal text-[11px] leading-tight text-warn">{backoffNote}</span>
                       )}
+                      {/* A schedule that matches no date (Feb 30) has no next run
+                          to show: a short note here, the full sentence on the badge. */}
+                      {j.never_runs && (
+                        <span className="block whitespace-normal text-[11px] leading-tight text-warn" data-testid="cron-never-runs-note">{i18nT('pages.schedulePage.never_runs_note')}</span>
+                      )}
                     </TableCell>
                   )
                 })()}
@@ -1265,7 +1272,7 @@ export default function SchedulePage() {
                   {jobsTableEdges.right && <div aria-hidden="true" className="pointer-events-none absolute left-0 top-0 bottom-0 w-px bg-border" />}
                   <div className="flex items-center gap-1.5">
                     {j.is_running
-                      ? <span title={i18nT('pages.schedulePage.cancel_running_execution')}><Btn danger onClick={() => { if (!cancelling.has(j.id)) cancelRun(j.id) }} aria-disabled={cancelling.has(j.id) || undefined} aria-busy={cancelling.has(j.id) || undefined} className="relative aria-disabled:cursor-progress">{cancelling.has(j.id) && <Loader2 aria-hidden className="absolute inset-0 m-auto lucide-inline motion-safe:animate-spin" />}<span className={cancelling.has(j.id) ? 'opacity-0' : undefined}>{i18nT('pages.schedulePage.cancel')}</span></Btn></span>
+                      ? <span title={runWaitingUntil(j) !== null ? i18nT('pages.schedulePage.cancel_waiting_run') : i18nT('pages.schedulePage.cancel_running_execution')}><Btn danger onClick={() => { if (!cancelling.has(j.id)) cancelRun(j.id) }} aria-disabled={cancelling.has(j.id) || undefined} aria-busy={cancelling.has(j.id) || undefined} className="relative aria-disabled:cursor-progress">{cancelling.has(j.id) && <Loader2 aria-hidden className="absolute inset-0 m-auto lucide-inline motion-safe:animate-spin" />}<span className={cancelling.has(j.id) ? 'opacity-0' : undefined}>{i18nT('pages.schedulePage.cancel')}</span></Btn></span>
                       : <span title={j.enabled ? i18nT('pages.schedulePage.run_now_2') : i18nT('pages.schedulePage.resume_to_run')}><Btn onClick={() => { if (!running.has(j.id)) runNow(j.id) }} disabled={!j.enabled} aria-disabled={running.has(j.id) || undefined} aria-busy={running.has(j.id) || undefined} className="relative aria-disabled:cursor-progress" {...uiLocation('schedule.row-run')}>{running.has(j.id) && <Loader2 aria-hidden className="absolute inset-0 m-auto lucide-inline motion-safe:animate-spin" />}<span className={running.has(j.id) ? 'opacity-0' : undefined}>{i18nT('pages.schedulePage.run')}</span></Btn></span>}
                     {/* The armed state must explain itself IN THE LABEL: the
                         `title` tooltip below is hover-only, so on touch it does
@@ -1339,6 +1346,7 @@ export default function SchedulePage() {
           <JobDetailDialog
             key={creating ? (prefill ? `preset#${prefillNonce}` : 'new') : selected?.id}
             job={creating ? undefined : selected || undefined}
+            initialTab={creating ? 'details' : detailInitialTab}
             prefill={creating ? prefill || undefined : undefined}
             prefillWrites={creating && !!prefill && prefillWrites}
             agents={agents}
@@ -1395,7 +1403,7 @@ export default function SchedulePage() {
       />
 
       <Dialog open={batchConfirm} onOpenChange={next => { if (!next && !batchDeleting) closeBatchConfirm() }}>
-        <DialogContent maxWidth={460}>
+        <DialogContent maxWidth={460} onCloseAutoFocus={batchMenuLayer.onDialogCloseAutoFocus}>
           <DialogHeader>
             <Trash2 size={16} className="text-danger shrink-0" aria-hidden="true" />
             <DialogTitle>
@@ -1455,7 +1463,7 @@ export default function SchedulePage() {
         </DialogContent>
       </Dialog>
 
-      <BatchRunConfirmDialog ids={runConfirmIds} skipped={runSkipped} busy={batchBusy} onClose={closeRunConfirm} onConfirm={ids => void applyBatch('run', ids)} />
+      <BatchRunConfirmDialog ids={runConfirmIds} skipped={runSkipped} busy={batchBusy} onClose={closeRunConfirm} onCloseAutoFocus={batchMenuLayer.onDialogCloseAutoFocus} onConfirm={ids => void applyBatch('run', ids)} />
     </div>
   )
 }
@@ -1667,9 +1675,11 @@ export function JobSecretsPanel({ job, onSaved }: { job: CronJob; onSaved: () =>
             >
               {i18nT('pages.schedulePage.secrets_approve')}
             </SendBtn>
+            {/* The stock Btn is transparent, so on the warn tint it has no edge until hovered. */}
             <Btn
               danger
               disabled={busy}
+              className="border-border-strong bg-bg-elevated"
               onClick={() =>
                 act({
                   deny_pending: true,
@@ -1805,16 +1815,15 @@ function TemplateUpdatedNotice({ job }: { job: CronJob }) {
 /** `confirmed`: the server refused the save, so it was not saved. */
 type LateSaveFailure = { name: string; message: string; confirmed: boolean }
 
-function JobDetailDialog({ job, prefill, prefillWrites, agents, defaultAgent, rosterFailure, onClose, onChanged, onDirtyChange, onLateFailure }: {
-  job?: CronJob; prefill?: CronPrefill; prefillWrites?: boolean; agents: KiroCrewAgent[]; defaultAgent: string; rosterFailure?: { reloading: boolean; onReload: () => void }; onClose: () => void; onChanged: () => void; onDirtyChange: (dirty: boolean) => void; onLateFailure: (f: LateSaveFailure) => void
+function JobDetailDialog({ job, initialTab = 'details', prefill, prefillWrites, agents, defaultAgent, rosterFailure, onClose, onChanged, onDirtyChange, onLateFailure }: {
+  job?: CronJob; initialTab?: 'details' | 'logs'; prefill?: CronPrefill; prefillWrites?: boolean; agents: KiroCrewAgent[]; defaultAgent: string; rosterFailure?: { reloading: boolean; onReload: () => void }; onClose: () => void; onChanged: () => void; onDirtyChange: (dirty: boolean) => void; onLateFailure: (f: LateSaveFailure) => void
 }) {
   const [confirmDelete, setConfirmDelete] = useState(false)
   const [deleting, setDeleting] = useState(false)
   const [saving, setSaving] = useState(false)
   const [panelError, setPanelError] = useState<string | null>(null)
   const [deleteError, setDeleteError] = useState<string | null>(null)
-  const [detailTab, setDetailTab] = useState<'details' | 'logs'>('details')
-  useEffect(() => { setDetailTab('details') }, [job?.id])
+  const [detailTab, setDetailTab] = useState<'details' | 'logs'>(initialTab)
   const submitRef = useRef<(() => void) | null>(null)
   // Closing never cancels a request, so an answer can arrive after this dialog
   // is gone. It still refreshes the list, but only a live dialog closes: a late
@@ -1858,7 +1867,7 @@ function JobDetailDialog({ job, prefill, prefillWrites, agents, defaultAgent, ro
           </div>
         )}
         {detailTab === 'logs' && job ? (
-          <JobLogsView jobId={job.id} jobName={job.name} canHideIdle={!!job.script} isRunning={job.is_running} runningSince={job.running_since} cancelError={panelError} onCancel={async () => { setPanelError(null); try { await api.cancelCron(job.id); onSaved() } catch (e: unknown) { setPanelError(e instanceof Error ? e.message : i18nT('pages.schedulePage.failed')) } }} />
+          <JobLogsView jobId={job.id} jobName={job.name} canHideIdle={!!job.script} isRunning={job.is_running} runningSince={job.running_since} waitingUntil={runWaitingUntil(job)} cancelError={panelError} onCancel={async () => { setPanelError(null); try { await api.cancelCron(job.id); onSaved() } catch (e: unknown) { setPanelError(e instanceof Error ? e.message : i18nT('pages.schedulePage.failed')) } }} />
         ) : (
           <>
             {job && <TemplateUpdatedNotice job={job} />}
@@ -1873,54 +1882,7 @@ function JobDetailDialog({ job, prefill, prefillWrites, agents, defaultAgent, ro
             <ErrorNotice message={panelError} testId="schedule-job-panel-error" />
             {job?.script && <ScriptSourcePanel jobId={job.id} />}
             {job && job.script && <JobSecretsPanel job={job} onSaved={onSaved} />}
-            {/* The run's persisted `last_error` is an error by origin (the job
-                FAILED), so it takes the shared surface with the 'Last Error'
-                label as its title. `whitespace-pre-wrap` on the notice body
-                keeps the log's line structure; `font-mono` keeps it reading as
-                output rather than prose.
-
-                NOT gated on `script`: a `command` job fails the same way and
-                carries the same `last_error`, and gating the only in-page
-                surface on the job's TYPE left that reader with the row's
-                `title=` tooltip alone -- invisible on touch, unreadable to a
-                screen reader, and no hand-off. The failure decides the
-                surface, never the shape of the job that produced it. */}
-            {job?.last_error && (
-              <>
-                {/* No hand-off: JobForm draft */}
-                {/* A `last_error` is often a multi-frame Python traceback. The
-                    cap is viewport-relative (`min(45vh, 420px)`), not a fixed
-                    200px: a 200px window crushes a traceback to a few lines
-                    that scroll under the fold, so the one line naming the
-                    failure is the half the reader loses. 45vh uses the dialog's
-                    own `max-h-[86vh]` height, the 420px ceiling stops it
-                    dominating a tall screen, and it still scrolls internally
-                    for anything longer.
-
-                    `shrink-0` is load-bearing: this notice is a direct
-                    `overflow-y-auto` flex child of the column-flex DialogBody,
-                    which gives it an automatic `min-height: 0`, so the column
-                    squeezes it to its content's min-content height (~16px, one
-                    line) regardless of `max-height`. Measured in a running
-                    instance: without `shrink-0` the box renders 16px against a
-                    499px traceback; with it, the full height the cap allows. */}
-                <ErrorNotice
-                  title={i18nT('pages.schedulePage.last_error')}
-                  message={job.last_error}
-                  className="shrink-0 max-h-[min(45vh,420px)] overflow-y-auto font-mono"
-                  testId="schedule-job-last-error"
-                />
-              </>
-            )}
-            {job && !job.last_error && job.last_result && (
-              <div className="flex flex-col gap-1.5">
-                <div className="text-[12px] text-muted font-medium">{i18nT('pages.schedulePage.last_output')}</div>
-                {/* Same viewport-relative cap as the Last Error notice above
-                    (#21061): a fixed 200px left most of a long output behind
-                    the inner scrollbar. */}
-                <pre data-testid="schedule-job-last-output" className="text-[12px] font-mono whitespace-pre-wrap break-words rounded border px-2.5 py-2 shrink-0 max-h-[min(45vh,420px)] overflow-y-auto bg-bg-elevated border-border text-text">{job.last_result}</pre>
-              </div>
-            )}
+            {job && <JobRunText job={job} />}
             {job?.last_run_ts && (
               <div className="flex flex-col gap-1.5">
                 <div className="text-[12px] text-muted font-medium">{i18nT('pages.schedulePage.last_run')}</div>

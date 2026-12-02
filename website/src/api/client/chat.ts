@@ -5,7 +5,7 @@
  * links, the send wire, and the composer autocomplete read.
  */
 
-import type { ChatSlot, ChatSlotDetailResponse, CrewPause, CrewTimeline, CrewWorker, CrewWorkerRecap, SideSnapshot } from '../../types'
+import type { ChatMessage, ChatSlot, ChatSlotDetailResponse, CrewPause, CrewTimeline, CrewWorker, CrewWorkerRecap, SideSnapshot } from '../../types'
 import type { SessionSummary } from '../../types/sessionSummary'
 import type { DynamicDashboardCard } from '../../types/dynamicDashboard'
 import { getStoredConsent } from '../../utils/themeConsent'
@@ -17,7 +17,89 @@ import { TAB_ID } from '../tabId'
 import { takeSessionFolderNotice } from '../../lib/sessionFolderNotice'
 import { clearCrewSteerNotice, noteCrewSteerReceipt } from '../../lib/crewSteerNotice'
 import { activeLocale } from '../../i18n/format'
+import { ApiError } from '../apiError'
+import { isEmbedCursor, mergeEmbedRead } from '../../app-sdk/embedIncrementalRead'
+import { nextPromptAboveRead, notePromptAbove } from '../promptAbove'
 import type { ClientTransport } from './transport'
+
+/** `GET /api/chat/slots/{slot}/history/search`: `files` keeps messages with an
+ *  attached file, `images` those showing an image, `links` those with a web link. */
+export type ChatHistoryKind = '' | 'files' | 'images' | 'links' | 'videos' | 'pdfs' | 'html' | 'widgets' | 'pinned'
+
+export interface ChatHistorySearchParams {
+  q?: string
+  kind?: ChatHistoryKind
+  /** Epoch seconds; `until` is exclusive. */
+  since?: number
+  until?: number
+  /** Resume below this row index: a previous reply's `next_before`. */
+  before?: number
+}
+
+export interface ChatHistoryHit {
+  /** The row's place in the transcript, which `chatHistoryAround` reads by. */
+  index: number
+  /** `file`: a sent file's card (`file_send`), found in a session chat only. */
+  role: 'user' | 'assistant' | 'file'
+  ts?: string
+  mid?: string
+  /** A user row's sender stamps (`author`, `turnActor`, `appLabel`), so the hit
+   *  names an app or a teammate the way the transcript does. */
+  meta?: Record<string, unknown>
+  snippet: string
+  /** Attached files that are not pictures. */
+  file_count?: number
+  link_count?: number
+  /** Pictures: attached image files and images the message shows. */
+  image_count?: number
+  /** Local paths of the first few pictures, for thumbnails. */
+  images?: string[]
+  /** Videos, PDFs and HTML files, each with the first few file names. */
+  video_count?: number
+  video_names?: string[]
+  pdf_count?: number
+  pdf_names?: string[]
+  html_count?: number
+  html_names?: string[]
+  /** Widgets in a reply, with the first few titles. */
+  widget_count?: number
+  widget_titles?: string[]
+}
+
+export interface ChatHistorySearchResponse {
+  hits: ChatHistoryHit[]
+  /** Where the next step resumes; null when nothing older is left. */
+  next_before: number | null
+  total: number
+  /** Per `kind` (`''` for all): the rows this step scanned that match the
+   *  query and day with that kind. Absent on a reply that scanned nothing. */
+  counts?: Partial<Record<ChatHistoryKind, number>>
+  /** Opaque name of the row layout `index` and `next_before` address; another value means the rows moved.
+   *  Absent on the early empty reply, which reads no rows. */
+  row_layout?: string
+}
+
+/** `history/counts`: every tab's count over the chat's whole history. */
+export interface ChatHistoryCountsResponse {
+  counts: Partial<Record<ChatHistoryKind, number>>
+  total: number
+  /** False when the server stopped at its row budget before the first row. */
+  complete: boolean
+  /** True while the chat's search cache is being built: these counts came
+   *  from a row walk, and a read once the build is done can differ. */
+  indexing?: boolean
+}
+
+export interface ChatHistoryAroundResponse {
+  messages: ChatMessage[]
+  start: number
+  end: number
+  total: number
+  /** False at the first row or at the chat's display floor. */
+  has_earlier: boolean
+  /** Opaque name of the row layout `start` and `end` address; another value means the rows moved. */
+  row_layout: string
+}
 
 /** Shared Crew first-submit-wins fields of one send (see `api/sendRace.ts`). */
 export interface SendRaceFields {
@@ -49,7 +131,85 @@ function themeConsentSha(colorTheme?: string): string | null {
   return stored
 }
 
+/** `closed_omitted`: the root's closed workers the answer left out, older than every
+ *  closed one it lists (it lists the newest `closed_limit`, 200 unless asked). */
+type CrewWorkersAnswer = { root: string; workers: CrewWorker[]; root_closed?: boolean; root_title?: string; root_kind?: 'mate'; paused?: CrewPause; closed_omitted?: number }
+/** The last answer and ETag of each root's worker list, for If-None-Match. */
+const crewWorkersEtags = new Map<string, { etag: string; data: CrewWorkersAnswer }>()
+
+/** The newest slot-detail page last read per slot, the limit it was read with,
+ *  the cursor the server issued for it, and that response's ETag. The next read
+ *  of that slot echoes the cursor and gets back only the rows from `since` on
+ *  while the rows before it still render the same, and a 304 when even those are
+ *  unchanged, so a turn-end or reconnect refresh that missed nothing costs no
+ *  body instead of a whole page. Capped so the pages held stay a few MB. */
+const HELD_PAGES_MAX = 6
+const heldPages = new Map<string, { page: ChatSlotDetailResponse; limit: number; etag: string | null }>()
+
+type SlotDetailRead = (query: Record<string, string>, etag: string | null) => Promise<{ page: ChatSlotDetailResponse | null; etag: string | null }>
+
+/** Read the newest page of `slot`, echoing the held cursor when there is one.
+ *
+ *  Every read asks for the caller's own `limit`, so a held cursor never changes
+ *  how many rows come back. The server owns every decision about whether the
+ *  held rows are still current (see `slot_detail_delta`): an edit, rewind,
+ *  rotation, redaction change, a different slot behind the same key, or a window
+ *  reaching older than the held span is answered with a whole page, which
+ *  replaces what is held. This side only drops the cursor and reads whole when
+ *  the server refuses it (400) or a delta does not fit the held rows
+ *  (`mergeEmbedRead` returns null), so a rejected cursor never shows a partial
+ *  page. The page returned is always a whole one, so no caller sees a delta.
+ *
+ *  A read narrower than the held one (a one-row probe, a hover preview) is a
+ *  plain read and leaves the held page alone, so it cannot turn the next
+ *  refresh into a whole read. */
+async function readNewestPage(slot: string, limit: number, read: SlotDetailRead): Promise<ChatSlotDetailResponse> {
+  const held = heldPages.get(slot)
+  const sent = held && isEmbedCursor(held.page.cursor) ? held.page.cursor : null
+  if (held && sent && limit < held.limit) {
+    const plain = await read({ limit: String(limit) }, null)
+    return plain.page as ChatSlotDetailResponse
+  }
+  let page: ChatSlotDetailResponse | null = null
+  let etag: string | null = null
+  if (held && sent) {
+    try {
+      const res = await read({ limit: String(limit), from: String(sent.from), since: String(sent.since), digest: sent.digest }, limit === held.limit ? held.etag : null)
+      // A 304 answers the same query with the same body as last time: the held page.
+      page = res.page === null ? held.page : mergeEmbedRead(held.page, sent, res.page)
+      etag = res.etag
+    } catch (e) {
+      if (!(e instanceof ApiError) || e.status !== 400) throw e
+    }
+  }
+  heldPages.delete(slot)
+  if (page === null) {
+    const res = await read({ limit: String(limit), cursor: '1' }, null)
+    page = res.page as ChatSlotDetailResponse
+    etag = res.etag
+  }
+  if (page.delta !== undefined) page = { ...page, delta: undefined }
+  if (isEmbedCursor(page.cursor)) {
+    heldPages.set(slot, { page, limit, etag })
+    if (heldPages.size > HELD_PAGES_MAX) heldPages.delete(heldPages.keys().next().value as string)
+  }
+  return page
+}
+
 export function createChatEndpoints({ post, put, del, patch, j, jAccepted, jfetch: fetch, sessionKeyHeader: _sk, sendResponseAuthRecovery }: ClientTransport) {
+  // A bounded page also asks for the newest prompt above it (`prompt_above=1`)
+  // and records the answer for the pinned-prompt banner (api/promptAbove). The
+  // whole-history read has nothing above it, so it does not ask.
+  const plainSlotDetail = async (slot: string, limit?: number, before?: number, signal?: AbortSignal): Promise<ChatSlotDetailResponse> => {
+    const p = new URLSearchParams()
+    if (limit) p.set('limit', String(limit))
+    if (before !== undefined) p.set('before', String(before))
+    if (limit) p.set('prompt_above', '1')
+    const seq = nextPromptAboveRead()
+    const page: ChatSlotDetailResponse = await fetch(chatSlotDetailPath(slot) + '?' + p, { signal }).then(j)
+    notePromptAbove(slot, page, seq)
+    return page
+  }
   const summaries = {
     /** Intent summary for the chat summary panel.
      *
@@ -72,6 +232,32 @@ export function createChatEndpoints({ post, put, del, patch, j, jAccepted, jfetc
       fetch('/api/chat/slots/' + encodeURIComponent(slot) + '/summary', {
         method: 'POST',
       }).then(j) as Promise<SessionSummary>,
+    /** One step of the chat's history search window: hits newest first from
+     *  `before` down. Never touches the chat's loaded window. */
+    chatHistorySearch: (slot: string, params: ChatHistorySearchParams, signal?: AbortSignal) => {
+      const qs = new URLSearchParams()
+      if (params.q) qs.set('q', params.q)
+      if (params.kind) qs.set('kind', params.kind)
+      if (params.since !== undefined) qs.set('since', String(params.since))
+      if (params.until !== undefined) qs.set('until', String(params.until))
+      if (params.before !== undefined) qs.set('before', String(params.before))
+      return fetch('/api/chat/slots/' + encodeURIComponent(slot) + '/history/search?' + qs, signal ? { signal } : undefined)
+        .then(j) as Promise<ChatHistorySearchResponse>
+    },
+    /** Every tab's count for a query and day, over the whole chat: one read
+     *  shared by every tab, so a tab switch never changes a count. */
+    chatHistoryCounts: (slot: string, params: Pick<ChatHistorySearchParams, 'q' | 'since' | 'until'>, signal?: AbortSignal) => {
+      const qs = new URLSearchParams()
+      if (params.q) qs.set('q', params.q)
+      if (params.since !== undefined) qs.set('since', String(params.since))
+      if (params.until !== undefined) qs.set('until', String(params.until))
+      return fetch('/api/chat/slots/' + encodeURIComponent(slot) + '/history/counts?' + qs, signal ? { signal } : undefined)
+        .then(j) as Promise<ChatHistoryCountsResponse>
+    },
+    /** Rows `[start, end)`, or a range centred on `mid` at its current position. */
+    chatHistoryAround: (slot: string, start: number, end: number, signal?: AbortSignal, mid?: string) =>
+      fetch('/api/chat/slots/' + encodeURIComponent(slot) + '/history/around?start=' + start + '&end=' + end + (mid ? '&mid=' + encodeURIComponent(mid) : ''), signal ? { signal } : undefined)
+        .then(j) as Promise<ChatHistoryAroundResponse>,
   }
 
   const slotList = {
@@ -85,8 +271,20 @@ export function createChatEndpoints({ post, put, del, patch, j, jAccepted, jfetc
      *  through another worker (`GET /api/chat/slots/{root}/crew-workers`). */
     /** A closed root (its tab gone) still answers, from saved data:
      *  `root_closed: true` and its saved `root_title`. */
-    crewWorkers: (root: string): Promise<{ root: string; workers: CrewWorker[]; root_closed?: boolean; root_title?: string; root_kind?: 'mate'; paused?: CrewPause }> =>
-      fetch('/api/chat/slots/' + encodeURIComponent(root) + '/crew-workers').then(j),
+    crewWorkers: async (root: string, closedLimit?: number): Promise<CrewWorkersAnswer> => {
+      // Revalidate with the last ETag (sent as received, weak `W/` prefix included:
+      // If-None-Match compares weakly). A 304 means unchanged: keep the cached list.
+      // The tag is a digest of the body, so another `closed_limit` matches only an identical list.
+      const hit = crewWorkersEtags.get(root)
+      const query = closedLimit === undefined ? '' : '?closed_limit=' + closedLimit
+      const r = await fetch('/api/chat/slots/' + encodeURIComponent(root) + '/crew-workers' + query, hit ? { headers: { 'If-None-Match': hit.etag } } : undefined)
+      if (r.status === 304 && hit) return hit.data
+      const data: CrewWorkersAnswer = await j(r)
+      const etag = r.headers?.get('etag')
+      if (etag) crewWorkersEtags.set(root, { etag, data })
+      else crewWorkersEtags.delete(root)
+      return data
+    },
     /** One session's recap under its root, from the ledger and its crew log only
      *  (`GET .../crew-workers/{worker}/recap`). No model call. */
     crewWorkerRecap: (root: string, worker: string): Promise<CrewWorkerRecap> =>
@@ -173,16 +371,39 @@ export function createChatEndpoints({ post, put, del, patch, j, jAccepted, jfetc
     unlinkSourceLink: (slot: string, identity: string, expect: string): Promise<{ ok?: boolean; dismissed?: boolean; source_links_total?: number; error?: string; code?: string }> =>
       del('/api/chat/slots/' + encodeURIComponent(slot) + '/source-links/' + encodeURIComponent(identity)
         + '?expect=' + encodeURIComponent(expect)).then(j),
-    chatSlotDetail: (slot: string, limit?: number, before?: number, signal?: AbortSignal): Promise<ChatSlotDetailResponse> => {
-      if (isLookPreviewFrame()) return Promise.resolve({ key: slot, ...lookPreviewSlotDetail() })
-      const p = new URLSearchParams()
-      if (limit) p.set('limit', String(limit))
-      if (before !== undefined) p.set('before', String(before))
-      return fetch(chatSlotDetailPath(slot) + '?' + p, { signal }).then(j)
+    chatSlotDetail: async (slot: string, limit?: number, before?: number, signal?: AbortSignal): Promise<ChatSlotDetailResponse> => {
+      if (isLookPreviewFrame()) return { key: slot, ...lookPreviewSlotDetail() }
+      // Only the newest bounded page is incremental: an older page (`before`) or
+      // the whole-history read has no cursor to echo.
+      if (before !== undefined || !limit) return plainSlotDetail(slot, limit, before, signal)
+      const seq = nextPromptAboveRead()
+      const page = await readNewestPage(slot, limit, async (query, etag) => {
+        // `page_bytes=1`: a cursor page is cut by the server's byte budget like a
+        // plain one. Safe here because this store pages older with
+        // `before=next_before`; the app-sdk embed does not, so it never sends it.
+        const q = new URLSearchParams(query)
+        // The page reads also ask for the prompt above them; a narrower probe
+        // (a hover preview, a one-row check) is not a page the banner reads.
+        if (q.has('cursor') || q.has('digest')) {
+          q.set('page_bytes', '1')
+          q.set('prompt_above', '1')
+        }
+        const r = await fetch(chatSlotDetailPath(slot) + '?' + q, {
+          signal, ...(etag ? { headers: { 'If-None-Match': etag } } : {}),
+        })
+        if (r.status === 304 && etag) return { page: null, etag }
+        const page: ChatSlotDetailResponse = await j(r)
+        return { page, etag: r.headers?.get('etag') ?? null }
+      })
+      notePromptAbove(slot, page, seq)
+      return page
     },
+    /** A slot-detail page read past the held newest page, so a one-off scan cannot
+     *  change how the transcript's own refreshes read. */
+    chatSlotPage: (slot: string, limit: number, before?: number): Promise<ChatSlotDetailResponse> => plainSlotDetail(slot, limit, before),
     /** Create a chat slot on this machine. A session on a connected crew is
      *  created on that crew and opened through its window, never here. */
-    createChatSlot: async (name?: string, agent?: string, model?: string, mode?: string, memory_mode?: string, title?: string, artifact?: string, folder_id?: string, agent_kind?: 'member' | 'template', no_session_folder?: boolean, app_agent_owner?: string, default_folder?: boolean, project_from_slot?: string) => {
+    createChatSlot: async (name?: string, agent?: string, model?: string, mode?: string, memory_mode?: string, title?: string, artifact?: string, folder_id?: string, agent_kind?: 'member' | 'template', no_session_folder?: boolean, app_agent_owner?: string, default_folder?: boolean, project_from_slot?: string, start_mode_default?: boolean, project?: string, previous_slot?: string) => {
       const resolvedMemoryMode = memory_mode ?? await resolveDefaultMemoryMode(
         () => fetch('/api/dashboard/config').then(j),
       )
@@ -210,12 +431,38 @@ export function createChatEndpoints({ post, put, del, patch, j, jAccepted, jfetc
         // The chat this one replaces: the server resolves the agent in that
         // chat's project, where a project-folder agent lives.
         ...(project_from_slot ? { project_from_slot } : {}),
+        // The person's own New chat: the server starts it on their stored
+        // approval mode (`dashboard.default_approval_mode`). Never sent for an
+        // app page's or a hand-off's create, which keep how they start.
+        ...(start_mode_default ? { start_mode_default: true } : {}),
+        // The new chat's project, judged and applied by the server before the chat
+        // is first published; a refused directory makes no chat at all.
+        ...(project ? { project } : {}),
+        // The chat the person had open: with `dashboard.new_chat_previous_project` on,
+        // the server opens this one in that chat's working directory.
+        ...(previous_slot ? { previous_slot } : {}),
       }).then(j).then(takeSessionFolderNotice) as Promise<ChatSlot>
     },
+    /** Create, or reopen, the person's chat a built-in app's page launches inside
+     *  its manifest's `permissions.chatLaunch` (the gateway refuses anything else).
+     *  The same create as `createChatSlot` with `app_launch` naming the app. */
+    createAppChatSlot: (app: string, name: string, agent: string, memory_mode: string, title?: string, folder_id?: string) =>
+      post('/api/chat/slots', {
+        name,
+        agent,
+        memory_mode,
+        ...(title ? { title } : {}),
+        ...(folder_id ? { folder_id } : {}),
+        app_launch: app,
+      }).then(j).then(takeSessionFolderNotice) as Promise<ChatSlot>,
     /** Inject silent background context into a slot — consumed on the next user
      * message. Used by the artifact companion chat to name the bound artifact so
      * the user's first message needs no slug boilerplate. */
     chatSlotContext: (slot: string, content: string, opts?: { source?: string; ephemeral?: boolean; maxAge?: number }) => post('/api/chat/slots/' + encodeURIComponent(slot) + '/context', { content, ...(opts?.source ? { source: opts.source } : {}), ...(opts?.ephemeral !== undefined ? { ephemeral: opts.ephemeral } : {}), ...(opts?.maxAge !== undefined ? { maxAge: opts.maxAge } : {}) }).then(j),
+    /** How many open sessions closing `slot` would close with it now: the server's
+     *  own selection, read before the close prompt asks. */
+    chatSlotClosePreview: (slot: string) =>
+      fetch('/api/chat/slots/' + encodeURIComponent(slot) + '/close-preview').then(j) as Promise<{ workers: number }>,
     /** Close a slot. `incarnation` NAMES the instance the caller meant: a key is
      * reusable, so a key-only close cannot tell the row the user dismissed from a
      * replacement that took the key before the request arrived. Optional on the
@@ -228,10 +475,12 @@ export function createChatEndpoints({ post, put, del, patch, j, jAccepted, jfetc
     stopChatSlot: (slot: string) => post('/api/chat/slots/' + encodeURIComponent(slot) + '/stop').then(j),
     stopChatSlotForce: (slot: string) => post('/api/chat/slots/' + encodeURIComponent(slot) + '/stop?force=true').then(j),
     cancelQueuedMessage: (slot: string, queueId: string) => del('/api/chat/slots/' + encodeURIComponent(slot) + '/queue/' + encodeURIComponent(queueId)).then(j),
-    editQueuedMessage: (slot: string, queueId: string, content: string) => patch('/api/chat/slots/' + encodeURIComponent(slot) + '/queue/' + encodeURIComponent(queueId), { content }).then(j),
+    /** `holder`: the editor saving, whose hold the save releases (and only its). */
+    editQueuedMessage: (slot: string, queueId: string, content: string, holder: string) => patch('/api/chat/slots/' + encodeURIComponent(slot) + '/queue/' + encodeURIComponent(queueId), { content, holder }).then(j),
     /** Hold a queued message while its card's editor is open (`editing: true`), or
-     *  release it unsaved (`false`), so the drain never sends the words being edited. */
-    holdQueuedMessageEdit: (slot: string, queueId: string, editing: boolean) => post('/api/chat/slots/' + encodeURIComponent(slot) + '/queue/' + encodeURIComponent(queueId) + '/editing', { editing }).then(j),
+     *  release it unsaved (`false`), so the drain never sends the words being edited.
+     *  `holder` names the editor: the entry stays held while any holder's editor is open. */
+    holdQueuedMessageEdit: (slot: string, queueId: string, editing: boolean, holder: string) => post('/api/chat/slots/' + encodeURIComponent(slot) + '/queue/' + encodeURIComponent(queueId) + '/editing', { editing, holder }).then(j),
     reorderQueuedMessages: (slot: string, order: string[]) => put('/api/chat/slots/' + encodeURIComponent(slot) + '/queue/order', { order }).then(j),
     /** Take back a steer the running turn has not read yet (the row's `meta.mid`).
      *  Resolves once the take-back is armed; what became of the steer lands on its
@@ -245,7 +494,7 @@ export function createChatEndpoints({ post, put, del, patch, j, jAccepted, jfetc
     endWait: (slot: string, waitId: string) => post('/api/chat/slots/' + encodeURIComponent(slot) + '/end-wait', { wait_id: waitId }).then(j),
     approveChatSlot: (slot: string, action: string, extra?: Record<string, string | number>) => post('/api/chat/slots/' + encodeURIComponent(slot) + '/approve', { action, ...extra }).then(j),
     resumeChatSlot: (key: string, title?: string) => post('/api/chat/slots/' + encodeURIComponent(key) + '/resume', { name: key, key, title: title || key }).then(j),
-    forkChatSlot: (slot: string, atIndex?: number, prompt?: string, mode?: string, direction?: string, messageId?: string) => post('/api/chat/slots/' + encodeURIComponent(slot) + '/fork', { ...(atIndex !== undefined ? { at_message_index: atIndex } : {}), ...(messageId ? { at_message_id: messageId } : {}), ...(prompt ? { prompt } : {}), ...(mode ? { mode } : {}), ...(direction ? { direction } : {}) }).then(j),
+    forkChatSlot: (slot: string, atIndex?: number, prompt?: string, mode?: string, direction?: string, messageId?: string, memoryMode?: string) => post('/api/chat/slots/' + encodeURIComponent(slot) + '/fork', { ...(atIndex !== undefined ? { at_message_index: atIndex } : {}), ...(messageId ? { at_message_id: messageId } : {}), ...(prompt ? { prompt } : {}), ...(mode ? { mode } : {}), ...(direction ? { direction } : {}), ...(memoryMode ? { memory_mode: memoryMode } : {}) }).then(j),
     sideTools: () => fetch('/api/chat/side/tools').then(j) as Promise<{ read_only_tools: boolean; claude_adapter_outdated: boolean; claude_adapter_min_version: string; claude_adapter_update_command: string; config_unavailable: boolean }>,
     sideState: (slot: string) => fetch('/api/chat/slots/' + encodeURIComponent(slot) + '/side').then(j) as Promise<SideSnapshot>,
     // No body: promotion always copies the WHOLE transcript with no prompt/mode
@@ -261,6 +510,10 @@ export function createChatEndpoints({ post, put, del, patch, j, jAccepted, jfetc
     sideClose: closeSide,
     sideStop: (slot: string) => post('/api/chat/slots/' + encodeURIComponent(slot) + '/side/stop', {}).then(j) as Promise<{ ok: boolean }>,
     chatMode: (mode: string, slot?: string) => post('/api/chat/mode', { mode, slot: slot || '' }).then(j),
+    /** The machine owner's acknowledgement of the YOLO confirmation, kept on the gateway. Owner only (403 for anyone else). */
+    yoloAck: () => fetch('/api/chat/yolo-ack').then(j) as Promise<{ acknowledged: boolean }>,
+    /** Record (or, with `false`, clear) the owner's YOLO confirmation acknowledgement; a browser's own `mc-yolo-ack` is untouched. */
+    setYoloAck: (acknowledged: boolean) => put('/api/chat/yolo-ack', { acknowledged }).then(j) as Promise<{ acknowledged: boolean }>,
     generateTitle: (slot: string) => post('/api/chat/slots/' + encodeURIComponent(slot) + '/generate-title').then(j),
     resolveNavLinks: (links: { url: string; context: string }[]) => post('/api/chat/nav/resolve-links', { links }).then(j) as Promise<{ summaries: string[] }>,
     renameSlot: (slot: string, title: string) => patch('/api/chat/slots/' + encodeURIComponent(slot) + '/title', { title }).then(j),
@@ -269,8 +522,12 @@ export function createChatEndpoints({ post, put, del, patch, j, jAccepted, jfetc
     regenerateSlot: (slot: string) => post('/api/chat/slots/' + encodeURIComponent(slot) + '/regenerate').then(j),
     /** Pick an interrupted turn back up. NOT `/resume` — that path opens a history session into a tab. */
     continueSlot: (slot: string) => post('/api/chat/slots/' + encodeURIComponent(slot) + '/continue').then(j),
+    /** Continue this chat once, just after the usage limit it stopped on resets (`resetAt`: the ISO instant on the limit row). The gateway holds the wait and answers `continue_at`, the instant it will resume; `ok: false` carries a `warning` and means nothing was armed. */
+    armLimitContinue: (slot: string, resetAt: string) => post('/api/chat/slots/' + encodeURIComponent(slot) + '/limit-continue', { reset_at: resetAt }).then(j) as Promise<{ ok: boolean; warning?: string; continue_at?: string }>,
+    /** Cancel the wait `armLimitContinue` armed for this chat. `started: true` means the continue was already queued, so nothing was cancelled. */
+    cancelLimitContinue: (slot: string) => del('/api/chat/slots/' + encodeURIComponent(slot) + '/limit-continue').then(j) as Promise<{ ok: boolean; cancelled: boolean; started?: boolean }>,
     /** The bulk form of `continueSlot`: Resume every idle session whose last turn ended without a reply (only those among `slots` when given). Owner-only. Starts a background run and answers at once (409 `resume_all_running` with that run's id and total while one is in flight); the outcome arrives as a `resume_all_done` frame. */
-    /** `crewMode`: this tab's Crew Mode preview is on, so its count left out the workers of listed roots and the run leaves them out too. */
+    /** `crewMode`: this build offers conductor mode, so its count left out the workers of listed roots and the run leaves them out too. */
     chatSlotsResumeAll: (crewMode = false, slots?: string[]) => post('/api/chat/slots/resume-all', {
       ...(crewMode ? { crew_mode: true } : {}), ...(slots ? { slots } : {}),
     }).then(j) as Promise<{ ok: boolean; total: number; run_id: string }>,
@@ -281,7 +538,8 @@ export function createChatEndpoints({ post, put, del, patch, j, jAccepted, jfetc
     switchVariant: (slot: string, index: number) => post('/api/chat/slots/' + encodeURIComponent(slot) + '/switch-variant', { index }).then(j),
     editResend: (slot: string, ts: string, content: string) => post('/api/chat/slots/' + encodeURIComponent(slot) + '/edit-resend', { ts, content }).then(j),
     rewind: (slot: string, ts: string, content: string) => post('/api/chat/slots/' + encodeURIComponent(slot) + '/rewind', { ts, content }).then(j),
-    slackLink: (slot: string, channel?: string, threadTs?: string) => post('/api/chat/slots/' + encodeURIComponent(slot) + '/slack-link', (channel || threadTs) ? { ...(channel ? { channel } : {}), ...(threadTs ? { thread_ts: threadTs } : {}) } : undefined).then(j),
+    /** `msgTs` is the Slack message that sent the user here; when it is a reply inside `threadTs`, the server reads the thread's first message for the session's first turn. */
+    slackLink: (slot: string, channel?: string, threadTs?: string, msgTs?: string) => post('/api/chat/slots/' + encodeURIComponent(slot) + '/slack-link', (channel || threadTs) ? { ...(channel ? { channel } : {}), ...(threadTs ? { thread_ts: threadTs } : {}), ...(threadTs && msgTs ? { msg_ts: msgTs } : {}) } : undefined).then(j),
     unlinkSlack: (slot: string) => post('/api/chat/slots/' + encodeURIComponent(slot) + '/slack-unlink').then(j),
     // Sets whether turns reach the linked Slack thread. One call for both
     // directions: a session born in its thread has no binding to re-establish, so
@@ -292,6 +550,8 @@ export function createChatEndpoints({ post, put, del, patch, j, jAccepted, jfetc
      *  both, and they mute independently, so the row has to say which it is. */
     pauseMirror: (slot: string, paused: boolean, origin = false) => post('/api/chat/slots/' + encodeURIComponent(slot) + '/mirror-pause', { paused, origin }).then(j),
     channelTargets: () => fetch('/api/chat/channel-targets').then(j),
+    /** The private Telegram topics the bot already has a conversation in. */
+    channelTopics: () => fetch('/api/chat/channel-topics').then(j),
     linkMirror: (slot: string, channelType: string, targetId: string) => post(
       '/api/chat/slots/' + encodeURIComponent(slot) + '/mirror-link',
       { channel_type: channelType, target_id: targetId },

@@ -18,6 +18,7 @@ import re
 from dataclasses import dataclass
 from typing import Any, Sequence
 
+from kiro_crew import kiro_cli
 from kiro_crew.acp.compaction_errors import (  # noqa: F401 - re-exported via this module's facade
     _COMPACTION_DETAIL_KEYS,
     _COMPACTION_DETAIL_MAX_CHARS,
@@ -40,6 +41,11 @@ from kiro_crew.acp.image_dimension_wedge import (
     format_many_image_dimension_message,
     is_many_image_dimension,
 )
+from kiro_crew.acp.malformed_request_errors import (
+    _RE_MALFORMED_REQUEST,
+    ADAPTER_INVALID_JSON_BODY_TEXT,
+    is_adapter_invalid_json_body,
+)
 from kiro_crew.acp.model_registry_errors import (
     MODEL_REGISTRY_UNAVAILABLE_TEXT,
     is_model_registry_unavailable,
@@ -48,6 +54,12 @@ from kiro_crew.acp.oversized_request_errors import (
     _RE_ADAPTER_INPUT_TOO_LONG,
     _RE_OVERSIZED_REQUEST,
     _is_request_size_exceeded,
+)
+from kiro_crew.acp.proxy_refusal import (  # noqa: F401 - re-exported
+    PROXY_REFUSAL_TEXT,
+    _is_proxy_refusal,
+    _proxy_refusal_line,
+    drop_proxy_refusal_lines,
 )
 from kiro_crew.acp.runtime_models import (
     DEFAULT_MODEL,
@@ -58,16 +70,36 @@ from kiro_crew.acp.runtime_models import (
 from kiro_crew.acp.structured_error_data import (
     OVERSIZE_REPLY_DATA,
     _error_kind_from_frame,
+    frame_is_unknown_session,
     provider_data_text,
     structured_data_prose,
 )
+from kiro_crew.acp.thinking_binding_errors import (
+    _is_thinking_binding_mismatch,
+    _is_tools_list_refusal,
+)
+from kiro_crew.acp.transport_errors_model import (  # noqa: F401 - re-exported via this module's facade
+    _RE_INVALID_MODEL_ID,
+    _RE_MODEL_TEMP_UNAVAILABLE,
+    _RE_MODEL_UNAVAILABLE,
+    _auto_remedy,
+    _model_is_unentitled,
+    _rejected_model_from_error,
+)
 from kiro_crew.acp.types import (
+    ACP_BACKEND_KAS,
     ACP_BACKEND_KIRO,
     ACP_BACKENDS_HOST_AUTH_CALLBACK,
     ACP_BACKENDS_MODEL_EFFORT_PAIR_IDS,
 )
+from kiro_crew.acp.user_rate_limit_errors import (
+    USER_RATE_LIMIT_TEXT,
+    is_user_rate_limit,
+    note_user_rate_limit,
+)
 from kiro_crew.agent_sdk import host_auth
 from kiro_crew.credential_errors import is_credential_propagation_delay
+from kiro_crew.limit_reset import parse_limit_reset
 from kiro_crew.sandbox import (
     LAUNCHER_EXIT_PREFIXES,
     SANDBOX_LAYER_CREW,
@@ -126,13 +158,13 @@ class AcpError(Exception):
             self.rejected_model: str | None = None
         if not hasattr(self, "advertised"):
             self.advertised: list[str] = []
-        # Sign-in failure tags, set by :func:`_raise_acp_error` when the raw frame
-        # is a session-expiry / rejected-credential answer. ``sign_in_needed`` is
-        # set for every harness, so the task queue fails the row as auth without
-        # reading the prose; ``auth_required`` only for a harness that signs in
-        # through Crew, so the dashboard's error row offers the Kiro sign-in card.
-        self.sign_in_needed: bool = False
-        self.auth_required: bool = False
+        if not hasattr(self, "unentitled"):
+            self.unentitled: bool = False
+        # Sign-in failure tags, set by :func:`_raise_acp_error` from a session-expiry or
+        # rejected-credential frame: ``sign_in_needed`` (every harness) fails the task
+        # row as auth unread; ``auth_required`` (signs in through Crew) offers the Kiro
+        # card, ``kiro_cli_sign_in`` (the Kiro CLI harness) kiro-cli's sign-in commands.
+        self.sign_in_needed = self.auth_required = self.kiro_cli_sign_in = False
         # Spent-allowance tag, set by :func:`_raise_acp_error` when the raw
         # frame is a usage-limit answer ("The monthly usage limit has been
         # reached"), so the dashboard's error row can offer a route that needs
@@ -140,6 +172,10 @@ class AcpError(Exception):
         # retry that reproduces the rejection. Terminal like ``auth_required``
         # and, like it, decided from the raw frame rather than the prose.
         self.usage_limit: bool = False
+        # When that limit opens again (epoch seconds), read from the provider's own
+        # "resets ..." clause at raise time. ``None`` when the frame names no clause
+        # :func:`kiro_crew.limit_reset.parse_limit_reset` reads.
+        self.usage_limit_reset_at: float | None = None
         # Structural-rejection tag, set by :func:`_raise_acp_error` when the raw
         # frame says the request shape is deterministic: malformed request, or
         # an unsupported image already embedded in the conversation. Unlike a
@@ -185,19 +221,23 @@ class AcpError(Exception):
         # layer never parses the user-facing card wording.
         # ``None`` means unclassified: readers fall back to the message text.
         self.connection_failure: bool | None = None
-        # Whether a TRANSIENT failure is the provider throttling (429, "Too many
-        # requests", ThrottlingException), decided from the raw frame like
-        # ``connection_failure``. The interactive ladder waits longer for it and
-        # rewinds the failed prompt before re-sending. ``None`` means unclassified.
+        # Whether a TRANSIENT failure is the provider throttling (429, "Too many requests",
+        # ThrottlingException), from the raw frame like ``connection_failure``. The ladder
+        # waits longer for it and rewinds the failed prompt. ``None`` means unclassified.
         self.throttle: bool | None = None
-        # A TRANSIENT capacity/rollout refusal (raw frame); its card offers the picker.
-        self.model_unavailable: bool = False
+        self.server_error: bool | None = None  # a TRANSIENT provider 5xx, same rules
+        self.user_rate_limit: bool = False  # a throttle on Kiro's per-user limit (every model)
+        self.model_unavailable: bool = False  # TRANSIENT capacity/rollout refusal: offer the picker
         # Set by :func:`_raise_acp_error` when the frame's ``data`` names
         # ``errorKind: cloud_credential_error``: the process cached credentials
         # it cannot reload, so the remedy is a fresh process, not a retry.
         # ``llm_helpers.acp_error_is_session_not_found`` routes it down the
         # reset-and-reload-once path a dropped session takes.
         self.credential_reload: bool = False
+        # Set from the raw frame when the backend holds no session under the id it
+        # was asked for (``structured_error_data.frame_is_unknown_session``); the
+        # same reset-and-reload-once path as a "Session not found" answer.
+        self.session_unknown: bool = False
         # The AWS exception name of a credential rejection (``ExpiredTokenException``),
         # set by :func:`_raise_acp_error` from the raw frame, so a caller compares a code.
         self.auth_error_code: str = ""
@@ -254,16 +294,17 @@ class AcpAuthRequired(AcpError):  # noqa: N818
     surface the actionable message and skip the retry ladder rather than
     reset-and-requeue the turn.
 
-    ``backend`` decides whose sign-in fixes it. Only a harness that authenticates
-    through Crew's own identity (``ACP_BACKENDS_HOST_AUTH_CALLBACK``, harness
-    parity H6) is tagged ``auth_required`` so the dashboard offers the Kiro
-    sign-in card; for every other harness that card would sign in the wrong
-    thing, so the row stays a plain error carrying that harness's own remedy.
+    ``backend`` decides whose sign-in fixes it. A harness that authenticates through
+    Crew's identity (``ACP_BACKENDS_HOST_AUTH_CALLBACK``, harness parity H6) is tagged
+    ``auth_required``, so the dashboard offers the Kiro sign-in card; the Kiro CLI
+    harness ``kiro_cli_sign_in``, so the row shows kiro-cli's sign-in commands; any
+    other keeps a plain error carrying that harness's own remedy.
     """
 
     def __init__(self, message: str = "", *, backend: str = "") -> None:
         super().__init__(message)
         self.auth_required = backend in ACP_BACKENDS_HOST_AUTH_CALLBACK
+        self.kiro_cli_sign_in = backend == ACP_BACKEND_KIRO
 
 
 class AcpSandboxInitFailed(AcpError):  # noqa: N818
@@ -570,16 +611,16 @@ del _raised
 # Auth failure on stderr is detected during spawn/prompt so we can raise
 # AcpAuthRequired (non-retryable) instead of churning through the retry ladder.
 # The detector is `is_auth_failure_output` below; there is deliberately no
-# separate "not logged in" pattern here, because having one was the defect —
-# `_RE_SESSION_EXPIRED` already carries that wording alongside the rest of the
-# auth vocabulary, and a second narrower copy is what let the spawn path miss
-# every expiry that does not use the banner's exact words.
+# separate "not logged in" pattern here: `_RE_SESSION_EXPIRED` already carries
+# that wording alongside the rest of the auth vocabulary, and a second, narrower
+# copy would let the spawn path miss every expiry that does not use the banner's
+# exact words.
 #
 # The DETECTION lives here; the MESSAGE does not. What an operator must do to sign
 # a harness back in is a property of that harness, so every raise site reads
-# `host_auth.signed_out_message(backend)` instead of a literal in this module. A
-# literal here spelled `kiro-cli login` for whichever harness happened to fail,
-# which is wrong the moment a harness signs in through its own credential file.
+# `host_auth.signed_out_message(backend)` instead of a literal in this module: a
+# literal `kiro-cli login` is wrong for a harness that signs in through its own
+# credential file.
 
 
 # ── Transient-error classification (shared by _format_acp_error and
@@ -596,22 +637,6 @@ del _raised
 # the provider `data` field only (it extracts the model name from a structured
 # string); throttle, auth, and the 5xx family match the combined
 # `data + message` haystack so a 5xx token in either field is caught.
-_RE_MODEL_UNAVAILABLE = re.compile(r"[Tt]he model '([^']+)' is not available")
-# kiro-cli >= 2.16 rewording of the same capacity/rollout rejection, which
-# names NO model: "The model you've selected is temporarily unavailable.
-# Please use '/model' to select a different model and try again." Without its
-# own pattern this wording fell through to the unknown-shape branch and was
-# classified terminal, so unattended callers (cron, subagents, consolidation)
-# failed fast on a momentary blip their retry ladder exists to absorb — the
-# exact drift hazard the marker-coupling note above warns about. The quote
-# class covers both the straight and typographic apostrophe in "you've".
-_RE_MODEL_TEMP_UNAVAILABLE = re.compile(
-    r"[Tt]he model you['\u2019]ve selected is temporarily unavailable"
-)
-# MPS ValidationException wording for a model the partition/account does not
-# serve — distinct from the "is not available" capacity string above. Covers the
-# ``auto`` sentinel in partitions that do not serve it.
-_RE_INVALID_MODEL_ID = re.compile(r"[Ii]nvalid model ID:\s*([^\s,;'\"]+)")
 _RE_THROTTLE_NAMED = re.compile(
     r"\b(ThrottlingException|TooManyRequestsException|ServiceQuotaExceededException)\b"
 )
@@ -677,14 +702,15 @@ _RE_5XX_HINT = re.compile(r"(please try again|try your request again)", re.IGNOR
 # models, neither of which can succeed against an expired login. Status is the
 # primary signal because the rejection carries no explanatory wording.
 _RE_AUTH_STATUS = re.compile(r"(?:HTTP|status)\s*(?:code\s*)?(?:401|403)\b", re.IGNORECASE)
-# Session expiry, by wording. Complements the status match for backends that
-# describe the expiry in prose without a machine-readable code. Deliberately
-# excludes Bedrock's named exceptions, which _RE_AUTH already owns.
+# Session expiry by wording, KAS's ``SignInRequiredError`` errorType (no sign-in at
+# all), and KAS's fixed AccessDeniedError text for a refused credential (no status);
+# Bedrock's named exceptions belong to _RE_AUTH.
 _RE_SESSION_EXPIRED = re.compile(
-    r"\b(?:session\s+(?:has\s+)?expired|session\s+timed?\s*out"
+    r"\b(?:session\s+(?:has\s+)?expired|session\s+timed?\s*out|SignInRequiredError"
     r"|login\s+(?:has\s+)?expired|authentication\s+(?:has\s+)?expired"
     r"|not\s+logged\s+in|not\s+authenticated|not\s+signed\s+in"
-    r"|re-?authenticate|login\s+required|auth(?:entication)?\s+required)\b",
+    r"|re-?authenticate|login\s+required|auth(?:entication)?\s+required"
+    r"|access\s+denied\.\s+please\s+check\s+your\s+authentication)\b",
     re.IGNORECASE,
 )
 # Credential REJECTED rather than expired. Switching the active Kiro account
@@ -708,7 +734,12 @@ def _is_session_expired(haystack: str) -> bool:
     All three signals are terminal: retrying can neither refresh a login nor
     revive a credential the upstream has rejected. Checked before the 5xx family
     so an aborted request's transport error does not shadow the real cause.
+
+    A line that :func:`_is_proxy_refusal` claims is left out first: a proxy's 403
+    or 407 is the network refusing the request, not Kiro refusing the credential.
     """
+    if _is_proxy_refusal(haystack):
+        haystack = drop_proxy_refusal_lines(haystack)
     return bool(
         _RE_AUTH_STATUS.search(haystack)
         or _RE_SESSION_EXPIRED.search(haystack)
@@ -1005,8 +1036,11 @@ def registration_rate_limited_error(base: str, cause: str) -> "AcpRegistrationRa
 # verbatim by the formatter (_provider_detail), never parsed here. The window
 # must be one of these NAMED spellings, not any word before "limit", so a genuine
 # "hit your rate limit" stays a retryable throttle, not a terminal usage limit.
+# Kiro's cap on paid overage ("You've reached your overage limit.") is a spent
+# allowance too; "overage" alone, without "limit", is not.
 _RE_USAGE_LIMIT = re.compile(
     r"\b(?:monthly|daily|weekly|session)\s+(?:usage\s+)?limit\b"
+    r"|\boverage\s+limit\b"
     r"|\b(?:5|five)[\s-]?hour\s+limit\b"
     r"|\busage\s+limit\s+has\s+been\s+reached\b"
     r"|\b(?:MonthlyLimitError|FreeTierLimitExceeded)\b",
@@ -1030,20 +1064,6 @@ _RE_GENERATE_FAILED = re.compile(r"failed to generate a response", re.IGNORECASE
 # so the two branches can word their guidance for the moment each one fails.
 _RE_PROCESS_FAILED = re.compile(r"failed to process the request", re.IGNORECASE)
 
-# kiro-cli's structural rejection of a payload the backend could not parse:
-# "Improperly formed request". This string has NO source-side handling and
-# passes through the unknown-shape branch verbatim, so the user gets
-# the raw provider text with no repair affordance. This is a DETERMINISTIC
-# rejection (the payload was rejected for its shape, not a momentary backend
-# fault), so retrying the identical payload can only reproduce the same
-# rejection: it is TERMINAL (non-retryable). Matched against the provider `data`
-# field only (like model-unavailable / generate-failed), so a stray echo of the
-# phrase in the JSON-RPC `message` cannot flip an unrelated error into this
-# branch. Drives BOTH _format_acp_error (repair guidance) and
-# _is_transient_raw_error (terminal verdict) so wording and retry-eligibility
-# never drift.
-_RE_MALFORMED_REQUEST = re.compile(r"[Ii]mproperly formed request", re.IGNORECASE)
-
 # kiro-cli's deterministic context-window rejection. It can arrive before the
 # first model event, when a custom agent's prompt, resources, and MCP schemas
 # already fill the window, or mid-conversation, when accumulated history does.
@@ -1062,35 +1082,6 @@ _RE_IMAGE_FORMAT_UNSUPPORTED = re.compile(
     re.IGNORECASE,
 )
 
-# A preserved-thinking signature rejection whose own provider text says the block
-# is bound to another conversation is recoverable by replacing the NATIVE
-# conversation. Both clauses must appear IN ONE FIELD: the shorter
-# invalid-signature form also covers tampered or undecryptable signatures, and
-# pairing a clause from ``data`` with unrelated prose from ``message`` would mint
-# a recoverable verdict the provider never sent.
-_RE_THINKING_SIGNATURE_INVALID = re.compile(
-    r"Invalid `signature` in `thinking` block", re.IGNORECASE
-)
-_RE_THINKING_BOUND_TO_OTHER_CONVERSATION = re.compile(
-    r"\bblock is bound to a different conversation\b", re.IGNORECASE
-)
-
-
-def _is_thinking_binding_mismatch(error: object) -> bool:
-    """Whether one raw provider field carries both binding-mismatch clauses."""
-    if not isinstance(error, dict):
-        return False
-    for key in ("data", "message"):
-        value = error.get(key)
-        if (
-            isinstance(value, str)
-            and _RE_THINKING_SIGNATURE_INVALID.search(value)
-            and _RE_THINKING_BOUND_TO_OTHER_CONVERSATION.search(value)
-        ):
-            return True
-    return False
-
-
 # A concurrent in-flight prompt on the session, in kiro-cli's words and in goose's
 # (-32602 "session already has active run `<id>`" for a prompt sent while its run is
 # live). Read by the user-facing formatter below and by `_raise_acp_error`'s
@@ -1107,8 +1098,11 @@ _RE_STREAM_ENVELOPE = re.compile(
     r"^\s*Encountered an error in the response stream:\s*", re.IGNORECASE
 )
 # Trailing "(request_id: ...)" is stripped from the detail because every branch
-# re-appends it via req_id_suffix; leaving it would print the id twice.
-_RE_TRAILING_REQ_ID = re.compile(r"\s*\(request_id:\s*[0-9a-fA-F-]+\)\s*$")
+# re-appends it via req_id_suffix; leaving it would print the id twice. It takes
+# every spelling the suffix reader takes ("(Request ID: ...)" included).
+_RE_TRAILING_REQ_ID = re.compile(
+    r"\s*\(request(?:_|\s+)id\s*[:=]\s*[0-9a-fA-F-]+\)\s*$", re.IGNORECASE
+)
 
 
 def _provider_detail(data: str) -> str:
@@ -1124,47 +1118,6 @@ def _provider_detail(data: str) -> str:
     return detail
 
 
-def _model_is_unentitled(data: str, available_models: Sequence[str] | None) -> str | None:
-    """Return the rejected model name iff the account is not entitled to it.
-
-    Upstream reports entitlement failures and transient capacity failures with
-    the SAME string ("The model 'X' is not available"), so the string alone
-    cannot tell them apart. The advertised model list can: it is captured at
-    session init from what this account is actually served, so a rejected model
-    that is absent from it was never on offer -- an entitlement problem no retry
-    can fix. A rejected model that IS advertised really is a transient
-    capacity/rollout blip.
-
-    Returns None when the model is advertised, when nothing was rejected, or
-    when *available_models* is None/empty (entitlement unknowable -- treat as
-    transient rather than telling a user their plan lacks a model on no
-    evidence).
-
-    Both :func:`_format_acp_error` and :func:`_is_transient_raw_error` route
-    through this single helper so the user-facing wording and the retry verdict
-    cannot drift apart -- see the drift warning above.
-    """
-    # Two wordings name the rejected id: kiro-cli's "The model 'X' is not
-    # available" and the MPS validation frame "Invalid model ID: X" (the shape
-    # the background path's ``_rejected_model_from_error`` already accepts).
-    # Both are judged against the same served list so the entitlement wording
-    # and the retry verdict cannot depend on which frame the backend emitted.
-    match = _RE_MODEL_UNAVAILABLE.search(data) or _RE_INVALID_MODEL_ID.search(data)
-    if not match:
-        return None
-    if not available_models:
-        return None
-    rejected = match.group(1)
-    # Route the served-list membership through the canonical helper: casing has
-    # no meaning in these ids, and an entitled-but-differently-cased match must
-    # not be reported as unentitled. The empty-list guard above preserves the
-    # None-on-empty contract, so the helper's empty-means-usable answer is
-    # never consulted here.
-    if not model_is_unusable(rejected, available_models):
-        return None
-    return rejected
-
-
 def _is_transient_raw_error(error: object, available_models: Sequence[str] | None = None) -> bool:
     """True iff a raw ACP JSON-RPC ``error`` is a retryable transient backend
     failure (Bedrock 5xx / throttle / model-unavailable rollout) rather than an
@@ -1175,7 +1128,8 @@ def _is_transient_raw_error(error: object, available_models: Sequence[str] | Non
     wording. :class:`AcpError` carries this verdict (``.transient``) to the
     retry layer (``llm_helpers``, ``chat_runner``). Precedence:
     unentitled-model(terminal) → usage-limit(terminal) →
-    malformed-request(terminal) → context-window-overflow(terminal) →
+    malformed-request(terminal) → adapter invalid-JSON-body(terminal) →
+    context-window-overflow(terminal) →
     unsupported-image(terminal) → oversized-request(terminal) →
     adapter input-too-long(terminal) → request-size-exceeded(terminal) →
     model-unavailable → throttle →
@@ -1187,8 +1141,9 @@ def _is_transient_raw_error(error: object, available_models: Sequence[str] | Non
     branch at all (the provider's own sentence is shown verbatim), while this
     classifier deliberately hoists all three above the 5xx family so a
     co-occurring connector token or retry hint cannot rescue a payload the
-    backend rejected for its shape or size (see
-    ``test_terminal_branches_outrank_a_co_occurring_dispatch_failure``). A frame
+    backend rejected for its shape or size
+    (``test_terminal_branches_outrank_a_co_occurring_dispatch_failure`` checks the
+    malformed-request branch this way; the oversized-request branch is untested). A frame
     carrying both wordings therefore reads as 5xx prose with a terminal verdict;
     only the verdict drives retries.
 
@@ -1220,6 +1175,8 @@ def _is_transient_raw_error(error: object, available_models: Sequence[str] | Non
         # fall-through, and so a future transient marker added below cannot
         # accidentally match malformed-request wording.
         return False
+    if is_adapter_invalid_json_body(message):
+        return False  # the claude adapter's unparsable body: the same history every time
     if is_many_image_dimension(data):
         # Terminal on this conversation: an image already in the native history
         # exceeds the provider's 2000px many-image cap, so replaying the same
@@ -1278,7 +1235,7 @@ def _is_transient_raw_error(error: object, available_models: Sequence[str] | Non
     if _is_session_expired(haystack):
         # Session expiry is terminal — retrying can't refresh an expired login.
         return False
-    if _RE_CONNECTION.search(haystack):
+    if _RE_CONNECTION.search(haystack) or _is_proxy_refusal(haystack):
         # A temporary endpoint failure is safe for the bounded retry ladder.
         return True
     return bool(
@@ -1329,7 +1286,9 @@ def classify_provider_error(haystack: str, *, data: str | None = None) -> Provid
     *haystack* is the message text (formatted or raw); *data* is the raw JSON-RPC
     ``error.data`` field when the caller has it (defaults to *haystack*), because
     the malformed-request and model-unavailable patterns are matched against the
-    provider's own field only, never against a phrase echo in ``message``.
+    provider's own field only, never against a phrase echo in ``message``. The
+    one exception is the claude adapter's invalid-JSON-body refusal, which only
+    ever rides in ``message`` and is read from *haystack*, anchored at its start.
 
     Precedence mirrors :func:`_is_transient_raw_error` exactly: usage-limit →
     malformed-request → model-unavailable → throttle → credential-propagation →
@@ -1343,7 +1302,7 @@ def classify_provider_error(haystack: str, *, data: str | None = None) -> Provid
     data_field = text if data is None else data
     if _RE_USAGE_LIMIT.search(text):
         return ProviderErrorClass(PROVIDER_ERROR_USAGE_LIMIT, False, "usage limit")
-    if _RE_MALFORMED_REQUEST.search(data_field):
+    if _RE_MALFORMED_REQUEST.search(data_field) or is_adapter_invalid_json_body(text):
         return ProviderErrorClass(PROVIDER_ERROR_MALFORMED_REQUEST, False, "malformed request")
     if _RE_MODEL_UNAVAILABLE.search(data_field) or _RE_MODEL_TEMP_UNAVAILABLE.search(data_field):
         return ProviderErrorClass(PROVIDER_ERROR_MODEL_UNAVAILABLE, True, "model unavailable")
@@ -1362,6 +1321,8 @@ def classify_provider_error(haystack: str, *, data: str | None = None) -> Provid
     match = _RE_CONNECTION.search(text) or _RE_CONNECTOR_FAILURE.search(text)
     if match:
         return ProviderErrorClass(PROVIDER_ERROR_CONNECTION, True, match.group(0))
+    if _is_proxy_refusal(text):
+        return ProviderErrorClass(PROVIDER_ERROR_CONNECTION, True, "proxy refusal")
     match = (
         _RE_5XX_NAMED.search(text)
         or _RE_5XX_STATUS.search(text)
@@ -1372,24 +1333,6 @@ def classify_provider_error(haystack: str, *, data: str | None = None) -> Provid
     if match:
         return ProviderErrorClass(PROVIDER_ERROR_HTTP_5XX, True, match.group(0))
     return ProviderErrorClass(PROVIDER_ERROR_UNKNOWN, False)
-
-
-def _auto_remedy(available_models: Sequence[str] | None) -> str:
-    """The "set agent.model to 'auto'" remediation step, or nothing when the
-    partition does not serve ``auto``.
-
-    The capacity-blip messages list three remedies, and the second is the
-    ``auto`` sentinel. On a partition whose advertised list lacks ``auto`` that
-    advice re-opens the circle the unentitled-``auto`` branch closes: the user
-    follows it and the next turn dies on "no access to model 'auto'". So the
-    step is emitted only when ``auto`` is served, or when the served list is
-    unknown (nothing to check against, keep the historical advice). The
-    numbering of the remaining step shifts so the list still reads (1)(2)(3)
-    or (1)(2).
-    """
-    if model_is_unusable(DEFAULT_MODEL, available_models):
-        return "or (2) "
-    return f"(2) set agent.model to '{DEFAULT_MODEL}' in ~/.kiro/crew/config.json, or (3) "
 
 
 def _format_acp_error(
@@ -1461,7 +1404,20 @@ def _format_acp_error_worded(
             # message, and the picker shows the full set anyway.
             shown = ", ".join(usable[:8])
             more = f" (+{len(usable) - 8} more)" if len(usable) > 8 else ""
-            if unentitled.strip().lower() == DEFAULT_MODEL:
+            if not usable:
+                # KAS named the cause without a served list to offer: the model
+                # is not one this account is served, whether hidden from a picker
+                # or not, misspelled or retired. Name it and the two places a
+                # pin lives; the picker already shows what can be chosen.
+                formatted = (
+                    f"The model '{unentitled}' is not available on your account. "
+                    f"Pick another model in the model picker for this session, and "
+                    f"change the default model under Settings → Chat (agent.model in "
+                    f"~/.kiro/crew/config.json) or the agent's own model if it is set "
+                    f"to '{unentitled}'. Retrying will not help."
+                    f"{req_id_suffix}"
+                )
+            elif unentitled.strip().lower() == DEFAULT_MODEL:
                 # The rejected id IS the "let the backend choose" sentinel: some
                 # partitions do not serve it, so the usual "set agent.model to
                 # 'auto'" advice would send the user in a circle. Every layer
@@ -1542,6 +1498,8 @@ def _format_acp_error_worded(
                 "tools already fill the window, so reduce them."
                 f"{req_id_suffix}"
             )
+        elif is_adapter_invalid_json_body(message):
+            formatted = f"{ADAPTER_INVALID_JSON_BODY_TEXT}{req_id_suffix}"
         elif _RE_ADAPTER_INPUT_TOO_LONG.search(message):
             # The provider's sentence first (it is what the CLI prints), then
             # the fix. Surface-blind like its kiro-cli sibling above: it names
@@ -1593,14 +1551,13 @@ def _format_acp_error_worded(
                 f"wait a minute and retry."
                 f"{req_id_suffix}"
             )
+        elif is_user_rate_limit(haystack):  # per user, not per model: no switch advice
+            formatted = USER_RATE_LIMIT_TEXT + req_id_suffix
         elif _RE_THROTTLE_NAMED.search(haystack) or _RE_THROTTLE_GENERIC.search(haystack):
-            # Throttle / rate limit (the spent usage limit above was checked
-            # first). Worded by backend: only kiro-cli reaches the model through
-            # Bedrock, so only it names Bedrock (POSITIVE identity per AGENTS.md
-            # "Harness parity"; a "not claude" test would answer Bedrock for
-            # untested harnesses). The verb stays "throttling" so
-            # llm_helpers._TRANSIENT_MARKERS ("throttl") keeps classifying it
-            # transient: a throttle IS retryable, unlike the usage-limit branch.
+            # Throttle / rate limit (usage and user-rate limits checked above).
+            # Worded by backend: only kiro-cli reaches the model through Bedrock,
+            # so only it names Bedrock (POSITIVE identity, AGENTS.md "Harness
+            # parity"). "throttling" keeps the llm_helpers "throttl" marker.
             subject = "Bedrock" if backend == ACP_BACKEND_KIRO else "The model provider"
             formatted = (
                 f"{subject} is throttling requests. Try: (1) wait a few seconds "
@@ -1663,6 +1620,10 @@ def _format_acp_error_worded(
             )
         elif is_model_registry_unavailable(error.get("data")):
             formatted = MODEL_REGISTRY_UNAVAILABLE_TEXT + req_id_suffix
+        elif _is_proxy_refusal(haystack):
+            # A proxy between this computer and the backend refused the request.
+            # Signing in again cannot help, so this does not take the sign-in arm.
+            formatted = PROXY_REFUSAL_TEXT + req_id_suffix
         elif _RE_CONNECTION.search(haystack) or _RE_CONNECTOR_FAILURE.search(haystack):
             formatted = (
                 "Could not reach the model backend (connection refused, reset, "
@@ -1678,9 +1639,9 @@ def _format_acp_error_worded(
             # Transient backend 5xx — Bedrock/Codewhisperer surfaces a
             # momentary InternalServerError (often wrapped in a
             # CodewhispererChatResponseStream ServiceError with a
-            # "please try again" hint). Distinct from throttling: this is a
-            # server-side blip, not a rate limit, so the guidance is just to
-            # retry rather than switch models or back off.
+            # "please try again" hint). Distinct from throttling: a server-side
+            # blip, not a rate limit, so retry first. One that persists can be the
+            # selected model's capacity, which another model does not share.
             #
             # Match the combined `data + message` haystack so a 5xx token in
             # either field is caught. Scanning `message` is safe
@@ -1730,22 +1691,23 @@ def _format_acp_error_worded(
         elif _RE_MALFORMED_REQUEST.search(data):
             # Structural rejection: the backend refused the payload
             # because of its shape, not a momentary fault. Retrying the same
-            # payload will be rejected identically, so the guidance is to REPAIR
-            # or reset the conversation rather than retry. /compact shrinks and
-            # rebuilds the conversation; a new conversation drops whatever in the
+            # payload will be rejected identically, and so is `/compact`: the
+            # engine summarizes by sending the model the same stored history and
+            # tool list (its text-only fallback runs on a context-limit error
+            # only), so only a new conversation drops whatever in the
             # accumulated context tripped the parser. Kept plain and
             # non-alarmist, matching the other branches. Matched against `data`
             # only via the shared _RE_MALFORMED_REQUEST, so a phrase echo in the
             # JSON-RPC `message` can't flip an unrelated error into this branch.
             #
-            # Only `/compact` is named, because this formatter does not know
-            # which surface renders its output and the reset command differs per
-            # surface -- see docs/system-specs/common/error-handling.md.
+            # The reset is prose, not a command, because this formatter does not
+            # know which surface renders its output and the reset command differs
+            # per surface -- see docs/system-specs/common/error-handling.md.
             formatted = (
                 "The request was rejected as malformed. This is a structural "
-                "problem with the request, so retrying it as-is will not help. "
-                "Try `/compact` to shrink and repair the conversation, or start "
-                "a new conversation."
+                "problem with the request, so retrying it as-is will not help, "
+                "and neither will `/compact`: it sends the same conversation to "
+                "be summarized. Start a new conversation."
                 f"{req_id_suffix}"
             )
         elif _PROMPT_BUSY_RE.search(data):
@@ -1822,23 +1784,6 @@ def _format_acp_error_worded(
 
 
 # ---------------------------------------------------------------------------
-def _rejected_model_from_error(error: object) -> str | None:
-    """Return the model id a prompt-time error reports as invalid/unavailable.
-
-    Powers the reactive fallback in ``run_bg_oneliner``: on the SUBSTITUTE
-    (background) path, a rejected model is retried once against the account's
-    advertised list. Matches both the MPS ``Invalid model ID: X``
-    ValidationException (including the ``auto`` sentinel where a partition does
-    not serve it) and the ``The model 'X' is not
-    available`` wording. Returns None when the error names no specific model.
-    """
-    if not isinstance(error, dict):
-        return None
-    data = f"{error.get('data', '')} {error.get('message', '')}"
-    m = _RE_INVALID_MODEL_ID.search(data) or _RE_MODEL_UNAVAILABLE.search(data)
-    return m.group(1) if m else None
-
-
 def _raise_acp_error(
     error: object,
     available_models: Sequence[str] | None = None,
@@ -1878,6 +1823,17 @@ def _raise_acp_error(
     err: AcpError
     if _is_thinking_binding_mismatch(error):
         err = AcpConversationBindingMismatch(formatted, transient=False, user_worded=worded)
+        # The two harnesses whose spawn reads the never-defer list, named one by one.
+        if backend in (ACP_BACKEND_KIRO, ACP_BACKEND_KAS) and _is_tools_list_refusal(error):
+            # The refusal the never-defer floor exists to prevent, on an engine
+            # the floor let through. Remembered before the caller's one rebuild,
+            # so that rebuild and every later spawn send the full tool list.
+            kiro_cli.note_tools_list_refusal()
+            logger.warning(
+                "A request was refused because a deferred tool load changed its "
+                "tools list; Kiro Crew's own MCP servers stay out of Tool Search "
+                "deferral until this process restarts"
+            )
     else:
         err = AcpError(
             formatted,
@@ -1891,25 +1847,27 @@ def _raise_acp_error(
     _frame_kind = classify_provider_error(raw_data).kind
     err.connection_failure = bool(err.transient) and _frame_kind == PROVIDER_ERROR_CONNECTION
     err.throttle = bool(err.transient) and _frame_kind == PROVIDER_ERROR_THROTTLE
+    err.server_error = bool(err.transient) and _frame_kind == PROVIDER_ERROR_HTTP_5XX
     verdict = classify_provider_error(raw_data)
     err.auth_error_code = verdict.matched if verdict.kind == PROVIDER_ERROR_AUTH else ""
-    # Tag deterministic STRUCTURAL rejections so self-driving callers can
-    # stop resending identical context. Keep the classifier data-scoped: a phrase
-    # echoed only in JSON-RPC ``message`` cannot stamp an unrelated error, except
-    # for the two anchored overflow sentences named below. The tag covers
+    # Tag deterministic STRUCTURAL rejections so self-driving callers stop resending
+    # identical context. Data-scoped: a phrase echoed only in JSON-RPC ``message``
+    # cannot stamp an unrelated error, except the anchored overflow sentences below. Covers
     # context overflow (kiro-cli's window, the claude adapter's input-too-long,
     # the model service's request size cap), malformed request, image validation
-    # failure, the many-image pixel-dimension cap, and kiro-cli's own refusal of a
-    # request it could not shrink to fit -- each reproduced exactly by re-sending
-    # the same context.
+    # failure, the many-image pixel-dimension cap, and kiro-cli's own refusal of a request
+    # it could not shrink to fit -- each reproduced exactly by re-sending the same context.
     raw_data_field = provider_data_text(error)  # the same field the verdict above read
     raw_message_field = str(error.get("message", "") or "") if isinstance(error, dict) else ""
     _data_kind = classify_provider_error(raw_data, data=raw_data_field).kind
     err.model_unavailable = bool(err.transient) and _data_kind == PROVIDER_ERROR_MODEL_UNAVAILABLE
-    # The claude adapter's overflow rides in ``message`` (anchored match, see
-    # _RE_ADAPTER_INPUT_TOO_LONG), and the model service's size cap may ride in
-    # either field (anchored, see _RE_REQUEST_SIZE_EXCEEDED); every other tag
-    # below stays data-scoped.
+    err.user_rate_limit = bool(err.throttle) and is_user_rate_limit(
+        f"{raw_data_field} {raw_message_field}"
+    )
+    if err.user_rate_limit and backend in (ACP_BACKEND_KIRO, ACP_BACKEND_KAS):
+        note_user_rate_limit()  # pauses the dashboard's background one-liners
+    # The claude adapter's overflow rides in ``message`` (anchored, _RE_ADAPTER_INPUT_TOO_LONG)
+    # and the size cap in either field (_RE_REQUEST_SIZE_EXCEEDED); other tags are data-scoped.
     _context_overflow = bool(
         _RE_CONTEXT_WINDOW_OVERFLOW.search(raw_data_field)
         or _RE_ADAPTER_INPUT_TOO_LONG.search(raw_message_field)
@@ -1920,6 +1878,7 @@ def _raise_acp_error(
     if (
         _context_overflow
         or _RE_MALFORMED_REQUEST.search(raw_data_field)
+        or is_adapter_invalid_json_body(raw_message_field)
         or _image_format_unsupported
         or _image_dimension_wedge
         or _RE_OVERSIZED_REQUEST.search(raw_data_field)
@@ -1952,15 +1911,21 @@ def _raise_acp_error(
     if rejected:
         err.rejected_model = rejected
         err.advertised = list(available_models or [])
+        # The entitlement verdict the formatter and the retry judgement used, kept
+        # on the error so the row's kind cannot disagree with its prose: the
+        # backend's own token makes a rejection terminal with no served list,
+        # where a membership test on that list would answer "unknowable".
+        err.unentitled = (
+            _model_is_unentitled(provider_data_text(error), available_models) is not None
+        )
     # Tag a session-expiry / rejected-credential answer so the dashboard can offer
     # the fix -- the Kiro sign-in card -- instead of a Continue that hits the same
     # wall. Decided from the raw frame, never from the prose, and only when the
     # formatter would have reached its sign-in branch: a Bedrock-named credential
     # exception (`_RE_AUTH`, a different remedy) or a usage-limit answer that
-    # happens to carry a 401/403 is not a Kiro sign-in problem. Gated on the
-    # harness signing in through Crew's own identity (harness parity H6): for a
-    # harness with its own credential store the card would sign in the wrong
-    # thing, so its 401 carries only ``sign_in_needed`` and that harness's remedy.
+    # happens to carry a 401/403 is not a Kiro sign-in problem. The card is gated on
+    # a harness signing in through Crew (harness parity H6); the Kiro CLI harness
+    # gets kiro-cli's commands, any other only ``sign_in_needed`` and its own remedy.
     err.sign_in_needed = (
         not rejected
         and _is_session_expired(raw_data)
@@ -1968,6 +1933,7 @@ def _raise_acp_error(
         and not _RE_USAGE_LIMIT.search(raw_data)
     )
     err.auth_required = err.sign_in_needed and backend in ACP_BACKENDS_HOST_AUTH_CALLBACK
+    err.kiro_cli_sign_in = err.sign_in_needed and backend == ACP_BACKEND_KIRO
     # Tag a spent plan allowance the same way: from the raw frame, and only when
     # the formatter reached its usage-limit branch -- an entitlement rejection
     # that happens to carry limit wording keeps its own (served-model) remedy.
@@ -1977,6 +1943,7 @@ def _raise_acp_error(
         raw_data_field, available_models
     ):
         err.usage_limit = True
+        err.usage_limit_reset_at = parse_limit_reset(raw_data)
     # A stale-credential answer, read from the structured field (not the prose),
     # recycles the process instead of retrying it. Pinned non-transient: the
     # prose ends in "try again", and a retry would re-ask the one process that
@@ -1985,4 +1952,5 @@ def _raise_acp_error(
     if _error_kind_from_frame(error) == "cloud_credential_error":
         err.credential_reload = True
         err.transient = False
+    err.session_unknown = frame_is_unknown_session(error)
     raise err

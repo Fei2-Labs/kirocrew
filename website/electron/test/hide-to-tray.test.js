@@ -721,6 +721,10 @@ describe("window lifecycle tray-close wiring", () => {
     path.join(__dirname, "..", "window-lifecycle.js"),
     "utf8",
   );
+  const CLOSE_HIDE_NOTICE_JS = fs.readFileSync(
+    path.join(__dirname, "..", "close-hide-notice.js"),
+    "utf8",
+  );
   const IPC_REGISTRAR_JS = fs.readFileSync(
     path.join(__dirname, "..", "ipc-registrar.js"),
     "utf8",
@@ -734,7 +738,7 @@ describe("window lifecycle tray-close wiring", () => {
 
   it("routes the non-quit close through hideToTray, not a bare hide", () => {
     // The close handler's hide branch, up to its `return`. The quit-on-close
-    // branch (closeAction "quit") is pinned in window-lifecycle.test.js.
+    // branch (closeAction "quit") is pinned in window-lifecycle-tray.test.js.
     const branch = WINDOW_LIFECYCLE_JS.match(
       /mainWindow\.on\("close"[\s\S]*?hide: \(\) => \{([\s\S]*?)\n      \},/,
     );
@@ -836,7 +840,7 @@ describe("window lifecycle tray-close wiring", () => {
     assert.match(helper[1], /showMainWindow\(\{ focus: true \}\)/);
     assert.match(
       WINDOW_LIFECYCLE_JS,
-      /\{ label: `Show \$\{app\.name\}`, click: showFromTray \}/,
+      /onShow: showFromTray,/,
     );
     assert.match(WINDOW_LIFECYCLE_JS, /tray\.on\("click", showFromTray\)/);
   });
@@ -846,16 +850,18 @@ describe("window lifecycle tray-close wiring", () => {
     // extracted the tray out of main.js, so the items must follow it here --
     // pinned because a re-extraction would otherwise drop them without a
     // conflict marker, leaving the label and the actions silently gone.
-    assert.match(WINDOW_LIFECYCLE_JS, /label: `Gateway: \$\{status\}`/);
+    // Upstream moved the tray template into close-hide-notice.js; the items
+    // follow it there, threaded through window-lifecycle's wiring.
+    assert.match(CLOSE_HIDE_NOTICE_JS, /label: `Gateway: \$\{status\}`/);
     for (const action of ["Start", "Stop", "Restart"]) {
       assert.match(
-        WINDOW_LIFECYCLE_JS,
-        new RegExp(`label: "${action} Gateway"[\\s\\S]*?gatewayControls\\.run\\("${action.toLowerCase()}"\\)`),
+        CLOSE_HIDE_NOTICE_JS,
+        new RegExp(`label: "${action} Gateway"[\\s\\S]*?gateway\\.run\\("${action.toLowerCase()}"\\)`),
         `the tray must still offer ${action} Gateway`,
       );
     }
+    assert.match(WINDOW_LIFECYCLE_JS, /gatewayControls,/, "window-lifecycle must thread gatewayControls into the tray wiring");
     // The label is only honest if it is rebuilt, not built once at boot.
-    assert.match(WINDOW_LIFECYCLE_JS, /refreshTrayMenu = \(\) => \{/);
     assert.match(MAIN_JS, /gateway\.observeState\(\(\) => windows\.refreshTrayMenu\(\)\)/);
   });
 

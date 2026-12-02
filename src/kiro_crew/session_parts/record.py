@@ -106,6 +106,10 @@ class _Session:
     # Set by a lifecycle holder for the whole of its turn, INCLUDING the setup before the
     # provider registers one. ``has_active_turn`` cannot see that window.
     lifecycle_turn_active: bool = False
+    # Whether the last turn released on this session was started by automation
+    # (``session_idle_clock.turn_was_automated``), so the idle sweep applies
+    # ``session.automated_idle_timeout_secs``. A person's turn clears it.
+    last_turn_automated: bool = False
     prompt_count: int = 0
     consecutive_failures: int = 0
     # Bounded rather than plain: a release() call that lands on this object
@@ -121,6 +125,11 @@ class _Session:
     # The release that ends a recorded holding clears it in the same step, so it
     # never names a task that has let the permit go.
     turn_owner: Any = None
+    # The task registering this brand-new session, until that task takes the
+    # turn permit above. The allocation awaits between registering the session
+    # and that take, and ``try_acquire`` refuses the permit while this task runs:
+    # the session belongs to the turn starting it, not to whoever asks first.
+    registering_task: Any = None
     # Set by the allocation layer when a claim or registration adopted entries a
     # forced stop parked (``session_lifecycle.adopt_parked_queue``); ``release``
     # reads and clears it to wake those entries' channel drains once the lease
@@ -151,15 +160,15 @@ class _Session:
     prev_turn_cancelled: bool = False
     # Set when a provider switch, failed native resume, or Tool Search
     # compatibility fallback creates a fresh provider that still needs Kiro Crew
-    # history. Non-destructive slash commands read without clearing; a confirmed
-    # native `/clear` consumes it so replay cannot undo the user's deletion. The
-    # first provider event (or admission, on a delivered lease) records
-    # acceptance only in the dashboard runner's turn-local state; the shared
-    # lease remains armed until a clean, non-synthetic, non-empty end_turn
-    # atomically promotes the fresh SID and consumes it. Cancellation, raised streams, empty verdicts, and synthetic
-    # terminals leave it armed because kiro-cli discards or cannot prove those
-    # turns. This preserves replay across empty streams, pre-output failures, and
-    # soft Stops while surviving loss of the separate ``first_turn`` observation.
+    # history. Non-destructive slash commands read it without clearing; a
+    # confirmed native `/clear` consumes it so replay cannot undo the deletion.
+    # The first provider event (or admission, on a delivered lease) marks
+    # acceptance only in the dashboard runner's turn-local state. The shared
+    # lease stays armed until a clean, non-synthetic, non-empty end_turn
+    # atomically promotes the fresh SID and consumes it. Cancellation, raised
+    # streams, empty verdicts and synthetic terminals leave it armed, because
+    # kiro-cli discards those turns or cannot prove them. So replay survives
+    # empty streams, pre-output failures, soft Stops and a lost ``first_turn``.
     provider_switch_replay: bool = False
     # The provider's ``context_incarnation`` when a turn that did not land kept
     # the replay-bearing prompt (``_kiro_cli_kept_the_prompt``): later prompts on
@@ -189,6 +198,10 @@ class _Session:
     # Consumed one-shot by the next prompt builder to re-inject the skills
     # index so the model can still discover skills post-compaction.
     needs_context_reinjection: bool = False
+    # Set once this record consumed the post-compaction mark. The session map's
+    # copy (``session_map.COMPACTED_FLAG``) stays until a turn lands, so this
+    # keeps the record from reading that copy again on every turn meanwhile.
+    compaction_mark_taken: bool = False
     # The exit-0 stdout of this session's ``agentSpawn`` hooks, kept from the
     # session's first turn so a turn after a compaction can send it again
     # without running the hooks a second time.
@@ -224,6 +237,7 @@ class _Session:
         self.consecutive_failures = 0
         self.prev_turn_cancelled = False
         self.needs_context_reinjection = False
+        self.compaction_mark_taken = False
         # The fresh provider's first turn runs the agentSpawn hooks again.
         self.agent_spawn_context = ()
         # A recycled provider replays history on its first turn, so its first

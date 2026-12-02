@@ -20,34 +20,26 @@ style as ``test_backend_routes.py`` — rather than through a live aiohttp clien
 because the handlers only touch ``request.match_info`` / ``request.query`` /
 ``request.json()`` / ``request.method``.
 """
-import importlib.util
 import json
 import os
-import shutil
 import sys
-import tempfile
 import unittest
 import unittest.mock
 from pathlib import Path
 
+import pytest
 from aiohttp import web
 
+from kiro_crew.apps.builtins.code_review_sage.tests.backend_routes_helpers import (
+    _load_routes_module,
+)
 from kiro_crew.apps.builtins.code_review_sage.tests.fixtures import OwnerRequest
 
 _APP_ROOT = Path(__file__).resolve().parent.parent
-_ROUTES = _APP_ROOT / "backend" / "routes.py"
 if str(_APP_ROOT) not in sys.path:
     sys.path.insert(0, str(_APP_ROOT))
 
 from sage_lib import store  # noqa: E402  (app root added to sys.path above)
-
-
-def _load_routes_module():
-    spec = importlib.util.spec_from_file_location("sage_backend_routes_under_test", str(_ROUTES))
-    assert spec and spec.loader
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
 
 
 class _Req(OwnerRequest):
@@ -72,8 +64,13 @@ class _Req(OwnerRequest):
 
 
 class _RunEndpointBase(unittest.IsolatedAsyncioTestCase):
+    @pytest.fixture(autouse=True)
+    def _per_test_dirs(self, tmp_path):
+        """Hand ``setUp`` pytest's per-test directory for the data home."""
+        self._tmp_path = tmp_path
+
     def setUp(self):
-        self.tmp = tempfile.mkdtemp()
+        self.tmp = str(self._tmp_path)
         self._old_home = os.environ.get("KIROCREW_HOME")
         os.environ["KIROCREW_HOME"] = self.tmp
         self.mod = _load_routes_module()
@@ -87,7 +84,6 @@ class _RunEndpointBase(unittest.IsolatedAsyncioTestCase):
             os.environ.pop("KIROCREW_HOME", None)
         else:
             os.environ["KIROCREW_HOME"] = self._old_home
-        shutil.rmtree(self.tmp, ignore_errors=True)
 
 
 class TestRunDetail(_RunEndpointBase):

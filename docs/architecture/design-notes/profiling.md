@@ -59,7 +59,9 @@ usual install locations first (`/opt/homebrew/bin`, `/usr/local/bin`,
 `~/.cargo/bin`, `~/.local/bin`) and only then `PATH` — a process launched by the
 desktop app or launchd gets a minimal `PATH` with no shell profile sourced, so a
 `PATH`-only lookup reports "not installed" on machines that have it. The same
-list lives in `website/electron/pyspy-dump.js`; keep them in sync.
+list lives in `website/electron/pyspy-dump.js`; keep them in sync. Neither side
+probes it on Windows, where the binary is `py-spy.exe` and the `PATH` lookup is
+the only discovery.
 
 On macOS py-spy also needs elevated privileges, because the OS denies
 `task_for_pid` otherwise — the same constraint that led `loop_watchdog` to prefer
@@ -143,7 +145,8 @@ Nightly builds install under their own product name (`KiroCrew Nightly`), so the
 log to a sibling directory -- `~/Library/Logs/KiroCrew Nightly/` on macOS, and
 `kirocrew-desktop-nightly` in place of `kirocrew-desktop` on Linux and Windows,
 where the directory follows the npm package name rather than the product name.
-The CLI probes the release and nightly directory for the platform it runs on and
+The CLI probes the release, nightly and LTS (`KiroCrew LTS`, `kirocrew-desktop-lts`)
+directories for the platform it runs on and
 selects the **newest** artifact found.
 
 Pass `--path` for an artifact from somewhere else (one attached to a bug

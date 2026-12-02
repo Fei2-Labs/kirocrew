@@ -72,6 +72,8 @@ from kiro_crew.validation_parts.core_agent_schemas import (
     TASK_RUN_SCHEMA,
 )
 from kiro_crew.validation_parts.core_turn_schemas import (
+    APP_STORE_SEARCH_SCHEMA,
+    CHAT_RENAME_SCHEMA,
     CHAT_TAG_SCHEMA,
     DELETE_MESSAGE_SCHEMA,
     NOTHING_TO_DO_SCHEMA,
@@ -91,6 +93,7 @@ from kiro_crew.validation_parts.core_turn_schemas import (
 )
 from kiro_crew.validation_parts.field_engine import ToolSchema
 from kiro_crew.validation_parts.messaging_session_schemas import (
+    CREW_LIST_SCHEMA,
     DISMISS_NOTIFICATION_SCHEMA,
     GET_CHAT_SESSION_SCHEMA,
     KNOWLEDGE_ADD_DOCUMENT_SCHEMA,
@@ -98,6 +101,7 @@ from kiro_crew.validation_parts.messaging_session_schemas import (
     KNOWLEDGE_LIST_SOURCES_SCHEMA,
     LIST_SESSIONS_SCHEMA,
     LOCAL_KNOWLEDGE_SEARCH_SCHEMA,
+    MCP_SERVER_WAIT_SCHEMA,
     READ_SLACK_HISTORY_SCHEMA,
     READ_SLACK_PROFILE_SCHEMA,
     REGISTER_HOOK_SCHEMA,
@@ -115,12 +119,14 @@ from kiro_crew.validation_parts.messaging_session_schemas import (
     SESSION_GENERATE_TITLE_SCHEMA,
     SESSION_HANDOFF_SCHEMA,
     SESSION_HISTORY_LIST_SCHEMA,
+    SESSION_QUEUE_SCHEMA,
     SESSION_READ_MESSAGE_SCHEMA,
     SESSION_RELEASE_SCHEMA,
     SESSION_RELOAD_SCHEMA,
     SESSION_RENAME_SCHEMA,
     SESSION_RETRY_SCHEMA,
     SESSION_REVIVE_SCHEMA,
+    SESSION_RUN_QUEUED_SCHEMA,
     SESSION_SEND_SCHEMA,
     SESSION_SET_COLOR_SCHEMA,
     SESSION_SET_MODEL_SCHEMA,
@@ -130,6 +136,7 @@ from kiro_crew.validation_parts.messaging_session_schemas import (
     SESSION_SUMMARY_SCHEMA,
     WAIT_SCHEMA,
     WORK_DISPATCH_SCHEMA,
+    WORKER_CAPABILITIES_SCHEMA,
 )
 
 # ── Schema Registry ──
@@ -150,6 +157,7 @@ MCP_CORE_SCHEMAS: dict[str, ToolSchema] = {
     "skill_search": SKILL_SEARCH_SCHEMA,
     "skill_discover": SKILL_DISCOVER_SCHEMA,
     "skill_fetch": SKILL_FETCH_SCHEMA,
+    "app_store_search": APP_STORE_SEARCH_SCHEMA,
     "task_run": TASK_RUN_SCHEMA,
     "send_message": SEND_MESSAGE_SCHEMA,
     "send_notification": SEND_NOTIFICATION_SCHEMA,
@@ -157,6 +165,7 @@ MCP_CORE_SCHEMAS: dict[str, ToolSchema] = {
     "read_slack_profile": READ_SLACK_PROFILE_SCHEMA,
     "read_slack_history": READ_SLACK_HISTORY_SCHEMA,
     "wait": WAIT_SCHEMA,
+    "mcp_server_wait": MCP_SERVER_WAIT_SCHEMA,
     "register_hook": REGISTER_HOOK_SCHEMA,
     "file_send": FILE_SEND_SCHEMA,
     "autonudge_stop": AUTONUDGE_STOP_SCHEMA,
@@ -179,6 +188,7 @@ MCP_CORE_SCHEMAS: dict[str, ToolSchema] = {
     "set_project": SET_PROJECT_SCHEMA,
     "reset_conversation": RESET_CONVERSATION_SCHEMA,
     "chat_tag": CHAT_TAG_SCHEMA,
+    "chat_rename": CHAT_RENAME_SCHEMA,
     "request_server": REQUEST_SERVER_SCHEMA,
     "suggest_followup": SUGGEST_FOLLOWUP_SCHEMA,
     "artifact_save": ARTIFACT_SAVE_SCHEMA,
@@ -249,6 +259,10 @@ MCP_DASHBOARD_SCHEMAS: dict[str, ToolSchema] = {
     "session_read_message": SESSION_READ_MESSAGE_SCHEMA,
     "session_summary": SESSION_SUMMARY_SCHEMA,
     "work_dispatch": WORK_DISPATCH_SCHEMA,
+    "session_queue": SESSION_QUEUE_SCHEMA,
+    "crew_list": CREW_LIST_SCHEMA,
+    "worker_capabilities": WORKER_CAPABILITIES_SCHEMA,
+    "session_run_queued": SESSION_RUN_QUEUED_SCHEMA,
     "chat_folder_tree": CHAT_FOLDER_TREE_SCHEMA,
     "chat_folder_create": CHAT_FOLDER_CREATE_SCHEMA,
     "chat_folder_move": CHAT_FOLDER_MOVE_SCHEMA,

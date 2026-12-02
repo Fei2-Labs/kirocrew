@@ -15,6 +15,7 @@ from typing import Any
 
 import pytest
 from guide_route_helpers import FakeState, agent, run_guide_app
+from redaction_structured_cases import ALNUM, synth
 
 from kiro_crew import crewmate_prompts, mcp_mate
 from kiro_crew import members as members_mod
@@ -300,7 +301,7 @@ def test_a_credential_shaped_name_is_refused_and_not_echoed(_events) -> None:
     _seed()
     state = FakeState()
     _thread(state, ASSISTANT_MEMBER_NAME)
-    raw = "https://user:password@example.com"
+    raw = "https://user:Sup3rS3cretPw@example.com"  # ``password`` itself is a placeholder
     status, body = _update(state, {"display_name": raw})
     assert (status, body["code"]) == (400, "invalid_name")
     assert raw not in str(body)
@@ -344,7 +345,7 @@ def test_the_description_is_cleaned_and_saved_and_the_row_names_the_field(_event
     [
         (42, "invalid_description"),
         ("x" * (members_mod.MEMBER_DESCRIPTION_MAX_CHARS + 1), "invalid_description"),
-        ("token https://user:password@example.com", "invalid_description"),
+        ("token https://user:Sup3rS3cretPw@example.com", "invalid_description"),
     ],
 )
 def test_an_unusable_description_is_refused(raw: object, code: str, _events) -> None:
@@ -632,7 +633,8 @@ def test_the_row_masks_a_credential_shaped_trait_but_the_undo_keeps_it() -> None
     _seed()
     state = FakeState()
     slot = _thread(state, ASSISTANT_MEMBER_NAME)
-    planted = "AKIAIOSFODNN7EXAMPLE"
+    # A short GitLab-shaped token: a trait value is capped below a GitHub token's length.
+    planted = "glpat-" + synth(20, ALNUM, 6)
     status, body = _update(state, {"avatar": {"traits": {"eyes": planted}}})
     assert status == 200, body
     (row,) = _self_rows(slot)
@@ -652,6 +654,20 @@ def test_the_row_names_the_crewmate_by_its_display_name_not_its_key() -> None:
     assert body["name"] == "Scout"
     (row,) = _self_rows(slot)
     assert row["meta"]["card"]["name"] == "Scout"
+
+
+def test_the_row_names_an_unnamed_first_crewmate_bot_not_mate() -> None:
+    # The first crewmate's key is `mate`, so the key is the one label that must
+    # never reach the row; with no display name it reads what every other
+    # surface reads.
+    _seed()
+    state = FakeState()
+    slot = _thread(state, ASSISTANT_MEMBER_NAME)
+    status, body = _update(state, {"description": "I keep the lights on."})
+    assert status == 200, body
+    assert body["name"] == ASSISTANT_DEFAULT_DISPLAY_NAME
+    (row,) = _self_rows(slot)
+    assert row["meta"]["card"]["name"] == ASSISTANT_DEFAULT_DISPLAY_NAME
 
 
 def test_the_crewmate_hears_about_an_undo_once_on_its_next_turn() -> None:
@@ -855,6 +871,25 @@ def test_taking_a_rename_back_renames_the_home_folder_too() -> None:
     assert state.slots_pushed == 2
 
 
+def test_taking_the_first_crewmates_rename_back_names_its_folder_bot() -> None:
+    # The undo counterpart of the unnamed-first-crewmate row: an undo restores
+    # an empty display name, so the label it answers with is the only thing
+    # keeping the `mate` key out of the sidebar in that direction. The undo
+    # route answers with no label of its own, so the folder it renames is where
+    # the restored label is observable.
+    _seed()
+    state = FakeState()
+    _thread(state, ASSISTANT_MEMBER_NAME)
+    home = _home(state, ASSISTANT_DEFAULT_DISPLAY_NAME)
+    status, body = _update(state, {"display_name": "Pebble"})
+    assert status == 200, body
+    assert _home_name(state, home) == "Pebble"
+    status, undone = _undo(state, members_mod.member_slug(ASSISTANT_MEMBER_NAME), body["change_id"])
+    assert status == 200, undone
+    assert undone["changed"] == ["display_name"]
+    assert _home_name(state, home) == ASSISTANT_DEFAULT_DISPLAY_NAME
+
+
 def test_a_change_that_is_not_a_rename_leaves_the_home_folder_alone() -> None:
     _seed()
     state = FakeState()
@@ -959,6 +994,19 @@ def test_a_card_backed_ask_names_the_request_never_a_kind(monkeypatch) -> None:
     ]
 
 
+def test_the_memory_card_text_never_says_nothing_changes(monkeypatch) -> None:
+    """Banned UI copy: a bot repeats whatever its tool text tells it to say."""
+    from kiro_crew.mcp_mate_tool_list import _tool_definitions
+
+    tool = next(t for t in _tool_definitions() if t["name"] == "propose_memory_changes")
+    monkeypatch.setattr(mcp_mate, "_strict_session_key", lambda: ("dashboard:member-mate", ""))
+    monkeypatch.setattr(mcp_mate, "_post", lambda *_a, **_k: {"id": "c1", "status": "pending"})
+    out = mcp_mate._call_tool_inner("propose_memory_changes", {"changes": []})
+    assert "how many changes" in out
+    for text in (tool["description"], out):
+        assert "nothing changes" not in text.lower()
+
+
 def test_every_member_tool_is_granted_and_schema_checked() -> None:
     from kiro_crew.agent import _MATE_AUTO_GRANTS, _MATE_SERVER
     from kiro_crew.validation import MCP_MATE_SCHEMAS
@@ -1058,6 +1106,35 @@ def test_an_ask_fixes_the_kind_and_the_member_itself(_proposed) -> None:
         "draft": {"operations": [], "member": "x"},
     }
     assert all(p["slot_key"] == MATE_SLOT for p in _proposed)
+
+
+def test_a_memory_ask_names_the_callers_own_store_and_only_its_changes(
+    monkeypatch, _proposed
+) -> None:
+    from kiro_crew.dashboard import member_memory_records
+
+    _seed()
+    state = FakeState()
+    _thread(state, ASSISTANT_MEMBER_NAME).memory_store = "member-mate"
+    monkeypatch.setattr(member_memory_records, "own_store", lambda member: "member-mate")
+    changes = [{"kind": "fact", "id": "a", "action": "delete", "reason": "stale"}]
+    status, _ = _propose(state, {"request": "memory", "params": {"changes": changes}})
+    assert status == 200
+    assert _proposed[-1]["kind"] == "crewmate.memory"
+    assert _proposed[-1]["params"] == {
+        "member": ASSISTANT_MEMBER_NAME,
+        "store": "member-mate",
+        "changes": changes,
+    }
+    # The bot never names the store itself.
+    bad = {"changes": changes, "store": "member-other"}
+    status, answer = _propose(state, {"request": "memory", "params": bad})
+    assert (status, answer["code"]) == (400, "invalid_params")
+    # A thread on another store (the bot was deleted and made again) is refused.
+    monkeypatch.setattr(member_memory_records, "own_store", lambda member: "member-mate-new")
+    status, answer = _propose(state, {"request": "memory", "params": {"changes": changes}})
+    assert (status, answer["code"]) == (403, "not_own_store")
+    assert len(_proposed) == 1
 
 
 def test_only_a_crewmate_thread_can_ask(_proposed) -> None:

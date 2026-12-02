@@ -25,6 +25,7 @@ if TYPE_CHECKING:
         logger,
         mkdirs_owner_only,
         platform_compat,
+        resolved_command_casing,
         write_text_owner_only,
     )
 
@@ -314,8 +315,11 @@ def _resolve_kirocrew_bin() -> str:
     except Exception:
         logger.debug("kirocrew exec-prefix bin check failed", exc_info=True)
 
-    # 4. PATH lookup (also validated)
-    found = shutil.which("kirocrew")
+    # 4. PATH lookup (also validated). On Windows ``shutil.which`` spells the
+    #    appended extension as ``PATHEXT`` does (``kirocrew.EXE``); the on-disk
+    #    spelling keeps this step equal to steps 1-3 (``kirocrew.exe``) and to
+    #    what the rewriter's absolute-command check hands gatewayd.
+    found = resolved_command_casing(shutil.which("kirocrew"))
     if found and _usable(found):
         _KIROCREW_BIN = found
         return _KIROCREW_BIN
@@ -545,23 +549,28 @@ def refresh_own_kirocrew_link() -> str | None:
     an agent's ``kirocrew`` must run the version its gateway runs. The running
     tree stays alive under its liveness lock while this process runs.
 
+    On Windows the entry is a ``kirocrew.exe`` console launcher instead of a
+    link, or a ``kirocrew.cmd`` forwarder until a new launcher has run or when
+    none works (:func:`_refresh_windows_forwarder`).
+
     Returns the link path when it was written, else ``None``. Best-effort:
     never raises.
     """
-    if platform_compat.IS_WINDOWS:
-        return None
     from kiro_crew.config.paths import data_home  # noqa: PLC0415  import cycle
     from kiro_crew.env_own_kirocrew import OWN_KIROCREW_DIR  # noqa: PLC0415  import cycle
 
     target = _resolve_kirocrew_bin()
-    if not (os.path.isabs(target) and os.path.isfile(target) and os.access(target, os.X_OK)):
-        return None
+    resolved = os.path.isabs(target) and os.path.isfile(target) and os.access(target, os.X_OK)
     try:
         directory = data_home() / OWN_KIROCREW_DIR
-        if directory.is_symlink():
+        if platform_compat.is_link_or_junction(directory):
             logger.warning(
-                "Not linking kirocrew: %s is a symlink, not the sealed directory", directory
+                "Not linking kirocrew: %s is a link, not the sealed directory", directory
             )
+            return None
+        if platform_compat.IS_WINDOWS:
+            return _refresh_windows_forwarder(directory, target if resolved else None)
+        if not resolved:
             return None
         mkdirs_owner_only(directory)
         link = directory / "kirocrew"
@@ -576,6 +585,104 @@ def refresh_own_kirocrew_link() -> str | None:
         return None
     logger.info("Linked this install's kirocrew for agent shells: %s -> %s", link, target)
     return str(link)
+
+
+def _refresh_windows_forwarder(directory: Path, target: str | None) -> str | None:
+    """Keep this install's ``kirocrew.exe`` in *directory*, else write ``kirocrew.cmd``.
+
+    Not a link: a symlink needs a privilege an ordinary Windows session lacks,
+    and a copy of the launcher would break any launcher that finds its
+    interpreter relative to itself. The ``.exe`` passes the caller's arguments
+    unparsed; cmd.exe parses the ``.cmd``'s first. An ``.exe`` already holding
+    this install's bytes (:func:`~kiro_crew.env_own_kirocrew.windows_exe_payload`)
+    is kept and the ``.cmd`` removed. Otherwise the ``.cmd`` forwarding to
+    *target*, the running launcher, is written now, after removing the stale
+    ``.exe`` PATHEXT would run first, and a new ``.exe`` is proved and swapped in
+    for the ``.cmd`` on :func:`~kiro_crew.executors.subprocess_executor`, off the
+    gateway's start path (:func:`~kiro_crew.env_own_kirocrew.replace_windows_exe`).
+    The ``.cmd`` is rewritten only when its bytes differ, through
+    :func:`atomic_write`, so a concurrent lookup reads the old entry or the new one.
+
+    Unlike a POSIX link to a removed tree, which every lookup skips, an entry is
+    found whether or not its target still exists. So when no ``.cmd`` can be
+    written for this install (*target* is ``None``, cannot be quoted, or lies in
+    *directory* itself, which would make the forwarder call itself), both are
+    removed and the lookup falls through to the rest of PATH, except that a
+    *target* that cannot be quoted still gets the ``.exe``, proved off the start
+    path as above, when a stub exists. A ``.cmd`` target under a non-ASCII
+    directory (a user profile such as ``C:\\Users\\José``) is written by its 8.3
+    short name, which names the same file in ASCII; a volume without short names
+    gets no ``.cmd``. Raises ``OSError`` for the caller to log.
+    """
+    from kiro_crew.atomic_write import atomic_write  # noqa: PLC0415  kept with the call
+    from kiro_crew.env_own_kirocrew import (  # noqa: PLC0415  import cycle
+        WINDOWS_EXE_NAME,
+        WINDOWS_FORWARDER_NAME,
+        remove_entry,
+        remove_set_aside,
+        replace_windows_exe,
+        windows_exe_payload,
+        windows_forwarder,
+    )
+    from kiro_crew.executors import subprocess_executor  # noqa: PLC0415  kept with the call
+
+    forwarder = directory / WINDOWS_FORWARDER_NAME
+    exe = directory / WINDOWS_EXE_NAME
+    if directory.is_dir():
+        remove_set_aside(directory)
+    body = None
+    payload = None
+    if target is not None:
+        inside = os.path.normcase(os.path.dirname(os.path.abspath(target))) == os.path.normcase(
+            os.path.abspath(directory)
+        )
+        if not inside:
+            payload = windows_exe_payload()
+            if payload is not None:
+                try:
+                    current = exe.read_bytes() == payload
+                except OSError:
+                    current = False
+                if current:
+                    remove_entry(forwarder)
+                    return None
+            body = windows_forwarder(target)
+            if body is None and not target.isascii():
+                short = platform_compat.short_path_name(target)
+                body = windows_forwarder(short) if short else None
+    if body is None:
+        for stale in (exe, forwarder):
+            if stale.is_file():
+                logger.warning(
+                    "Removing %s: no entry can be written for this install's kirocrew (%s)",
+                    stale,
+                    target,
+                )
+                remove_entry(stale)
+        if payload is None:
+            return None
+    mkdirs_owner_only(directory)
+    written = None
+    if body is not None:
+        remove_entry(exe)
+        try:
+            current = forwarder.read_bytes() == body
+        except FileNotFoundError:
+            current = False
+        if not current:
+            atomic_write(forwarder, body)
+            logger.info(
+                "Wrote this install's kirocrew forwarder for agent shells: %s -> %s",
+                forwarder,
+                target,
+            )
+            written = str(forwarder)
+    if payload is not None:
+        try:
+            subprocess_executor().submit(replace_windows_exe, exe, payload)
+        except RuntimeError as exc:  # no worker thread could start; the .cmd, if any, serves
+            logger.warning("Could not start the kirocrew launcher check: %s", exc)
+    return written
 
 
 # One-time migrations performed automatically on gateway first-run (so the

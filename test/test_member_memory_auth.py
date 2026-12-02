@@ -1,5 +1,6 @@
 """Ordinary authentication stays independent of canonical memory routing."""
 
+import asyncio
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -90,7 +91,7 @@ async def test_missing_canonical_member_is_not_global(env):
     from kiro_crew.history import ConversationLog
 
     key = "dashboard:missing"
-    ConversationLog().update_metadata(key, {"memory_store": "member-bob"})
+    await asyncio.to_thread(ConversationLog().update_metadata, key, {"memory_store": "member-bob"})
     scope = await _shared.member_request_scope(request(env, session=key, internal=True))
     assert not scope.verified
     assert scope.store is None
@@ -177,7 +178,7 @@ def test_owner_bootstrap_provenance_names_the_spawned_backend_that_owns_the_call
     monkeypatch.setattr(auth, "_verified_host_process", lambda pid: False)
     monkeypatch.setattr(auth, "_gateway_spawned_app_backend", lambda pid: "demo-app")
     assert auth.local_owner_bootstrap_provenance(SimpleNamespace()) == auth.LocalOwnerProvenance(
-        app="demo-app"
+        app="demo-app", basis="spawned-app"
     )
 
 
@@ -204,7 +205,7 @@ def test_owner_bootstrap_provenance_leaves_a_host_process_unattributed(monkeypat
     monkeypatch.setattr(auth, "_verified_host_process", lambda pid: True)
     monkeypatch.setattr(auth, "_gateway_spawned_app_backend", lambda pid: None)
     assert auth.local_owner_bootstrap_provenance(SimpleNamespace()) == auth.LocalOwnerProvenance(
-        app=None
+        app=None, basis=auth._host_process_basis()
     )
 
 
@@ -235,7 +236,7 @@ def test_owner_bootstrap_provenance_lets_the_host_leg_decide_when_the_registry_r
     monkeypatch.setattr(auth, "_gateway_spawned_app_backend", _boom)
     provenance = auth.local_owner_bootstrap_provenance(SimpleNamespace())
     if host:
-        assert provenance == auth.LocalOwnerProvenance(app=None)
+        assert provenance == auth.LocalOwnerProvenance(app=None, basis=auth._host_process_basis())
     else:
         assert provenance is None
     assert auth.local_owner_bootstrap_allowed(SimpleNamespace()) is host
@@ -273,6 +274,11 @@ def test_unknown_process_incarnation_never_bootstraps_owner(monkeypatch):
 def test_unknown_or_sandboxed_host_provenance_refuses_owner(monkeypatch, platform, answer):
     monkeypatch.setattr(auth.sys, "platform", platform)
     monkeypatch.setattr(auth.platform_compat, "process_namespaces_match", lambda *a: answer)
+    monkeypatch.setattr(
+        auth.platform_compat,
+        "process_mount_namespaces_match_without_user_namespaces",
+        lambda *a: None,
+    )
     monkeypatch.setattr(auth.platform_compat, "process_is_sandboxed", lambda *a: answer)
     assert not auth._verified_host_process(123)
 
@@ -439,3 +445,22 @@ def test_verified_unix_peer_can_authenticate_without_token(monkeypatch):
     )
     monkeypatch.setattr(auth, "read_session_execution", Mock(return_value=object()))
     assert auth.memory_request_identity(req) == ("dashboard:alice", True)
+
+
+@pytest.mark.parametrize(
+    ("platform", "basis"),
+    [
+        ("linux", "linux-namespace-match"),
+        ("darwin", "darwin-unsandboxed"),
+        ("win32", "win32-unverified"),
+    ],
+)
+def test_owner_bootstrap_provenance_names_the_host_leg_that_admitted(monkeypatch, platform, basis):
+    """The mint's success row can tell a verified host leg from the Windows one."""
+    monkeypatch.setattr(auth, "sys", SimpleNamespace(platform=platform))
+    monkeypatch.setattr(auth, "_request_peer_pid", lambda req: 123)
+    monkeypatch.setattr(auth.platform_compat, "get_process_start_id", lambda pid: "start-id")
+    monkeypatch.setattr(auth, "_verified_host_process", lambda pid: True)
+    monkeypatch.setattr(auth, "_gateway_spawned_app_backend", lambda pid: None)
+    provenance = auth.local_owner_bootstrap_provenance(SimpleNamespace())
+    assert provenance == auth.LocalOwnerProvenance(app=None, basis=basis)

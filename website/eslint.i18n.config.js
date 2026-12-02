@@ -188,35 +188,8 @@ export default [
       'src/apps/*/companionPrompt.ts',
       'src/prompts/**',
       'src/apps/*/prompts.ts',
-      // The Meetings sketch-frame srcdoc builder. Same rationale as the prompt
-      // modules above, one step further from the user: every literal in it is
-      // handed to a PARSER, never to a person — CSP directives, a DOCTYPE, the
-      // frame's own CSS, and a fixed JS bootstrap. Translating any of them would
-      // not change a word anyone reads, it would break the policy or the diagram.
-      // The file carries no user-visible copy at all (its only strings shown to
-      // anyone are the i18nT keys in AgentPanel.tsx, which stays fully gated).
-      //
-      // Deliberately ONE exact path rather than a `*Srcdoc.ts` glob or a
-      // CSP-shaped content regex. A content regex was measured and rejected: a
-      // `^(default|script|img|…)-src\b` exclusion retroactively drops
-      // lib/mcpAppSrcdoc.ts 16 -> 8 and lib/widgetSrcdoc.ts 21 -> 17, and a
-      // ratchet that silently hands back other files' debt is worse than the
-      // false positive it fixes. A path this narrow cannot exempt a future file
-      // that does hold copy.
-      'src/apps/meetings/lib/sketchSrcdoc.ts',
-      // The Meetings "export all outputs" bundle builder (#32982). Same
-      // parser-only category as `sketchSrcdoc.ts` directly above and listed the
-      // same way, by exact path: every literal in it is HTML/CSS handed to a
-      // parser — a DOCTYPE, `<section>`/`<pre>`/`<iframe>` markup, the bundle's
-      // own CSS. It imports no `i18nT`/`useTranslation` and renders no text node;
-      // its ONE user-facing string, the "no output" marker, is passed in already
-      // translated from the gated call site in `ExportMenuItems.tsx`, so the
-      // module itself holds no copy. Stated as this file's false-negative class:
-      // any user-visible copy ever added here will not be reported — keep it
-      // parser-facing and resolve copy at the call site.
-      'src/apps/meetings/lib/meetingBundle.ts',
-      // The widget and MCP-app srcdoc builders — the same category as
-      // `sketchSrcdoc.ts` directly above, and listed by the same exact-path rule
+      // The widget and MCP-app srcdoc builders. Same rationale as the prompt
+      // modules above, one step further from the user, and listed by exact path
       // rather than a shared `*Srcdoc.ts` glob. Every literal in both is handed to
       // a PARSER: CSP directives, a DOCTYPE, `<meta>`/`<style>`/`<script>` markup,
       // the frame's own reset CSS, and two fixed JS bootstraps (the height reporter
@@ -228,11 +201,10 @@ export default [
       // builders. The consumers that DO show copy (`WidgetFrame.tsx`, the MCP app
       // host) stay fully gated.
       //
-      // Two exact paths, not a content regex. The `^(default|script|img|…)-src\b`
-      // exclusion that the `sketchSrcdoc.ts` note above records as tried-and-rejected
-      // is exactly what would cover these, and it leaked into unrelated files; a
-      // measured `^rgba?\(` variant leaked into `apps/issue-radar/lib/format.ts`.
-      // A path this narrow cannot leak.
+      // Two exact paths, not a content regex. A `^(default|script|img|…)-src\b`
+      // exclusion would cover these, and was measured and rejected because it
+      // leaked into unrelated files; a measured `^rgba?\(` variant leaked into
+      // `apps/issue-radar/lib/format.ts`. A path this narrow cannot leak.
       //
       // Stated as a false-negative class, per this file's convention: any
       // user-visible copy ever added to these two paths will not be reported —
@@ -243,6 +215,10 @@ export default [
       // measurement), no human-facing copy. Same parser-only boundary and same
       // false-negative class as widgetSrcdoc.ts above: keep it parser-only.
       'src/lib/widgetHeightReporter.ts',
+      // The fragment-scroll script injected beside the height reporter: ONE
+      // template literal of in-iframe JS (postMessage + scroll geometry), no
+      // human-facing copy. Same false-negative class: keep it parser-only.
+      'src/lib/widgetFragmentScroll.ts',
       'src/lib/mcpAppSrcdoc.ts',
       // Same parser-only boundary as the srcdoc builders above: this module
       // sanitizes model markup and injects CSP, a DOCTYPE and theme CSS. None
@@ -261,7 +237,7 @@ export default [
       // Stated as a false-negative class, per this file's convention: user-visible
       // copy added to one of these modules will not be reported -- keep them
       // stylesheet-only, and put anything a person reads in the component with
-      // `i18nT`. Verified copy-free rather than assumed: none of these four
+      // `i18nT`. Verified copy-free rather than assumed: none of these three
       // imports `i18nT` or `useTranslation`.
       //
       // Listed as EXACT PATHS, not a `src/apps/*/styles.ts` glob, for the reason
@@ -271,27 +247,7 @@ export default [
       // `content: "…"` copy or misfiles a string. One config line per new app is
       // the cost of keeping the ratchet's shape.
       'src/apps/crew-companion/styles.ts',
-      'src/apps/design-critique/styles.ts',
       'src/apps/file-explorer/styles.ts',
-      'src/apps/md-notebook/styles.ts',
-      // The PPTX Maker board-preview builder — the same category as
-      // `sketchSrcdoc.ts` directly above, and listed by the same exact-path rule
-      // rather than a shared glob. Every literal in it is handed to a PARSER: the
-      // preview iframe's egress-denying CSP directives, the `<style>` reset that
-      // neutralizes the engine's own page zoom, and two `class="slide"` match
-      // patterns. Translating any of them would silently WEAKEN the policy or
-      // blank the preview, not change a word anyone reads.
-      //
-      // Verified copy-free rather than assumed: the module imports no `i18nT` /
-      // `useTranslation` and every remaining literal is a CSS length, a union-type
-      // tag or a regex. Its user-visible siblings (`BoardFrame.tsx`,
-      // `LibraryPanel.tsx`, `DeckViewer.tsx`) stay fully gated, so copy added to
-      // the app still has to go through the catalog.
-      //
-      // Stated as a false-negative class, per this file's own convention: any
-      // user-visible copy ever added to THIS path will not be reported — keep the
-      // module parser-facing only.
-      'src/apps/pptx-maker/lib.ts',
       // Emits runnable shell text, not copy: the output is pasted into a terminal
       // and executed, so translating a `curl` invocation, an `openssl` flag or a
       // header name would produce a snippet that fails. Exempted by exact path;
@@ -324,8 +280,6 @@ export default [
       // or render path), so the filename IS the boundary and its consumer
       // `LexicalComposerInput.tsx` stays fully covered.
       'src/components/domDeleteKeys.ts',
-      // CSS text injected through <style>; a stylesheet is not translatable copy.
-      'src/apps/spec-builder/inlineStyles.ts',
       // Inline `style.cssText` declarations for the fixed auth banners in
       // `api/client.ts`. The module imports nothing and touches no DOM; the
       // banners' words stay in `client.ts`, still gated. False-negative class:
@@ -372,6 +326,24 @@ export default [
       // Stated as a false-negative class: copy added to THIS path will not be
       // reported, so keep it data in, data out.
       'src/lib/themeCssImport.ts',
+      // The canvas editor's CSS paint: connector ink, the thumbnail's ground, a
+      // sticky's shadow, a label's transform origin, a swatch dot's hairline and
+      // the border / see-through fill builders. Every literal is handed to the
+      // CSS parser, never read as words; the editor's copy stays in the gated
+      // components under `src/components/canvas/`, through the catalog.
+      //
+      // Verified copy-free by the same mechanical boundary as `themeCss.ts`
+      // above: no `i18nT` / `useTranslation` import, no JSX, no DOM access.
+      // Stated as a false-negative class: copy added to THIS path will not be
+      // reported, so keep it CSS values in, CSS strings out.
+      'src/components/canvas/canvasPaint.ts',
+      // The theme decor slot's `clip-path` builder: every literal is polygon
+      // text (`polygon(evenodd, ...)`, `0px 0px`) handed to the CSS parser,
+      // never read as words. Its DOM reader, `themeDecorKeepClear.ts`, stays
+      // fully gated. Same mechanical boundary as `themeCss.ts` above: no
+      // `i18nT` / `useTranslation` import, no JSX, no DOM access. Stated as a
+      // false-negative class: copy added to THIS path will not be reported.
+      'src/lib/decorClipPath.ts',
       // The Kiro-ghost avatar generator's art tables. Every literal in the module
       // is SVG handed to the SVG parser: the shipped mark's `d` path data, the
       // per-part fragments built from it, and the hex tile colors. Translating any
@@ -400,6 +372,12 @@ export default [
       // Same false-negative class as the ghost: copy added to THIS path is not
       // reported, so keep it parser-facing and DOM-free.
       'src/lib/avatarPoses.ts',
+      // The labelled-instance favicon (`dashboard.instance_label`): one SVG tile,
+      // markup handed to the SVG parser, whose only text is the label's first
+      // character from config. DOM-free; its consumer `shell/branding.ts` stays
+      // fully gated. Same false-negative class: copy added to THIS path is not
+      // reported.
+      'src/lib/instanceFavicon.ts',
       // Same rationale, different convention: this app keeps its seed prompts in a
       // dedicated `lib/prompts.ts` rather than a `*Prompt.ts` file. Also prompt
       // payload sent over the wire, never rendered.
@@ -1035,19 +1013,15 @@ export default [
               // exempt, and the sentences AROUND it stayed in the catalog (that is
               // what `{{provider}}` is for).
               '^(GitHub|GitLab|Azure DevOps|Bitbucket|Bitbucket Server|Gerrit)$',
+              // The Connections page's one Google entry: the bare brand is its
+              // settings-search suffix (`settingsManual.ts`), the same in every
+              // language, like the provider names the other OAuth app entries
+              // take from the registry. Whole-value-anchored like the entries above.
+              '^Google$',
               // The local editor brands the "Open in {{editor}}" row names
               // (utils/remoteEditorUrl.ts `REMOTE_EDITORS`): a product name, the same in
               // every language. Whole-value-anchored like the entries above.
-              '^VS Code$',
-              // The PPTX Maker chat-token KEYWORDS (`[Style: name]`,
-              // `[Template: name]`). Enumerated and whole-value-anchored, exactly like
-              // the modifier-key caps below: the agent prompts parse this literal
-              // spelling, so translating either word would render a token the agent
-              // does not recognise — the do-not-translate case `website/AGENTS.md`
-              // states ("a literal token the user must type must never be a catalog
-              // value"). Two exact words cannot match ordinary copy, and no other file
-              // changes count (measured).
-              '^(Style|Template)$',
+              '^(VS Code|Kiro)$',
               // Physical modifier key caps, chosen by platform (`isMac ? '⌘' : 'Ctrl'`).
               // The glyph half is already exempt for having no letters; this exempts the
               // spelled half on the same do-not-translate grounds `en.context.json`
@@ -1134,10 +1108,11 @@ export default [
               // A CALLEE exemption, not a whole-file one, for the reason the ones
               // above give -- and the name is deliberately long and specific rather
               // than a generic `warnSkip`, so a future helper elsewhere cannot
-              // inherit this by accident. TWO definitions exist today:
-              // `src/apps/command-bar/contributedCommands.ts`, which renders nothing,
-              // and `src/apps/fileMenuContributions.tsx`, the same shim for a refused
-              // `contributes.fileMenuItems` row. The second REUSES this name rather
+              // inherit this by accident. THREE definitions exist today:
+              // `src/components/commandBar/contributedCommands.ts`, which renders nothing,
+              // `src/apps/fileMenuContributions.tsx`, the same shim for a refused
+              // `contributes.fileMenuItems` row, and `src/apps/sessionCreateContributions.tsx`
+              // for a refused `contributes.sessionCreateItems` row. The later ones REUSE this name rather
               // than adding a second global exemption for a differently-named shim:
               // one entry covering both keeps the released surface the same size,
               // where two would widen it for no gain. Note the file-scope caveat
@@ -1206,11 +1181,6 @@ export default [
               '^RegExp$',
               // HTTP and serialisation: header names, endpoints, content types.
               'fetch', '\\w*[Hh]eaders?\\.\\w+', 'JSON\\.\\w+', 'encodeURI(Component)?',
-              // Notes app HTTP wrappers around `fetch`: their string args are the
-              // method verb and the endpoint path (`/note?path=…`), never copy —
-              // same class as `fetch` directly above. Uniquely named so the
-              // exclusion cannot mask a `call(...)`/`vq(...)` callee elsewhere.
-              '^mdnbCall$', '^mdnbVaultQuery$',
               // App-local request helpers. Their first argument is an endpoint path
               // (often a template literal carrying a query string), which is the
               // same machine value `fetch` above is excluded for.
@@ -1292,6 +1262,8 @@ export default [
               // `title` is deliberately NOT here: it renders as a tooltip, so it is
               // user-visible copy, not a machine value.
               'className', 'class', 'id', 'key', 'href', 'src', 'to', 'type',
+              // A class list for a component's popup (SimpleSelect), same as `className`.
+              'contentClassName',
               'name', 'role', 'rel', 'target', 'method', 'action', 'style',
               // A dotted config path (`path="session.pool_agent"`) addressing a key in
               // `config.json`, not copy. Already exempt as an object property below; a
@@ -1451,8 +1423,6 @@ export default [
   // not here — keep this module CSS-only.
   {
     files: [
-      'src/apps/md-notebook/styles.ts',
-      // Same class as Notes: a CSS-in-TS string injected via <style>, never copy.
       // Editing a selector inside CC_CSS otherwise fails [added-lines] because the
       // whole template sits under an ALL-CAPS declarator.
       'src/apps/crew-companion/styles.ts',
@@ -1577,7 +1547,7 @@ export default [
   // third suppression channel this config does not count, which is exactly what
   // centralizing suppression here exists to prevent.
   {
-    files: ['src/apps/command-bar/sessionFolder.ts'],
+    files: ['src/components/commandBar/sessionFolder.ts'],
     rules: {
       'i18next/no-literal-string': 'off',
     },
@@ -1608,31 +1578,6 @@ export default [
     },
   },
 
-  // A GLSL-ONLY module: two shader programs (`VERT`, `FRAG`) as template literals,
-  // plus CSS custom-property token names and Tailwind classes. The component
-  // renders exactly one `<canvas aria-hidden="true">` and no text node, so it has
-  // no path to user-visible copy at all.
-  //
-  // A `words.exclude` shape rule was tried first and cannot do this job: WebGL2
-  // makes `#version 300 es` the mandatory first line, so `'#version [\\s\\S]*$'`
-  // looks like a precise, self-anchoring shape — but upstream validates a template
-  // literal QUASI BY QUASI (`no-literal-string.js` -> `TemplateLiteral`), and this
-  // shader interpolates its loop bounds (`uColors[${MAX_COLORS}]`,
-  // `i < ${MAX_STRANDS}`). Only the first chunk carries the version pragma; every
-  // chunk after an interpolation starts mid-program, so the pattern exempts the
-  // first and reports the second. Widening it to "C-like punctuation" would exempt
-  // any prose carrying braces and semicolons.
-  //
-  // Scoped to this one file for the same reason as `styles.ts` above: a shape rule
-  // cannot express "GLSL, but only in this module". Keep this module shader-only —
-  // any copy later added here belongs in the catalog, not behind this exemption.
-  {
-    files: ['src/components/Strands.tsx'],
-    rules: {
-      'i18next/no-literal-string': 'off',
-    },
-  },
-
   // PROTOCOL VALUES ONLY, same category as `wireValues.ts` above: the two
   // Aperture-registered literals for the session-pulse survey (a radio
   // question's response values, and the question text itself). Both are
@@ -1642,6 +1587,16 @@ export default [
   // submission rather than localize it. See the module's own header.
   {
     files: ['src/components/sessionPulseWireValues.ts'],
+    rules: {
+      'i18next/no-literal-string': 'off',
+    },
+  },
+
+  // GRILL MARKER WIRE VALUE ONLY: the `[GRILL:]` opener the conductor writes,
+  // matched by value, so a translated one stops the card from drawing. See the
+  // module's own header.
+  {
+    files: ['src/app-sdk/protocol/grillWireValues.ts'],
     rules: {
       'i18next/no-literal-string': 'off',
     },

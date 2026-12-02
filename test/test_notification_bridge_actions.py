@@ -14,6 +14,7 @@ import asyncio
 import inspect
 
 import pytest
+from source_corpus import untraced
 
 from kiro_crew.notifications import bridge_actions as actions_mod
 from kiro_crew.notifications.bridge_actions import ActionOutcome, BridgeActionRegistry
@@ -301,18 +302,18 @@ async def test_bind_refuses_no_choices_and_a_resolved_decision(registry):
 #: The modules that may reach the B4 registry: its own two, the gateway state that
 #: holds it, the pending-approval note that binds it, the Slack and reply-transport
 #: sinks that post and link its affordances, and the Slack press handler and the
-#: Telegram reply reader that read it (behind ``actions_enabled``).
+#: shared reply reader every reply transport hands to (behind ``actions_enabled``).
 _B4_READERS = frozenset(
     {
         "notifications/bridge_actions.py",
         "notifications/bridge_action_audit.py",
         "notifications/bridge_approval_note.py",
+        "notifications/bridge_reply.py",
         "notifications/bridge_slack.py",
         "notifications/bridge_transport.py",
         "dashboard/state_parts/dashboard_state.py",
         "slack/interactions.py",
         "slack/interactions_approvals.py",
-        "telegram/dispatch/bridge_reply.py",
     }
 )
 _B4_NAMES = ("bridge_actions", "bridge_action_audit")
@@ -327,20 +328,23 @@ def test_only_the_approval_note_slack_and_telegram_reach_the_registry():
     root = Path(inspect.getfile(kiro_crew)).parent
     importers = []
     binders = []
-    for path in root.rglob("*.py"):
-        rel = path.relative_to(root).as_posix()
-        if rel in _B4_READERS:
-            continue
-        source = path.read_text(encoding="utf-8")
-        if "bridge_actions.bind(" in source or ".link_message(" in source:
-            binders.append(rel)
-        for node in ast.walk(ast.parse(source)):
-            if not isinstance(node, (ast.Import, ast.ImportFrom)):
+    # The walk only parses source text and runs no package code, so pausing the
+    # coverage tracer loses no measured line.
+    with untraced():
+        for path in root.rglob("*.py"):
+            rel = path.relative_to(root).as_posix()
+            if rel in _B4_READERS:
                 continue
-            module = getattr(node, "module", None) or ""
-            names = [alias.name for alias in node.names]
-            if any(m in module or any(m in n for n in names) for m in _B4_NAMES):
-                importers.append(rel)
+            source = path.read_text(encoding="utf-8")
+            if "bridge_actions.bind(" in source or ".link_message(" in source:
+                binders.append(rel)
+            for node in ast.walk(ast.parse(source)):
+                if not isinstance(node, (ast.Import, ast.ImportFrom)):
+                    continue
+                module = getattr(node, "module", None) or ""
+                names = [alias.name for alias in node.names]
+                if any(m in module or any(m in n for n in names) for m in _B4_NAMES):
+                    importers.append(rel)
     assert importers == []
     assert binders == []
     assert actions_mod.BridgeActionRegistry is BridgeActionRegistry

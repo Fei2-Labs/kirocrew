@@ -170,9 +170,15 @@ async def test_member_fork_refuses_inconsistent_parent_before_creating_child(for
     await chat_persistence.save_slot_off_loop(state, parent)
     parent_key = effective_session_key(parent)
     if damage == "missing-identity":
-        state.conversation_log.update_metadata(parent_key, {"execution_context": None})
+        await asyncio.to_thread(
+            state.conversation_log.update_metadata, parent_key, {"execution_context": None}
+        )
     elif damage == "malformed-identity":
-        state.conversation_log.update_metadata(parent_key, {"execution_context": {"member_id": 7}})
+        await asyncio.to_thread(
+            state.conversation_log.update_metadata,
+            parent_key,
+            {"execution_context": {"member_id": 7}},
+        )
     else:
         parent.memory_store = peer_store
     before = set(state._slots)
@@ -338,6 +344,9 @@ async def test_legacy_fork_keeps_the_identity_the_parent_ran_as(tmp_path):
         child = state._slots[body["key"]]
         child_key = effective_session_key(child)
         carrier = execution.read_session_execution(child_key)
+        child_record, readable = ConversationLog().get_metadata_status(child_key)
+        assert readable
+        assert child_record.get("agent_kind", "") == agent_kind
         assert (carrier.selection_kind, carrier.template_id) == (kind, template)
         if kind == "member":
             assert carrier.selection_name == alias

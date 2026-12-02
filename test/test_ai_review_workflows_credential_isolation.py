@@ -369,7 +369,7 @@ class TestForkGptLaneKeepsCredentialsOutOfTheModelShell:
         # never a credential variable to read. The signing proxy supplies auth.
         assert "env_key" not in provider, (
             "the loopback signer provider must not name an env_key; codex holds "
-            "no credential, the proxy does (#8789)"
+            "no credential, the proxy does"
         )
 
     def test_every_aws_credential_variable_is_excluded(self, tmp_path: Path) -> None:
@@ -779,7 +779,10 @@ class TestReviewSandboxFailsClosed:
             env={
                 **os.environ,
                 "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
-                "CODEX_BIN": str(codex),
+                # The step keeps `$CODEX_BIN` in a command string it expands unquoted,
+                # so the value must be one word: the stub's name, first on PATH. A path
+                # under tmp_path would split wherever the temp folder holds a space.
+                "CODEX_BIN": codex.name,
                 "CRED_FILE": str(tmp_path / "absent"),
             },
             cwd=str(tmp_path),

@@ -9,6 +9,7 @@ from aiohttp import web
 
 if TYPE_CHECKING:
     from kiro_crew.dashboard.handlers.files import (
+        DEFAULT_APPROVAL_MODES,
         LINK_PATTERN_PATTERN_MAX_LEN,
         LINK_PATTERN_URL_MAX_LEN,
         LINK_PATTERNS_MAX,
@@ -84,20 +85,26 @@ async def api_dashboard_config(request: web.Request) -> web.Response:
             "restore_window_minutes",
             "merge_queued_messages",
             "default_memory_mode",
+            "default_approval_mode",
             "new_chat_crew_mode",
+            "new_chat_previous_project",
             "widget_density",
             "verbosity",
             "preferred_language",
             "quick_send",
             "session_grid",
             "tail_fork_enabled",
+            "fork_inherits_pin",
             "link_previews",
             "link_patterns",
             "mcp_app_panel",
             "auto_open_git_panel",
             "side_panel_always_open",
             "side_panel_pin_summary",
+            "show_bot_sessions_in_list",
+            "auto_open_conductor_board",
             "folder_suggestions_enabled",
+            "folder_suggestions_auto_apply",
             "project_tags_enabled",
             "topic_tags_enabled",
             "session_card_source_links",
@@ -250,6 +257,20 @@ async def api_dashboard_config(request: web.Request) -> web.Response:
                     status=400,
                 )
             updates["default_memory_mode"] = val
+        if "default_approval_mode" in body:
+            val = body["default_approval_mode"]
+            if not isinstance(val, str) or val not in DEFAULT_APPROVAL_MODES:
+                _sel().log_tool_invocation(
+                    session_key="dashboard", tool_name="dashboard_config_write", outcome="failure"
+                )
+                return web.json_response(
+                    {
+                        "error": "default_approval_mode must be 'normal' or 'trust_reads'",
+                        "code": "invalid_default_approval_mode",
+                    },
+                    status=400,
+                )
+            updates["default_approval_mode"] = val
         if "new_chat_crew_mode" in body:
             val = body["new_chat_crew_mode"]
             if not isinstance(val, bool):
@@ -264,6 +285,20 @@ async def api_dashboard_config(request: web.Request) -> web.Response:
                     status=400,
                 )
             updates["new_chat_crew_mode"] = val
+        if "new_chat_previous_project" in body:
+            val = body["new_chat_previous_project"]
+            if not isinstance(val, bool):
+                _sel().log_tool_invocation(
+                    session_key="dashboard", tool_name="dashboard_config_write", outcome="failure"
+                )
+                return web.json_response(
+                    {
+                        "error": "new_chat_previous_project must be a boolean",
+                        "code": "invalid_new_chat_previous_project",
+                    },
+                    status=400,
+                )
+            updates["new_chat_previous_project"] = val
         if "widget_density" in body:
             val = body["widget_density"]
             if val not in ("more", "less"):
@@ -374,6 +409,20 @@ async def api_dashboard_config(request: web.Request) -> web.Response:
                     {"error": "tail_fork_enabled must be a boolean"}, status=400
                 )
             updates["tail_fork_enabled"] = val
+        if "fork_inherits_pin" in body:
+            val = body["fork_inherits_pin"]
+            if not isinstance(val, bool):
+                _sel().log_tool_invocation(
+                    session_key="dashboard", tool_name="dashboard_config_write", outcome="failure"
+                )
+                return web.json_response(
+                    {
+                        "error": "fork_inherits_pin must be a boolean",
+                        "code": "invalid_fork_inherits_pin",
+                    },
+                    status=400,
+                )
+            updates["fork_inherits_pin"] = val
         if "folder_suggestions_enabled" in body:
             val = body["folder_suggestions_enabled"]
             if not isinstance(val, bool):
@@ -388,6 +437,20 @@ async def api_dashboard_config(request: web.Request) -> web.Response:
                     status=400,
                 )
             updates["folder_suggestions_enabled"] = val
+        if "folder_suggestions_auto_apply" in body:
+            val = body["folder_suggestions_auto_apply"]
+            if not isinstance(val, bool):
+                _sel().log_tool_invocation(
+                    session_key="dashboard", tool_name="dashboard_config_write", outcome="failure"
+                )
+                return web.json_response(
+                    {
+                        "error": "folder_suggestions_auto_apply must be a boolean",
+                        "code": "invalid_folder_suggestions_auto_apply",
+                    },
+                    status=400,
+                )
+            updates["folder_suggestions_auto_apply"] = val
         for tags_key in ("project_tags_enabled", "topic_tags_enabled"):
             if tags_key not in body:
                 continue
@@ -490,6 +553,34 @@ async def api_dashboard_config(request: web.Request) -> web.Response:
                     status=400,
                 )
             updates["side_panel_pin_summary"] = val
+        if "show_bot_sessions_in_list" in body:
+            val = body["show_bot_sessions_in_list"]
+            if not isinstance(val, bool):
+                _sel().log_tool_invocation(
+                    session_key="dashboard", tool_name="dashboard_config_write", outcome="failure"
+                )
+                return web.json_response(
+                    {
+                        "error": "show_bot_sessions_in_list must be a boolean",
+                        "code": "invalid_show_bot_sessions_in_list",
+                    },
+                    status=400,
+                )
+            updates["show_bot_sessions_in_list"] = val
+        if "auto_open_conductor_board" in body:
+            val = body["auto_open_conductor_board"]
+            if not isinstance(val, bool):
+                _sel().log_tool_invocation(
+                    session_key="dashboard", tool_name="dashboard_config_write", outcome="failure"
+                )
+                return web.json_response(
+                    {
+                        "error": "auto_open_conductor_board must be a boolean",
+                        "code": "invalid_auto_open_conductor_board",
+                    },
+                    status=400,
+                )
+            updates["auto_open_conductor_board"] = val
         if "session_card_source_links" in body:
             val = body["session_card_source_links"]
             if not isinstance(val, bool):
@@ -738,13 +829,13 @@ async def api_dashboard_config(request: web.Request) -> web.Response:
     share_sites = (
         [] if social_share_denied else await asyncio.to_thread(social_share.permitted_sites)
     )
-    # Same shape, same reason: the Decisions feature-preview card is drawn only when
-    # the ceiling permits the seam, and this endpoint is the only place the dashboard
-    # can learn that. Presentation, not the control -- the consent PUT and the gate's
+    # Same shape, same reason: the Decisions feature-preview card draws its controls
+    # only when the ceiling permits the seam, and the administrator's notice when it
+    # does not, and this endpoint is the only place the dashboard can learn that. Presentation, not the control -- the consent PUT and the gate's
     # own consent read are the two chokepoints (``decisions/capability.py``). The card
     # is drawn while EITHER side permits: a fleet that allows hosted Jev but withdraws
     # local models (``capabilities.decisions_local``) still needs the card. A pinned
-    # ``capabilities.decisions`` deny covers the local side too, so it hides the card.
+    # ``capabilities.decisions`` deny covers the local side too, so it draws the notice.
     # Both rows evaluated in one hop, each audited once, never short-circuited.
     hosted_denied, local_denied = await asyncio.to_thread(denied_sides)
     decisions_denied = hosted_denied and local_denied
@@ -763,7 +854,9 @@ async def api_dashboard_config(request: web.Request) -> web.Response:
             "restore_window_minutes": cfg.dashboard.restore_window_minutes,
             "merge_queued_messages": cfg.dashboard.merge_queued_messages,
             "default_memory_mode": cfg.dashboard.default_memory_mode,
+            "default_approval_mode": cfg.dashboard.default_approval_mode,
             "new_chat_crew_mode": cfg.dashboard.new_chat_crew_mode,
+            "new_chat_previous_project": cfg.dashboard.new_chat_previous_project,
             "widget_density": cfg.dashboard.widget_density,
             "verbosity": cfg.dashboard.verbosity,
             "preferred_language": cfg.dashboard.preferred_language,
@@ -773,12 +866,16 @@ async def api_dashboard_config(request: web.Request) -> web.Response:
             "auto_open_git_panel": cfg.dashboard.auto_open_git_panel,
             "side_panel_always_open": cfg.dashboard.side_panel_always_open,
             "side_panel_pin_summary": cfg.dashboard.side_panel_pin_summary,
+            "show_bot_sessions_in_list": cfg.dashboard.show_bot_sessions_in_list,
+            "auto_open_conductor_board": cfg.dashboard.auto_open_conductor_board,
             "session_card_source_links": cfg.dashboard.session_card_source_links,
             "session_folder_root": cfg.dashboard.session_folder_root,
             "default_session_folder": cfg.dashboard.default_session_folder,
             "tail_fork_enabled": cfg.dashboard.tail_fork_enabled,
+            "fork_inherits_pin": cfg.dashboard.fork_inherits_pin,
             "link_previews": cfg.dashboard.link_previews,
             "folder_suggestions_enabled": cfg.dashboard.folder_suggestions_enabled,
+            "folder_suggestions_auto_apply": cfg.dashboard.folder_suggestions_auto_apply,
             "project_tags_enabled": cfg.dashboard.project_tags_enabled,
             "topic_tags_enabled": cfg.dashboard.topic_tags_enabled,
             "model_picker_hidden_models": list(cfg.dashboard.model_picker_hidden_models),
@@ -817,9 +914,10 @@ async def api_dashboard_config(request: web.Request) -> web.Response:
             # The dialog draws only these buttons and re-reads this list before it
             # opens a site.
             "social_share_sites": share_sites,
-            # Read-only: the `capabilities.decisions` governance answer. False hides
-            # the Decisions (Jev) feature-preview card; the owner's own switch is
-            # the keystone behind `/api/decisions/consent`, never a field here.
+            # Read-only: the `capabilities.decisions` governance answer. False makes
+            # the Decisions feature-preview card draw the administrator's notice in
+            # place of its controls; the owner's own switch is the keystone behind
+            # `/api/decisions/consent`, never a field here.
             "decisions_enabled": not decisions_denied,
             # Read-only: the `capabilities.browse` governance answer. False makes
             # Settings -> Browser and the live browser card say browsing is off by

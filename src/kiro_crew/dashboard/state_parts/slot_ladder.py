@@ -21,11 +21,13 @@ Writes: ``_acp_pipe_death_retries``, ``_active_fallback_model``, ``_batch_reject
 ``_model_access_fallback_used``, ``_native_subagent_output``,
 ``_native_subagent_tracker``, ``_pending_steers``, ``_pending_subagent_failures``,
 ``_pending_synthesis``, ``_poisoned_reset_used``, ``_posttoken_retry_used``,
-``_prestream_exhausted_cycles``, ``_prev_turn_ctx_session``, ``_prev_turn_ctx_used``, ``_promise_only_retries``, ``_prompt_busy_retries``,
+``_prestream_exhausted_cycles``, ``_prev_turn_ctx_session``, ``_prev_turn_ctx_used``, ``_prev_turn_ended_at``, ``_promise_only_retries``, ``_prompt_busy_retries``,
 ``_refusal_client_pick_epoch``, ``_refusal_fallback_attempted``,
 ``_refusal_fallback_candidate``, ``_refusal_fallback_primary``,
-``_refusal_fallback_session_key``, ``_refusal_pick_gen``,
-``_session_not_found_retry_used``, ``_stale_recovery_exhausted_emitted``,
+``_refusal_fallback_session_key``, ``_refusal_pick_gen``, ``_reports_held``, ``_held_reports``,
+``_deferred_flush_dirty``, ``_deferred_flush_task``, ``_deferred_steer_delivered``, ``_deferred_steer_injected``,
+``_deferred_steer_ended_gen``, ``_deferred_steer_receipts``, ``_deferred_steers``,
+``_session_not_found_retry_used``,``_stale_recovery_exhausted_emitted``,
 ``_stale_recovery_retries``, ``_steer_act_now``, ``_steer_admissions``,
 ``_steer_attachment_meta``, ``_steer_audience_fence_holders``,
 ``_steer_audience_fences``, ``_steer_automation``, ``_steer_channel_origin``,
@@ -39,8 +41,8 @@ Writes: ``_acp_pipe_death_retries``, ``_active_fallback_model``, ``_batch_reject
 ``_synthesis_recheck``, ``_synthesis_rechecks``,
 ``_tool_stall_exhausted_emitted``, ``_tool_stall_retries``, ``_transient_5xx_retries``,
 ``_transient_ladder_started``, ``_turn_agent_started``, ``_turn_channel_narrowed``,
-``_turn_channel_origin``, ``_turn_owner_sent``, ``_turn_retries``, ``_turn_user_sent``,
-``_turn_wrote_text``,
+``_turn_channel_origin``, ``_turn_owner_sent``, ``_turn_retries``, ``_turn_row``,
+``_turn_user_sent``, ``_turn_wrote_text``,
 ``_wait_contested``, ``_wait_last_ping``,
 ``_wait_state``, ``_wait_steer_baseline``, ``replays``.
 """
@@ -89,11 +91,15 @@ def init_ladder_fields(self: _ChatSlot) -> None:
     # text (set by `_turn_record_outcome`, read by the same fire gate).
     self._synthesis_final_turn_ran = False
     # Race guard: number of sub-agent completion deliveries
-    # currently in flight for this slot (incremented in gateway._subagent_done
+    # currently in flight for this slot (incremented in subagent_wiring._subagent_done
     # from entry until the completion is queued/launched). The synthesis
     # fire-gate requires this to be 0 so a concurrently-finishing sibling
     # can't let an earlier turn fire synthesis before its result lands.
     self._subagent_deliveries_inflight = 0
+    # A person's Stop holds the tab's sub-agent reports until its next turn
+    # (``dashboard/stop_report_hold.py``).
+    self._reports_held = False
+    self._held_reports = []
     # IDs of sub-agents whose results were already delivered inline via the
     # blocking spawn_sub_agents MCP tool.  _subagent_done skips injection
     # for these to prevent a duplicate turn that clobbers [OPTIONS:] buttons.
@@ -161,6 +167,9 @@ def init_ladder_fields(self: _ChatSlot) -> None:
     # go back to (the restore probe re-selects the primary), not by whichever
     # candidate failed last.
     self._fallback_walk_refused = False
+    # Same first-swap snapshot: whether that ladder ended on a provider 5xx. The swap
+    # notice names the selected model, so it describes that model's failure.
+    self._fallback_walk_server_error = False
     self._active_fallback_model = ""
     self._fallback_primary_model = ""
     # Snapshot of slot.model taken when the fallback activated; it heals
@@ -279,7 +288,7 @@ def init_ladder_fields(self: _ChatSlot) -> None:
     # True once any turn of the CURRENT empty-turn episode was productive.
     self._empty_episode_productive = False
     # First-token clock of the last top-level turn, reused by its recovery
-    # turns until one saves the row (``chat_runner._turn_clock``).
+    # turns until one saves the row (``chat_turn.turn_stats._turn_clock``).
     self._carried_ttft_clock = None
     # Context size the last completed turn ended at, in memory only, and the
     # backend session it was read in: the next turn's cache-rewrite check compares
@@ -287,6 +296,7 @@ def init_ladder_fields(self: _ChatSlot) -> None:
     # turn, so the first turn after a restart is never flagged.
     self._prev_turn_ctx_used = 0
     self._prev_turn_ctx_session = ""
+    self._prev_turn_ended_at = 0.0  # monotonic clock reading of that turn's end; 0.0 unknown
     # One bounded synthetic continuation when a turn ended on a promise-only
     # final message (announced an immediate action, then yielded with no tool
     # call). Reset like the other per-turn retry budgets on a landed turn.
@@ -453,6 +463,10 @@ def init_ladder_fields(self: _ChatSlot) -> None:
     # Whether the turn running now has streamed reply text. Reset by every
     # outermost turn's open and exit, set by the text-chunk handler.
     self._turn_wrote_text = False
+    # The row the running turn answers, read for who started it (a message queued
+    # behind the turn can own the newest user row). Set at every outermost open;
+    # cleared by the outermost exit tail, which a handed-off turn does not run.
+    self._turn_row = None
     # The containment that held when an in-flight steer was AUTHORIZED, keyed by
     # the same message text and kept in the same LOCKSTEP. The requeue stamps it
     # on the queue entry instead of reading the slot again: its own moment is the
@@ -533,6 +547,16 @@ def init_ladder_fields(self: _ChatSlot) -> None:
     # the channel text. The peer path's per-token fences are not counted here.
     # Cleared with the fences at the turn's teardown.
     self._steer_audience_fence_holders = {}
+    # Peer steers that could not be injected at send time, retried at each tool
+    # boundary of the running turn (``dashboard.deferred_steer``), and the settled
+    # ones' receipts. The list is emptied by the turn's hand-off or a hard stop.
+    self._deferred_steers = []
+    self._deferred_steer_receipts = {}
+    self._deferred_steer_delivered = {}
+    self._deferred_steer_injected = {}
+    self._deferred_steer_ended_gen = -1
+    self._deferred_flush_task = None
+    self._deferred_flush_dirty = False
     # Validated attachment lists for a pending steer. Requeue moves them
     # to the queue entry; a consumption echo releases them after an accepted
     # steer has stamped its own row.
@@ -542,8 +566,9 @@ def init_ladder_fields(self: _ChatSlot) -> None:
     # entry, so the sub-agent hold lets it drain instead of parking it.
     self._steer_act_now = set()
     # Pending AUTOMATION steers (a work-ledger wake), each with the
-    # ``meta.nudge`` its row carries. Requeue stamps it on the entry
-    # (``AUTOMATION_STEER_META``), so the drained row is a nudge row too.
+    # ``meta.nudge`` its row carries plus the loop's generation, which no row
+    # carries. Requeue stamps the nudge on the entry (``AUTOMATION_STEER_META``),
+    # so the drained row is a nudge row too.
     self._steer_automation = {}
     # In-flight `wait` tool sleep, as reported by the tool's own keepalive
     # ping: {"wait_id": str, "seconds": int, "deadline_ts": float}. The

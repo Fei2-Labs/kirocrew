@@ -24,6 +24,7 @@ the map.
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures  # noqa: F401 - owner: path_probe
 import contextlib  # noqa: F401
 import datetime as _dt  # noqa: F401
 import errno  # noqa: F401
@@ -57,7 +58,13 @@ from typing import BinaryIO, Callable, NamedTuple, TypeVar  # noqa: F401
 from aiohttp import web
 from aiohttp.multipart import BodyPartReader  # noqa: F401
 
-from kiro_crew import executors, pinned_fs, platform_compat, sandbox_plan  # noqa: F401
+from kiro_crew import (  # noqa: F401
+    executors,
+    pinned_fs,
+    platform_compat,
+    redaction_seams,
+    sandbox_plan,
+)
 from kiro_crew._facade_compose import compose as _facade_compose
 from kiro_crew.atomic_write import (  # noqa: F401
     atomic_write,
@@ -78,6 +85,7 @@ from kiro_crew.config.loader import (  # noqa: F401
     update_config_locked,
 )
 from kiro_crew.config.sections import (  # noqa: F401
+    DEFAULT_APPROVAL_MODES,
     LINK_PATTERN_PATTERN_MAX_LEN,
     LINK_PATTERN_URL_MAX_LEN,
     LINK_PATTERNS_MAX,
@@ -156,7 +164,9 @@ from kiro_crew.dashboard.file_api.git_panel import (  # noqa: F401
     _branch_file_patch,
     _cat_file_blobs,
     _cat_file_lines,
+    _dubious_ownership_response,
     _git_repo_listing,
+    _is_dubious_ownership_verdict,
     _is_not_a_repo_verdict,
     _porcelain_unquote,
     _probe_git_dir,
@@ -223,6 +233,7 @@ from kiro_crew.dashboard.file_api.path_probe import (  # noqa: F401
     _probe_request_path,
     _run_path_probe,
     _tracked_path_probe,
+    _unc_path_refused,
     _validate_dashboard_path,
 )
 from kiro_crew.dashboard.file_api.pinned_io import (  # noqa: F401
@@ -302,6 +313,9 @@ from kiro_crew.dashboard.file_api.sheet import (  # noqa: F401
     api_file_sheet,
 )
 from kiro_crew.dashboard.file_api.transfer import (  # noqa: F401
+    _close_late_checked_file,
+    _close_late_media,
+    _close_off_loop,
     _download_read_chunk,
     _parse_range_header,
     _stream_unscanned_download,
@@ -313,6 +327,7 @@ from kiro_crew.dashboard.file_api.uploads import (  # noqa: F401
     _content_matches_ext,
     _content_mismatch_message,
     _fit_stored_name,
+    _inside_upload_dir,
     _log_upload_diagnostic,
     _name_max,
     _resolve_raster_ext,
@@ -343,6 +358,9 @@ from kiro_crew.dashboard.handlers._shared import (  # noqa: F401
     require_owner_dashboard_request,
 )
 from kiro_crew.dashboard.handlers.messaging import _resolve_session_target  # noqa: F401
+from kiro_crew.dashboard.handlers.prompts_paths import (  # noqa: F401 - owner: uploads
+    _is_path_too_long_error,
+)
 from kiro_crew.dashboard.origin import is_direct_local_request  # noqa: F401
 from kiro_crew.dashboard.session_folders import (  # noqa: F401
     SESSION_FOLDER_ROOT_MAX_CHARS,
@@ -371,6 +389,11 @@ from kiro_crew.git_config_hooks import (  # noqa: F401
     ConfigHookScanError,
     config_hook_disable_args_sandboxed,
 )
+from kiro_crew.git_dubious_ownership import (  # noqa: F401 - owner: git_panel
+    GIT_DUBIOUS_OWNERSHIP_CODE,
+    GIT_DUBIOUS_OWNERSHIP_FRAGMENT,
+    GIT_DUBIOUS_OWNERSHIP_MESSAGE,
+)
 from kiro_crew.git_no_index_diff import (  # noqa: F401 - owner: editor
     no_index_diff,
     patch_hunks,
@@ -382,6 +405,7 @@ from kiro_crew.hooks import (  # noqa: F401
     is_unc_shape,
     safe_read_file_bytes,
     safe_read_prefix,
+    unc_probe_allowed,
 )
 from kiro_crew.image_refs import PATH_MARKS  # noqa: F401 - owner: uploads
 from kiro_crew.memory_stores import MEMORY_DB_FILE  # noqa: F401 - owner: pinned_io
@@ -426,6 +450,7 @@ from kiro_crew.security import (  # noqa: F401
     redact_exfiltration_urls,
     redact_path_segments,
     redaction_switch,
+    refuses,
     sandbox_credential_targets,
 )
 from kiro_crew.session_environment import session_runs_remotely  # noqa: F401
@@ -437,6 +462,9 @@ from kiro_crew.validation import (  # noqa: F401
     ValidationError,
     validate_tool_args,
 )
+from kiro_crew.workbook_rows import read_workbook_rows  # noqa: F401
+from kiro_crew.zip_vet import WORKBOOK_MAX_EXPANDED_BYTES as _SHEET_MAX_EXPANDED_BYTES  # noqa: F401
+from kiro_crew.zip_vet import WORKBOOK_MAX_MEMBERS as _SHEET_MAX_MEMBERS  # noqa: F401
 from kiro_crew.zip_vet import (  # noqa: F401
     ZipInventoryRejected,
     vet_zip_inventory_bytes,
@@ -482,6 +510,14 @@ logger = logging.getLogger(__name__)
 # ``channel_upload`` owner. Bound by attribute: the one ``import`` of this name stays the
 # function-local one from ``kiro_crew.slack.handler``.
 is_tracked_channel = _owner_channel_upload.is_tracked_channel
+# Its code-channel sibling, bound the same way and for the same reason.
+code_channel_workdir = _owner_channel_upload.code_channel_workdir
+
+# The per-leg caption-ceiling refusal shared by the two upload legs, defined in the
+# ``channel_upload`` owner. Bound by attribute so the composed endpoints (which run
+# on this module's namespace, not the owner's) can call it by name -- the same reason
+# ``is_tracked_channel`` is bound above.
+_description_too_long = _owner_channel_upload._description_too_long
 
 
 def _subagent_parent_session_key(state: DashboardState, session_key: str) -> str:
@@ -725,12 +761,18 @@ _ALLOWED_TEXT_EXT = {
     # unknown extension as text, this just lets them past the upload boundary.
     ".rem",
     ".ret",
+    # Saved email messages (RFC 5322 / MIME): ASCII headers plus a body whose
+    # binary parts are base64 or quoted-printable, so they read as plain text.
+    ".eml",
     ".py",
     ".js",
     ".ts",
     ".tsx",
     ".jsx",
+    # The viewer renders these only inside a fully sandboxed frame: no script
+    # and no same-origin access.
     ".html",
+    ".htm",
     ".css",
     ".sh",
     ".bash",
@@ -742,10 +784,9 @@ _ALLOWED_TEXT_EXT = {
     ".cpp",
     ".h",
     ".hpp",
-    # More source and config text. Stored as uploaded bytes and read back as
-    # text: file-read answers text/plain, file-download is attachment + nosniff,
-    # and none of these is a .html/.htm the viewer would render. A server-side
-    # language extension (.php) is never executed here.
+    # More source and config text, stored as uploaded bytes: file-read answers
+    # text/plain, file-download is attachment + nosniff, the viewer renders none
+    # of these as a page, and a server-side language (.php) never executes here.
     ".php",
     ".sql",
     ".kt",
@@ -765,6 +806,9 @@ _ALLOWED_DOC_EXT = {
     ".ppt",
     ".pptx",
     ".potx",
+    # Outlook messages. No signature check: .msg also names plain-text files
+    # (ROS message definitions, Tcl message catalogs).
+    ".msg",
     ".odt",
     ".ods",
     ".odp",
@@ -772,6 +816,7 @@ _ALLOWED_DOC_EXT = {
     ".zip",
     ".tar",
     ".gz",
+    ".tgz",
 }
 #: Video containers accepted at the upload boundary. Deliberately narrower than
 #: ``FileRenderers``' VIDEO_EXTS: every entry here must be verifiable by
@@ -864,6 +909,7 @@ _RASTER_EXT_MIME: dict[str, str] = {
 _MAGIC_PREFIXES: dict[str, tuple[bytes, ...]] = {
     ".pdf": (b"%PDF-",),
     ".gz": (b"\x1f\x8b",),
+    ".tgz": (b"\x1f\x8b",),
 }
 #: Read-path extras the shared raster table does not cover (served by
 #: ``api_file_raw`` but never accepted at the upload boundary).
@@ -876,6 +922,13 @@ _READ_PATH_EXTRA_MAGIC: tuple[tuple[bytes, str], ...] = (
 #: program holds the file without sharing it for reading (a Windows sharing or
 #: lock violation), and the same request succeeds once that program closes it.
 _FILE_BUSY_ERROR = "the file is open in another program; close it there and retry"
+#: The ``error`` a file read answers with its 400 ``unc_path_refused``: opening a
+#: network path makes Windows connect to that host, so only shares under the
+#: gateway's own folders are opened (see ``hooks.unc_probe_allowed``).
+_UNC_PATH_REFUSED_ERROR = (
+    "network (UNC) paths outside Kiro Crew's own folders are not opened; for a WSL "
+    "project, run Kiro Crew inside WSL and open its dashboard from the Windows browser"
+)
 
 
 #: Canonical upload extension per sniffed raster type: the suffix a mislabelled
@@ -908,7 +961,7 @@ _ProbeT = TypeVar("_ProbeT")
 #: uses.
 _PATH_PROBE_ADMIT_TIMEOUT_SECS = 2.0
 #: Execution ceiling handed to ``run_in_cron_pool``, which requires one. It is
-#: deliberately NOT a request timeout: this change bounds how many probes can be
+#: deliberately NOT a request timeout: it bounds how many probes can be
 #: wedged, not how long a client waits on one, and a shorter figure here would
 #: add a second refusal class this endpoint family does not yet define. Large
 #: enough that no healthy transfer under the module's own caps reaches it.
@@ -1287,8 +1340,8 @@ async def api_browse_files(request: web.Request) -> web.Response:
 _SHEET_MAX_SHEETS = 20
 _SHEET_MAX_ROWS = 500
 _SHEET_MAX_COLS = 100
-_SHEET_MAX_MEMBERS = 4096
-_SHEET_MAX_EXPANDED_BYTES = 200 * 1024 * 1024
+# _SHEET_MAX_MEMBERS and _SHEET_MAX_EXPANDED_BYTES are zip_vet's workbook
+# ceilings, imported above, so every reader that opens a workbook uses one pair.
 # Text amplification caps. Shared strings are stored once in the archive but
 # referenced per cell, so the expansion cap above does not bound the RESPONSE:
 # one 32 KiB string referenced by every cell would amplify into gigabytes of

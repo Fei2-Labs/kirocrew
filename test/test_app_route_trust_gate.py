@@ -49,7 +49,21 @@ _NOT_FOUND = {"error": "not found", "code": "slot_not_found"}
 #: own timeout is ``_APPROVAL_TIMEOUT`` (hours), so a regression that leaves it
 #: pending must fail here by name, well inside pytest-timeout.
 _SETTLE = 5.0
-_NO_GRANT = {"error": "app cannot manage session approvals", "code": "session_approval_not_granted"}
+#: The whole 403 body for ``_PLAIN``, which does not declare the grant. Spelled out
+#: so any change to the wording, the code or the cause fails these route tests.
+_NO_GRANT = {
+    "error": (
+        'App "plain-app" cannot approve tool requests, answer question cards or change '
+        "approval modes in chat sessions: its installed app.json does not declare "
+        'permissions.sessionApproval. To fix this, add "sessionApproval": true to '
+        "permissions in the app's app.json and install that version with kirocrew app "
+        "update plain-app. An app that registers itself registers its new manifest again "
+        "instead. The new version is turned off until the dashboard owner opens the app's "
+        'page (/apps/detail/plain-app) and clicks "Enable and allow chat control".'
+    ),
+    "code": "session_approval_not_granted",
+    "cause": "not_declared",
+}
 
 _API = [
     "/api/approvals",
@@ -711,7 +725,7 @@ async def test_app_search_rejudges_ownership_with_the_snippet(state, monkeypatch
     log = state.conversation_log
     key = "dashboard_plain-chat"
     _transcript(state, key, "plain note" if title_only else "plain needle note", _PLAIN)
-    log.update_metadata(key, {"title": "needle"})
+    await asyncio.to_thread(log.update_metadata, key, {"title": "needle"})
     catalog = log._catalog_projection
     real_fold = catalog._folded_for
     replaced = []
@@ -878,7 +892,7 @@ def replaced_after_check(state, monkeypatch):
     async def _check_then_replace(request, st, key, operation):
         refusal = await real(request, st, key, operation)
         if refusal is None:
-            st.conversation_log.update_metadata(key, {"app": _OTHER})
+            await asyncio.to_thread(st.conversation_log.update_metadata, key, {"app": _OTHER})
         return refusal
 
     monkeypatch.setattr(sessions_mod, "_app_transcript_refusal", _check_then_replace)

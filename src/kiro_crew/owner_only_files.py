@@ -35,10 +35,12 @@ What this module deliberately does NOT do is change the process umask. A
 into the user's own repositories would come out ``0600`` too, and a scoped umask
 is not scoped at all in a threaded process: it is one value for every thread.
 
-POSIX only. On Windows the mode bits carry no access control; the data home's
-inheritable owner-only DACL (``restrict_dir_to_owner`` in ``ensure_data_home``)
-is what new files there inherit, and every helper here is a no-op that leaves
-the previous behaviour untouched.
+POSIX only, with one exception. On Windows the mode bits carry no access
+control; the data home's inheritable owner-only DACL (``restrict_dir_to_owner``
+in ``ensure_data_home``) is what new files there inherit, and every helper here
+is a no-op that leaves the previous behaviour untouched -- except
+:func:`restrict_file_to_owner_soft`, which applies an owner-only DACL to the one
+secret-bearing file it is given.
 """
 
 from __future__ import annotations
@@ -55,7 +57,7 @@ import time
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import NoReturn
+from typing import NoReturn, TextIO
 
 from kiro_crew import platform_compat
 
@@ -97,6 +99,44 @@ _SYMLINK_REFUSALS = frozenset({errno.ELOOP, errno.EMLINK, errno.ENOTDIR})
 _LINK_IN_DIRECTORY = os.link in os.supports_dir_fd
 _LINK_NOFOLLOW = os.link in os.supports_follow_symlinks
 
+#: Errors that mean the FILESYSTEM has no hard links, as opposed to a link that
+#: failed for a reason retrying could fix. A caller with a stage-then-link publish
+#: sends only these to its non-link fallback, because that fallback gives up the
+#: no-clobber link: a transient refusal must never be mistaken for a missing
+#: filesystem feature. POSIX specifies EPERM for "the filesystem does not support
+#: links"; the *NOTSUP pair and ENOSYS are the explicit spellings.
+#:
+#: Deliberately EXCLUDED: EACCES (a Windows sharing violation while another
+#: handle holds the path -- transient, and the one this most needs to keep out),
+#: ENOSPC, EDQUOT, EIO and EROFS, which a caller retries within its budget. EXDEV
+#: is excluded too: the callers stage beside, or one directory below, the
+#: destination, so the two are always on one filesystem and a cross-device link
+#: cannot arise.
+_LINK_UNSUPPORTED_ERRNOS = frozenset(
+    {
+        getattr(errno, name)
+        for name in ("EPERM", "EOPNOTSUPP", "ENOTSUP", "ENOSYS")
+        if hasattr(errno, name)
+    }
+)
+
+#: Windows reports a hard link on FAT/exFAT through a Win32 code whose errno
+#: translation is not one of the POSIX names above, so match it directly:
+#: ERROR_INVALID_FUNCTION (1) and ERROR_NOT_SUPPORTED (50).
+_LINK_UNSUPPORTED_WINERRORS = frozenset({1, 50})
+
+
+def _is_link_unsupported(exc: OSError) -> bool:
+    """Whether *exc* says this filesystem cannot hard-link at all.
+
+    False for anything a retry might clear -- see :data:`_LINK_UNSUPPORTED_ERRNOS`
+    for why that distinction is the whole point. Shared by the stage-then-link
+    publishes of ``dashboard.token_secret`` and ``sel_trust_root``.
+    """
+    if exc.errno in _LINK_UNSUPPORTED_ERRNOS:
+        return True
+    return getattr(exc, "winerror", None) in _LINK_UNSUPPORTED_WINERRORS
+
 
 def owner_only_opener(path: str, flags: int) -> int:
     """An ``opener=`` for :func:`open` that creates the file ``0600``.
@@ -109,10 +149,13 @@ def owner_only_opener(path: str, flags: int) -> int:
     ``O_CLOEXEC`` to *flags* before calling an opener and marks the descriptor
     non-inheritable after.
 
+    The open adds ``O_NOFOLLOW``: a symlink at the final name raises ``OSError``
+    (``ELOOP``). Where ``os.O_NOFOLLOW`` does not exist (Windows) the flag is 0.
+
     Safe on Windows: there ``0o600`` carries ``S_IWRITE``, so the file is created
     writable, which is all the mode argument decides on that platform.
     """
-    return os.open(path, flags, OWNER_ONLY_FILE_MODE)
+    return os.open(path, flags | _O_NOFOLLOW, OWNER_ONLY_FILE_MODE)
 
 
 def owner_only_opener_for(
@@ -133,8 +176,8 @@ def write_text_owner_only(
 ) -> None:
     """``Path.write_text`` that creates the file ``0600``.
 
-    Same semantics otherwise -- truncate in place, follow a symlink at the name
-    -- so a site can switch to it without changing what it writes or where.
+    Same semantics otherwise -- truncate in place -- and a symlink at the name
+    raises ``OSError`` (see :func:`owner_only_opener`).
     """
     with open(path, "w", encoding=encoding, opener=owner_only_opener) as handle:
         handle.write(text)
@@ -205,6 +248,40 @@ def ensure_directory(path: str | os.PathLike[str]) -> None:
         mkdirs_owner_only(path)
     else:
         Path(path).mkdir(parents=True, exist_ok=True)
+
+
+def restrict_file_to_owner_soft(path: str | os.PathLike[str]) -> bool:
+    """Owner-only a secret-bearing FILE on every platform; warn and go on if it fails.
+
+    The replacement for ``chmod_safe(path, 0o600)``, which is a no-op on Windows
+    and so leaves the file under whatever DACL it inherited. This goes through
+    :func:`platform_compat.restrict_to_owner`: ``chmod 0o600`` on POSIX, exactly
+    what ``chmod_safe`` did, and an owner-only, non-inherited DACL on Windows.
+    Both only ever narrow access. Fail-soft like ``chmod_safe``: an ``OSError``
+    is logged and False returned, so the write around it still goes ahead.
+    The path is not logged, for the reason ``restrict_to_owner`` gives.
+    """
+    try:
+        platform_compat.restrict_to_owner(path)
+    except OSError:
+        logger.warning("Cannot restrict a secret-bearing file to its owner", exc_info=True)
+        return False
+    return True
+
+
+def open_log_for_append_owner_only(path: str | os.PathLike[str]) -> TextIO:
+    """Open a secret-bearing log for UTF-8 append, owner-only on every platform.
+
+    POSIX: created ``0600`` inside the data home (:func:`owner_only_opener_for`;
+    an existing file is the startup sweep's). Windows: the mode carries no access
+    control and an existing log keeps whatever DACL it has, so the file is given
+    an owner-only DACL on every open (:func:`restrict_file_to_owner_soft`).
+    ``errors="replace"`` keeps a write total for any codepoint.
+    """
+    handle = open(path, "a", encoding="utf-8", errors="replace", opener=owner_only_opener_for(path))
+    if not platform_compat.IS_POSIX:
+        restrict_file_to_owner_soft(path)
+    return handle
 
 
 def _tightenable(st: os.stat_result) -> bool:

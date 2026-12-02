@@ -43,7 +43,7 @@ from kiro_crew.config.loader import (
 )
 from kiro_crew.context import ContextBuilder
 from kiro_crew.dashboard import chat_handlers, chat_runner
-from kiro_crew.dashboard.chat_persistence import _rehydrate_slot_from_history
+from kiro_crew.dashboard.chat_persistence import rehydrate_slot_from_history_async
 from kiro_crew.dashboard.handlers.agent_capabilities import _SERVICE
 from kiro_crew.dashboard.routes.agents import register
 from kiro_crew.history import ConversationLog
@@ -361,7 +361,13 @@ async def test_dashboard_template_keeps_namespace_through_real_manager(
                 {"agent": world.template, "project": str(world.project)},
             )
             state = world.new_state(supported=supported)
-            slot = _rehydrate_slot_from_history(state, "template-chat")
+            # The production restore path, which commits its tab-id backfill
+            # before returning: left in flight, that replace overlaps the
+            # turn's admission reads below.
+            slot = await await_until(
+                asyncio.ensure_future(rehydrate_slot_from_history_async(state, "template-chat")),
+                what="template-chat slot rehydrated",
+            )
             assert slot is not None
             assert slot.agent == world.template
         if entry == "eager":
@@ -379,6 +385,10 @@ async def test_dashboard_template_keeps_namespace_through_real_manager(
 
         # Assert what the real allocation boundary gave the external process,
         # not just the agent argument that chat_runner gave SessionManager.
+        assert world.made, (
+            f"{entry}: no provider was allocated for selected template {world.template!r}; "
+            "the turn ended before allocation (see the captured log)"
+        )
         assert [provider.template for provider in world.made] == [world.template], (
             f"{entry}: real manager substituted default A's enrolled generation "
             f"{world.prepared['template']!r} for selected template {world.template!r}"
@@ -1407,14 +1417,16 @@ def test_the_kiro_construction_path_carries_no_member_confirmation():
     assert "await asyncio.to_thread(require_unchanged_derived_spec, sent_snapshot)" in init
 
     # The confirmation sits on ONE arm of the provider's existing backend split: the
-    # legacy AcpClient path. The Kiro/KAS arm above it reaches none of it.
+    # legacy AcpClient path. The Kiro/KAS arm above it reaches none of it. The split
+    # may widen the runtime arm with an ``or`` (a harness shared only for chats).
+    def _runtime_split(test: ast.expr) -> bool:
+        if isinstance(test, ast.BoolOp) and isinstance(test.op, ast.Or):
+            test = test.values[0]
+        return isinstance(test, ast.Attribute) and test.attr == "is_acp_runtime_backend"
+
     tree = ast.parse(textwrap.dedent(inspect.getsource(AcpProvider.start)))
     split = [
-        node
-        for node in ast.walk(tree)
-        if isinstance(node, ast.If)
-        and isinstance(node.test, ast.Attribute)
-        and node.test.attr == "is_acp_runtime_backend"
+        node for node in ast.walk(tree) if isinstance(node, ast.If) and _runtime_split(node.test)
     ]
     assert len(split) == 1, "the provider's backend split is the arm this rides"
     client_arm = split[0].orelse

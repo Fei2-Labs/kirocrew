@@ -57,7 +57,7 @@ from kiro_crew.hooks import (
     HOOK_EVENT_STOP,
     HOOK_EVENT_USER_PROMPT_SUBMIT,
     TOOL_DENY,
-    _tool_matches,
+    _hook_tool_matches,
     hook_gate_kwargs,
 )
 from kiro_crew.sel import sel
@@ -85,9 +85,13 @@ KIND_USER_MESSAGE_ID_ASSIGNED = "user_message_id_assigned"
 # The engine's own turn boundaries on a session. A turn the client prompted ends
 # on its ``session/prompt`` response; a turn the ENGINE started on its own (a
 # workflow run waking its parent chat) has no request to answer, so these frames
-# are the only start and end it has (``AcpSessionHandle.observe_turn``).
+# are the only start and end it has (parsed by :func:`turn_boundary`).
 KIND_TURN_START = "turn_start"
 KIND_TURN_END = "turn_end"
+# A prompt parked behind another session's turn, waiting for the engine's one
+# active model slot (``AgentExecutionWaitingForActiveSlot``; carries
+# ``activeSessionId``). From 0.66.104 only a spec-generation turn waits there.
+KIND_QUEUED = "queued"
 
 # Summarization maps to Crew's compaction status; steering to mid-turn steer.
 SUMMARIZATION_KINDS = frozenset(
@@ -102,6 +106,11 @@ FIELD_CONVERSATION_SUMMARY = "conversationSummary"
 FIELD_CONTENT = "content"
 FIELD_PROMPT_TURN_SUMMARIES = "promptTurnSummaries"
 FIELD_AGENT_SUBTASK_ID = "agentSubtaskId"
+# A permission request's asker (:func:`requesting_subagent`).
+FIELD_REQUESTER = "requester"
+FIELD_SUBAGENT = "subagent"
+FIELD_AGENT_NAME = "agentName"
+FIELD_DEPTH = "depth"
 FIELD_PIPELINE = "pipeline"
 FIELD_STAGES = "stages"
 FIELD_UNIT = "unit"
@@ -125,6 +134,27 @@ def kiro_meta(update: dict) -> dict[str, Any] | None:
     meta = update.get(META_KEY)
     kiro = meta.get(KIRO_KEY) if isinstance(meta, dict) else None
     return kiro if isinstance(kiro, dict) else None
+
+
+def requesting_subagent(params: object) -> tuple[object, object] | None:
+    """The ``(name, depth)`` of the sub-agent a ``session/request_permission`` names, or ``None``.
+
+    The engine puts ``requester.subagent`` under the request's ``_meta.kiro`` when a
+    sub-agent raised it: ``agentName`` is the name it resolved that sub-agent's
+    definition by (:data:`FIELD_AGENT_NAME`) and ``depth`` how far under the
+    session's own agent it runs, 1 for one that agent started
+    (:data:`FIELD_DEPTH`). ``None`` when any hop is missing or not an object: the
+    session's own request, and every request of an engine that does not send the
+    field (0.66.117 and earlier do not; 0.66.119 does). The two values are returned
+    as the engine sent them, a missing one as ``None``; the reader checks their
+    types.
+    """
+    kiro = kiro_meta(params) if isinstance(params, dict) else None
+    requester = kiro.get(FIELD_REQUESTER) if kiro is not None else None
+    subagent = requester.get(FIELD_SUBAGENT) if isinstance(requester, dict) else None
+    if not isinstance(subagent, dict):
+        return None
+    return subagent.get(FIELD_AGENT_NAME), subagent.get(FIELD_DEPTH)
 
 
 def turn_boundary(update: object) -> tuple[str, str] | None:
@@ -406,10 +436,10 @@ def normalize_script_hook(hook: Any) -> NormalizedHook | None:
         command=command,
         matcher=matcher,
         timeout=timeout,
-        # The literal boolean, not truthiness. The store persists this field
-        # uncoerced -- ``ScriptHook.from_dict`` takes ``data.get("enabled", True)``
-        # as written -- so a hand-edited ``"enabled": "false"`` arrives as that
-        # string, and a truthiness test would read the operator's "off" as "on".
+        # The literal boolean, not truthiness. ``ScriptHook.from_dict`` coerces a
+        # hand-edited value on load (``"false"`` loads off, an unrecognised value
+        # loads on with a warning), so a loaded hook holds a real bool; the
+        # identity test stays as a guard for any hook object built another way.
         # Anything that is not ``True`` is treated as off, which is the direction
         # that cannot list a hook its owner switched off.
         enabled=getattr(hook, "enabled", True) is True,
@@ -472,7 +502,7 @@ def select_hooks(
         if hook.matcher:
             if trigger not in _TOOL_TRIGGERS or not tool_id:
                 continue
-            if not _tool_matches(hook.matcher, tool_id):
+            if not _hook_tool_matches(hook.matcher, tool_id):
                 continue
         if len(out) >= HOOKS_LIST_MAX:
             truncated += 1

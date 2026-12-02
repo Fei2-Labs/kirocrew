@@ -230,7 +230,9 @@ async def _prunable(path: str, branch: str | None, pr_rows: list[dict] | None = 
         #    guard is fail-closed: an OID that cannot be established withholds
         #    the candidate rather than trusting the name-based lookup.
         pr_oid = (
-            await fleet_state._fetch_pr_head_oid(branch, repo=(pr or {}).get("_repo"), rows=pr_rows)
+            await fleet_state._fetch_pr_head_oid(
+                branch, repo=(pr or {}).get("_repo"), rows=pr_rows, state="CLOSED"
+            )
             if branch
             else None
         )
@@ -788,12 +790,14 @@ __all__ = (
     "_auto_prune_reaper",
     "_background_tasks_disabled",
     "_ensure_repo_resolved",
+    "_pod_api",
     "_pod_checkout_guard",
     "_pod_down",
     "_pod_env",
     "_pod_logs",
     "_pod_provision",
     "_pod_provision_dismiss",
+    "_pod_provision_status",
     "_pod_restart",
     "_pod_token",
     "_pod_up",
@@ -849,10 +853,13 @@ if TYPE_CHECKING:  # every owner-defined name in _EXPORTS, for type checkers and
     from kiro_crew.apps.builtins.dev_fleet.worktree_ops_pods import (  # noqa: F401
         _POD_DOWN_TIMEOUT_SECS,
         _POD_START_REFUSAL,
+        _PROVISION_TAIL_LINES,
         _WT_LOCKS,
         _is_number,
         _limit_argv,
         _mint_pod_token_locked,
+        _pod_api,
+        _pod_api_locked,
         _pod_checkout_guard,
         _pod_down,
         _pod_env,
@@ -860,6 +867,7 @@ if TYPE_CHECKING:  # every owner-defined name in _EXPORTS, for type checkers and
         _pod_ls,
         _pod_provision,
         _pod_provision_dismiss,
+        _pod_provision_status,
         _pod_restart,
         _pod_start,
         _pod_status,

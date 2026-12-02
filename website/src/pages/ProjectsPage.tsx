@@ -25,6 +25,8 @@ import { useImeGuard } from '../hooks/useImeGuard'
 import ErrorNotice from '../components/ErrorNotice'
 import StatusNotice from '../components/StatusNotice'
 import { RadioChipGroup, radioChip } from '../components/RadioChipGroup'
+import { pollWhileVisible } from '../lib/pollWhileVisible'
+import { safeGetSessionItem, safeRemoveSessionItem, safeSetSessionItem } from '../utils/safeStorage'
 type Mode = 'compose' | 'spec' | 'yaml'
 
 /** Human text for a caught failure: the `ApiError` / `Error` message, else the value itself. */
@@ -67,9 +69,27 @@ function TextInputPanel({ text, setText, rows, placeholder, accept, onUpload, on
   )
 }
 
+/** The run's state in the app language. A status the runner adds later still
+ *  shows, verbatim, rather than disappearing. */
+export function runStatusLabel(run: Pick<ProjectRun, 'running' | 'status'>): string {
+  if (run.running) return i18nT('pages.projectsPage.running')
+  switch (run.status) {
+    case 'completed': return i18nT('pages.projectsPage.status_completed')
+    case 'failed': return i18nT('pages.projectsPage.status_failed')
+    case 'cancelled': return i18nT('pages.projectsPage.status_cancelled')
+    case 'planned': return i18nT('pages.projectsPage.status_planned')
+    case 'planning': return i18nT('pages.projectsPage.planning')
+    case 'running': return i18nT('pages.projectsPage.running')
+    case 'paused': return i18nT('pages.projectsPage.status_paused')
+    case 'pausing': return i18nT('pages.projectsPage.status_pausing')
+    default: return run.status
+  }
+}
+
 export default function ProjectsPage() {
   const ime = useImeGuard()
   const refreshTrigger = useAppSelector(s => s.dashboard.refreshTrigger)
+  const catalogRefreshTrigger = useAppSelector(s => s.dashboard.catalogRefreshTrigger)
   const navigate = useNavigate()
   const [searchParams, setSearchParams] = useSearchParams()
   const dispatch = useAppDispatch()
@@ -78,20 +98,20 @@ export default function ProjectsPage() {
   // The run a header action is for, read by `runAction` after its await.
   const selectedRunIdRef = useRef<string | null>(null)
   useEffect(() => { selectedRunIdRef.current = selectedRun?.task_id ?? null }, [selectedRun?.task_id])
-  const [mode, setMode] = useState<Mode>(() => (sessionStorage.getItem('tr-mode') as Mode) || 'compose')
-  const [userInput, setUserInput] = useState(() => sessionStorage.getItem('tr-input') || '')
-  const [specText, setSpecText] = useState(() => sessionStorage.getItem('tr-spec') || '')
-  const [yamlText, setYamlText] = useState(() => sessionStorage.getItem('tr-yaml') || '')
+  const [mode, setMode] = useState<Mode>(() => (safeGetSessionItem('tr-mode') as Mode) || 'compose')
+  const [userInput, setUserInput] = useState(() => safeGetSessionItem('tr-input') || '')
+  const [specText, setSpecText] = useState(() => safeGetSessionItem('tr-spec') || '')
+  const [yamlText, setYamlText] = useState(() => safeGetSessionItem('tr-yaml') || '')
   const [agent, setAgent] = useState('')
   // The shared roster hook, not a direct `/api/agents` fetch: the hook is where
   // a failed fetch becomes readable state (`error`) instead of a silently empty
   // list, which #5990 showed is indistinguishable from a one-agent install.
-  // `refreshTrigger` keeps the existing behaviour of re-fetching the roster
-  // whenever the dashboard-wide refresh fires.
+  // `catalogRefreshTrigger` keeps the existing behaviour of re-fetching the roster
+  // whenever the dashboard-wide refresh fires for something that can change it.
   const {
     agents, defaultAgent: defaultAgentName,
     error: rosterError, reload: reloadRoster, reloading: rosterReloading,
-  } = useAgents(refreshTrigger)
+  } = useAgents(catalogRefreshTrigger)
   // A recovered roster must not be recovered for this page alone. `useAgents`
   // holds per-instance state and the app shell keeps its own copy, so the retry
   // bumps the shared refresh trigger — the same shape SchedulePage ships — and
@@ -110,7 +130,7 @@ export default function ProjectsPage() {
   // default is shown as a placeholder only (defaultWorkspaceDir), never as a value.
   const [workspaceDir, setWorkspaceDir] = useState('')
   const [defaultWorkspaceDir, setDefaultWorkspaceDir] = useState('')
-  const [isPlanning, setIsPlanning] = useState(() => sessionStorage.getItem('tr-planning') === '1')
+  const [isPlanning, setIsPlanning] = useState(() => safeGetSessionItem('tr-planning') === '1')
   const [planError, setPlanError] = useState('')
   const [editingName, setEditingName] = useState(false)
   const [editNameValue, setEditNameValue] = useState('')
@@ -251,8 +271,7 @@ export default function ProjectsPage() {
 
   useEffect(() => {
     load()
-    const iv = setInterval(load, 3000)
-    return () => clearInterval(iv)
+    return pollWhileVisible(load, 3000)
   }, [load, refreshTrigger])
 
   // Recovery: poll for planned run if isPlanning was restored from sessionStorage
@@ -268,12 +287,12 @@ export default function ProjectsPage() {
           if (!mountedRef.current || cancelled) return
           setData(d)
           const found = d.runs?.findLast((r: ProjectRun) => r.status === 'planned')
-          if (found) { setSelectedRun(found); setIsPlanning(false); sessionStorage.removeItem('tr-planning'); return }
+          if (found) { setSelectedRun(found); setIsPlanning(false); safeRemoveSessionItem('tr-planning'); return }
           const latest = d.runs?.[d.runs.length - 1]
-          if (latest?.status === 'failed' && latest.error) { setPlanError(latest.error); setIsPlanning(false); sessionStorage.removeItem('tr-planning'); return }
+          if (latest?.status === 'failed' && latest.error) { setPlanError(latest.error); setIsPlanning(false); safeRemoveSessionItem('tr-planning'); return }
         } catch { /* retry */ }
       }
-      if (!cancelled && mountedRef.current) { setIsPlanning(false); setPlanError(i18nT('pages.projectsPage.planning_timed_out_try_again')); sessionStorage.removeItem('tr-planning') }
+      if (!cancelled && mountedRef.current) { setIsPlanning(false); setPlanError(i18nT('pages.projectsPage.planning_timed_out_try_again')); safeRemoveSessionItem('tr-planning') }
     }
     poll()
     return () => { cancelled = true }
@@ -292,7 +311,7 @@ export default function ProjectsPage() {
     if (!loadingRef.current) load()
   }, [searchParams, setSearchParams, load])
 
-  useEffect(() => { sessionStorage.setItem('tr-mode', mode) }, [mode])
+  useEffect(() => { safeSetSessionItem('tr-mode', mode) }, [mode])
   // Reset the compose-panel auto-approve intent whenever the user switches
   // mode. The checkbox is only rendered inside `mode === 'compose'`, but
   // `composeAutoApprove` is component-scoped state that would otherwise
@@ -325,9 +344,9 @@ export default function ProjectsPage() {
   // paused/planned run — whose grant was torn down — shows unchecked and requires an
   // affirmative re-grant rather than a single click on a pre-checked box.
   useEffect(() => { setAutoApprove((selectedRun?.auto_approve_remaining_secs ?? 0) > 0) }, [selectedRun?.task_id, selectedRun?.auto_approve_remaining_secs])
-  useEffect(() => { sessionStorage.setItem('tr-input', userInput) }, [userInput])
-  useEffect(() => { sessionStorage.setItem('tr-spec', specText) }, [specText])
-  useEffect(() => { sessionStorage.setItem('tr-yaml', yamlText) }, [yamlText])
+  useEffect(() => { safeSetSessionItem('tr-input', userInput) }, [userInput])
+  useEffect(() => { safeSetSessionItem('tr-spec', specText) }, [specText])
+  useEffect(() => { safeSetSessionItem('tr-yaml', yamlText) }, [yamlText])
 
   const doPlan = async (
     input: string,
@@ -336,7 +355,7 @@ export default function ProjectsPage() {
     autoRun: boolean,
     composeAutoApproveIntent: boolean = false,
   ) => {
-    setIsPlanning(true); setPlanError(''); sessionStorage.setItem('tr-planning', '1'); activePlanRef.current = true
+    setIsPlanning(true); setPlanError(''); safeSetSessionItem('tr-planning', '1'); activePlanRef.current = true
     try {
       const r = await api.planTask(input, source, spec, agent, workspaceDir)
       if (r.ok) {
@@ -360,7 +379,7 @@ export default function ProjectsPage() {
         if (planned) setSelectedRun(planned)
       } else setPlanError(r.error || i18nT('pages.projectsPage.failed_to_generate_plan'))
     } catch (e) { setPlanError(e instanceof Error ? e.message : i18nT('pages.projectsPage.planning_request_failed'))
-    } finally { sessionStorage.removeItem('tr-planning'); activePlanRef.current = false; if (mountedRef.current) setIsPlanning(false) }
+    } finally { safeRemoveSessionItem('tr-planning'); activePlanRef.current = false; if (mountedRef.current) setIsPlanning(false) }
   }
 
   const generatePlan = (input: string, source: string, spec?: string) => {
@@ -383,7 +402,12 @@ export default function ProjectsPage() {
   }
 
   const cancelPlan = async () => {
-    try { await api.cancelPlan() } finally { setIsPlanning(false); sessionStorage.removeItem('tr-planning') }
+    // A refused cancel leaves the plan running, so the banner stays and says why.
+    setPlanError('')
+    let r: ActionResult
+    try { r = await api.cancelPlan() } catch (e) { setPlanError(errText(e)); return }
+    if (r && r.ok === false) { setPlanError(r.error || i18nT('pages.projectsPage.action_failed')); return }
+    setIsPlanning(false); safeRemoveSessionItem('tr-planning')
   }
 
   const handleRun = (input: string, source: string) => {
@@ -478,7 +502,13 @@ export default function ProjectsPage() {
             <span className="text-[14px]">{icon}</span>
             <div className="flex-1 min-w-0">
               <div className="text-[13px] font-semibold text-text-strong truncate">{name}</div>
-              <div className="text-[11px] text-muted">{r.task_id} · {r.completed}/{r.tasks} · {r.running ? 'running' : r.status}</div>
+              {/* Count and state first and never truncated: they wrap (before the
+                  "·", which stays with the state) where a long label cannot fit
+                  the rail. The id after them gives way first and drops out. */}
+              <div className="flex min-w-0 text-[11px] text-muted" title={`${r.task_id} · ${r.completed}/${r.tasks} · ${runStatusLabel(r)}`}>
+                <span className="min-w-0 break-words">{r.completed}/{r.tasks} {'·\u00a0'}{runStatusLabel(r)}</span>
+                <span className="truncate whitespace-pre basis-0 grow"> · {r.task_id}</span>
+              </div>
             </div>
             {/* Auto-approve indicator. Gated on the LIVE grant (matches the
                 run-detail toggle sync effect at line 225: "Reflect only a
@@ -563,14 +593,15 @@ export default function ProjectsPage() {
           value={workspaceDir}
           onChange={e => setWorkspaceDir(e.target.value)}
           placeholder={defaultWorkspaceDir || i18nT('pages.projectsPage.default_workspace_folder')}
-          title={i18nT('pages.projectsPage.root_folder_for_a_new_plan_leave_blank_to_use_th')}
+          // The full path first: the field is too narrow to show a long one.
+          title={[workspaceDir || defaultWorkspaceDir, i18nT('pages.projectsPage.root_folder_for_a_new_plan_leave_blank_to_use_th')].filter(Boolean).join('\n\n')}
           disabled={anyPlanning}
           // Keeps its 200px floor at every width so a row that cannot fit it
           // WRAPS the field onto its own line, where `flex-1` gives it the full
           // width. Letting it shrink instead would keep it on the line as an
-          // unusable sliver. From `sm` up the row has the room, so the field
-          // returns to its natural size.
-          className={`min-w-[200px] flex-1 sm:flex-initial px-2.5 py-1.5 text-[13px] font-mono ${anyPlanning ? 'opacity-50 cursor-not-allowed' : ''}`}
+          // unusable sliver. From `sm` up it takes the rest of the row, so a
+          // long path stays readable.
+          className={`min-w-[200px] flex-1 px-2.5 py-1.5 text-[13px] font-mono ${anyPlanning ? 'opacity-50 cursor-not-allowed' : ''}`}
         />
       </div>
       {mode === 'compose' ? (
@@ -752,7 +783,7 @@ export default function ProjectsPage() {
                 onClick={() => { setEditingName(true); setEditNameValue(selectedRun.name || selectedRun.spec_name || 'Project') }}
                 onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setEditingName(true); setEditNameValue(selectedRun.name || selectedRun.spec_name || 'Project') } }}
               ><Pencil className="lucide-inline" /></span>}
-              <span className="text-[12px] text-muted">{selectedRun.status === 'planning' ? <><Hourglass className="lucide-inline" /> {i18nT('pages.projectsPage.planning')}</> : selectedRun.running ? <><RefreshCw className="lucide-inline" /> {i18nT('pages.projectsPage.running')}</> : selectedRun.status}</span>
+              <span className="text-[12px] text-muted">{selectedRun.status === 'planning' ? <><Hourglass className="lucide-inline" /> {i18nT('pages.projectsPage.planning')}</> : selectedRun.running ? <><RefreshCw className="lucide-inline" /> {i18nT('pages.projectsPage.running')}</> : runStatusLabel(selectedRun)}</span>
               <div className="flex-1" />
               {selectedRun.status === 'planned' && <>
                 <label className="flex items-center gap-1.5 text-[12px] text-muted cursor-pointer select-none" title={i18nT('pages.projectsPage.run_unattended_auto_approve_this_run_s_tool_call')}>

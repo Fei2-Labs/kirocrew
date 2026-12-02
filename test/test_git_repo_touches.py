@@ -23,6 +23,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 from chat_test_helpers import _make_state
 from git_maintenance_helpers import git_maintenance_off_entries
+from redaction_structured_cases import github_classic
 
 from kiro_crew.dashboard import git_repo_touches as touches
 from kiro_crew.dashboard.chat_runner import _flush_file_changes
@@ -1091,8 +1092,8 @@ class TestReposRoute:
         """A masked path is not one the status and log routes accept, so its row
         would only ever show an error. It is left out, out of ``listed``, and the
         listing says it is incomplete."""
-        # Shaped like an access key id, so the credential redactor masks it.
-        credential_shaped = "AKIA" + "IOSFODNN7" + "EXAMPLE"
+        # A GitHub token with a valid checksum, so the credential redactor masks it.
+        credential_shaped = github_classic(seed=23)
         plain = _init_repo(tmp_path / "plain")
         secretish = _init_repo(tmp_path / credential_shaped)
         if masked == "agent":
@@ -1248,7 +1249,7 @@ class TestStatusAdmitsTouchedRoots:
         (repo / "new.txt").write_text("x\n")
         state = _State(s=_Slot(project=str(tmp_path), repos=[_real(repo)]))
         async with TestClient(TestServer(_app(state))) as client:
-            resp = await client.get(f"/api/project/git/status?path={_real(repo)}")
+            resp = await client.get("/api/project/git/status", params={"path": _real(repo)})
             assert resp.status == 200
             body = await resp.json()
         assert body["repo"] is True
@@ -1273,16 +1274,22 @@ class TestStatusAdmitsTouchedRoots:
         )
         async with TestClient(TestServer(_app(_State(s=slot)))) as client:
             for route in ("status", "log"):
-                resp = await client.get(f"/api/project/git/{route}?path={_real(forged_repo)}")
+                resp = await client.get(
+                    f"/api/project/git/{route}", params={"path": _real(forged_repo)}
+                )
                 assert resp.status == 403
             body = await (await client.get("/api/project/git/repos?slot=s")).json()
             assert body["repos"] == [{"path": _real(agent_repo), "source": "agent"}]
             assert slot._git_repos == [_real(agent_repo)]
             for route in ("status", "log"):
-                resp = await client.get(f"/api/project/git/{route}?path={_real(forged_repo)}")
+                resp = await client.get(
+                    f"/api/project/git/{route}", params={"path": _real(forged_repo)}
+                )
                 assert resp.status == 403
                 assert (await resp.json())["code"] == "unknown_project_dir"
-                resp = await client.get(f"/api/project/git/{route}?path={_real(agent_repo)}")
+                resp = await client.get(
+                    f"/api/project/git/{route}", params={"path": _real(agent_repo)}
+                )
                 assert resp.status == 200
                 assert (await resp.json())["repo"] is True
 
@@ -1291,7 +1298,7 @@ class TestStatusAdmitsTouchedRoots:
         repo = _init_repo(tmp_path / "repo")
         state = _State(s=_Slot(project=str(tmp_path)))
         async with TestClient(TestServer(_app(state))) as client:
-            resp = await client.get(f"/api/project/git/status?path={_real(repo)}")
+            resp = await client.get("/api/project/git/status", params={"path": _real(repo)})
             assert resp.status == 403
 
     @pytest.mark.asyncio
@@ -1299,7 +1306,7 @@ class TestStatusAdmitsTouchedRoots:
         repo = _init_repo(tmp_path / "repo")
         state = _State(s=_Slot(app="other-app", repos=[_real(repo)]))
         async with TestClient(TestServer(_app(state, request_app="some-app"))) as client:
-            resp = await client.get(f"/api/project/git/status?path={_real(repo)}")
+            resp = await client.get("/api/project/git/status", params={"path": _real(repo)})
             assert resp.status == 403
 
     @pytest.mark.asyncio
@@ -1307,7 +1314,7 @@ class TestStatusAdmitsTouchedRoots:
         repo = _init_repo(tmp_path / "repo")
         state = _State(s=_Slot(app="some-app", repos=[_real(repo)]))
         async with TestClient(TestServer(_app(state, request_app="some-app"))) as client:
-            resp = await client.get(f"/api/project/git/status?path={_real(repo)}")
+            resp = await client.get("/api/project/git/status", params={"path": _real(repo)})
             assert resp.status == 200
 
 
@@ -1411,7 +1418,9 @@ class TestExecutedToolTouches:
             body = await (await client.get("/api/project/git/repos?slot=s")).json()
             assert body["repos"] == []
             for route in ("status", "log"):
-                response = await client.get(f"/api/project/git/{route}?path={_real(repo)}")
+                response = await client.get(
+                    f"/api/project/git/{route}", params={"path": _real(repo)}
+                )
                 assert response.status == 403
                 assert (await response.json())["code"] == "unknown_project_dir"
 

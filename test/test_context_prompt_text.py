@@ -106,6 +106,35 @@ class TestCurrentDateTimezone:
             ctx = builder.build_session_context()
         date_line = [ln for ln in ctx.splitlines() if ln.startswith("[CURRENT DATE]")][0]
         assert "UTC" in date_line
+        # A zone whose abbreviation is its own name is not named twice.
+        assert "(" not in date_line
+
+    @pytest.mark.parametrize("minimal", [False, True])
+    def test_current_date_names_the_zone_an_abbreviation_shares(
+        self, tmp_path, monkeypatch, minimal
+    ):
+        """``CST`` is both Shanghai and winter Chicago, so the line carries the IANA
+        name: a model converting a UTC stamp must know which one it is."""
+        from datetime import datetime, timezone
+
+        import kiro_crew.context as context_mod
+
+        winter = datetime(2026, 12, 2, 2, 26, tzinfo=timezone.utc)
+
+        class _Frozen(datetime):
+            @classmethod
+            def now(cls, tz=None):  # type: ignore[override]
+                return winter if tz is None else winter.astimezone(tz)
+
+        monkeypatch.setattr(context_mod, "datetime", _Frozen)
+        builder = self._make_builder(tmp_path)
+        lines = {}
+        for zone in ("Asia/Shanghai", "America/Chicago"):
+            with patch("kiro_crew.cron.published_config_timezone", return_value=zone):
+                ctx = builder.build_session_context(minimal_context=minimal)
+            lines[zone] = [ln for ln in ctx.splitlines() if ln.startswith("[CURRENT DATE]")][0]
+        assert lines["Asia/Shanghai"].endswith("10:26 CST (Asia/Shanghai)")
+        assert lines["America/Chicago"].endswith("20:26 CST (America/Chicago)")
 
 
 class TestLoadSteeringResources:
@@ -246,15 +275,16 @@ def test_critical_rules_require_a_live_read_before_any_status_claim():
         ("kirocrew-mate-worker", "dashboard:f"),
         ("kirocrew-worker", "cron:g"),
         ("kirocrew", "subagent:h"),
+        ("kirocrew-team-lead", "dashboard:i"),
     ],
 )
 def test_shared_base_rules_tell_every_crew_agent_to_ask_only_when_needed(
     tmp_path, monkeypatch, agent, session_key
 ):
-    """Conductor, worker, Bot and Ultra Mode all start from the critical-rules block."""
+    """Conductor, worker, Bot and conductor mode all start from the critical-rules block."""
     from kiro_crew import context as ctx_mod
 
-    rule = "Ask a person only when human involvement is truly required."
+    rule = "**Reroute first; ask only when you must.**"
     for variant in ctx_mod._CRITICAL_RULES_VARIANTS:
         assert rule in variant
     monkeypatch.setattr(ctx_mod, "_INCLUDE_CREW_CONTEXT_CACHE", {})

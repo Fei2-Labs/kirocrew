@@ -13,6 +13,8 @@ it retries the switch while the failure is a lock conflict, until its deadline.
 ``keep_wal_on_close``, ``close_keeping_wal`` and ``truncate_wal_before_close`` stop
 a closing connection from deleting a ``-wal`` that another process may still be
 writing through.
+
+``wal_truncated`` empties the ``-wal`` after an erasure and says whether it did.
 """
 
 from __future__ import annotations
@@ -25,6 +27,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from kiro_crew._sqlite_compat import sqlite3
+from kiro_crew.sqlite_uri import read_only_uri
 
 #: Both libraries a connection here may come from: the stores use the compat
 #: module (pysqlite3 where installed), some app stores the stdlib one.
@@ -123,6 +126,30 @@ def truncate_wal_before_close(conn: Any) -> None:
         logger.debug("WAL checkpoint before close did not run", exc_info=True)
 
 
+#: Tries, and the pause between them, before :func:`wal_truncated` reports failure.
+WAL_TRUNCATE_ATTEMPTS = 3
+WAL_TRUNCATE_RETRY_SECS = 0.05
+
+
+def wal_truncated(conn: Any, *, sleep: Callable[[float], None] = time.sleep) -> bool:
+    """Truncate *conn*'s WAL, reporting whether it actually happened.
+
+    For an erasure that must not leave deleted rows readable in the ``-wal``.
+    ``PRAGMA wal_checkpoint(TRUNCATE)`` does NOT raise when it cannot proceed: it
+    returns ``(busy, log_pages, checkpointed_pages)`` with ``busy=1``, so a caller
+    that ignores the row reports an erasure it did not perform. A reader outliving
+    ``busy_timeout`` is what makes it busy, so a few short retries clear the
+    ordinary case without weakening the verdict. Errors propagate.
+    """
+    for attempt in range(WAL_TRUNCATE_ATTEMPTS):
+        row = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        if row is None or int(row[0]) == 0:
+            return True
+        if attempt + 1 < WAL_TRUNCATE_ATTEMPTS:
+            sleep(WAL_TRUNCATE_RETRY_SECS)
+    return False
+
+
 def close_keeping_wal(conn: Any) -> None:
     """Close *conn* so that its close cannot delete the ``-wal`` and ``-shm``.
 
@@ -148,7 +175,7 @@ def close_keeping_wal(conn: Any) -> None:
         row = conn.execute("PRAGMA database_list").fetchone()
         path = str(row[2]) if row is not None and row[2] else ""
         if path:
-            holder = driver.connect(Path(path).as_uri() + "?mode=ro", uri=True)
+            holder = driver.connect(read_only_uri(Path(path)), uri=True)
             holder.execute("SELECT count(*) FROM sqlite_schema").fetchone()
     except Exception:  # fall back to the default close; it never loses committed data
         logger.debug("read-only holder for the close did not open", exc_info=True)

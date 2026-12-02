@@ -6,16 +6,20 @@ absent one. ``test_app_manager.py`` heads the suite and lists its parts.
 
 from __future__ import annotations
 
+import collections
 import json
 import os
 import stat
+import sys
 from pathlib import Path
 
 import pytest
 from app_manager_helpers import app_home_fixture  # noqa: F401 - fixture
+from app_manager_helpers import _make_app_source
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
+from kiro_crew.apps import manager
 from kiro_crew.apps.manager import (
     AppResult,
     InstalledApp,
@@ -23,6 +27,7 @@ from kiro_crew.apps.manager import (
     _write_installed,
     app_enabled_state,
     get_app,
+    install_app,
     is_app_enabled,
     list_apps,
     uninstall_app,
@@ -277,10 +282,13 @@ class TestInstalledApp:
 
     def test_uninstall_locked_rejected(self, tmp_path, app_home):
         """lifecycle=locked apps cannot be uninstalled."""
+        from kiro_crew.apps.discovery import discover_builtin_apps
         from kiro_crew.apps.manager import register_builtin_apps
 
         register_builtin_apps()
-        result = uninstall_app("agent-worlds")
+        # Any built-in the wheel still ships is registered locked.
+        name = sorted(app["name"] for app in discover_builtin_apps())[0]
+        result = uninstall_app(name)
         assert not result.ok
         assert "locked" in result.error
 
@@ -539,6 +547,53 @@ class TestEnabledStateTellsUnreadableFromNotInstalled:
 
         assert app_enabled_state("shape-probe") is True
 
+    @staticmethod
+    def _link_record_to(app_home, target: Path, *, enabled: bool) -> None:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(json.dumps({"name": "shape-probe", "enabled": enabled}), encoding="utf-8")
+        app_root = app_home / "apps" / "shape-probe"
+        app_root.mkdir(parents=True)
+        (app_root / "installed.json").symlink_to(target)
+
+    def test_a_link_into_a_protected_location_is_unknown_and_not_read(
+        self, app_home, tmp_path, monkeypatch
+    ):
+        """The record is screened as the owner lookup screens it: a refusal is None."""
+        home = tmp_path / "home"
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.setattr(Path, "home", lambda: home)
+        self._link_record_to(app_home, home / ".aws" / "installed.json", enabled=True)
+
+        def no_read(self, *args, **kwargs):
+            raise AssertionError(f"read {self} past the screen")
+
+        monkeypatch.setattr(Path, "read_text", no_read)
+
+        assert app_enabled_state("shape-probe") is None
+
+    @pytest.mark.parametrize("enabled", [True, False])
+    def test_a_link_to_an_ordinary_file_still_reports_its_flag(
+        self, app_home, tmp_path, monkeypatch, enabled
+    ):
+        """The control: the screen refuses protected targets only, not every link."""
+        home = tmp_path / "home"
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.setattr(Path, "home", lambda: home)
+        self._link_record_to(app_home, home / "elsewhere" / "installed.json", enabled=enabled)
+
+        assert app_enabled_state("shape-probe") is enabled
+
+    def test_a_regular_record_reads_beside_an_unlistable_apps_entry(self, app_home):
+        """A looped apps entry fences the whole apps folder; a regular record still reads."""
+        app_root = app_home / "apps" / "shape-probe"
+        app_root.mkdir(parents=True)
+        (app_root / "installed.json").write_text(
+            '{"name": "shape-probe", "enabled": true}', encoding="utf-8"
+        )
+        (app_home / "apps" / "loop").symlink_to(app_home / "apps" / "loop")
+
+        assert app_enabled_state("shape-probe") is True
+
 
 class TestEnabledReadsStrictly:
     """Only a JSON boolean ``true`` (or a missing key) reads as enabled.
@@ -583,3 +638,285 @@ class TestEnabledReadsStrictly:
         assert get_app("strict-probe")["enabled"] is True
         rows = [r for r in list_apps() if r.get("name") == "strict-probe"]
         assert [r["enabled"] for r in rows] == [True]
+
+
+class TestRecordThatIsNotAnObject:
+    """An ``installed.json`` that parses but is not an object is reported as damaged.
+
+    Never read as "not installed" (that would let install and cleanup paths treat
+    the tree as a leftover), and never allowed to take the whole listing down.
+    """
+
+    def _write(self, app_home, name, payload):
+        app_root = app_home / "apps" / name
+        app_root.mkdir(parents=True)
+        path = app_root / "installed.json"
+        path.write_text(json.dumps(payload), encoding="utf-8")
+        return path
+
+    @pytest.mark.parametrize("payload", [[], None, "x", 3])
+    def test_the_listing_skips_it_and_keeps_the_others(self, app_home, payload):
+        bad = self._write(app_home, "bad-record", payload)
+        self._write(app_home, "good-record", {"name": "good-record", "enabled": True})
+        before = bad.read_bytes()
+
+        try:
+            names = [r.get("name") for r in list_apps()]
+        except AttributeError as exc:
+            pytest.fail(f"one damaged record took the listing down: {exc}")
+
+        assert "good-record" in names
+        assert "bad-record" not in names
+        assert bad.read_bytes() == before
+
+    def test_readers_get_one_typed_error_not_absent(self, app_home):
+        from kiro_crew.apps.manager_records import InstalledRecordShapeError
+
+        self._write(app_home, "bad-record", [])
+        with pytest.raises(InstalledRecordShapeError):
+            _read_installed("bad-record")
+        assert app_enabled_state("bad-record") is None
+
+    def test_the_orphan_scan_never_marks_it_for_teardown(self, app_home):
+        from kiro_crew.apps.manager_builtins import (
+            detect_orphaned_builtins,
+            invalidate_orphan_cache,
+        )
+
+        self._write(app_home, "bad-record", [])
+        invalidate_orphan_cache()
+        assert "bad-record" not in detect_orphaned_builtins()
+
+    def test_a_legacy_record_with_a_non_string_source_still_reads(self, app_home):
+        self._write(app_home, "legacy-record", {"name": "legacy-record", "source": 1})
+        assert _read_installed("legacy-record").name == "legacy-record"
+
+
+class TestListingReusesTheWalk:
+    """``list_apps`` walks the apps folder only when the folder changed.
+
+    Strays (entries with no record) cost nothing on an unchanged folder, while each
+    record is still read on every call, so an in-place edit shows at once.
+    """
+
+    _SETTLED_NS = 1_000_000_000_000_000_000  # 2001, long past the settle window
+
+    def _record(self, app_home, name, **fields):
+        root = app_home / "apps" / name
+        root.mkdir(parents=True, exist_ok=True)
+        (root / "installed.json").write_text(
+            json.dumps({"name": name, "enabled": True, **fields}), encoding="utf-8"
+        )
+
+    def _settle(self, app_home, ns=_SETTLED_NS):
+        os.utime(app_home / "apps", ns=(ns, ns))
+
+    def _count_walks(self, monkeypatch, app_home):
+        from kiro_crew.apps import manager_records
+
+        walks: list[str] = []
+        real = manager_records.os.scandir
+        # manager_records.os is the shared os module, so other callers' one-time
+        # scans of the apps folder (credential masks, orphaned built-ins, the
+        # grants import) reach this patch too; only the listing's own walk counts.
+        listing_walk = manager_records._recorded_app_names.__code__
+
+        def counting(path=".", *args, **kwargs):
+            if sys._getframe(1).f_code is listing_walk:
+                walks.append(os.fspath(path))
+            return real(path, *args, **kwargs)
+
+        monkeypatch.setattr(manager_records.os, "scandir", counting)
+        return walks
+
+    def test_an_unchanged_folder_is_not_walked_again(self, app_home, monkeypatch):
+        self._record(app_home, "real-app")
+        for i in range(5):
+            (app_home / "apps" / f"stray-{i}" / "data").mkdir(parents=True)
+        self._settle(app_home)
+        walks = self._count_walks(monkeypatch, app_home)
+
+        first = [r["name"] for r in list_apps()]
+        second = [r["name"] for r in list_apps()]
+
+        assert first == second == ["real-app"]
+        assert len(walks) == 1
+
+    def test_a_changed_folder_is_walked_again(self, app_home, monkeypatch):
+        self._record(app_home, "real-app")
+        self._settle(app_home)
+        walks = self._count_walks(monkeypatch, app_home)
+
+        assert [r["name"] for r in list_apps()] == ["real-app"]
+        (app_home / "apps" / "stray" / "data").mkdir(parents=True)
+        self._settle(app_home, ns=self._SETTLED_NS + 1_000_000_000)
+        assert [r["name"] for r in list_apps()] == ["real-app"]
+
+        assert walks == [os.fspath(app_home / "apps")] * 2
+
+    def test_an_in_place_record_edit_is_seen(self, app_home):
+        self._record(app_home, "real-app", version="1.0.0")
+        self._settle(app_home)
+        assert [r["version"] for r in list_apps()] == ["1.0.0"]
+
+        self._record(app_home, "real-app", version="2.0.0")
+        self._settle(app_home)
+
+        assert [r["version"] for r in list_apps()] == ["2.0.0"]
+
+    def test_a_record_written_into_a_stray_entry_is_listed(self, app_home):
+        (app_home / "apps" / "late-app" / "data").mkdir(parents=True)
+        self._settle(app_home)
+        assert list_apps() == []
+
+        _write_installed("late-app", InstalledApp(name="late-app"))
+
+        # Touched, so another process's listing sees the new record too.
+        assert (app_home / "apps").stat().st_mtime_ns != self._SETTLED_NS
+        assert [r["name"] for r in list_apps()] == ["late-app"]
+
+    def test_a_scan_started_inside_the_settle_window_is_not_reused(self, app_home, monkeypatch):
+        from kiro_crew.apps import manager_records
+        from kiro_crew.testing.clock import ManualClock
+
+        apps_root = app_home / "apps"
+        (apps_root / "late-app" / "data").mkdir(parents=True)
+        self._settle(app_home)
+        clock = ManualClock(start=self._SETTLED_NS / 1e9 + 2)  # inside the 3 s window
+        clock.install(monkeypatch, manager_records)
+        real_scandir = manager_records.os.scandir
+        # manager_records.os is the shared os module: only the listing's own walk
+        # moves the clock, not another caller's scan of the apps folder.
+        listing_walk = manager_records._recorded_app_names.__code__
+
+        def slow_walk(path=".", *args, **kwargs):
+            if sys._getframe(1).f_code is listing_walk:
+                clock.advance(5)  # the walk ends past the window
+            return real_scandir(path, *args, **kwargs)
+
+        monkeypatch.setattr(manager_records.os, "scandir", slow_walk)
+
+        assert list_apps() == []
+        self._record(app_home, "late-app")
+        self._settle(app_home)  # The write landed in the same timestamp tick.
+
+        assert [record["name"] for record in list_apps()] == ["late-app"]
+
+    @pytest.mark.skipif(os.name == "nt", reason="chmod does not deny directory search on Windows")
+    @pytest.mark.skipif(
+        getattr(os, "geteuid", lambda: 0)() == 0,
+        reason="root bypasses directory search permissions",
+    )
+    def test_a_transient_inspection_failure_is_not_reused(self, app_home):
+        self._record(app_home, "temporarily-unreadable")
+        app_root = app_home / "apps" / "temporarily-unreadable"
+        original_mode = stat.S_IMODE(app_root.stat().st_mode)
+        self._settle(app_home)
+
+        app_root.chmod(0)
+        try:
+            assert list_apps() == []
+        finally:
+            app_root.chmod(original_mode)
+
+        assert [record["name"] for record in list_apps()] == ["temporarily-unreadable"]
+
+    def test_a_symlink_loop_entry_is_skipped(self, app_home):
+        self._record(app_home, "real-app")
+        (app_home / "apps" / "loop").symlink_to(app_home / "apps" / "loop")
+
+        assert [r["name"] for r in list_apps()] == ["real-app"]
+
+    def test_a_record_moved_aside_and_back_is_listed(self, app_home):
+        self._record(app_home, "real-app")
+        self._settle(app_home)
+        assert [r["name"] for r in list_apps()] == ["real-app"]
+        record = app_home / "apps" / "real-app" / "installed.json"
+        aside = record.with_name("installed.json.aside")
+
+        record.rename(aside)
+        (app_home / "apps" / "other").mkdir()
+        self._settle(app_home, ns=self._SETTLED_NS + 1)  # a new walk, with the record away
+        assert list_apps() == []
+        aside.rename(record)  # moves the entry's mtime, not the apps folder's
+
+        assert [r["name"] for r in list_apps()] == ["real-app"]
+
+    def test_a_record_moved_aside_right_after_install_is_listed(self, app_home):
+        (app_home / "apps").mkdir(parents=True, exist_ok=True)
+        _write_installed("new-app", InstalledApp(name="new-app"))
+        assert [r["name"] for r in list_apps()] == ["new-app"]  # a scan inside the window
+        record = app_home / "apps" / "new-app" / "installed.json"
+        aside = record.with_name("installed.json.aside")
+
+        record.rename(aside)
+        self._settle(app_home)
+        assert list_apps() == []
+        aside.rename(record)
+
+        assert [r["name"] for r in list_apps()] == ["new-app"]
+
+
+class TestTheGrantsRowReadsTheStoreOnly:
+    """An app row's ``approvedGrants`` comes from the protected store alone.
+
+    ``list_apps`` and ``get_app`` read each install record before they build a row, so
+    the grants part of the row reads only the store.
+    """
+
+    _STORED = {"approvedGrants": {"api": ["/api/sessions"], "events": ["slots:own"]}}
+
+    def _install(self, tmp_path, name):
+        src = _make_app_source(
+            tmp_path, name, permissions={"api": ["/api/sessions"], "events": ["slots:own"]}
+        )
+        result = install_app(src)
+        assert result.ok, result.error
+
+    def _count_record_reads(self, monkeypatch):
+        reads: collections.Counter[str] = collections.Counter()
+        real = manager._read_installed
+
+        def counting(name, *args, **kwargs):
+            reads[name] += 1
+            return real(name, *args, **kwargs)
+
+        # Through the facade, which patches every owner's binding of the name.
+        monkeypatch.setattr(manager, "_read_installed", counting)
+        return reads
+
+    def test_the_grants_row_reads_no_install_record(self, app_home, tmp_path, monkeypatch):
+        self._install(tmp_path, "grants-app")
+        reads = self._count_record_reads(monkeypatch)
+
+        assert manager._approved_grants_row("grants-app") == self._STORED
+        assert reads == {}
+
+    def test_get_app_reads_its_record_once(self, app_home, tmp_path, monkeypatch):
+        self._install(tmp_path, "grants-app")
+        reads = self._count_record_reads(monkeypatch)
+
+        assert get_app("grants-app")["approvedGrants"] == self._STORED["approvedGrants"]
+        # A read budget: a new reader in get_app raises it on purpose, here.
+        assert reads == {"grants-app": 1}
+
+    def _assert_shown(self, name, expected):
+        """The row, ``get_app``, ``list_apps`` and the grant checks all give *expected*."""
+        assert manager._approved_grants_row(name) == {"approvedGrants": expected}
+        assert get_app(name)["approvedGrants"] == expected
+        assert [row["approvedGrants"] for row in list_apps()] == [expected]
+        effective = manager._effective_approved_grants(name, manager._read_installed(name))
+        assert {family: effective[family] for family in ("api", "events")} == expected
+
+    def test_the_row_shows_the_stored_set(self, app_home, tmp_path):
+        self._install(tmp_path, "grants-app")
+        self._assert_shown("grants-app", self._STORED["approvedGrants"])
+
+        # A stored subset of what the manifest declares: the row shows the store.
+        subset = {"api": [], "events": ["slots:own"]}
+        manager._write_approved_grants("grants-app", subset)
+        self._assert_shown("grants-app", subset)
+
+        # The store gone: nothing is approved, and the row says so.
+        manager._write_approved_grants("grants-app", None)
+        self._assert_shown("grants-app", {"api": [], "events": []})

@@ -15,8 +15,8 @@ class adds the fork's two pre-spawn checks upstream's client does not run:
 
 Upstream's own session-permission arming (``_apply_session_permission_routing``,
 gated on ``Routing.SESSION_CONFIG`` inside the shared handshake) still runs for
-these backends exactly as for every other one; this module adds to it, it does
-not replace it.
+these backends exactly as for every other one; this module composes with the served per-backend
+class, it does not replace it.
 
 Instance fields read: ``_agent``, ``_work_dir``.
 """
@@ -24,6 +24,7 @@ Instance fields read: ``_agent``, ``_work_dir``.
 from __future__ import annotations
 
 import asyncio
+import functools
 
 from kiro_crew.acp import backends as acp_backends
 from kiro_crew.acp import spec_agent_guard, tool_gate
@@ -33,7 +34,7 @@ from kiro_crew.acp.transport_errors import AcpToolGateUnroutable
 
 async def _spec_adapter_initialize_session(self: AcpClient) -> None:
     """Complete the shared handshake, then arm adapter-only permission routing."""
-    await AcpClient._initialize_session(self)
+    await super(SpecAdapterAcpClient, self)._initialize_session()
     # ensure_ready awaits this override before exposing the client to a prompt.
     await self._apply_session_permission_routing()
 
@@ -63,7 +64,23 @@ async def _spec_adapter_spawn(self: AcpClient) -> None:
     except tool_gate.ToolGateUnroutable as exc:
         raise AcpToolGateUnroutable(str(exc)) from exc
 
-    await AcpClient._spawn(self)
+    await super(SpecAdapterAcpClient, self)._spawn()
+
+
+@functools.cache
+def _admitted_class_for(base: type[AcpClient]) -> type[AcpClient]:
+    """The spec-adapter admission composed onto a served per-backend class.
+
+    The composed class is a subclass of both, so ``AcpClient.__new__``'s
+    refusals read the served class's session contract (``_seeds_local_settings``
+    and its siblings) while the adapter's pre-spawn checks still run first.
+    Cached: one composed class per base, so ``type(client)`` is stable.
+    """
+    return type(
+        f"SpecAdapter{base.__name__}",
+        (SpecAdapterAcpClient, base),
+        {"__module__": "kiro_crew.acp.client"},
+    )
 
 
 class SpecAdapterAcpClient(AcpClient):
@@ -71,10 +88,24 @@ class SpecAdapterAcpClient(AcpClient):
 
     The first-class Kiro provider instantiates :class:`AcpClient` directly, so
     it gains no adapter conditional, awaited step, or failure mode (H13). The
-    provider selects this class only for public-spec backends.
+    provider selects this class only for public-spec backends. Construction
+    composes with the served per-backend class
+    (:data:`AcpClient._client_class_by_backend`): a backend with a client class
+    of its own is served by ``_admitted_class_for``'s composition, never by the
+    bare adapter class, so the backend's session contract survives the adapter.
     """
 
     __module__ = "kiro_crew.acp.client"
+
+    def __new__(cls, *args, **kwargs):
+        if cls is SpecAdapterAcpClient:
+            backend = kwargs.get("acp_backend", args[7] if len(args) > 7 else "")
+            served = AcpClient._client_class_by_backend.get(backend)
+            if served is not None:
+                cls = _admitted_class_for(served)
+        # AcpClient.__new__ runs the per-backend refusal checks against the
+        # composed class, which inherits the served class's session contract.
+        return AcpClient.__new__(cls, *args, **kwargs)
 
     _initialize_session = _spec_adapter_initialize_session
     _spawn = _spec_adapter_spawn

@@ -32,7 +32,6 @@ from kiro_crew import autonudge
 from kiro_crew.acp.client import AcpError
 from kiro_crew.acp.runtime import AcpRequestTimeout, AcpRuntimeDead
 from kiro_crew.agent_sdk.context import ContextStreamEvent
-from kiro_crew.apps.manager import TASK_RUNNER_APP, TASK_RUNNER_DISABLED_MESSAGE, app_disabled
 from kiro_crew.config import live
 from kiro_crew.context_assembly.markers import neutralize_untrusted_text
 from kiro_crew.llm_helpers import (
@@ -43,6 +42,7 @@ from kiro_crew.llm_helpers import (
 from kiro_crew.member_memory_auth import private_memory_store_for_session
 from kiro_crew.start_priority import StartPriority
 from kiro_crew.task_planner import decompose_yaml
+from kiro_crew.taskrunner_switch import task_runner_off
 from kiro_crew.workflow_memory import (
     _RUN_ID_MAX,
     WorkflowMemoryError,
@@ -58,6 +58,7 @@ from .events import EventStream
 from .library import (
     SOURCE_FORMAT_PYTHON,
     SOURCE_FORMAT_TASK_PLAN,
+    BuiltinWorkflowError,
     SensitiveWorkflowSourceError,
     WorkflowDefinitionLibrary,
     WorkflowRefMovedError,
@@ -1055,6 +1056,9 @@ class WorkflowService:
                     # Triggers read the operator's intent, not the authoring
                     # instructions or the reference workflows quoted around it.
                     skill_trigger_text=intent,
+                    # The author turn drafts the script from the operator's own
+                    # intent, not a node the script starts, so it keeps memory.
+                    include_memory=True,
                 )
                 stop_reasons.clear()
                 text = await stream_and_collect(
@@ -1478,6 +1482,8 @@ class WorkflowService:
                 }
             if expected_id is not None and current.get("id") != expected_id:
                 return {"ok": False, "error": _REF_MOVED_ERROR, "conflict": True}
+            if current.get("builtin"):
+                return _builtin_refusal(workflow_id)
             source_format = str(current.get("format") or SOURCE_FORMAT_PYTHON)
             warnings: list[str] = []
             if source_format == SOURCE_FORMAT_PYTHON:
@@ -1502,6 +1508,8 @@ class WorkflowService:
                     description=description,
                     slug=slug,
                 )
+            except BuiltinWorkflowError:
+                return _builtin_refusal(workflow_id)
             except SensitiveWorkflowSourceError as exc:
                 return {"ok": False, "error": str(exc), "errors": [str(exc)]}
         if definition is None:
@@ -1550,6 +1558,8 @@ class WorkflowService:
                 definition = self._definition_library.remove(workflow_ref, expected_id=expected_id)
             except WorkflowRefMovedError:
                 return {"ok": False, "error": _REF_MOVED_ERROR, "conflict": True}
+            except BuiltinWorkflowError:
+                return _builtin_refusal(workflow_ref)
         if definition is None:
             return {"ok": False, "error": "no such saved workflow", "not_found": True}
         return {"ok": True, "definition": definition}
@@ -1594,9 +1604,9 @@ class WorkflowService:
                     "error": "task runner is not available for this workflow",
                     "unavailable": True,
                 }
-            # Task Runner plans and runs it, so it obeys Task Runner's Library switch.
-            if await asyncio.to_thread(app_disabled, TASK_RUNNER_APP):
-                return {"error": TASK_RUNNER_DISABLED_MESSAGE, "app_disabled": True}
+            # Task Runner plans and runs it, so it obeys Task Runner's switch.
+            if (refusal := await asyncio.to_thread(task_runner_off)) is not None:
+                return {"error": refusal, "app_disabled": True}
             started = await self._task_runner.start_workflow_definition(
                 definition,
                 input_text=effective_input,
@@ -1647,6 +1657,18 @@ class WorkflowService:
             # gateway stop froze, whose driver task has already finished.
             if runner is not None and hasattr(runner, "cancel"):
                 runner.cancel(handle.task_id, exact=True)
+        elif (
+            not cancelled
+            and handle is not None
+            and handle.status == STATUS_PAUSED
+            and handle.driver == "taskrunner"
+            and handle.task_id
+            and runner is not None
+            and hasattr(runner, "cancel_paused")
+        ):
+            # A paused run has no driver task, so the registry has nothing to cancel;
+            # the TaskRunner ends it and says whether it did.
+            return bool(await runner.cancel_paused(handle.task_id))
         return cancelled
 
     @admission_errors
@@ -1762,9 +1784,10 @@ class WorkflowService:
         else:
             derived_id = prior.derived_from_workflow_id
             derived_revision = prior.derived_from_revision
+        # A rerun keeps the limits its run was launched with unless the caller names one.
         started = await self._runner(
             new_id,
-            timeout_secs=timeout_secs,
+            timeout_secs=timeout_secs if timeout_secs is not None else prior.timeout_secs,
             memory_scope=memory_scope,
             session_key=origin,
             default_agent=default_agent,
@@ -1779,6 +1802,9 @@ class WorkflowService:
             now=self._now_fn(),
             name=f"{prior.name} ({label})",
             args=prior.args,
+            budget_total=prior.budget_total,
+            fallback_title=prior.fallback_title,
+            fallback_folder_id=prior.fallback_folder_id,
             author=origin,
             session_key=origin,
             replay_results=replay_results,
@@ -1918,6 +1944,12 @@ def _saved(definition: Any, warnings: list[str]) -> dict[str, Any]:
         return {"ok": True, "definition": definition}
     logger.warning("workflow saved with a script that cannot run: %s", "; ".join(warnings))
     return {"ok": True, "definition": definition, "warnings": warnings}
+
+
+def _builtin_refusal(workflow_ref: str) -> dict[str, Any]:
+    """The answer to a write that names a built-in workflow."""
+    error = str(BuiltinWorkflowError(workflow_ref))
+    return {"ok": False, "error": error, "errors": [error], "builtin": True}
 
 
 def _lineage_exists(value: Any, definitions: list[dict[str, Any]]) -> bool:

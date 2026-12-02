@@ -20,6 +20,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
+from redaction_structured_cases import github_classic
 
 from kiro_crew import agent_state
 from kiro_crew.agent_files import LITE_AGENT_FILENAME
@@ -36,7 +37,12 @@ from kiro_crew.dashboard.handlers.agents import (
     api_default_agent,
     default_template_eligible,
 )
+from kiro_crew.dashboard.side_readonly_spec import _home_relative
 from kiro_crew.webhooks import token_store
+
+# An AWS key ID is an Identifier with the structured detectors on, so the
+# credential-shaped name these tests expect to be masked is a GitHub token.
+SECRET = github_classic(seed=13)
 
 
 @pytest.fixture(autouse=True)
@@ -200,6 +206,23 @@ async def test_roster_marks_editability_and_references(agents_dir):
 
 
 @pytest.mark.asyncio
+async def test_roster_names_the_agents_folder_it_reads(agents_dir, tmp_path):
+    """The tab's copy names this folder rather than ``~/.kiro/agents``, which
+    ``KIRO_HOME`` and a pod gateway move it away from: written from home with
+    ``~`` when it sits under home, and in full when it does not."""
+    _seed_config()
+    # Path.home() is patched, not HOME: Windows reads the home from USERPROFILE.
+    with patch("pathlib.Path.home", return_value=tmp_path / "elsewhere"):
+        resp = await api_agent_templates(_request("GET"))
+    assert resp.status == 200, resp.text
+    assert (await _body(resp)).get("agents_folder") == str(agents_dir)
+
+    with patch("pathlib.Path.home", return_value=tmp_path):
+        resp = await api_agent_templates(_request("GET"))
+    assert (await _body(resp)).get("agents_folder") == "~/agents"
+
+
+@pytest.mark.asyncio
 async def test_roster_flags_which_rows_the_picker_may_offer(agents_dir):
     """The writer's shared predicate appears as one display flag per row."""
     from kiro_crew.agent_discovery import AgentInfo
@@ -223,7 +246,7 @@ async def test_roster_flags_which_rows_the_picker_may_offer(agents_dir):
     assert rows["reviewer"] is True
     assert rows["scribe"] is False
     masked = AgentInfo(
-        name="AKIAIOSFODNN7EXAMPLE",
+        name=SECRET,
         filename="masked.json",
         description="",
         model="",
@@ -259,7 +282,7 @@ async def test_roster_flags_which_rows_the_picker_may_offer(agents_dir):
         ({"name": "scribe", "filename": "notes--scribe.json"}, "", False),
         (
             {
-                "name": "AKIAIOSFODNN7EXAMPLE",
+                "name": SECRET,
                 "filename": "masked.json",
             },
             "",
@@ -317,7 +340,7 @@ async def test_roster_masks_package_controlled_strings_like_the_sibling_rosters(
     identity itself would be masked is left out rather than half-shown."""
     from kiro_crew.dashboard.handlers.core import _SENSITIVE_MASK
 
-    probe = "AKIAIOSFODNN7EXAMPLE"
+    probe = SECRET
     _write(agents_dir, "SomePkg-atlas.json", name="atlas", description=f"key {probe}", model=probe)
     _write(agents_dir, "reviewer.json", description="benign")
     _write(agents_dir, f"{probe}.json", name=probe)
@@ -578,11 +601,11 @@ async def test_create_revalidates_the_source_identity_under_the_lock(agents_dir,
     payload = await _body(resp)
     assert payload["code"] == "ambiguous_template_name"
     # The locked re-check names what it found, the late claimant included.
+    d = _home_relative(agents_dir)
     assert payload["error"] == (
-        "'atlas' matches more than one template file in ~/.kiro/agents/ "
-        "(SomePkg-atlas.json, atlas.json); rename one first."
+        "'atlas' matches more than one template file "
+        f"({d}/SomePkg-atlas.json, {d}/atlas.json); rename one first."
     )
-    assert str(agents_dir) not in payload["error"]
     assert not (agents_dir / "mine.json").exists()
 
 
@@ -663,11 +686,11 @@ async def test_create_from_an_ambiguous_name_is_a_409_not_a_500(agents_dir):
     assert resp.status == 409, resp.text
     payload = await _body(resp)
     assert payload["code"] == "ambiguous_template_name"
+    d = _home_relative(agents_dir)
     assert payload["error"] == (
-        "'atlas' matches more than one template file in ~/.kiro/agents/ "
-        "(SomePkg-atlas.json, atlas.json); rename one first."
+        "'atlas' matches more than one template file "
+        f"({d}/SomePkg-atlas.json, {d}/atlas.json); rename one first."
     )
-    assert str(agents_dir) not in payload["error"]
     assert not (agents_dir / "mine.json").exists()
 
 
@@ -1237,7 +1260,7 @@ async def test_delete_classifies_the_file_on_disk_not_the_row(agents_dir, monkey
 async def test_delete_refusal_masks_reference_labels_like_the_roster(agents_dir):
     from kiro_crew.dashboard.handlers.core import _SENSITIVE_MASK
 
-    probe = "AKIAIOSFODNN7EXAMPLE"
+    probe = SECRET
     _write(agents_dir, "reviewer.json")
     _seed_config({"pr-bot": "kirocrew"}, default="pr-bot")
     _seed_cron("reviewer", name=f"nightly {probe}")
@@ -1260,11 +1283,11 @@ async def test_delete_refuses_a_name_that_reaches_two_files(agents_dir):
     assert resp.status == 409, resp.text
     payload = await _body(resp)
     assert payload["code"] == "ambiguous_template_name"
+    d = _home_relative(agents_dir)
     assert payload["error"] == (
-        "'bar' matches more than one template file in ~/.kiro/agents/ "
-        "(bar.json, foo.json); rename one first."
+        "'bar' matches more than one template file "
+        f"({d}/bar.json, {d}/foo.json); rename one first."
     )
-    assert str(agents_dir) not in payload["error"]
     assert (agents_dir / "bar.json").exists() and (agents_dir / "foo.json").exists()
 
 
@@ -1304,11 +1327,11 @@ async def test_delete_revalidates_ambiguity_under_the_spec_lock(agents_dir, monk
     assert resp.status == 409, resp.text
     payload = await _body(resp)
     assert payload["code"] == "ambiguous_template_name"
+    d = _home_relative(agents_dir)
     assert payload["error"] == (
-        "'bar' matches more than one template file in ~/.kiro/agents/ "
-        "(Pkg-bar.json, bar.json); rename one first."
+        "'bar' matches more than one template file "
+        f"({d}/Pkg-bar.json, {d}/bar.json); rename one first."
     )
-    assert str(agents_dir) not in payload["error"]
     assert (agents_dir / "bar.json").exists() and (agents_dir / "Pkg-bar.json").exists()
 
 
@@ -1387,12 +1410,12 @@ async def test_patch_definition_refuses_an_ambiguous_name(agents_dir):
         assert resp.status == 409, resp.text
         payload = await _body(resp)
         assert payload["code"] == "ambiguous_template_name"
-        # The refusal names both claimants by file name, never the absolute path.
+        # The refusal names both claimants by their folder and file name.
+        d = _home_relative(agents_dir)
         assert payload["error"] == (
-            "'atlas' matches more than one template file in ~/.kiro/agents/ "
-            "(SomePkg-atlas.json, atlas.json); rename one first."
+            "'atlas' matches more than one template file "
+            f"({d}/SomePkg-atlas.json, {d}/atlas.json); rename one first."
         )
-        assert str(agents_dir) not in payload["error"]
     for f in ("atlas.json", "SomePkg-atlas.json"):
         spec = json.loads((agents_dir / f).read_text(encoding="utf-8"))
         assert spec["prompt"] != "rewritten" and "model" not in spec
@@ -1421,7 +1444,8 @@ async def test_patch_revalidates_ambiguity_under_the_write_lock(agents_dir, monk
     payload = await _body(resp)
     assert payload["code"] == "ambiguous_template_name"
     # The locked re-check names what it found, the late claimant included.
-    assert "(SomePkg-atlas.json, atlas.json)" in payload["error"]
+    d = _home_relative(agents_dir)
+    assert f"({d}/SomePkg-atlas.json, {d}/atlas.json)" in payload["error"]
     assert json.loads((agents_dir / "atlas.json").read_text(encoding="utf-8"))["prompt"] == "mine"
 
 
@@ -1434,13 +1458,53 @@ def test_ambiguous_refusal_text_without_scanned_paths():
     )
 
 
+def test_ambiguous_refusal_text_names_each_claimant_by_its_own_folder(tmp_path):
+    """Claimants come from the agents folder and the crewmate folder, and
+    ``KIRO_HOME`` can put the agents folder outside the home, as a pod gateway
+    does: each claimant is named by its own folder, home-relative under the home
+    and absolute outside it."""
+    from kiro_crew.dashboard.handlers.agents import _AmbiguousTemplateName
+
+    home = tmp_path / "home"
+    pod_agents = tmp_path / "pod" / "kiro" / "agents"
+    mates = home / ".kiro" / "mates" / "agents"
+    with patch("pathlib.Path.home", return_value=home):
+        text = _AmbiguousTemplateName(
+            "atlas", (mates / "atlas.json", pod_agents / "SomePkg-atlas.json")
+        ).refusal_text()
+
+    assert text == (
+        "'atlas' matches more than one template file "
+        f"({pod_agents}/SomePkg-atlas.json, ~/.kiro/mates/agents/atlas.json); "
+        "rename one first."
+    )
+
+
+@pytest.mark.asyncio
+async def test_delete_ambiguity_refusal_names_the_agents_folder_outside_the_home(
+    agents_dir, tmp_path
+):
+    """The delete names its claimants from the agents folder it scanned, which
+    ``KIRO_HOME`` can put outside the home, as a pod gateway does."""
+    _write(agents_dir, "bar.json", name="baz")
+    _write(agents_dir, "foo.json", name="bar")
+    with patch("pathlib.Path.home", return_value=tmp_path / "home"):
+        _seed_config()
+        resp = await api_agent_template_delete(_request("DELETE", "bar"))
+    assert resp.status == 409, resp.text
+    assert (await _body(resp))["error"] == (
+        "'bar' matches more than one template file "
+        f"({agents_dir}/bar.json, {agents_dir}/foo.json); rename one first."
+    )
+
+
 def test_ambiguous_refusal_text_masks_a_credential_shaped_file_name(tmp_path):
     """File names are written by whoever writes the agents directory, so a
     credential-shaped one is masked like every other agents-directory string."""
     from kiro_crew.dashboard.handlers.agents import _AmbiguousTemplateName
     from kiro_crew.dashboard.handlers.core import _SENSITIVE_MASK
 
-    probe = "AKIAIOSFODNN7EXAMPLE"
+    probe = SECRET
     exc = _AmbiguousTemplateName("atlas", (tmp_path / "atlas.json", tmp_path / f"{probe}.json"))
     text = exc.refusal_text()
     assert probe not in text

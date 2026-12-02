@@ -10,10 +10,15 @@ import string
 from collections.abc import Callable
 from typing import Any
 
+from kiro_crew.default_ignorable import DEFAULT_IGNORABLE
+
 DIGITS = string.digits
 UPPER = string.ascii_uppercase
 LOWER = string.ascii_lowercase
 ALNUM = UPPER + LOWER + DIGITS
+#: The characters and the longest length of a known key's name.
+KEY_CHARS = ALNUM + "_-."
+KEY_MAX = 64
 
 ALPHABETS: dict[str, str] = {
     "base62": DIGITS + UPPER + LOWER,
@@ -38,6 +43,9 @@ BOUNDARIES: dict[str, str] = {
     "b64std_pad": ALNUM + "+/=",
     "b64url": ALNUM + "-_",
     "b64url_dot": ALNUM + "-_.",
+    # Before a Telegram bot id: a digit (the id would be longer), and the ``:`` or ``/``
+    # that ends an ARN's account or resource field.
+    "telegram_left": DIGITS + ":/",
 }
 
 B64STD = ALPHABETS["b64std"]
@@ -48,7 +56,11 @@ B64URL_DOT = B64URL + "."
 B64URL_DOT_SET = frozenset(B64URL_DOT)
 WORD_DASH_SET = frozenset(BOUNDARIES["word_dash"])
 
-_ASCII_LOWER = str.maketrans(UPPER, LOWER)
+#: Non-ASCII letters that case-insensitive matching equates with an ASCII one (dotted
+#: and dotless i, long s, Kelvin sign): a name spelled with one reads as the ASCII name,
+#: so ``Author\u0131zation`` cannot hide a header. Each folds to ONE character.
+_ASCII_FOLDS = {"\u0130": "i", "\u0131": "i", "\u017f": "s", "\u212a": "k"}
+_ASCII_LOWER = str.maketrans({**dict(zip(UPPER, LOWER, strict=True)), **_ASCII_FOLDS})
 
 # Lookups derived from a rows tuple, built once per (rows, builder) and reused on every
 # call; keyed by identity and checked against the rows object itself.
@@ -85,11 +97,43 @@ def _cached(rows: object, build: Callable[[Any], Any]) -> Any:
 
 
 def ascii_lower(text: str) -> str:
-    """Lower ASCII letters only, so every index of the copy matches the original."""
+    """Lower ASCII letters (and :data:`_ASCII_FOLDS`), so every index of the copy
+    matches the original."""
     if text.isascii():
         # Same result for ASCII text, without a per-character table lookup.
         return text.lower()
     return text.translate(_ASCII_LOWER)
+
+
+#: The full-width forms block (``！`` to ``～``) and the ideographic space, mapped to the
+#: ASCII character NFKC gives each: one character for one, so indices are kept.
+_WIDE_FOLD = {**{c: c - 0xFEE0 for c in range(0xFF01, 0xFF5F)}, 0x3000: 0x20}
+
+
+def fold_wide(text: str) -> str:
+    """*text* with full-width ASCII forms (``ｐａｓｓｗｏｒｄ``, ``：``, ``＝``) read as
+    ASCII, so every index of the copy matches the original."""
+    if text.isascii():
+        return text
+    return text.translate(_WIDE_FOLD)
+
+
+def breaks_word(c: str) -> bool:
+    """Whether the non-ASCII character *c* separates words the way a blank does.
+
+    Chinese and Japanese text, and its punctuation, sit where English puts a blank;
+    every anchor literal and credential is ASCII, so such a character cannot be inside
+    one. A character a label match reads as an ASCII letter or digit stays inside the
+    word: ``ſ`` (``s`` under :func:`ascii_lower` and a case-blind regex) and a full-width
+    letter (:func:`fold_wide`). So does a default-ignorable character (``U+200B``): it
+    renders as nothing, and the credential plan reads a token through it.
+    """
+    if c.isascii() or ord(c) in DEFAULT_IGNORABLE:
+        return False
+    wide = fold_wide(c)
+    if wide.isascii():
+        return not (wide.isalnum() or wide == "_")
+    return not any(f.isascii() for f in (ascii_lower(c), c.casefold(), c.lower(), c.upper()))
 
 
 def run_end(text: str, start: int, chars: str, cap: int | None = None) -> int:

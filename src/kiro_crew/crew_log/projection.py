@@ -74,12 +74,14 @@ citation to follow.
 #   ``projection_work`` -- the ``work`` slot fold and the units a board spans
 #   ``projection_workstreams`` -- the ``workstreams`` slot fold and its board closure
 #   ``projection_worktree`` -- the ``worktree`` tree fold
+#   ``projection_objects`` -- the ``objects`` slot fold (what code last read about an outside object)
 #   ``projection_registry`` -- ``_FOLDS`` and what each fold touches, copies and retains
 #   ``projection_kernel`` -- ``Checkpoint`` and the pure fold API over the registry
 #   ``projection_budget`` -- the warm memo's byte budget: measured row costs and the ceiling
 #   ``projection_session`` -- folding one session's log on the projection kernel, with its savepoint
 #   ``projection_slot_memo`` -- a slot's folds on the projection kernel, kept warm
 #   ``projection_readers`` -- reading a slot's and a tree's folds
+#   ``projection_slot_share`` -- one walk of a slot's units for its queued cold or stale cells
 #   ``projection_session_memo`` -- a session's folds, kept warm, and the session read
 
 from __future__ import annotations
@@ -110,6 +112,7 @@ _OWNERS = (
     "kiro_crew.crew_log.projection_workers",
     "kiro_crew.crew_log.projection_workstreams",
     "kiro_crew.crew_log.projection_worktree",
+    "kiro_crew.crew_log.projection_objects",
     "kiro_crew.crew_log.projection_registry",
     "kiro_crew.crew_log.projection_kernel",
     "kiro_crew.crew_log.projection_budget",
@@ -117,6 +120,7 @@ _OWNERS = (
     "kiro_crew.crew_log.projection_unit_mark_cache",
     "kiro_crew.crew_log.projection_slot_memo",
     "kiro_crew.crew_log.projection_readers",
+    "kiro_crew.crew_log.projection_slot_share",
     "kiro_crew.crew_log.projection_session_memo",
 )
 for _owner in _OWNERS:
@@ -247,6 +251,19 @@ if TYPE_CHECKING:  # every owner-defined name in _EXPORTS, for type checkers and
         _ledger_start,
         _ledger_step,
     )
+    from kiro_crew.crew_log.projection_objects import (  # noqa: F401
+        OBJECT_ENTRY_TYPE,
+        OBJECTS_FACTS_BYTES,
+        OBJECTS_KIND_LIMIT,
+        OBJECTS_TARGET_LIMIT,
+        OBJECTS_TEXT_LIMIT,
+        _facts_fit,
+        _objects_copy,
+        _objects_render,
+        _objects_rows,
+        _objects_start,
+        _objects_step,
+    )
     from kiro_crew.crew_log.projection_otel_session_tree import (  # noqa: F401
         _TREE_AGENT_KIND_UNSET,
         OTEL_SESSION_TREE_FOLD_NAME,
@@ -298,6 +315,7 @@ if TYPE_CHECKING:  # every owner-defined name in _EXPORTS, for type checkers and
     from kiro_crew.crew_log.projection_readers import (  # noqa: F401
         _NEWEST_UNITS,
         _NEWEST_UNITS_LIMIT,
+        _NEWEST_UNITS_MAX_UNITS,
         _WORKERS_PART_FOLDS,
         _WORKERS_READ_LOCKS,
         _WORKERS_REVISIONS,
@@ -371,6 +389,7 @@ if TYPE_CHECKING:  # every owner-defined name in _EXPORTS, for type checkers and
     from kiro_crew.crew_log.projection_session_log import (  # noqa: F401
         _log_identity,
         _unit_log_identity,
+        fresh_log_identity,
         log_origin,
         open_session_log,
     )
@@ -428,13 +447,17 @@ if TYPE_CHECKING:  # every owner-defined name in _EXPORTS, for type checkers and
         _acquire_fold_lock,
         _acquire_unless_cold,
         _admit_backfill,
+        _admit_slot_resume,
+        _Admitted,
         _cell_weight,
         _cold_keys,
         _continuable,
         _continue_into_new_units,
         _cut_verdict,
         _digest_to_carry,
+        _drive_tail,
         _extended,
+        _finish_slot_resume,
         _fold_slot_cold,
         _fold_slot_warm_locked,
         _folded_marks,
@@ -451,6 +474,7 @@ if TYPE_CHECKING:  # every owner-defined name in _EXPORTS, for type checkers and
         _persist_slot_fold,
         _prefix_holds,
         _PrefixSeen,
+        _prime_resumed,
         _release_fold_lock,
         _remember_slot_fold,
         _resume_from,
@@ -464,6 +488,7 @@ if TYPE_CHECKING:  # every owner-defined name in _EXPORTS, for type checkers and
         _slot_memo_bytes,
         _slot_memo_guard,
         _slot_memos,
+        _slot_registry,
         _slot_revision,
         _slot_witness,
         _SlotFold,
@@ -474,6 +499,7 @@ if TYPE_CHECKING:  # every owner-defined name in _EXPORTS, for type checkers and
         _unit_prefix,
         _UnitMark,
         _vouched,
+        _walk,
         any_cold_fold_running,
         cold_fold_running,
         fold_slot_warm,
@@ -481,6 +507,13 @@ if TYPE_CHECKING:  # every owner-defined name in _EXPORTS, for type checkers and
         forget_slot_folds,
         seal_slot_fold,
         slot_fold_over_ceiling,
+    )
+    from kiro_crew.crew_log.projection_slot_share import (  # noqa: F401
+        _prime_group,
+        _prime_joined,
+        _release_held,
+        _shared_start,
+        prime_slot_projections,
     )
     from kiro_crew.crew_log.projection_subagents import (  # noqa: F401
         _SUBAGENT_OUTCOMES,
@@ -582,6 +615,7 @@ if TYPE_CHECKING:  # every owner-defined name in _EXPORTS, for type checkers and
         context_start,
         context_turn,
         context_turn_blocks,
+        context_turn_number,
         crew_blocks,
         crew_share,
         crew_split,
@@ -604,6 +638,7 @@ if TYPE_CHECKING:  # every owner-defined name in _EXPORTS, for type checkers and
         _WORK_BASELINE_FIELDS,
         _WORK_CLOSED_STATES,
         _WORK_CONDUCTOR_FIELDS,
+        _WORK_PEER_KEYS,
         _WORK_TEXT_LIMITS,
         _WORK_WORKER_FIELDS,
         WORK_AWAITING_REPORT,
@@ -622,6 +657,7 @@ if TYPE_CHECKING:  # every owner-defined name in _EXPORTS, for type checkers and
         _work_is_progress,
         _work_iso,
         _work_new_item,
+        _work_peer_report,
         _work_reason,
         _work_render,
         _work_reset_board,
@@ -701,6 +737,7 @@ if TYPE_CHECKING:  # every owner-defined name in _EXPORTS, for type checkers and
         _workstreams_bump,
         _workstreams_charged,
         _workstreams_copy,
+        _workstreams_decided_after,
         _workstreams_event,
         _workstreams_hour,
         _workstreams_item_state,
@@ -776,6 +813,8 @@ if TYPE_CHECKING:  # names it serves from outside the fold family, from their ho
         MISTAKE_CORRECTION_LIMIT,
         MISTAKE_GROUP_LIMIT,
         MISTAKES_FOLD_NAME,
+        OBJECT_PRODUCERS,
+        OBJECTS_FOLD_NAME,
         PANEL_CREW_KEY_LIMIT,
         PANEL_ENTRY_TYPE,
         PANEL_FOLD_NAME,
@@ -818,6 +857,7 @@ if TYPE_CHECKING:  # names it serves from outside the fold family, from their ho
         KIND_SESSION,
         MAX_ENTRY_BYTES,
         Entry,
+        GuestAwareTypes,
     )
     from kiro_crew.crew_log.session_tree import (  # noqa: F401
         OpenedRecord,
@@ -825,11 +865,13 @@ if TYPE_CHECKING:  # names it serves from outside the fold family, from their ho
         log_rank_of,
     )
     from kiro_crew.crew_log.store import (  # noqa: F401
+        ConsumedSpan,
         CrewLog,
         ReadCursor,
         ResumePoint,
         crew_log_dir,
         log_exception_text,
+        resolved_home_for_pass,
         segment_paths,
         session_units_by_slot,
         session_units_for_slot,
@@ -876,5 +918,7 @@ if TYPE_CHECKING:  # names it serves from outside the fold family, from their ho
         WorkBoardForgotten,
         WorkBoardItem,
         WorkBoardView,
+        coerce_ask,
+        coerce_discussion,
         coerce_retired_bindings,
     )

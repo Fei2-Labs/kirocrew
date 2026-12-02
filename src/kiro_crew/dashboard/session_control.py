@@ -69,12 +69,15 @@ _OWNERS = (
     "kiro_crew.dashboard.session_control_parts.caller_access",
     "kiro_crew.dashboard.session_control_parts.delivery_containment",
     "kiro_crew.dashboard.session_control_parts.app_reach",
+    "kiro_crew.dashboard.session_control_parts.code_channel_exemption",
     "kiro_crew.dashboard.session_control_parts.target_authorization",
     "kiro_crew.dashboard.session_control_parts.turn_control",
     "kiro_crew.dashboard.session_control_parts.model_switch",
     "kiro_crew.dashboard.session_control_parts.session_titles",
     "kiro_crew.dashboard.session_control_parts.session_messaging",
     "kiro_crew.dashboard.session_control_parts.crew_filing",
+    "kiro_crew.dashboard.session_control_parts.session_create_pins",
+    "kiro_crew.dashboard.session_control_parts.worker_skills",
     "kiro_crew.dashboard.session_control_parts.session_create",
     "kiro_crew.dashboard.session_control_parts.session_tree",
     "kiro_crew.dashboard.session_control_parts.session_handoff",
@@ -104,11 +107,14 @@ if TYPE_CHECKING:  # every owner-defined name this module forwards, for type che
         prewarm_app_reach,
     )
     from kiro_crew.dashboard.session_control_parts.caller_access import (  # noqa: F401
+        _SLACK,
         APP_CRON_OWNER_PREFIX,
         CONDUCTOR_AGENTS,
         CRON_LINK_PREFIX,
         CRON_SLOT_PREFIX,
         HANDOFF_WIDENED_OPERATIONS,
+        LINEAGE_UNAVAILABLE,
+        LINEAGE_UNAVAILABLE_MESSAGE,
         MAX_MANAGER_CHAIN,
         OWNER_CHAT_SLOT_PREFIX,
         UNATTENDED_SLOT_PREFIXES,
@@ -117,8 +123,10 @@ if TYPE_CHECKING:  # every owner-defined name this module forwards, for type che
         _app_owned_cron_refusal,
         _audit,
         _audit_denials,
+        _bare_channel,
         _caller_is_ownership_fenced,
         _channel_link_of,
+        _code_channel_store_unreadable,
         _conductor_bypass,
         _conductor_fenced,
         _created_by_other,
@@ -130,10 +138,17 @@ if TYPE_CHECKING:  # every owner-defined name this module forwards, for type che
         _member_caller,
         _outside_reach,
         _owner_tab_conductor,
+        _ran_a_code_channel,
         _sel_off_loop,
+        _slots_sharing_identity,
         _store_is_member_owned,
         caller_slot_key,
+        code_channel_binding_of,
+        code_channel_root,
+        helper_bot_thread_key,
+        is_code_channel_slot,
         is_person_tab,
+        load_code_channel_lineage,
         manager_chain_enabled,
         manager_chain_snapshot,
         member_admitted_to_scoped_surface,
@@ -141,7 +156,61 @@ if TYPE_CHECKING:  # every owner-defined name this module forwards, for type che
         member_owns_slot,
         prewarm_enabled_check,
         refresh_manager_chain,
+        runs_as_bot_of,
         session_control_enabled,
+    )
+    from kiro_crew.dashboard.session_control_parts.code_channel_exemption import (  # noqa: F401
+        _ANGLE_BRACKETS,
+        _BARE_PINGS,
+        _CREDENTIAL_MARKERS,
+        _MAX_SLOTS,
+        _NOT_A_CODE_CHANNEL,
+        AUDIENCE_UNREAD_REFUSAL,
+        CONDUCTOR_GUIDANCE,
+        CREATE_OPERATION,
+        DISPATCH_OFF_REFUSAL,
+        EXEMPT_TARGET_OPERATIONS,
+        LEDGER_OPERATION,
+        PUBLISHED_GOAL_MAX,
+        PUBLISHED_SUMMARY_MAX,
+        SESSION_MAP_BUSY_REFUSAL,
+        THREAD_ENDED_REFUSAL,
+        THREAD_PRIVACY_UNREAD_REFUSAL,
+        THREAD_SWITCH_OFF_REFUSAL,
+        TRANSCRIPT_OPERATIONS,
+        CodeChannelVerdict,
+        _audience_refusal,
+        _audit_judgement,
+        _channel_state_refusal,
+        _defuse,
+        _first_line,
+        _is_owner,
+        _is_stop_fenced,
+        _live_config,
+        _note_handoff_state,
+        _publish_clauses,
+        _recorded_senders,
+        _sender_refusal,
+        _senders,
+        _senders_lock,
+        _stop_fenced,
+        _switch_refusal,
+        _thread_room_refusal,
+        _torn_config_file,
+        _turn_carries_channel_text,
+        admits,
+        fence_stopped_turn,
+        forget_senders,
+        judge_code_channel,
+        note_channel_sender,
+        note_thread_conductor_start,
+        published_goal,
+        published_item_fields,
+        published_state,
+        published_summary,
+        transcript_read_hint,
+        withheld_clause,
+        worker_dashboard_link,
     )
     from kiro_crew.dashboard.session_control_parts.crew_filing import (  # noqa: F401
         _crew_filing_answer,
@@ -161,8 +230,11 @@ if TYPE_CHECKING:  # every owner-defined name this module forwards, for type che
         SEND_DISCARD_HARD_STOP,
         SEND_DISCARD_HARD_STOP_STEER,
         SEND_DISCARD_QUEUE_CANCEL,
+        SEND_DISCARD_REFUSED_STEER,
+        SEND_DISCARD_UNCONFIRMED_STEER,
         SEND_DROP_EXCERPT_CHARS,
         SEND_ORIGIN_META_KEY,
+        SESSION_SEND_QUEUED_META,
         _audit_queue_drain,
         _has_channel_mirror,
         _in_runner_turn,
@@ -205,6 +277,7 @@ if TYPE_CHECKING:  # every owner-defined name this module forwards, for type che
         _pending_pick_view,
         _pick_audit_fields,
         _pick_fields,
+        _picker_in_flight,
         _target_busy_error,
         apply_deferred_model_switch,
         apply_pending_model_pick,
@@ -225,19 +298,23 @@ if TYPE_CHECKING:  # every owner-defined name this module forwards, for type che
         _conducts_for_a_worker,
         _dispatching_crewmate,
         _hands_off_to_own_worker,
-        _inherited_pin_foreign_to_child,
         _inherited_project_dir,
-        _model_pin_refusal,
         _record_spawn,
         _refuse_if_crew_paused,
         _register_spawn_pending_edge,
         _store_s_crewmate,
         create_session,
     )
+    from kiro_crew.dashboard.session_control_parts.session_create_pins import (  # noqa: F401
+        _inherited_pin_foreign_to_child,
+        _model_pin_refusal,
+    )
     from kiro_crew.dashboard.session_control_parts.session_handoff import (  # noqa: F401
         _HANDOFF_LOCK,
+        _check_bind_move,
         _manages_up_the_line,
         _move_tree_edge,
+        hand_back_changes,
         hand_back_on_close,
         handoff_target,
     )
@@ -265,12 +342,14 @@ if TYPE_CHECKING:  # every owner-defined name this module forwards, for type che
         send_to_target,
     )
     from kiro_crew.dashboard.session_control_parts.session_revive import (  # noqa: F401
+        _ARCHIVED_NOT_CREATOR,
         _PENDING_REBINDS,
         DEFAULT_HISTORY_LIST_ROWS,
         MAX_HISTORY_FOLDER_ID_CHARS,
         MAX_HISTORY_LIST_ROWS,
         MAX_HISTORY_SCAN_ENTRIES,
         UNVERIFIED_CREATOR,
+        _archived_fence_refusal,
         _archived_link_and_mirror,
         _archived_session_is_channel_linked,
         _archived_session_is_mirrored,
@@ -283,6 +362,7 @@ if TYPE_CHECKING:  # every owner-defined name this module forwards, for type che
         _scan_archived_candidates,
         _scan_revivable_history,
         list_archived_sessions,
+        reconfirm_restored_creators,
         revive_own_archived_worker,
         revive_session,
     )
@@ -297,6 +377,7 @@ if TYPE_CHECKING:  # every owner-defined name this module forwards, for type che
         MAX_SUMMARY_ITEMS,
         MAX_SUMMARY_NOTES,
         TRANSIENT_ROLES,
+        _activity_fields,
         _bounded_status_title,
         _bounded_summary,
         _created_history_roster,
@@ -358,6 +439,9 @@ if TYPE_CHECKING:  # every owner-defined name this module forwards, for type che
         release_target,
     )
     from kiro_crew.dashboard.session_control_parts.target_authorization import (  # noqa: F401
+        _DENY_CODE_CHANNEL,
+        _DENY_OPERATION,
+        _DENY_TARGET,
         MIRROR_PEER_NOT_ON_RECORD,
         NOT_THE_SOLE_OWNER,
         ORIGIN_NOT_ON_RECORD,
@@ -367,7 +451,9 @@ if TYPE_CHECKING:  # every owner-defined name this module forwards, for type che
         OwnerDmVerdict,
         _broadcast_resolution_slots,
         _check_caller_slot_fields,
+        _code_channel_admitted,
         _deny_factory,
+        _deny_operation,
         _live_target_refusal,
         _not_creator_reason,
         _owner_dm_clauses,
@@ -394,6 +480,9 @@ if TYPE_CHECKING:  # every owner-defined name this module forwards, for type che
         reload_target,
         retry_target,
         stop_target,
+    )
+    from kiro_crew.dashboard.session_control_parts.worker_skills import (  # noqa: F401
+        trigger_skills_for_child,
     )
 
 
@@ -423,9 +512,11 @@ if TYPE_CHECKING:  # names this module re-exported from other modules
     from kiro_crew.context_assembly.markers import _marker_spans  # noqa: F401
     from kiro_crew.crew_log import emit as crew_log_emit  # noqa: F401
     from kiro_crew.crew_log.session_tree_projection import projection  # noqa: F401
+    from kiro_crew.dashboard import deferred_steer  # noqa: F401
     from kiro_crew.dashboard import session_managers  # noqa: F401
     from kiro_crew.dashboard.approval_inheritance import inherit_posture  # noqa: F401
     from kiro_crew.dashboard.chat_delivery import sanitize_outbound  # noqa: F401
+    from kiro_crew.dashboard.chat_delivery import start_queue_persist  # noqa: F401
     from kiro_crew.dashboard.chat_folders import _folder_declared_project  # noqa: F401
     from kiro_crew.dashboard.chat_folders import _resolve_folder_project_dir  # noqa: F401
     from kiro_crew.dashboard.chat_folders import _slot_meta_txn_lock  # noqa: F401
@@ -459,14 +550,21 @@ if TYPE_CHECKING:  # names this module re-exported from other modules
     from kiro_crew.dashboard.relay_archive import RELAY_ARCHIVE_CODE  # noqa: F401
     from kiro_crew.dashboard.relay_archive import RELAY_ARCHIVE_ERROR  # noqa: F401
     from kiro_crew.dashboard.relay_archive import is_relay_archive  # noqa: F401
+    from kiro_crew.dashboard.session_activity import session_activity  # noqa: F401
+    from kiro_crew.dashboard.session_activity import session_execution_active  # noqa: F401
     from kiro_crew.dashboard.slot_color import write_slot_color  # noqa: F401
+    from kiro_crew.dashboard.slot_queue_repository import is_held_queue_entry  # noqa: F401
     from kiro_crew.dashboard.state import MAX_LIVE_SLOTS  # noqa: F401
     from kiro_crew.dashboard.state import SlotOrigin  # noqa: F401
     from kiro_crew.dashboard.state import _normalize_slot_key  # noqa: F401
     from kiro_crew.dashboard.state import _safe_folder_tree  # noqa: F401
     from kiro_crew.dashboard.state import append_and_surface  # noqa: F401
+    from kiro_crew.dashboard.state import bot_member  # noqa: F401
+    from kiro_crew.dashboard.state import count_restored_workers  # noqa: F401
     from kiro_crew.dashboard.state import creator_slot_cap_refusal  # noqa: F401
     from kiro_crew.dashboard.state import load_window_off_loop  # noqa: F401
+    from kiro_crew.dashboard.state import note_new_worker  # noqa: F401
+    from kiro_crew.dashboard.state import read_worker_execution  # noqa: F401
     from kiro_crew.dashboard.stop_retry import allow_escalation  # noqa: F401
     from kiro_crew.effort import EFFORT_LEVELS  # noqa: F401
     from kiro_crew.effort import is_valid_effort  # noqa: F401
@@ -482,6 +580,9 @@ if TYPE_CHECKING:  # names this module re-exported from other modules
     from kiro_crew.history import metadata_now_iso  # noqa: F401
     from kiro_crew.history import transcript_stem  # noqa: F401
     from kiro_crew.llm_helpers import slot_switch_session_lock  # noqa: F401
+    from kiro_crew.mate_worker_conducts import effective_worker_cap_refusal  # noqa: F401
+    from kiro_crew.mate_worker_conducts import holds_conducting_kit  # noqa: F401
+    from kiro_crew.mate_worker_conducts import thread_fork_conducts  # noqa: F401
     from kiro_crew.members import select_provider_backend  # noqa: F401
     from kiro_crew.memory_stores import named_store_or_empty  # noqa: F401
     from kiro_crew.messaging.link import CHAT_TYPE_DIRECT  # noqa: F401
@@ -494,6 +595,7 @@ if TYPE_CHECKING:  # names this module re-exported from other modules
     from kiro_crew.metrics.turns import turn_outcome  # noqa: F401
     from kiro_crew.security import redact  # noqa: F401
     from kiro_crew.security import redact_and_truncate  # noqa: F401
+    from kiro_crew.security import refuses  # noqa: F401
     from kiro_crew.sel import sel  # noqa: F401
     from kiro_crew.session_summary import derive_state  # noqa: F401
     from kiro_crew.terminal_safe import _is_invisible  # noqa: F401

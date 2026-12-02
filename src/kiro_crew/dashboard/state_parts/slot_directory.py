@@ -7,7 +7,8 @@ created slot writes.
 Instance fields of ``DashboardState`` this module reads and writes:
 
 Reads only: ``_ephemeral_keys``, ``_restricted_keys``, ``_slack_to_slot``, ``_slots``,
-``_slots_under_construction``, ``restoring_open_slots``, ``sessions``,
+``_slots_under_construction``, ``owed_slot_keys_known``, ``restoring_open_slot_keys``,
+``restoring_open_slots``, ``sessions``, ``slot_list_rebuilding``,
 ``unrestored_slot_keys``.
 
 A function whose first parameter is ``self`` is a ``DashboardState`` method: the
@@ -17,7 +18,9 @@ and writes the state's own fields and calls its siblings through ``self``.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
+import functools
 import hashlib
 import logging
 import re
@@ -27,6 +30,7 @@ from typing import TYPE_CHECKING, Any
 
 from kiro_crew.config.sections_defaults import DEFAULT_MAX_PER_CREATOR
 from kiro_crew.config.sections_limits import MAX_PER_CREATOR_MAX, MAX_PER_CREATOR_MIN
+from kiro_crew.dashboard.full_chat_waits import needs_full_chat
 from kiro_crew.dashboard.session_pulse_counter import increment_user_session_count_off_loop
 from kiro_crew.dashboard.slot_buffers import MAX_SLOT_KEY_CHARS
 from kiro_crew.dashboard.state_parts.chat_slot import _ChatSlot
@@ -44,6 +48,12 @@ if TYPE_CHECKING:
     from kiro_crew.dashboard.state_parts.dashboard_state import DashboardState
 
 logger = logging.getLogger("kiro_crew.dashboard.state")
+
+#: How long a send or create naming a missing slot waits for the startup restore to
+#: publish the tabs it owes. Kept well below the dashboard's send abort
+#: (``SEND_ABORT_MS`` in website/src/chat-core/transport/sendTurn.ts), so the answer
+#: reaches the client before it gives up on the request.
+OWED_KEYS_WAIT_SECONDS = 5.0
 
 
 #: The single ceiling on live slots, owned by the module that owns the slot
@@ -373,7 +383,7 @@ def native_subagent_snapshots(
         output = slot._native_subagent_output
         for info in list(slot._native_subagent_tracker.values()):
             card_id = str(info.get("id") or "")
-            if not card_id:
+            if not card_id or info.get("dismissed"):
                 continue
             base: dict[str, object] = {
                 "id": card_id,
@@ -381,6 +391,20 @@ def native_subagent_snapshots(
                 "task": str(info.get("task") or ""),
                 "agent": str(info.get("agent") or ""),
             }
+            # The label and model a card's frames carry, when it has them.
+            base.update({key: str(info[key]) for key in ("label", "model") if info.get(key)})
+            # A KAS engine sub-agent's card (``dashboard.engine_subagent_cards``) stays
+            # marked: what its replayed frame carries beyond every native card's.
+            if info.get("engine"):
+                extras: dict[str, object] = {"engine": True}
+                # The turn the card belongs to, so the page groups one turn's cards.
+                if info.get("engine_turn"):
+                    extras["engine_turn"] = str(info["engine_turn"])
+                # When it started on the gateway's clock, which a replayed done frame
+                # otherwise lacks, so the batch's duration reads the same after a reload.
+                if isinstance(info.get("started"), (int, float)):
+                    extras["started"] = float(info["started"])
+                base["frame_extras"] = extras
             if info.get("done"):
                 done_at = float(info.get("done_at") or 0.0)
                 if done_at and (now - done_at) > ttl_secs:
@@ -424,6 +448,25 @@ def native_subagent_snapshots(
     return running + done
 
 
+def dismiss_native_subagent(self: DashboardState, card_id: str) -> bool:
+    """Mark a finished native card dismissed, so reconnect replay stops drawing it.
+
+    Every completion path unregisters a native card from ``_native_cards``, but
+    the slot that ran it keeps the terminal record :func:`native_subagent_snapshots`
+    replays. The record is marked, not removed: while the parent turn runs, the
+    tracker is the roster reconciler's own dict, and a removed record would read
+    as a new sub-agent if a later ``list_update`` still lists it.
+
+    False when no slot holds a finished card with this id.
+    """
+    for slot in list(self._slots.values()):
+        for info in list(slot._native_subagent_tracker.values()):
+            if info.get("id") == card_id and info.get("done"):
+                info["dismissed"] = True
+                return True
+    return False
+
+
 def has_slot(self: DashboardState, name: str) -> bool:
     """Check if a slot exists by name."""
     return _registry_for(self).has_slot(self, name)
@@ -454,6 +497,33 @@ def slot_exists(self: DashboardState, name: str) -> bool:
     if name in (getattr(self, "unrestored_slot_keys", None) or ()):
         return True
     return bool(getattr(self, "restoring_open_slots", False))
+
+
+async def session_still_loading(self: DashboardState, name: str) -> bool:
+    """Whether *name* is a tab the startup restore still owes and has not built.
+
+    A send or a create for it must be refused, not admitted: with no slot yet, it
+    would mint a fresh one under the saved key and lose the saved state (the agent
+    binding). Only keys in the restore's plan (``restoring_open_slot_keys``) are
+    refused. Before the restore has read its snapshot the plan is not known yet, so a
+    name with no live slot waits for it (``owed_slot_keys_known``), at most
+    ``OWED_KEYS_WAIT_SECONDS``, and is refused if the plan is still unknown then. Once
+    the plan is known, a key it does not name is admitted as before. Callers pass only
+    a NAMED key: a new chat with no name never reaches here and never waits.
+    """
+    under_construction = getattr(self, "_slots_under_construction", None) or ()
+    if name in self._slots and name not in under_construction:
+        return False
+    known = self.owed_slot_keys_known
+    if not known.is_set() and self.slot_list_rebuilding:
+        try:
+            await asyncio.wait_for(known.wait(), timeout=OWED_KEYS_WAIT_SECONDS)
+        except asyncio.TimeoutError:
+            # The plan is still unknown: the name may be a saved tab, so refuse.
+            return True
+    return name in self.restoring_open_slot_keys and (
+        name not in self._slots or name in under_construction
+    )
 
 
 def get_linked_slot(self: DashboardState, session_key: str) -> "_ChatSlot | None":
@@ -633,6 +703,7 @@ def get_or_create_slot(
     slot._on_card_event = self.notify_dashboard_card
     slot._on_question_retired = self._broadcast_question_retired
     slot._coordinator_approvals = self.pending_coordinator_approvals
+    slot._full_chat_waits = functools.partial(needs_full_chat, self)
     slot._linked_session_busy = self.linked_session_busy
     slot._app = app
     # ``origin`` must be declared by the layer that actually knows it, and
@@ -681,6 +752,11 @@ def get_or_create_slot(
         self._restricted_keys.add(f"dashboard:{name}")
     if ephemeral:
         self._ephemeral_keys.add(f"dashboard:{name}")
+    # A new slot starts with approve-for-me off: a person turns it on for this
+    # slot, not for an earlier one that held the same name.
+    from kiro_crew.dashboard.approve_for_me import approve_for_me_keys
+
+    approve_for_me_keys(self).discard(f"dashboard:{name}")
     # Hydrate only a complete, genuine Slack link. Other transports still
     # write their namespaced origin id through the legacy channel field;
     # those are projected separately via ``links`` and must never make the
@@ -765,6 +841,7 @@ def get_or_create_slot(
                 if _ts and not slot.linked_session_key and not _self_ref:
                     self._slack_to_slot[_ts] = name
     except Exception:
+        # Slack-link hydration is optional; the slot is still created and registered.
         pass
     _registry_for(self).put_slot(self, name, slot)
     # Publish the updated key set to SessionManager and the surface

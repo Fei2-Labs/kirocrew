@@ -103,6 +103,10 @@ jobs:
           git diff --unified=0 "$BASE" "$HEAD" > "$RUNNER_TEMP/change.diff"
           wc -l < "$RUNNER_TEMP/change.diff" | xargs echo "diff lines:"
 
+      # A caller in another repository checks out its own tree, which does not
+      # hold this action; the step is skipped there before the action is loaded.
+      - if: github.repository == 'kirodotdev/KiroCrew'
+        uses: ./.github/actions/seed-python-tool-cache
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'

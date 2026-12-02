@@ -60,6 +60,8 @@ import os
 import subprocess
 from collections.abc import Callable, Mapping
 
+from kiro_crew import platform_compat
+
 __all__ = [
     "ConfigHookScanError",
     "config_hook_disable_args",
@@ -95,8 +97,10 @@ _SCAN_STDERR_LIMIT = 8192
 _SUBMODULE_RECURSION_PINS = ["-c", "submodule.recurse=false", "-c", "fetch.recurseSubmodules=false"]
 
 #: Bound once, so a stand-in a caller's tests install for ``subprocess.run`` (to fake that
-#: caller's own git) does not also answer this scan.
-_run = subprocess.run
+#: caller's own git) does not also answer this scan. It is the tree-killing form: on Windows
+#: the stdlib's timeout kills only Git for Windows' ``cmd\git.exe`` launcher and then waits,
+#: with no bound, for the real git that still holds the pipes.
+_run = platform_compat.stdlib_run_killing_tree_on_timeout
 
 #: Runs one scan git argv and returns ``(returncode, stdout, stderr)``. May raise
 #: ``FileNotFoundError`` (git absent), ``RuntimeError`` (sandbox could not confine the spawn),
@@ -378,9 +382,17 @@ def config_hook_disable_args_sandboxed(
     (:func:`kiro_crew.sandbox.sandboxed_spawn_argv`) at the caller's ``mode``/``env`` and spawned,
     so the scan is confined like the call it protects and a test that stubs the caller's
     ``spawn_argv`` answers the scan. Fail-closed like :func:`config_hook_disable_args`.
+
+    A relative ``cwd`` is resolved once, against this process's working directory, and that
+    one path is both the scan's working directory and its ``git -C`` argument: either used
+    alone as given would resolve it a second time, inside itself. It is joined, not
+    normalized, so a ``..`` is still resolved by the kernel exactly as the real call's is.
     """
-    runner = _sandboxed_runner(spawn_argv, mode=mode, env=env, cwd=os.fspath(cwd))
-    return config_hook_disable_args(cwd, git="git", env=env, runner=runner)
+    path = os.fspath(cwd)
+    if not os.path.isabs(path):
+        path = os.path.join(os.getcwd(), path)
+    runner = _sandboxed_runner(spawn_argv, mode=mode, env=env, cwd=path)
+    return config_hook_disable_args(path, git="git", env=env, runner=runner)
 
 
 async def config_hook_disable_args_sandboxed_async(

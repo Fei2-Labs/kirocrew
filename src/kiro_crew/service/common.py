@@ -6,10 +6,11 @@ import enum
 import os
 import shlex
 import shutil
+import stat
 import sys
 from collections.abc import Mapping
 from dataclasses import dataclass
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PurePath, PurePosixPath
 
 from kiro_crew.config import loader
 from kiro_crew.config.paths import CONFIG_DIR_NAME
@@ -139,6 +140,100 @@ def kirocrew_bin() -> str:
     return through_stable_link(os.path.realpath(sys.argv[0]))
 
 
+def service_exec_path(bin_path: str) -> str:
+    """The program a service definition runs for *bin_path* (a
+    :func:`kirocrew_bin` result): the unit's ``ExecStart``, the launchd
+    launcher's ``exec`` target.
+
+    *bin_path* itself, except that a path in a Toolbox tool-version dir is named
+    through the Toolbox launcher (:func:`toolbox_launcher_for`), which runs
+    whatever version is current: Toolbox removes old version dirs on later
+    updates, and the service would then fail to start. ``KIROCREW_SERVICE_BIN``
+    is used as given at install. The service does not keep that variable, so a
+    later heal at gateway start (``macos._repoint_versioned_launcher``) still
+    replaces a target inside a managed-update version folder: the next update
+    removes that folder.
+
+    Only the program the manager starts moves. The launcher itself is a
+    dispatcher every Toolbox tool shares, so the AppArmor profile is never
+    attached to it: :func:`service_attach_path` names the file to attach to.
+
+    The launcher is used only when the version's own ``bin/<name>`` script, the
+    file it execs and the profile attaches to, is there too; otherwise
+    *bin_path* is kept, so the program started and the attach point never part.
+    """
+    if os.environ.get("KIROCREW_SERVICE_BIN", "").strip():
+        return bin_path
+    launcher = toolbox_launcher_for(bin_path)
+    if launcher is None or _toolbox_version_script(bin_path) is None:
+        return bin_path
+    return launcher
+
+
+def service_attach_path(bin_path: str) -> str:
+    """The file the service's path-attached AppArmor profile is attached to.
+
+    *bin_path* (a :func:`kirocrew_bin` result) when the service runs it
+    directly. When :func:`service_exec_path` starts the Toolbox launcher
+    instead, the launcher never execs *bin_path*: it execs the version's own
+    ``<version>/bin/<name>`` script, which then runs the interpreter. So that
+    script is the attach point; the kernel applies the profile at its
+    ``execve()``, and every exec under it inherits the profile while no other
+    profile attaches. :func:`kiro_crew.service.apparmor.service_attachment`
+    widens it to every version of this tool.
+    """
+    if service_exec_path(bin_path) == bin_path:
+        return bin_path
+    return _toolbox_version_script(bin_path) or bin_path
+
+
+def _toolbox_version_script(path: str) -> str | None:
+    """The version's own ``bin/<name>`` script for a *path* inside a Toolbox
+    tool-version dir, when it is an executable file, else ``None``."""
+    found = _toolbox_version_parts(path)
+    if found is None:
+        return None
+    version_root, name = found
+    script = PurePath(version_root, "bin", name)
+    try:
+        if os.path.isfile(script) and os.access(script, os.X_OK):
+            return str(script)
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def _toolbox_version_parts(path: str) -> "tuple[PurePath, str] | None":
+    """``(<home>/.toolbox/tools/<tool>/<version>, <name>)`` for a *path* inside
+    a Toolbox tool-version dir, else ``None``. *path* is read as given."""
+    parts = PurePath(path).parts
+    for i in range(len(parts) - 4):
+        if parts[i : i + 2] == (".toolbox", "tools"):
+            return PurePath(*parts[: i + 4]), parts[-1]
+    return None
+
+
+def toolbox_launcher_for(path: str) -> str | None:
+    """The Toolbox launcher for *path* when it lies in a tool-version dir, else ``None``.
+
+    Toolbox installs each version under ``<home>/.toolbox/tools/<tool>/<version>/``
+    and puts one launcher per command in ``<home>/.toolbox/bin``. *path* is read
+    as given, not resolved, so the home spelling is kept. ``None`` also when that
+    launcher is not an executable file, so the caller keeps *path*.
+    """
+    found = _toolbox_version_parts(path)
+    if found is None:
+        return None
+    version_root, name = found
+    launcher = PurePath(*version_root.parts[:-3], "bin", name)
+    try:
+        if os.path.isfile(launcher) and os.access(launcher, os.X_OK):
+            return str(launcher)
+    except (OSError, ValueError):
+        return None
+    return None
+
+
 def _running_install_bin() -> str | None:
     """The console script beside ``sys.executable``, or ``None``.
 
@@ -235,9 +330,11 @@ def service_dotenv(
     """
     source = os.environ if environ is None else environ
     account = source.get("SUDO_USER", "").strip()
-    if account in ("", "root") or _home_override_is_set(environ):
-        return loader.env_path(), ""
-    if (plat or current_platform()) is not Platform.SYSTEMD:
+    if (
+        account in ("", "root")
+        or _home_override_is_set(environ)
+        or (plat or current_platform()) is not Platform.SYSTEMD
+    ):
         return loader.env_path(), ""
     from kiro_crew.service import linux  # circular import: linux imports this module at load
 
@@ -399,28 +496,47 @@ def service_path(home: str) -> str:
     as they did in the installing shell, with ``~/.local/bin`` and the POSIX
     defaults prepended and duplicates removed in order.
 
-    On Linux the mise shims dir (:func:`_mise_shims_dir`) follows
-    ``~/.local/bin``, ahead of the system dirs: the unit keeps this PATH until
-    the next install, so a Node mise installs later is found only through the
-    shims; without them ``#!/usr/bin/env node`` runs the system Node. That is
-    also the order ``mise activate`` gives a shell. launchd's PATH is unchanged.
+    On Linux and macOS the mise shims dir (:func:`_mise_shims_dir`) follows
+    ``~/.local/bin``, ahead of the system dirs: the unit or plist keeps this
+    PATH until the next install, so a Node mise installs later is found only
+    through the shims; without them ``#!/usr/bin/env node`` runs the system
+    Node. That is also the order ``mise activate`` gives a shell.
 
     nvm bin dirs on the installer's ``$PATH`` (:func:`_nvm_bin_dirs`) follow the
     shims for the same reason: nvm has no shims, so the versioned bin dir the
     installing shell resolved ``node`` from is the only way the service finds
-    that Node instead of an older system one in ``/usr/bin``.
+    that Node instead of an older one in ``/usr/local/bin`` or ``/usr/bin``. On
+    macOS ``/opt/homebrew/bin`` follows them: the MCP search path
+    (:func:`kiro_crew.env.augmented_path`) puts a fixed guess this PATH lacks
+    right after the nearest higher-ranked one it lists, here the shims, which is
+    ahead of the nvm dir, so without that entry a Homebrew ``node`` still wins.
+
+    Under ``sudo`` the installer's PATH is sudo's ``secure_path``: it names no
+    nvm dir, and it may name root's own dirs. On Linux, entries under root's home
+    are dropped when *home* is another account's (:func:`_without_root_home`),
+    and when no nvm dir is left :func:`_sudo_user_nvm_bin_dirs` reads the
+    ``SUDO_USER`` account's nvm install from *home*. A LaunchAgent belongs to the
+    account that installs it, so macOS has no such case.
 
     No entry names a versioned install tree, the rule ``ExecStart`` follows
     (:func:`_persistable_path_entry`): the next update replaces that tree.
+
+    The installer's ``$PATH`` is split on the host's ``os.pathsep``: on Windows
+    a ``:`` split cuts ``C:\\x;C:\\y`` into ``\\x;C``, a UNC-looking piece.
     """
     env_path = [
-        _persistable_path_entry(p, home) for p in os.environ.get("PATH", "").split(":") if p
+        _persistable_path_entry(p, home) for p in os.environ.get("PATH", "").split(os.pathsep) if p
     ]
     required = [f"{home}/.local/bin"]
-    if sys.platform.startswith("linux"):
-        if shims := _mise_shims_dir(home):
-            required.append(shims)
-        required += _nvm_bin_dirs(env_path)
+    linux, darwin = sys.platform.startswith("linux"), sys.platform == "darwin"
+    if linux:
+        env_path = _without_root_home(env_path, home)
+    if (linux or darwin) and (shims := _mise_shims_dir(home)):
+        required.append(shims)
+    if linux:
+        required += _nvm_bin_dirs(env_path) or _sudo_user_nvm_bin_dirs(home)
+    elif darwin and (nvm_dirs := _nvm_bin_dirs(env_path)):
+        required += [*nvm_dirs, "/opt/homebrew/bin"]
     required += [
         "/usr/local/bin",
         "/usr/bin",
@@ -490,6 +606,124 @@ def _nvm_bin_dirs(env_path: list[str]) -> list[str]:
         if root.name in (".nvm", "nvm") or root == nvm_root:
             dirs.append(p)
     return dirs
+
+
+def _root_home() -> str:
+    """Root's home from its passwd entry, else ``/root``."""
+    try:
+        import pwd  # Unix-only; lazy so this module still imports on Windows.
+
+        return pwd.getpwuid(0).pw_dir or "/root"
+    except Exception:
+        return "/root"
+
+
+def _without_root_home(env_path: list[str], home: str) -> list[str]:
+    """*env_path* without entries under root's home, when *home* is not root's.
+
+    ``sudo kirocrew service install`` runs as root but the unit runs as
+    ``SUDO_USER``, which cannot use root's ``~/.local/bin`` and the like.
+    """
+    root_home = PurePosixPath(_root_home())
+    if root_home == PurePosixPath("/") or PurePosixPath(home) == root_home:
+        return env_path
+    return [p for p in env_path if not PurePosixPath(p).is_relative_to(root_home)]
+
+
+# How many alias files one lookup follows: ``default`` -> ``lts/*`` -> ``lts/jod``
+# is nvm's longest chain; the cap also ends an alias loop.
+_NVM_ALIAS_HOPS = 4
+
+
+def _sudo_user_nvm_bin_dirs(home: str) -> list[str]:
+    """The ``SUDO_USER`` account's nvm Node bin dir under *home*, as a list.
+
+    For a ``sudo`` install, whose PATH names no nvm dir. Reads files only and
+    runs nothing from *home* (no ``nvm.sh``, no login shell), because this runs
+    as root. Roots are ``~/.nvm`` then ``~/.config/nvm``; the installer's
+    ``NVM_DIR`` and ``XDG_CONFIG_HOME`` are root's, so they are not used. The
+    first root with an installed version gives the version ``alias/default``
+    names (:func:`_nvm_alias_version`), else its newest version. Empty when not
+    under ``sudo`` for another account, or when no version holds ``node``.
+    """
+    if os.environ.get("SUDO_USER", "").strip() in ("", "root"):
+        return []
+    # Deferred for the reason _mise_shims_dir gives.
+    from kiro_crew.env import _has_node, _node_version_key
+
+    for root in (Path(home, ".nvm"), Path(home, ".config", "nvm")):
+        versions = root / "versions" / "node"
+        try:
+            installed = sorted(
+                (
+                    p.name
+                    for p in versions.iterdir()
+                    if _node_version_key(p.name)[0] and _has_node(p / "bin")
+                ),
+                key=_node_version_key,
+                reverse=True,
+            )
+        except OSError:
+            continue
+        if installed:
+            alias = _nvm_alias_version(root, installed)
+            if alias == "system":
+                return []  # the account chose the system Node over nvm's
+            return [str(versions / (alias or installed[0]) / "bin")]
+    return []
+
+
+def _nvm_alias_version(root: Path, installed: list[str]) -> str | None:
+    """The installed version nvm's ``default`` alias under *root* names, or ``None``.
+
+    An alias names a version (``v22.22.2``), a version prefix (``22``), ``node``
+    / ``stable`` (the newest), ``system`` (returned as is: the account chose the
+    system Node), or another alias file (``lts/*`` -> ``lts/jod``).
+    *installed* is newest first, so a prefix picks its newest match.
+    """
+    value = "default"
+    # One read past the last alias file: it finds no file, so the value it holds is final.
+    for _ in range(_NVM_ALIAS_HOPS + 1):
+        if ".." in PurePosixPath(value).parts or value.startswith("/"):
+            return None
+        target = _read_nvm_alias(root / "alias" / value)
+        if target is None:
+            break
+        value = target
+    else:
+        return None
+    if value == "default":
+        return None
+    if value == "system":
+        return "system"
+    if value in ("node", "stable"):
+        return installed[0]
+    prefix = value[1:] if value[:1] == "v" else value
+    return next((v for v in installed if v[1:] == prefix or v[1:].startswith(prefix + ".")), None)
+
+
+def _read_nvm_alias(path: Path) -> str | None:
+    """First line of the alias file *path*, or ``None`` when it is not a plain file.
+
+    Opened without following a symlink and without blocking, then checked to be
+    a regular file: this runs as root on a file another account controls, so a
+    FIFO there must not hang the install.
+    """
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        raw = os.read(fd, 256)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    lines = raw.decode("utf-8", "replace").strip().splitlines()
+    return lines[0].strip() if lines else None
 
 
 class Platform(enum.Enum):

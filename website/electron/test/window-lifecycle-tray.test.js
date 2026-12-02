@@ -1,17 +1,111 @@
 "use strict";
 
+// The main window's close action and its tray icon, through createWindowLifecycle.
+
 const { describe, it } = require("node:test");
 const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const path = require("node:path");
 
-// The tray-close behaviour pins, split out of window-lifecycle.test.js for the
-// file-line cap. SOURCE normalizes to LF for the same reason as that file.
-const SOURCE = fs
-  .readFileSync(path.join(__dirname, "..", "window-lifecycle.js"), "utf8")
-  .replace(/\r\n/g, "\n");
 const { createWindowLifecycle } = require("../window-lifecycle");
-const { validOptions, trayElectron } = require("./window-lifecycle-test-helpers");
+const { SOURCE, validOptions } = require("./window-lifecycle-test-helpers");
+
+// Enough of Electron for createTray, recording every Tray it makes.
+function trayElectron(trays = []) {
+  return {
+    app: { name: "Kiro Crew", getVersion: () => "0.8.0", getPath: () => "/virtual/logs" },
+    Tray: class {
+      constructor() { this.destroyed = false; trays.push(this); }
+      setToolTip() {}
+      setContextMenu() {}
+      on() {}
+      destroy() { this.destroyed = true; }
+    },
+    Menu: { buildFromTemplate: (template) => ({ template }) },
+    nativeImage: {
+      createFromPath: () => ({ resize: () => ({ fake: "icon" }), setTemplateImage() {} }),
+    },
+    shell: {},
+  };
+}
+
+// ── Close button: background vs quit ────────────────────────────────────────
+
+describe("main window close action", () => {
+  function closeHandlerBody() {
+    const start = SOURCE.indexOf('mainWindow.on("close", createCloseHandler({');
+    assert.notEqual(start, -1, "main window close handler must be built by createCloseHandler");
+    return SOURCE.slice(start, SOURCE.indexOf("\n    }));\n", start));
+  }
+
+  it("wires the close listener to the store, the tray hide, requestQuit and persist", () => {
+    // The sequence itself is exercised behaviourally in close-action.test.js;
+    // this pins that the main window feeds it the real effects.
+    const body = closeHandlerBody();
+    assert.match(body, /getAction: \(\) => getCloseAction\(store\)/);
+    assert.match(body, /cancelPendingTrayHide\(mainWindow\)/);
+    assert.match(body, /^\s*requestQuit,$/m);
+    assert.match(body, /hideToTray\(mainWindow, \{/);
+    assert.match(body, /persist\(\);/);
+  });
+
+  function facadeHarness(stored = {}) {
+    const data = { ...stored };
+    const writes = [];
+    const store = {
+      get: (key) => data[key],
+      set: (key, value) => { writes.push([key, value]); data[key] = value; },
+    };
+    // Setting the close action re-syncs the tray icon, so Tray must exist.
+    const lifecycle = createWindowLifecycle(validOptions({ store, electron: trayElectron() }));
+    return { lifecycle, data, writes };
+  }
+
+  it("the facade reads and writes the stored choice, canonicalized", () => {
+    const h = facadeHarness();
+    assert.equal(h.lifecycle.closeAction.get(), "background", "an untouched install keeps running");
+    assert.equal(h.lifecycle.closeAction.set("quit"), "quit");
+    assert.equal(h.data.closeAction, "quit");
+    assert.equal(h.lifecycle.closeAction.get(), "quit");
+    assert.equal(h.lifecycle.closeAction.set("nonsense"), "background");
+    assert.equal(h.data.closeAction, "background");
+  });
+
+  it("the facade skips a write that changes nothing", () => {
+    const h = facadeHarness({ closeAction: "quit" });
+    h.lifecycle.closeAction.set("quit");
+    assert.deepEqual(h.writes, []);
+    h.lifecycle.closeAction.set("background");
+    assert.deepEqual(h.writes, [["closeAction", "background"]]);
+  });
+
+  it("the tray menu is unchanged: the setting lives only in Settings", () => {
+    const menus = [];
+    const lifecycle = createWindowLifecycle(validOptions({
+      electron: {
+        app: { name: "Kiro Crew", getVersion: () => "0.8.0", getPath: () => "/virtual/logs" },
+        Tray: class {
+          setToolTip() {}
+          setContextMenu() {}
+          on() {}
+        },
+        Menu: { buildFromTemplate: (template) => { menus.push(template); return { template }; } },
+        nativeImage: {
+          createFromPath: () => ({ resize: () => ({ fake: "icon" }), setTemplateImage() {} }),
+        },
+        shell: {},
+      },
+      store: { path: "/virtual/config.json", get: () => undefined, set() {} },
+      platform: "linux",
+      env: {},
+    }));
+    lifecycle.syncTray();
+    assert.deepEqual(
+      menus[0].map((item) => item.label || item.type),
+      ["Show Kiro Crew", "separator", "New Connection Window…", "separator", "Open Config File", "separator", "Quit Kiro Crew"],
+    );
+  });
+});
+
+// ── Show tray icon ─────────────────────────────────────────────────────────
 
 describe("tray icon setting", () => {
   function trayHarness(stored = {}, platform = "linux") {
@@ -77,5 +171,55 @@ describe("tray icon setting", () => {
     h.lifecycle.syncTray();
     assert.deepEqual(h.lifecycle.trayIcon.set(false), { show: false, canHide: true });
     assert.equal(h.live(), 0);
+  });
+
+  it("offers minimize to tray on Windows while the icon shows, and never on macOS", async () => {
+    const h = trayHarness({ closeAction: "quit" }, "win32");
+    h.lifecycle.syncTray();
+    assert.deepEqual(await h.lifecycle.minimizeToTray.set(true), { on: true, offered: true, canEnable: true });
+    h.lifecycle.trayIcon.set(false);
+    assert.deepEqual(await h.lifecycle.minimizeToTray.get(), { on: false, offered: true, canEnable: false });
+    assert.equal(h.data.minimizeToTray, true, "the choice returns with the icon");
+    assert.equal((await trayHarness({}, "darwin").lifecycle.minimizeToTray.get()).offered, false);
+  });
+
+  it("wires the main window's minimize to the tray hide, reading the live icon", () => {
+    assert.match(SOURCE, /mainWindow\.on\("minimize", minimizeToTray\.minimizeHandler\(mainWindow\)\);/);
+    assert.match(SOURCE, /createMinimizeToTray\(\{ store, platform, trayShown: \(\) => tray !== null, log: glog \}\)/);
+  });
+});
+
+// ── Tray gateway controls (fork: desktop-tray-gateway-controls) ────────────
+
+describe("tray gateway controls", () => {
+  it("refreshes gateway actions when tray state changes", () => {
+    const menus = [];
+    const actions = [];
+    let state = { running: false, owned: false, operation: null };
+    const lifecycle = createWindowLifecycle(validOptions({
+      electron: {
+        app: { name: "Kiro Crew", getVersion: () => "0.13.0", getPath: () => "/virtual/logs" },
+        Tray: class { setToolTip() {} setContextMenu() {} on() {} },
+        Menu: { buildFromTemplate: (template) => { menus.push(template); return { template }; } },
+        nativeImage: {
+          createFromPath: () => ({ resize: () => ({ fake: "icon" }), setTemplateImage() {} }),
+        },
+        shell: {},
+      },
+      store: { path: "/virtual/config.json", get: () => undefined, set() {} },
+      gatewayControls: { state: () => state, run: (action) => actions.push(action) },
+      env: {},
+    }));
+
+    assert.doesNotThrow(() => lifecycle.refreshTrayMenu());
+    lifecycle.createTray();
+    assert.equal(menus[0].find((item) => item.label === "Gateway: Stopped").enabled, false);
+    menus[0].find((item) => item.label === "Start Gateway").click();
+    assert.deepEqual(actions, ["start"]);
+
+    state = { running: true, owned: true, operation: "Restart" };
+    lifecycle.refreshTrayMenu();
+    assert.ok(menus[1].some((item) => item.label === "Gateway: Restart…"));
+    assert.equal(menus[1].find((item) => item.label === "Stop Gateway").enabled, true);
   });
 });

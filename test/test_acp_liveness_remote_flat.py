@@ -18,12 +18,13 @@ import time
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from acp_runtime_helpers import _answering_send_for_answer
 from test_acp_liveness import FakeProc, _Clock
 from test_acp_stale_recovery import _SilentQueue
 
 from conftest import requires_symlinks
 from kiro_crew import platform_compat
-from kiro_crew.acp import liveness
+from kiro_crew.acp import liveness, session_handle_dispatch
 from kiro_crew.acp.liveness import (
     EVIDENCE_ESTABLISHED_FLAT,
     EVIDENCE_REMOTE_FLAT,
@@ -46,6 +47,7 @@ from kiro_crew.acp.session_handle import (
 )
 from kiro_crew.acp.types import STOP_REASON_TOOL_STALL
 from kiro_crew.config.loader import WatchdogConfig
+from kiro_crew.testing.clock import ManualClock
 from kiro_crew.testing.ids import UNALLOCATABLE_PID
 
 # ── Oracle: /proc ────────────────────────────────────────────────────────────
@@ -589,13 +591,19 @@ def test_every_runtime_roster_handoff_records_the_launches():
         inspect.getsource(sys.modules[name])
         for name in (runtime_mod.__name__, *runtime_mod._RUNTIME_OWNERS)
     ).splitlines()
-    handoffs = [i for i, ln in enumerate(lines) if ".begin_session(" in ln]
+    # ``_open_mcp_report(`` marks where the wire array is final: it begins the
+    # session's report with that roster, together with the session's queue.
+    handoffs = [i for i, ln in enumerate(lines) if "self._open_mcp_report(" in ln]
     assert len(handoffs) == 2, "a runtime session-establishment path was added or removed"
     for i in handoffs:
-        roster = lines[i].split(".begin_session(", 1)[1].rstrip(")").strip()
-        window = [ln.strip() for ln in lines[i + 1 : i + 8]]
+        roster = lines[i].split("_open_mcp_report(", 1)[1].rstrip(")").split(",")[1].strip()
+        # The rest of the same function: up to the next ``def``.
+        j = i + 1
+        while j < len(lines) and not lines[j].startswith(("def ", "async def ")):
+            j += 1
+        body = [ln.strip() for ln in lines[i + 1 : j]]
         assert (
-            f"handle.record_mcp_launches(ref_spec, {roster})" in window
+            f"handle.record_mcp_launches(ref_spec, {roster})" in body
         ), f"line {i} hands over a final roster and never records its launches"
 
 
@@ -653,6 +661,9 @@ async def test_a_runtime_session_records_the_spec_and_wire_launches():
     with ExitStack() as stack:
         stack.enter_context(patch.object(rt, "_send_and_await", _send_and_await))
         stack.enter_context(patch.object(rt, "send_request", _send_request))
+        stack.enter_context(
+            patch.object(rt, "send_request_for_answer", _answering_send_for_answer())
+        )
         stack.enter_context(
             patch.object(AcpSessionHandle, "_wait_for_response", _wait_for_response)
         )
@@ -807,7 +818,7 @@ def test_remote_flat_narrowing_is_off_by_default():
 # ── Watchdog window ──────────────────────────────────────────────────────────
 
 
-def _handle(wd: WatchdogSettings, verdicts) -> AcpSessionHandle:
+def _handle(wd: WatchdogSettings, verdicts, clock: ManualClock | None = None) -> AcpSessionHandle:
     rt = MagicMock()
     rt._last_activity = time.monotonic()
     rt.pid = None
@@ -818,7 +829,7 @@ def _handle(wd: WatchdogSettings, verdicts) -> AcpSessionHandle:
     handle._stale_eligible = False
     handle._tool_dispatched = True
     handle._inflight_tool = ToolCallState(title="ReadInternalWebsites", command="{}")
-    handle._queue = _SilentQueue()  # type: ignore[assignment]
+    handle._queue = _SilentQueue(clock=clock)  # type: ignore[assignment]
     handle._oracle.check_tool = verdicts
     return handle
 
@@ -879,9 +890,12 @@ async def test_plain_flat_is_not_narrowed_by_the_remote_window():
 
 
 @pytest.mark.asyncio
-async def test_intermittent_movement_restarts_the_remote_quiet_clock():
+async def test_intermittent_movement_restarts_the_remote_quiet_clock(
+    manual_clock: ManualClock, monkeypatch: pytest.MonkeyPatch
+):
     """A stream that moves bytes on every other probe is never cut off, even
     though each flat probe in between carries the remote_flat tag."""
+    manual_clock.install(monkeypatch, session_handle_dispatch)
     wd = WatchdogSettings(
         check_after_secs=0.01,
         tool_stall_suspect_secs=999.0,
@@ -896,7 +910,7 @@ async def test_intermittent_movement_restarts_the_remote_quiet_clock():
             return VERDICT_WORKING, "mcp subtree active (io +10B cpu +0t)"
         return _REMOTE
 
-    handle = _handle(wd, alternate)
+    handle = _handle(wd, alternate, clock=manual_clock)
 
     events = await _drain(handle, timeout=0.8)
 

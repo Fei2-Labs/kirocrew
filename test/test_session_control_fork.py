@@ -36,9 +36,9 @@ from kiro_crew.validation import SESSION_FORK_SCHEMA, ValidationError, validate_
 
 
 @pytest.fixture(autouse=True)
-def _enabled(monkeypatch):
+def _enabled(_floor_monkeypatch):
     """Default every test to the shipped (enabled) state without reading config."""
-    monkeypatch.setattr(sc, "session_control_enabled", lambda: True)
+    _floor_monkeypatch.setattr(sc, "session_control_enabled", lambda: True)
 
 
 @pytest.fixture(autouse=True)
@@ -51,10 +51,10 @@ def _fresh_create_budget():
 
 
 @pytest.fixture(autouse=True)
-def _quiet_sel(monkeypatch):
+def _quiet_sel(_floor_monkeypatch):
     """The fork core writes SEL rows synchronously; keep them out of the test home."""
-    monkeypatch.setattr(chat_fork, "sel", lambda: MagicMock())
-    monkeypatch.setattr(sc, "sel", lambda: MagicMock())
+    _floor_monkeypatch.setattr(chat_fork, "sel", lambda: MagicMock())
+    _floor_monkeypatch.setattr(sc, "sel", lambda: MagicMock())
 
 
 def _key(slot) -> str:
@@ -298,6 +298,18 @@ def test_an_agent_fork_of_a_pinned_session_is_not_pinned(tmp_path):
     result = _fork(state, caller)
 
     assert state.get_slot(result["target"]).pinned is False
+
+
+def test_an_agent_fork_keeps_the_sources_color(tmp_path):
+    """Unlike the pin, color groups sessions the way the folder does, so the
+    agent's child keeps it too (``test_chat_fork_inherits_color.py``)."""
+    state = _make_state(tmp_path)
+    caller = _seed(state, "chat-1")
+    caller.color_index = 4
+
+    result = _fork(state, caller)
+
+    assert state.get_slot(result["target"]).color_index == 4
 
 
 def test_an_unknown_folder_refuses_the_whole_fork(tmp_path):

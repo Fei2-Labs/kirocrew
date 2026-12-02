@@ -13,6 +13,7 @@ and board rows, and binds ``_session_tools`` so it reads and patches as
 from __future__ import annotations
 
 from kiro_crew.config.sections import AUTOCOMPACT_PCT_MAX, AUTOCOMPACT_PCT_MIN
+from kiro_crew.mcp_crew_list import crew_list_tool
 from kiro_crew.mcp_dashboard_session_runs import (
     _run_session_adopt,
     _run_session_broadcast,
@@ -24,12 +25,14 @@ from kiro_crew.mcp_dashboard_session_runs import (
     _run_session_generate_title,
     _run_session_handoff,
     _run_session_history_list,
+    _run_session_queue,
     _run_session_read_message,
     _run_session_release,
     _run_session_reload,
     _run_session_rename,
     _run_session_retry,
     _run_session_revive,
+    _run_session_run_queued,
     _run_session_send,
     _run_session_set_color,
     _run_session_set_model,
@@ -40,10 +43,42 @@ from kiro_crew.mcp_dashboard_session_runs import (
     _run_work_dispatch,
 )
 from kiro_crew.mcp_tools.table import Tool
+from kiro_crew.mcp_worker_capabilities import worker_capabilities_tool
+from kiro_crew.validation_parts.input_bounds import MAX_TRIGGER_SKILL_KEY_LEN, MAX_TRIGGER_SKILLS
+
+#: ``session_create``'s ``skills``, which ``work_dispatch`` passes on.
+_TRIGGER_SKILLS_PROPERTY = {
+    "type": "array",
+    "items": {"type": "string", "maxLength": MAX_TRIGGER_SKILL_KEY_LEN},
+    "minItems": 1,
+    "maxItems": MAX_TRIGGER_SKILLS,
+    "description": (
+        "Worker only (kirocrew-worker or a Bot's worker): the skill keys whose "
+        "triggers may fire in its session; skills.max_triggered still caps them. "
+        "Nothing else narrows: skill_search and $key reach its whole scope. A key "
+        "outside that scope refuses the create (`unknown_skills`). Omit for today's "
+        "matching."
+    ),
+}
 
 
 def _session_tools() -> tuple[Tool, ...]:
     """Session control: open, fork, steer, stop and read other sessions."""
+    # The ``target`` text of the manager-reach verbs: list_sessions lists every session,
+    # so without it the documented path hands a fenced caller keys that are refused. The
+    # reach and the fenced callers are the ones session_handoff's description spells out.
+    fenced_target_desc = (
+        "Session key (list_sessions) or title. Fenced callers (see session_handoff) reach "
+        "only what they manage: created and kept, handed over, or theirs via "
+        "agent.session_manager_chain; else not_creator."
+    )
+    # The ``target`` text of the creator-only verbs, whose operations are outside
+    # HANDOFF_WIDENED_OPERATIONS: the fence reads ``_created_by``, which no handoff moves.
+    creator_target_desc = (
+        "Session key (list_sessions) or title. Fenced callers (see session_handoff) reach "
+        "only sessions they created; neither a handoff nor agent.session_manager_chain "
+        "widens that; else not_creator."
+    )
     return (
         Tool(
             name="session_create",
@@ -167,6 +202,7 @@ def _session_tools() -> tuple[Tool, ...]:
                             "still change or reset it later."
                         ),
                     },
+                    "skills": _TRIGGER_SKILLS_PROPERTY,
                     "message": {
                         "type": "string",
                         "description": (
@@ -219,7 +255,10 @@ def _session_tools() -> tuple[Tool, ...]:
                             "The session to copy from: a session key from list_sessions, a "
                             "slot key, or its exact unique title. Omit to fork YOUR OWN "
                             "session. Forking another session requires the same "
-                            "authorization as reading it with session_read_message."
+                            "authorization as reading it with session_read_message, but "
+                            "fenced callers (see session_handoff) reach only sessions they "
+                            "created; neither a handoff nor agent.session_manager_chain "
+                            "widens that; else not_creator."
                         ),
                     },
                     "title": {
@@ -281,7 +320,7 @@ def _session_tools() -> tuple[Tool, ...]:
                 "properties": {
                     "target": {
                         "type": "string",
-                        "description": "Session key from list_sessions, or its exact title.",
+                        "description": fenced_target_desc,
                     },
                 },
                 "required": ["target"],
@@ -338,7 +377,7 @@ def _session_tools() -> tuple[Tool, ...]:
                 "properties": {
                     "target": {
                         "type": "string",
-                        "description": "Session key from list_sessions, or its exact title.",
+                        "description": creator_target_desc,
                     },
                 },
                 "required": ["target"],
@@ -366,7 +405,7 @@ def _session_tools() -> tuple[Tool, ...]:
                 "properties": {
                     "target": {
                         "type": "string",
-                        "description": "Session key from list_sessions, or its exact title.",
+                        "description": creator_target_desc,
                     },
                 },
                 "required": ["target"],
@@ -387,14 +426,14 @@ def _session_tools() -> tuple[Tool, ...]:
                 "check runs again; if the target has become channel-linked or otherwise "
                 "out of reach by then, the change is dropped. A model or effort the "
                 "user picks in the meantime wins. The conversation is kept. 'auto', "
-                "'Auto (Jev)' and sessions bound to a remote crew are refused."
+                "'Auto (decision model)' and sessions bound to a remote crew are refused."
             ),
             schema={
                 "type": "object",
                 "properties": {
                     "target": {
                         "type": "string",
-                        "description": "Session key from list_sessions, or its exact title.",
+                        "description": creator_target_desc,
                     },
                     "model": {
                         "type": "string",
@@ -439,7 +478,7 @@ def _session_tools() -> tuple[Tool, ...]:
                 "properties": {
                     "target": {
                         "type": "string",
-                        "description": "Session key from list_sessions, or its exact title.",
+                        "description": creator_target_desc,
                     },
                 },
                 "required": ["target"],
@@ -464,10 +503,7 @@ def _session_tools() -> tuple[Tool, ...]:
                 "properties": {
                     "target": {
                         "type": "string",
-                        "description": (
-                            "Session key from list_sessions or session_status, or its "
-                            "exact title."
-                        ),
+                        "description": creator_target_desc,
                     },
                     "color": {
                         "type": "string",
@@ -496,10 +532,7 @@ def _session_tools() -> tuple[Tool, ...]:
                 "properties": {
                     "target": {
                         "type": "string",
-                        "description": (
-                            "Session key from list_sessions or session_status, or its "
-                            "exact title."
-                        ),
+                        "description": creator_target_desc,
                     },
                     "note": {
                         "type": "string",
@@ -531,8 +564,10 @@ def _session_tools() -> tuple[Tool, ...]:
                     "target": {
                         "type": "string",
                         "description": (
-                            "Session key from list_sessions, 'dashboard:<slot>' key, or "
-                            "its exact unique title."
+                            "Session key (list_sessions) or title. Fenced callers (see "
+                            "session_handoff) reach only sessions they created, and "
+                            "themselves where allowed above; neither a handoff nor "
+                            "agent.session_manager_chain widens that; else not_creator."
                         ),
                     },
                     "title": {
@@ -567,7 +602,7 @@ def _session_tools() -> tuple[Tool, ...]:
                 "properties": {
                     "target": {
                         "type": "string",
-                        "description": "Session key from list_sessions, or its exact title.",
+                        "description": creator_target_desc,
                     },
                 },
                 "required": ["target"],
@@ -596,7 +631,7 @@ def _session_tools() -> tuple[Tool, ...]:
                 "properties": {
                     "target": {
                         "type": "string",
-                        "description": "Session key from list_sessions, or its exact title.",
+                        "description": fenced_target_desc,
                     },
                 },
                 "required": ["target"],
@@ -718,7 +753,7 @@ def _session_tools() -> tuple[Tool, ...]:
                 "properties": {
                     "target": {
                         "type": "string",
-                        "description": "Session key from list_sessions, or its exact title.",
+                        "description": fenced_target_desc,
                     },
                     "message": {
                         "type": "string",
@@ -737,8 +772,8 @@ def _session_tools() -> tuple[Tool, ...]:
                             "thing it is working on is already done. Ignored when "
                             "the target is idle (the message starts a turn either "
                             "way), and when mid-turn injection is unavailable the "
-                            "message falls back to the queue rather than being "
-                            "dropped. Default false."
+                            "message is held and injected at its next tool boundary. "
+                            "Default false."
                         ),
                     },
                 },
@@ -816,6 +851,10 @@ def _session_tools() -> tuple[Tool, ...]:
                             "session_create, and the item is closed."
                         ),
                     },
+                    "skills": {
+                        **_TRIGGER_SKILLS_PROPERTY,
+                        "description": "As session_create takes it.",
+                    },
                 },
                 "required": ["title", "acceptance", "agent", "seed"],
             },
@@ -875,9 +914,8 @@ def _session_tools() -> tuple[Tool, ...]:
                             "current turn ends (an idle one starts immediately). "
                             "`steer`: cut into the turn already running so the "
                             "target reads it mid-work; on an idle target it starts "
-                            "a turn either way, and where mid-turn injection is "
-                            "unavailable that target falls back to its queue "
-                            "rather than being dropped. No default — say which."
+                            "a turn either way, and where injection is unavailable "
+                            "it is held for the next tool boundary. No default — say which."
                         ),
                     },
                     "targets": {
@@ -908,8 +946,12 @@ def _session_tools() -> tuple[Tool, ...]:
             name="session_status",
             description=(
                 "List the sessions YOU stood up and what each one is doing right "
-                "now — the roster a conductor patrols. Each row is `working` (a "
-                "turn is in flight, wait), `queued` (idle with messages waiting), "
+                "now — the roster a conductor patrols. Each live row's `activity` "
+                "names its turn, turn admission, running or queued sub-agents, workflow, "
+                "synthesis, "
+                "preparation, compaction or automation. Its status is `working` "
+                "when current execution is active, `queued` when an idle session "
+                "has messages or sub-agents that will start on their own, "
                 "`idle` (open and doing nothing — this is the one that needs a "
                 "decision), `closed` (the crew log recorded a DELIBERATE tab close "
                 "and the dashboard no longer holds it: a worker that FINISHED and "
@@ -1006,7 +1048,10 @@ def _session_tools() -> tuple[Tool, ...]:
                 "session_handoff still needs it to manage the target and the "
                 "recipient, or it is refused `not_manager`. Who CREATED the session "
                 "stays on the record, so the new manager cannot fork it or open "
-                "sessions against your memory."
+                "sessions against your memory. With `bind` true it also moves the "
+                "right to bind the session to work-ledger items; only the session "
+                "that holds that right may pass it, and your own open item for that "
+                "session is closed as abandoned unless it waits on a person."
             ),
             schema={
                 "type": "object",
@@ -1018,6 +1063,10 @@ def _session_tools() -> tuple[Tool, ...]:
                     "to": {
                         "type": "string",
                         "description": "The session that will manage the target: its key or exact title.",
+                    },
+                    "bind": {
+                        "type": "boolean",
+                        "description": "Also give the recipient the right to bind the target to its work-ledger items. Default false.",
                     },
                 },
                 "required": ["target", "to"],
@@ -1075,7 +1124,7 @@ def _session_tools() -> tuple[Tool, ...]:
                 "properties": {
                     "target": {
                         "type": "string",
-                        "description": "Session key from list_sessions, or its exact title.",
+                        "description": fenced_target_desc,
                     },
                     "limit": {
                         "type": "integer",
@@ -1123,5 +1172,91 @@ def _session_tools() -> tuple[Tool, ...]:
             run=_run_session_summary,
             identity="strict",
             routes=("GET /api/session-control/summary",),
+        ),
+        Tool(
+            name="session_queue",
+            description=(
+                "See and reorder the messages waiting in the queue of a session YOU manage "
+                "(one you created, one handed to you with session_handoff, or, with "
+                "agent.session_manager_chain on, one managed by a session you manage). "
+                "session_send to a busy session queues the message (started: false); this is "
+                "how you see where it sits and reorder your entries by priority. A correction to "
+                "an earlier message should stay AFTER it, so the target reads it last. "
+                "action=list returns the first 50 queued entries in run order (the "
+                "rest are counted in `omitted`, not listed), each with its id, its position (0 "
+                "runs next), a redacted excerpt and whether YOU queued it. action=move puts one "
+                "entry at `position`; it applies ONLY to entries you queued with session_send: "
+                "a person's queued message, or another session's, is never movable here. A "
+                "move to an earlier position may pass only your own entries; a move later is "
+                "always allowed. Entries queued before a gateway restart lose their sender "
+                "stamp and list as not yours."
+            ),
+            schema={
+                "type": "object",
+                "properties": {
+                    "target": {
+                        "type": "string",
+                        "description": "Session key from list_sessions, or its exact title.",
+                    },
+                    "action": {
+                        "type": "string",
+                        "enum": ["list", "move"],
+                        "description": "list (default) or move.",
+                        "default": "list",
+                    },
+                    "entry": {
+                        "type": "string",
+                        "description": "Queue entry id from action=list. Required for move.",
+                    },
+                    "position": {
+                        "type": "integer",
+                        "description": (
+                            "move only: the 0-based position to put the entry at (0 runs next). "
+                            "A position past the end moves it to the back."
+                        ),
+                    },
+                },
+                "required": ["target"],
+            },
+            run=_run_session_queue,
+            identity="strict",
+            routes=("POST /api/session-control/queue",),
+        ),
+        crew_list_tool(),
+        worker_capabilities_tool(),
+        Tool(
+            name="session_run_queued",
+            description=(
+                "Run one of YOUR queued messages on a session you manage now, instead of "
+                "after the turn in front of it: the queue card's Run now button. On a "
+                "RUNNING target this STOPS the current turn, like session_stop: the turn's "
+                "work is discarded, your message runs next (ahead of the rest of the queue, "
+                "and even while the target's sub-agents are still out), and the rest of the "
+                "queue is kept. On an IDLE target (one held by attached sub-agents) your "
+                "message starts at once and nothing is stopped. `queue_id` is required: take "
+                "it from session_queue's listing. Only an entry you queued with session_send "
+                "qualifies; a person's queued message, or another session's, is refused. An "
+                "idle target where a person is editing a queued message or a conversation "
+                "reset is pending refuses it (queue_held); try again shortly. A "
+                "stop card appears in the target's transcript. Safe to re-send: a repeat "
+                "while the stop is still pending changes nothing and never hard-kills."
+            ),
+            schema={
+                "type": "object",
+                "properties": {
+                    "target": {
+                        "type": "string",
+                        "description": "Session key from list_sessions, or its exact title.",
+                    },
+                    "queue_id": {
+                        "type": "string",
+                        "description": "Queue entry id from session_queue's listing.",
+                    },
+                },
+                "required": ["target", "queue_id"],
+            },
+            run=_run_session_run_queued,
+            identity="strict",
+            routes=("POST /api/session-control/run-queued",),
         ),
     )

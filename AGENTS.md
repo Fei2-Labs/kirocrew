@@ -6,9 +6,6 @@ open before touching that subsystem: see
 [Read before you touch](#read-before-you-touch). The frontend has its own router,
 [`website/AGENTS.md`](website/AGENTS.md).
 
-This codebase is yours: what it's for and how it's built are your call, and
-you'll keep building on it.
-
 ## What this is
 
 Kiro Crew is an open-source personal AI agent: chat from the web dashboard, the
@@ -34,6 +31,18 @@ the `internal-content-scan` check (blocking on pull requests, forks included) an
 the
 `no-new-builtin-apps` rule in `AUTOSDE.yaml`.
 
+## Own the codebase
+
+This codebase is yours: what it's for and how it's built are your call, and you'll keep building on it.
+
+Treat every change as something you'll own and maintain long-term. Don't just add code around existing problems. Fix the underlying causes, consolidate duplicated logic, and improve the architecture when it makes the implementation simpler and more reliable.
+
+You have the authority to make related improvements without asking for permission, as long as you preserve intended behavior, compatibility, and user expectations.
+
+Don't stop at reporting problems. Fix them, test your changes, and drive the implementation to green.
+
+This never overrides the security invariants or another rule in the root `AGENTS.md`, the skill or agent charter you follow, or an explicit stop from the user.
+
 ## Read before you touch
 
 Load the doc for the row you are working in **before** you change code. Update it
@@ -47,6 +56,7 @@ in the **same commit** when you change what it documents.
 | the security model as a whole, threat boundaries | [security-deep-dive](docs/architecture/security-deep-dive.md) |
 | `computer_use/` | [computer-use](docs/system-specs/modules/computer-use.md) |
 | monitoring loops, `monitoring/`, `irq.py`, watches | [monitor-architecture](docs/system-specs/modules/monitor-architecture.md) (the paradigm) + [agent-interrupt-controller](docs/system-specs/modules/agent-interrupt-controller.md) + [babysit-pr-watch](docs/system-specs/modules/babysit-pr-watch.md) |
+| registering or changing an HTTP route, a route's action name or tier | [route-access](docs/system-specs/modules/route-access.md) |
 | `acp/`, kiro-cli transport, providers | [acp-client](docs/system-specs/modules/acp-client.md) + [providers](docs/system-specs/modules/providers.md) |
 | picking or defaulting a model anywhere | [model-selection](docs/system-specs/common/model-selection.md) + [model-fallback](docs/system-specs/modules/model-fallback.md) |
 | adding or adapting an agent harness (BYO, KAS, claude) | [harness-parity](docs/system-specs/modules/harness-parity.md) (invariants) + [harness-parity-gate](docs/ci/harness-parity-gate.md) (CI) |
@@ -66,7 +76,7 @@ in the **same commit** when you change what it documents.
 | cron, learn, dashboard handlers | [learn-cron-dashboard](docs/system-specs/modules/learn-cron-dashboard.md) |
 | Slack, Discord, any channel, messaging, approvals | [messaging](docs/system-specs/modules/messaging.md) + [slack-gateway](docs/system-specs/modules/slack-gateway.md) |
 | subagents, spawn, orphan recovery | [subagent](docs/system-specs/modules/subagent.md) |
-| crews, `select_crew`, crew bindings, Ultra Mode slots | [crew-mode](docs/system-specs/modules/crew-mode.md) |
+| crews, `select_crew`, crew bindings, conductor mode slots | [crew-mode](docs/system-specs/modules/crew-mode.md) |
 | the pipeline conductor agent or its skill | [pipeline-conductor](docs/system-specs/modules/pipeline-conductor.md) |
 | task runner | [task](docs/system-specs/modules/task.md) + [taskrunner](docs/system-specs/modules/taskrunner.md) |
 | `workflows/` (the dynamic-workflow engine) | [workflows](docs/system-specs/modules/workflows.md) |
@@ -178,7 +188,14 @@ Detail and rationale: [security](docs/system-specs/modules/security.md),
   that are NOT in this repository, or the PR ships a rollback plan that names
   them. A sweep proving every in-tree mint was updated proves nothing about an
   installed app minting through the same endpoint. Reviewers hold the PR to this;
-  #14436 had to revert a tightening whose sweep missed such a client.
+  #14436 had to revert a tightening whose sweep missed such a client, and so did
+  #40360 (#38113, refusing `/api/token/local` to app backends) and the revert of
+  #38182 (masking `.local_secret` and `run/gateway-*.secret` in the running app
+  backend's sandbox): both broke the external Crew Tunnel app, which reads
+  `run/gateway-<port>.secret` and mints an owner token to proxy the dashboard.
+  Do not re-add either until an app-scoped token path exists and Crew Tunnel uses
+  it ([dashboard-token-auth](docs/system-specs/modules/dashboard-token-auth.md),
+  "App backends mint through the local secret").
 - **Computer use is governed by one on/off row only**: the operator opt-in on the
   keystone `computer_use.json`, ANDed with `capabilities.computer_use`
   ([rfc-crew-lts-edition](docs/request-for-change/rfc-crew-lts-edition.md),
@@ -224,12 +241,12 @@ Kiro Crew accepts no new built-in app. Never add an app under
 `src/kiro_crew/apps/builtins/`, an `app.json` outside `docs/app-kit/examples/` and
 test fixtures, a per-app page under `website/src/apps/<app>/`, a per-app row in a
 core built-in table (`BUILTIN_NAMES`, `apps/manager_builtins.py`, the
-`website/src/apps/` registries), or an app-specific MCP tool (`mcp_tools/apps.py`)
+`website/src/apps/` registries), or an app-specific MCP tool (`mcp_tools/app_tools.py`)
 or internal-secret path row (`dashboard/server_internal_paths.py`) in core. A new
 app, first-party included, ships from a dedicated GitHub repository listed in the
 official registry ([kirodotdev/KiroCrewApps](https://github.com/kirodotdev/KiroCrewApps)).
 The built-ins that still ship are being moved out under #26967; fixing one in place
-until it leaves is fine, but once `apps/adoption-pins.json` pins it the fix lands in its
+until it leaves is fine, but once `src/kiro_crew/apps/adoption-pins.json` pins it the fix lands in its
 app repository first and the PR names it (`App repo: <owner>/<repo>@<sha>`, PR Hygiene). An app moves out COMPLETELY: no part of it (backend, UI,
 scripts, CI, specs) stays in core, and core never imports or hard-codes a specific
 app (`kiro_crew.apps.builtins.<app>`, an app id) outside the built-in tables being
@@ -270,7 +287,8 @@ seams: [app-kit-platform](docs/system-specs/modules/app-kit-platform.md).
 
 Types the PR-title gate in `pr-hygiene.yml` accepts: `feat`, `fix`, `docs`,
 `style`, `refactor`, `perf`, `test`, `chore`, `ci`, `build`, `revert`. **One
-logical change per commit**, and at most two commits per PR.
+logical change per commit**. PRs are squash-merged by default (auto-merge uses
+`--squash`), and PR Hygiene does not count a branch's commits.
 
 ### PR description
 
@@ -279,6 +297,20 @@ body from `.github/PULL_REQUEST_TEMPLATE.md` yourself: keep every heading
 verbatim and fill in the `**Goal:**` line. PR Hygiene fails a body missing the
 required sections; check it before opening with
 `out="$(mktemp)"; PR_BODY="$(cat <file>)" GITHUB_OUTPUT="$out" bash .github/scripts/pr-description-check.sh; cat "$out"`.
+
+### Real-machine verification
+
+A PR passes only after a real machine shows the bug is real, the fix fixes it, and
+the machine is cleaned up. MUST reproduce on the base before writing the fix, verify
+the PR head on the same machine with the same command while CI runs, then delete the
+machine. A bug you cannot reproduce is not confirmed: keep diagnosing. For a feature, the
+base run shows the missing behaviour. The body
+carries `## Real-machine verification` (machine, before, after, cleanup), or
+`N/A -- <why>` when the diff runs nothing. Outside contributors provide a role in
+their own AWS account or verify on their own computer. The machine has no inbound
+rules, self-terminates, is tagged and capped, and no credential ever lands in a file,
+log or PR. Full procedure:
+[testing-conventions § Real-machine verification](docs/system-specs/common/testing-conventions.md#real-machine-verification).
 
 ### PR goal is frozen
 
@@ -382,6 +414,11 @@ compares nothing (why: testing-conventions.md "Determinism contract"); run
 `python -m pytest -n0 test/test_flake_pattern_ratchet.py` before pushing to see it first.
 Contract:
 [testing-conventions § Determinism contract](docs/system-specs/common/testing-conventions.md#determinism-contract-read-this-first).
+
+A test that asserts a credential is removed plants one from
+`kiro_crew.testing.synthetic_credentials`, never an `AKIA…` literal: the redactor
+keeps AWS key IDs visible. Rule:
+[testing-conventions § Rules](docs/system-specs/common/testing-conventions.md#rules).
 
 ## Cross-platform
 

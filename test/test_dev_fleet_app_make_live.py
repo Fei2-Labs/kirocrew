@@ -16,7 +16,12 @@ from dev_fleet_app_helpers import _reset_make_live_committed_latch  # noqa: F401
 from dev_fleet_app_helpers import _reset_shutdown_admission_state  # noqa: F401 - fixture
 from dev_fleet_app_helpers import _sweep_staged_sync_tempdirs  # noqa: F401 - fixture
 from dev_fleet_app_helpers import _venv_maps_to_the_synced_checkout  # noqa: F401 - fixture
-from dev_fleet_app_helpers import _POSIX_ONLY, _mk_make_live_wt, _stub_make_live
+from dev_fleet_app_helpers import (
+    _POSIX_ONLY,
+    _mk_make_live_wt,
+    _stub_make_live,
+    simulate_live_platform,
+)
 
 import kiro_crew.apps.builtins.dev_fleet.server as mod
 from kiro_crew.apps.builtins.dev_fleet import fleet_state as fleet_state_mod
@@ -246,12 +251,12 @@ async def test_make_live_already_live(monkeypatch, tmp_path):
 
 @pytest.mark.asyncio
 async def test_make_live_missing_venv(monkeypatch, tmp_path):
-    """No .venv/bin/kirocrew -> actionable Provision error."""
+    """No .venv/bin/kirocrew -> an actionable error that says to provision it."""
     wt = _mk_make_live_wt(tmp_path, venv=False, dist=True)
     _stub_make_live(monkeypatch, wt)
     res = await mod._make_live(str(wt), dry_run=True)
     assert res["ok"] is False and res["code"] == "missing_venv"
-    assert "Provision" in res["error"]
+    assert "provision it first" in res["error"]
 
 
 @pytest.mark.asyncio
@@ -277,12 +282,12 @@ async def test_make_live_venv_not_executable(monkeypatch, tmp_path):
 
 @pytest.mark.asyncio
 async def test_make_live_missing_dist(monkeypatch, tmp_path):
-    """Built venv but no dist/index.html -> actionable Pull+Build error."""
+    """Built venv but no dist/index.html -> an actionable error that says to build it."""
     wt = _mk_make_live_wt(tmp_path, venv=True, dist=False)
     _stub_make_live(monkeypatch, wt)
     res = await mod._make_live(str(wt), dry_run=True)
     assert res["ok"] is False and res["code"] == "missing_dist"
-    assert "Pull+Build" in res["error"]
+    assert "build it first" in res["error"]
 
 
 @pytest.mark.asyncio
@@ -535,17 +540,17 @@ async def test_make_live_write_failure_does_not_latch(monkeypatch, tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_live_worktree_path_reads_working_directory_with_spaces(monkeypatch):
+async def test_live_worktree_path_reads_working_directory_with_spaces(monkeypatch, tmp_path):
     """_live_worktree_path resolves via `systemctl show --property=
     WorkingDirectory --value`, which (unlike the ExecStart path= regex) is NOT
     truncated at spaces — so a checkout path containing a space resolves whole."""
-    spacey = "/home/u/my worktrees/kirocrew-wt-feat"
+    spacey = _mk_make_live_wt(tmp_path / "my worktrees", venv=True, dist=True)
 
     async def fake_run_cmd(cmd, **kw):
         assert "--property=WorkingDirectory" in cmd and "--value" in cmd
-        return (0, spacey + "\n", "")
+        return (0, f"{spacey}\n", "")
 
-    monkeypatch.setattr(live_mod, "sys", MagicMock(platform="linux"))
+    simulate_live_platform(monkeypatch, "linux")
     monkeypatch.setattr(
         live_mod, "shutil", MagicMock(which=MagicMock(return_value="/usr/bin/systemctl"))
     )
@@ -553,14 +558,13 @@ async def test_live_worktree_path_reads_working_directory_with_spaces(monkeypatc
     monkeypatch.setattr(live_mod, "_LIVE_CHECK_AT", 0.0, raising=False)
     monkeypatch.setattr(live_mod, "_LIVE_WORKTREE", None, raising=False)
     got = await mod._live_worktree_path()
-    assert got == str(Path(spacey).resolve())
+    assert got == str(spacey.resolve())
 
 
 @pytest.mark.asyncio
 async def test_live_worktree_path_falls_back_to_execstart(monkeypatch, tmp_path):
     """When WorkingDirectory is empty, fall back to parsing ExecStart's path=."""
-    checkout = tmp_path / "kirocrew-wt-feat"
-    (checkout / ".venv" / "bin").mkdir(parents=True)
+    checkout = _mk_make_live_wt(tmp_path, venv=True, dist=True)
     exe = checkout / ".venv" / "bin" / "kirocrew"
 
     async def fake_run_cmd(cmd, **kw):
@@ -570,7 +574,7 @@ async def test_live_worktree_path_falls_back_to_execstart(monkeypatch, tmp_path)
             return (0, f"{{ path={exe} ; argv[]={exe} gateway ; ignore_errors=no }}", "")
         raise AssertionError(f"unexpected cmd {cmd}")
 
-    monkeypatch.setattr(live_mod, "sys", MagicMock(platform="linux"))
+    simulate_live_platform(monkeypatch, "linux")
     monkeypatch.setattr(
         live_mod, "shutil", MagicMock(which=MagicMock(return_value="/usr/bin/systemctl"))
     )
@@ -793,7 +797,7 @@ async def test_live_user_unit_status_ok_and_missing(monkeypatch):
     Loadedness alone is not enough: `ok` means a restart replaces the gateway we
     are in, so the classifier also requires `is-active`.
     """
-    monkeypatch.setattr(live_mod, "sys", MagicMock(platform="linux"))
+    simulate_live_platform(monkeypatch, "linux")
     monkeypatch.setattr(
         live_mod, "shutil", MagicMock(which=MagicMock(return_value="/usr/bin/systemctl"))
     )
@@ -809,7 +813,35 @@ async def test_live_user_unit_status_ok_and_missing(monkeypatch):
     assert await mod._live_user_unit_status() == "ok"
 
     async def cat_missing(cmd, **kw):
-        return (1, "", "No files found for kirocrew-gateway.service.")
+        return (1, "", "No files found for kirocrew.service.")
 
     monkeypatch.setattr(runtime_mod, "_run_cmd", cat_missing)
     assert await mod._live_user_unit_status() == "no_user_unit"
+
+
+@pytest.mark.asyncio
+async def test_make_live_runs_the_windows_venv_entry_point(monkeypatch, tmp_path):
+    """On Windows a checkout's venv runs ``.venv/Scripts/kirocrew.exe``, the entry point
+    ``live_target`` validates and the gateway re-executes into. The cutover checks that
+    one, plans it, and stages the pointer with the manual restart, as on every host it
+    cannot restart itself. Before, it looked for ``.venv/bin/kirocrew`` and refused every
+    Windows checkout ``missing_venv``."""
+    wt = _mk_make_live_wt(tmp_path, dist=True)
+    exe = wt / ".venv" / "Scripts" / "kirocrew.exe"
+    exe.parent.mkdir(parents=True)
+    exe.write_text("")
+    exe.chmod(0o755)
+    ptr_dir = tmp_path / "ptr"
+    _stub_make_live(
+        monkeypatch, wt, platform="win32", unit_status="no_systemd", pointer_dir=ptr_dir
+    )
+
+    res = await mod._make_live(str(wt), dry_run=True)
+    assert res["ok"] is True, res
+    assert res["plan"]["exec"] == str(exe)
+    assert res["plan"]["restart"] == "manual"
+
+    res = await mod._make_live(str(wt))
+    assert res["ok"] is True and res["staged_only"] is True, res
+    assert res["manual_restart"] == "kirocrew restart"
+    assert live_mod.live_target.read_target() == wt.resolve()

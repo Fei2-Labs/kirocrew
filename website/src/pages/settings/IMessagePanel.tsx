@@ -115,6 +115,11 @@ export function IMessagePanel() {
 
   const [draft, setDraft] = useState<Draft | null>(null)
   const [saved, setSaved] = useState(false)
+  // The timer that hides the Saved line. One handle, so a later save restarts the
+  // six seconds instead of the first save's timer cutting the second one short,
+  // and so leaving the panel cancels it.
+  const savedTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  useEffect(() => () => clearTimeout(savedTimer.current), [])
   const [restartHint, setRestartHint] = useState(false)
   const [error, setError] = useState('')
 
@@ -156,7 +161,8 @@ export function IMessagePanel() {
       // that had just been saved. The draft stays authoritative after the
       // initial load; the invalidation is still wanted so the status badge and
       // any other consumer of this query see the new server state.
-      setTimeout(() => setSaved(false), 6000)
+      clearTimeout(savedTimer.current)
+      savedTimer.current = setTimeout(() => setSaved(false), 6000)
       qc.invalidateQueries({ queryKey: ['imessage-config'] })
     },
   })
@@ -164,6 +170,10 @@ export function IMessagePanel() {
   const handleSave = useCallback(() => {
     if (!draft) return
     setError('')
+    // The last save's line is about that save. This one has not answered yet, and
+    // may be rejected, so the old "Saved." must not stand beside its error.
+    clearTimeout(savedTimer.current)
+    setSaved(false)
     saveMut.mutate({
       enabled: draft.enabled,
       allowed_handles: draft.allowed_handles,
@@ -280,7 +290,7 @@ export function IMessagePanel() {
           )}
           {/* Optional per-channel session filing. Off by default: iMessage
               conversations stay unfiled in the sidebar. */}
-          <div className="border-t border-border mt-4 pt-4">
+          <div className="border-t border-border mt-3 pt-3">
             <SettingsToggle
               label={i18nT('pages.settings.botChannelPanel.file_sessions_in_folder')}
               hint={i18nT('pages.settings.botChannelPanel.file_sessions_in_folder_desc', { channel: CHANNEL_NAME })}
@@ -340,7 +350,7 @@ export function IMessagePanel() {
       </SettingsSection>
 
       {/* ── Save (hidden on read-only / unsupported hosts) ── */}
-      {!ro && <div className="flex items-center gap-3 mt-1 mb-4">
+      {!ro && <div className="flex flex-row-reverse flex-wrap items-center gap-3 mt-3 mb-4 max-w-[720px]">
         <Btn primary onClick={handleSave} disabled={saveMut.isPending}>
           {saveMut.isPending ? i18nT('pages.settings.iMessagePanel.saving') : i18nT('pages.settings.iMessagePanel.save')}
         </Btn>

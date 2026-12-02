@@ -14,19 +14,23 @@ checkout the gateway executes:
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
+import shutil
 import sys
 from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
 
+from kiro_crew.service import live_target as live_target_module
 from kiro_crew.service.live_target import (
     _FILENAME,
     EXEC_MARKER,
     InvalidTarget,
+    _no_cwd_entries,
     maybe_reexec,
     pointer_path,
     read_previous_target,
@@ -713,6 +717,12 @@ class TestMaybeReexec:
         maybe_reexec(["gateway"])
         mock_execve.assert_not_called()
 
+    def test_only_the_exec_d_image_reports_the_hand_over(self, monkeypatch):
+        """True for the image the marker names; False once the marker is gone."""
+        monkeypatch.setenv(EXEC_MARKER, "1")
+        assert maybe_reexec(["gateway"]) is True
+        assert maybe_reexec(["gateway"]) is False  # marker popped, no pointer
+
     def test_marker_is_not_inherited_by_a_restart_replacement(self, tmp_path, monkeypatch):
         """The exec'd gateway drops the marker, so a restart's replacement follows the pointer."""
         checkout = _make_valid_checkout(tmp_path)
@@ -763,8 +773,35 @@ class TestMaybeReexec:
         monkeypatch.delenv(EXEC_MARKER, raising=False)
         mock_execve = MagicMock()
         monkeypatch.setattr(os, "execve", mock_execve)
-        maybe_reexec(["gateway"])
+        assert maybe_reexec(["gateway"]) is False
         mock_execve.assert_not_called()
+
+    def test_the_exec_keeps_inherited_signal_ignores(self, tmp_path, monkeypatch):
+        """The successor starts with the ignores its launcher asked for, not the released handler."""
+        checkout = _make_valid_checkout(tmp_path)
+        write_target(checkout)
+        monkeypatch.setattr(sys, "argv", ["/usr/bin/kirocrew", "gateway"])
+        monkeypatch.delenv(EXEC_MARKER, raising=False)
+        monkeypatch.setattr(os, "chdir", MagicMock())
+        events: list[str] = []
+
+        @contextlib.contextmanager
+        def recording_keep():
+            events.append("keep")
+            try:
+                yield ()
+            finally:
+                events.append("release again")
+
+        monkeypatch.setattr(live_target_module, "kept_across_exec", recording_keep)
+
+        def failing_execve(*_args):
+            events.append("exec")
+            raise OSError("no exec in a test")
+
+        monkeypatch.setattr(os, "execve", failing_execve)
+        assert maybe_reexec(["gateway"]) is False
+        assert events == ["keep", "exec", "release again"]
 
     def test_exec_path_argv_and_env(self, tmp_path, monkeypatch):
         """On exec: argv is [kcbin, *argv], env has EXEC_MARKER + PROJECT_DIR + PATH."""
@@ -794,6 +831,45 @@ class TestMaybeReexec:
         path_entries = exec_env["PATH"].split(os.pathsep)
         assert path_entries[0] == str(kcbin.parent)
 
+    def test_the_default_path_keeps_no_current_directory_entry(self):
+        """Windows' ``os.defpath`` is ``.;C:\\bin``: its ``.`` (and any empty entry)
+        names the current directory, so the fallback drops it on every platform."""
+        sep = os.pathsep
+        windows_like = sep.join([".", "C:\\bin"])
+        assert _no_cwd_entries(windows_like) == "C:\\bin"
+        assert _no_cwd_entries(sep.join(["", "/bin", ".", "/usr/bin", ""])) == sep.join(
+            ["/bin", "/usr/bin"]
+        )
+
+    @pytest.mark.parametrize("inherited", [None, ""], ids=["unset", "empty"])
+    def test_an_empty_inherited_path_adds_no_current_directory_entry(
+        self, tmp_path, monkeypatch, inherited
+    ):
+        """No inherited PATH: the exec searches the default path, as a process with no
+        PATH does, and never an empty or ``.`` entry, which names the working
+        directory (the target checkout after the chdir)."""
+        checkout = _make_valid_checkout(tmp_path)
+        write_target(checkout)
+        monkeypatch.setattr(sys, "argv", ["/usr/bin/kirocrew", "gateway"])
+        monkeypatch.delenv(EXEC_MARKER, raising=False)
+        if inherited is None:
+            monkeypatch.delenv("PATH", raising=False)
+        else:
+            monkeypatch.setenv("PATH", inherited)
+        mock_execve = MagicMock()
+        monkeypatch.setattr(os, "execve", mock_execve)
+        monkeypatch.setattr(os, "chdir", MagicMock())
+        maybe_reexec(["gateway"])
+        entries = mock_execve.call_args[0][2]["PATH"].split(os.pathsep)
+        assert entries[0] == str(target_bin(checkout.resolve()).parent)
+        assert "" not in entries and "." not in entries
+        expected = [p for p in os.defpath.split(os.pathsep) if p not in ("", ".")]
+        assert entries[1:] == expected
+        # The commands the new gateway runs by bare name still resolve.
+        system_sh = shutil.which("sh", path=os.defpath)
+        if system_sh:
+            assert shutil.which("sh", path=os.pathsep.join(entries)) == system_sh
+
     def test_execve_oserror_is_swallowed(self, tmp_path, monkeypatch, caplog):
         """Fail-safe: OSError from execve does not propagate."""
         checkout = _make_valid_checkout(tmp_path)
@@ -809,11 +885,28 @@ class TestMaybeReexec:
         log = logging.getLogger("test_live_target.reexec")
         # Must NOT raise — the caller keeps booting, and says why.
         with caplog.at_level(logging.WARNING, logger=log.name):
-            maybe_reexec(["gateway"], log=log)
+            assert maybe_reexec(["gateway"], log=log) is False
         messages = [r.getMessage() for r in caplog.records if r.name == log.name]
         failed = [m for m in messages if m.startswith("live-target: could not execute ")]
         assert len(failed) == 1, messages
         assert failed[0].endswith(": exec failed")
+
+    def test_a_failed_exec_boots_from_the_directory_it_started_in(self, tmp_path, monkeypatch):
+        """An exec that fails falls back to the installed build, in its own cwd."""
+        checkout = _make_valid_checkout(tmp_path)
+        write_target(checkout)
+        start = tmp_path / "start"
+        start.mkdir()
+        monkeypatch.chdir(start)
+        monkeypatch.setattr(sys, "argv", ["/other/bin/kirocrew", "gateway"])
+        monkeypatch.delenv(EXEC_MARKER, raising=False)
+
+        def raise_oserror(*args, **kwargs):
+            raise OSError("exec failed")
+
+        monkeypatch.setattr(os, "execve", raise_oserror)
+        maybe_reexec(["gateway"], log=MagicMock())
+        assert Path(os.getcwd()).resolve() == start.resolve()
 
     def test_chdir_failure_warned_but_exec_still_happens(self, tmp_path, monkeypatch):
         """A cwd we cannot enter is warned, not fatal — the exec still fires."""

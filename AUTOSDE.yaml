@@ -85,8 +85,20 @@ custom-rules:
       - Auto-approve / YOLO mode: an AD-HOC activation (Slack command, dashboard
         picker, API) MUST auto-expire — either on a timed TTL capped at the
         SafetyOverride 24h ceiling, or, when the operator selects the
-        `until_shutdown` duration, when the process stops. Never persist an
-        ad-hoc grant across a restart. A grant the operator DECLARED in
+        `until_shutdown` duration, when the user stops Kiro Crew. An ad-hoc
+        YOLO grant and an owner's dashboard chat Trust / Trust reads are KEPT
+        across every exit the user did not choose (any restart, an update's
+        re-exec, a crash or kill, a host reboot, a SIGTERM nobody sent through
+        Kiro Crew) and end only on a stop the user chose, which writes the
+        user-stop mark first (decision
+        docs/decisions/2026-11-18-yolo-and-chat-trust-survive-every-exit-the-user-did-not-choose.md).
+        Persist such a grant ONLY through kept_grants.py: an HMAC-signed record
+        under the sandbox-HIDDEN `kept-grants` directory, never the transcript or
+        any agent-writable file; read fail-closed (unsigned, malformed or
+        tampered means no grant); restore only what the ceiling in force still
+        permits (approval_modes, yolo_max_seconds from the ORIGINAL activation,
+        session_mode_permitted), never extending a timed grant; and audit every
+        restore and every clear as the manual mode_change does. A grant the operator DECLARED in
         owner-only config (`agent.dangerously_skip_permissions`; the camelCase and legacy `yolo` spellings are also read) MAY
         persist without expiry and IS re-established at each startup: it is a
         standing instruction, is held in memory only (never written to disk), is
@@ -160,6 +172,7 @@ custom-rules:
       - "src/kiro_crew/cli_server_*.py"
       - "src/kiro_crew/dashboard/routes/**/*.py"
       - "src/kiro_crew/deploy/handlers.py"
+      - "src/kiro_crew/deploy/handlers_*.py"
     rule: |
       Do NOT add work to the gateway boot path. Everything between process
       start and the moment the dashboard socket accepts requests runs once, in
@@ -312,8 +325,8 @@ custom-rules:
       - `test/conftest.py` adds ~40 MORE autouse fixtures, and it applies ONLY to
         `test/`. Tests under `src/kiro_crew/apps/builtins/**/tests/` see the
         rootdir conftest plus that app's own
-        `tests/conftest.py` where one exists (`auto_improvement`,
-        `code_review_sage`, `spec_builder` have one; the other apps do not), and
+        `tests/conftest.py` where one exists (`auto_improvement` and
+        `code_review_sage` have one; the other apps do not), and
         `aws_control/crew/runtime/container_tests/` sees the rootdir conftest
         plus its own.
         So a test there gets the host floor -- which now includes the data home,
@@ -348,14 +361,19 @@ custom-rules:
       accumulate across runs, exhausting inodes — and inode exhaustion returns
       ENOSPC to every other process on the machine while 90% of the BYTES are
       still free, so it does not look like a disk problem. Use pytest's
-      `tmp_path` fixture, or pair every `mkdtemp()` with
-      `self.addCleanup(shutil.rmtree, path, ignore_errors=True)` ON THE LINE
-      AFTER IT. An `rmtree` in `tearDown` is NOT equivalent and is the shape that
-      actually leaks: `unittest` skips `tearDown` entirely when `setUp` raises,
-      so it leaks on every setUp failure — the failing run nobody is watching
-      closely. The rule is: if you create it, you must register its destruction
-      in the same scope. `ignore_errors=True` also SWALLOWS a cleanup that could
-      not finish, so it is not evidence the directory is gone.
+      `tmp_path` (or `tmp_path_factory.mktemp`); in a `unittest.TestCase`, an
+      autouse fixture method that sets `self.root = tmp_path / ...`
+      (`test_issue_radar_deps.py::_per_test_dirs`). A `with
+      tempfile.TemporaryDirectory()` block is fine only when nothing it starts
+      (a thread, a child, a store that mkdirs on read) can outlive the block.
+      `semgrep/test-determinism.yaml`'s `kirocrew.test-shared-tmp-dir` refuses a
+      new `mkdtemp()` or a `TemporaryDirectory()` held outside a `with`. An
+      `rmtree` in `tearDown` is the shape that actually leaks: `unittest` skips
+      `tearDown` entirely when `setUp` raises, so it leaks on every setUp
+      failure — the failing run nobody is watching closely. `addCleanup` does
+      not help when a late reader re-creates the directory after it ran, and
+      `ignore_errors=True` SWALLOWS a cleanup that could not finish, so it is not
+      evidence the directory is gone.
 
       NEVER use relative `Path("src/...")` or bare string paths to read source
       files from a test. Under pytest-xdist, workers may change CWD, making
@@ -365,6 +383,22 @@ custom-rules:
       use `_REPO_ROOT / "src/kiro_crew/..."`. This pattern is already
       established in test_builtin_app_assets.py, test_platform_compat.py, and
       test_skill_home_paths.py.
+
+      AN OBJECT THAT OPENS SQLITE IN ITS CONSTRUCTOR IS CLOSED BY ITS TEST. On
+      CPython 3.11+ an unclosed `sqlite3.Connection` is a reference cycle, so a
+      dropped store keeps `db` + `-wal` + `-shm` open until the cyclic collector
+      runs, and on macOS (default `ulimit -n 256`) one xdist worker runs out of
+      descriptors and every later test on it fails with `EMFILE`. GitHub's
+      runners allow 10240 or more, so CI does not show it. FLAG an added or
+      changed test that builds a `SubagentManager`, `VectorMemoryStore`,
+      `KnowledgeStore`, or a new class that opens SQLite in `__init__`, with no
+      `close()` on every exit path, no `opened(...)` wrap and no opt-in close
+      fixture (`close_subagent_managers`). `SkillsLoader` is closed for every
+      test by the rootdir conftest's autouse
+      `_close_skills_loaders_the_test_opened`, so do not flag it; DO flag a
+      change that removes or narrows that fixture. See
+      docs/system-specs/common/testing-conventions.md § Close the SQLite
+      handles and skills loaders a test opens.
 
   - id: tests-are-deterministic
     blocking: true
@@ -381,7 +415,7 @@ custom-rules:
       on Linux, macOS and Windows runners under load, so a test that is only
       usually right reds unrelated pull requests. The contract is
       `docs/system-specs/common/testing-conventions.md` § Determinism contract
-      (D1-D12, named on each item below); each shape below has burned this
+      (D1-D13, named on each item below); each shape below has burned this
       repository before.
 
       FLAG, on added or changed test lines:
@@ -414,11 +448,23 @@ custom-rules:
          local time is correct; do not flag it.
       5. (D7) An UPPER bound on a measured wall or CPU duration, a rate or a
          sample count (`assert elapsed < 0.5`, "about 125 samples"). Assert the
-         work, the schedule or the order. Do not flag: a LOWER bound that proves
-         a deadline or backoff was honoured ("did not fire early") with a margin
+         work, the schedule or the order. A CPU clock (`time.thread_time`,
+         `time.process_time`) is no exception: coverage's tracer multiplies
+         the CPU of every traced line about fivefold on the instrumented
+         shards, so a budget the code meets bare fails there on every rerun.
+         For a complexity guard, count the work and bound its growth between
+         input sizes (`_interpreter_work` / `_linear_work` in
+         `test/denied_commands_security_helpers.py`). For a "returns at once"
+         bound, which says a call never waits, assert the wait was never taken:
+         spy the lock, sleep or join and refuse a blocking call
+         (testing-conventions § Determinism 5). Also FLAG a change that
+         keeps an existing budget alive by reshaping its reading (the minimum
+         of N readings, the tracer paused around it, a larger constant): each
+         still asserts seconds. Do not flag: a LOWER bound that proves a
+         deadline or backoff was honoured ("did not fire early") with a margin
          of at least one clock tick; a bound relative to a span the test
-         measured itself; an existing complexity guard's thread-CPU budget kept
-         at its original constant.
+         measured itself; an existing complexity guard's thread-CPU budget
+         left untouched at its original constant.
       6. (D8) An await, `join` or `communicate` the test itself must unblock,
          with no timeout. On Windows a hang kills the xdist worker and aborts
          the run; bound it so a miss fails by name at that line. A literal bound
@@ -426,14 +472,26 @@ custom-rules:
          deadline) is NOT flagged when its expiry fails the test loudly. Flag a
          timeout only when the diff RAISES a literal, raises a named ceiling
          without a cited measurement, or makes the pass depend on time elapsing
-         (a sleep standing in for a sync).
+         (a sleep standing in for a sync). Also FLAG a subprocess deadline at or
+         above the test's own timeout (the suite's 120 s unless the module sets
+         a larger `pytest.mark.timeout`): pytest-timeout fires first, so the
+         child's own deadline never fails by name; size it at half that
+         timeout. And FLAG a new test that starts its own real `node`
+         or interpreter child when its module's other tests do the same: four
+         such children on four workers cold-started in one second and stalled a
+         whole Linux shard; one module-scoped child in its own `xdist_group`
+         serves every case.
       7. (D4) Sequence equality over a `set`, a dict built from one, `listdir` /
          `iterdir` / `glob`, `as_completed` iteration, or side effects appended
          in completion order, without `sorted()` or a `set` / `Counter`
          comparison. `gather`'s return list is in argument order; do not flag
          it.
       8. (D6) `os.urandom` or the module-level `random.*` feeding an assertion,
-         instead of `random.Random(SEED)`.
+         instead of `random.Random(SEED)`. Also a `not in` check of a short
+         fragment (under about 12 characters) over a serialized payload that
+         carries random ids (a reveal handle, a uuid, a `token_urlsafe` value)
+         without first replacing each id, matched by its exact shape, with a
+         fixed stand-in: the fragment turns up inside an id by chance.
       9. (D9) A literal TCP port passed to a real bind or listen, or a
          bind-close-return port handed to a listener that could bind port 0 and
          report the port it got. A port number used only as data (a config
@@ -452,11 +510,96 @@ custom-rules:
           registered under that name in `sys.modules` before `exec_module`,
           never under the real name), and a
           `sys.modules` eviction without restoring both the entry and the
-          parent package's attribute in the same scope.
+          parent package's attribute in the same scope. A NEWLY ADDED
+          counting or recording spy set through `<mod>.os.<name>` (the stdlib
+          module itself) belongs here too when it counts every caller: count
+          only calls whose caller is the function under test, or set it on
+          the module's own `os` binding.
       12. (D11) A NEWLY ADDED autouse fixture that requests the shared
           `monkeypatch` (use `_floor_monkeypatch`), or a bare
           `monkeypatch.undo()` in a test body (scope the patch with
           `monkeypatch.context()`).
+      13. A host probe that picks which result a live test requires (runs vs
+          fails closed) but asks a different program or binary than the one the
+          test drives (Crew's `userns_available()` deciding for codex's
+          bubblewrap), or lets such a stand-in short-circuit ahead of the
+          program's own check. The kernel and its LSMs judge per binary, so the
+          two disagree on some runner images and the test reds every PR routed
+          there. Use the program's own preflight with the binary it runs; a
+          stand-in answers only where that check gives no verdict
+          (testing-conventions § A host probe that asks a different program
+          than the one under test).
+      14. (D1) A scripted event stream (`_set_stream`, `_async_iter`, a list
+          of events a fake client yields) whose events start a TASK in the
+          product, followed by an assertion on what that task did inside the
+          same turn, when the script ends the turn right after the event that
+          starts it. Production's next model step runs for seconds; the
+          script's runs in a few loop steps, so a task that hops a thread
+          loses on a slow runner (a held steer's boundary flush, #38449, red
+          on five macOS PRs). The script must wait on the task's own signal
+          before its next event, the way a real model step outlasts it
+          (testing-conventions § A scripted stream that ends at once races
+          any task its events start).
+
+      14. (D13) A test that lets the HOST answer what the code reads: a real tool
+          found on the inherited `PATH` or in a fixed install directory (the
+          operator's kiro-cli, a version-manager shim, a launcher), a command
+          name in fixture data that production resolves with `shutil.which`
+          (an MCP spec's `"command": "http"`), a system tool's own shape
+          (`sleep` can be a shebang script), an inherited signal disposition
+          (`nohup` ignores SIGHUP), host data files (tzdata), or the layout
+          and ownership of the real home. Linux CI, Windows CI and a developer
+          host each differ in these, so the test is green on one and red on
+          another. Pin the probe, give the test its own `HOME`, or spawn
+          through the helper that fixes the trait (testing-conventions § What
+          the host lends the suite, and must not).
+      15. A shell stand-in whose TERM/INT trap the test relies on, while the
+          step it `wait`s on stays in the process group the test signals
+          (`sleep 30 & wait $!` with no `set -m` / `setsid`). On macOS bash 3.2
+          the step dies of the same signal and the shell can exit without
+          running the trap. Also flag a stop of that stand-in bounded by a
+          product grace constant instead of the suite's safety net
+          (testing-conventions § Shell stand-ins that trap a group signal).
+      16. An assertion of WHICH check refused an input (`_denied_by(x) ==
+          "<rule-id>"`, `"<reason text>" in verdict`) where another check on
+          the path could answer first: the test's name or comment says its
+          point is only that the input is refused ("is refused", "without an
+          exception"), or the input is past the named rule's own bound with no
+          asserted precondition that it stays inside every OTHER limit. A
+          change that adds an earlier cap is green on its base, and once both
+          land the test reds every PR although nothing got through (#37820's
+          128-level nest, refused first by #37875's 32-level gate cap, fixed
+          in #37964). Assert the refusal alone (`is_denied(x) is not None`),
+          or test the rule at its own bound with the precondition asserted
+          (`depth <= _MAX_SUBSTITUTION_DEPTH`). A test whose subject is the
+          ordering of the checks, or a table whose rows each carry their
+          expected rule at that rule's bound, is fine (testing-conventions §
+          Refusal tests).
+      17. A probe of a crew log's kernel lock (`file_lock(..., wait=False)` on
+          a unit's `.lease`, or a helper that wraps one) made after
+          `assert_drained()` / `emit.flush()` alone, with no `eager.drain()`
+          before it. The eager folder writes savepoints under this process's
+          share of the same lease on its own thread, and the seal a
+          `session/closed` triggers is one of them, so the probe can read
+          "still owned" while the emitter has already let go: macOS reds
+          about once a day (#39402). Probe through `_owned_elsewhere` /
+          `_can_take_ownership` in `test/crew_log_emit_helpers.py`, which
+          drain the folder first, or drain it yourself (testing-conventions §
+          Filesystem tests).
+      18. A fabricated pid whose test stubs the kill call but not every read
+          that picks the kill path (`pgroup_of`, `pgroup_of_leader`,
+          `pgroup_exists`, `pid_exists`, `process_start_time`). Those reads
+          answer from the real process table, so when a real process owns the
+          number the code takes a path the test never stubbed and signals a
+          stranger (#42561, red on four macOS PRs). Stub the branch-picking
+          reads too and make the unstubbed killer raise (testing-conventions §
+          Liveness tests with fabricated PIDs).
+      19. Several threads that each `print()` a line to one pipe the test reads
+          line by line. `print` writes the text and the newline as two writes,
+          so lines interleave; `flush=True` does not help (#42788). Write each
+          line with one `os.write(fd, (line + "\n").encode())`
+          (testing-conventions § Lines that several threads print to one
+          pipe).
 
       Allowed (do NOT flag):
       - a sleep inside a stub that simulates slow work while the test waits
@@ -479,6 +622,22 @@ custom-rules:
       replaced by a NAMED lost-run ceiling sized from a cited measurement. FLAG
       the rest on every path this rule covers (`a-ratchet-may-only-tighten`
       covers the same loosening under `test/`).
+
+  - id: a-cross-file-check-reruns-on-latest-main
+    blocking: false
+    file-patterns:
+      - "test/**/*.py"
+      - "scripts/**/*.py"
+      - ".github/*baseline*"
+    rule: |
+      When the diff adds or edits a cross-file check (a baseline, an
+      allowlist, a declared-sites list, a facade name list, a route label
+      list) or the data it compares, leave ONE non-blocking note: rebase onto
+      the latest `main` and let CI run again right before merge. Two PRs that
+      are each green can be red together, and git sees no conflict (#41913,
+      #41830, #43931). Never block on it: the diff cannot show whether the
+      branch was rebased (testing-conventions § Some cross-file checks must
+      stay exact).
 
   - id: top-level-imports
     blocking: false
@@ -619,7 +778,7 @@ custom-rules:
         session it returns None and changes nothing, so it is not an H13 change
         to the kiro construction path.
         A pin this gateway CAN start but that cannot run a full crewmate (no
-        crewmate chat or no worker kit: goose, opencode, strands, pi, deepseek, copilot)
+        crewmate chat or no worker kit: goose, opencode, strands, deepseek, copilot)
         is the other half of H17 (rfc-crewmate-harness-follows-settings.md
         5.8): it is not refused, and that crewmate's DM chat and workers run on
         KAS, with an error log line and an error bell note naming the crewmate,
@@ -934,6 +1093,23 @@ custom-rules:
         assertion: when a diff adds or edits such a list alongside prose
         (docstring, spec, comment) enumerating its members, expect a test
         asserting each documented member is actually in the list.
+      - A new module-level global that the gateway boot fills, directly or
+        from a job it hands to an executor and never joins, with no matching
+        change in `test/integration/conftest.py` (`_reset_home_bound_globals`,
+        plus a teardown wait when an unjoined job writes it) or in
+        `test_boot_smoke.py`'s `_KNOWN_SECOND_BOOT_CHANGES` with its reason.
+        The second-boot witness sees it only when the job lands late, so the
+        PR that adds it usually passes and later PRs go red.
+      - A call that forwards its caller's own parameters by hand (`x=x`, usually a
+        re-entry such as `load_session(self, ..., channel_id=channel_id)`) and
+        leaves out one the callee also accepts. A keyword added to the callee later
+        is then dropped on that path; two green PRs shipped exactly this
+        (#37955 + #36872, fixed in #38108; `member_context` in #38105). When a diff
+        adds a parameter to a function, check every hand-spelled forwarding call
+        to it; when a diff adds such a call, expect every shared keyword passed or
+        a comment saying why not. `test/test_forwarding_calls_forward_every_keyword.py`
+        enforces the common shape; a new row in its `_ALLOWED_DROPS` needs a reason
+        that is true of the code.
 
       This rule is maintained by the pattern-harvest loop (fix PRs propose
       candidates in their "Pattern harvest" section; accepted ones land
@@ -1006,10 +1182,11 @@ custom-rules:
         generic seam every app can use, never the app in core. An explicit
         maintainer decision recorded on the PR (the /ai-review override flow)
         is the only exception — the default is closed.
-      - FLAG restoring a withdrawn built-in (the Board app) or un-hiding the
-        Channels app from the App Store (flipping "hidden": true in
-        src/kiro_crew/apps/builtins/channels/app.json). Both are deliberate
-        fork divergences an upstream sync must not undo.
+      - FLAG restoring a withdrawn built-in (the Board app), restoring the
+        Channels app, or offering Channels where it was not offered (it is the
+        default-off core setting dashboard.channels_enabled, whose Settings
+        row is drawn only while it is on). Both are deliberate fork
+        divergences an upstream sync must not undo.
 
       Allowed (do NOT flag):
       - Changes inside an EXISTING built-in app directory or its existing
@@ -1102,6 +1279,92 @@ custom-rules:
       still held after waiting 0.00s (one attempt)` until #16102 and #16465.
       Allowed (do NOT flag): a test that asserts the on-loop refusal itself.
 
+  - id: a-module-level-cache-ships-its-per-test-reset
+    blocking: true
+    file-patterns:
+      - "src/kiro_crew/**/*.py"
+    rule: |
+      A module-level mutable value that production code fills at runtime is
+      process state. Under xdist every later test on the same worker inherits
+      what an earlier test left in it, so the leak reds an unrelated test on
+      later PRs while the PR that added the value passes its own CI.
+
+      `test/test_process_cache_floor_ratchet.py` enforces the common shape, but
+      only in a CI run whose checkout already contains it (a PR whose last green
+      run is older than the ratchet merges without meeting it), and only for an
+      empty container whose name contains `cache`, `stores` or `memo`, or a
+      module-level `None` a function rebinds through `global`. This rule is the
+      review-time check for every shape, read from the base commit.
+
+      FLAG a name the diff ADDS at MODULE scope in `src/kiro_crew/` (outside
+      `tests/` and `*_tests/` trees) only when ALL three hold:
+      - it is bound to a mutable container (`{}`, `[]`, `set()`, `dict()`,
+        `OrderedDict()`, `defaultdict(...)`, a `Weak*Dictionary`, a `deque`),
+        a function decorated with `functools.lru_cache` / `functools.cache`, a
+        scalar flag or snapshot that a function rebinds with `global`, or an
+        instance of a class that keeps state in its attributes (a cache
+        object whose `.cache` / `.pending` a function fills);
+      - a function body writes it AFTER import, on a path a test drives
+        (item assignment or `del`, `.add`/`.append`/`.update`/`.setdefault`/
+        `.pop`/`.clear`, a `global` rebind, an assignment to the instance's
+        attribute, or a call to the cached function);
+      - what it holds after that write depends on per-test state that is NOT
+        part of the lookup key: a path under the data home or `tmp_path`, an
+        env var, config, the clock, a file's content or stat read inside the
+        function, or simply whether an earlier test reached the writer at all
+        (a warn-once / done-once flag). A later test can then read a value an
+        earlier test left. For a cached function, its arguments ARE the key:
+        a value that arrives as an argument does not meet this condition.
+
+      Such a name needs, in the SAME PR, a `@per_test_guard` function in
+      `test/conftest_resets.py` that puts it back to its cold value before and
+      after every test, re-bound in `test/conftest.py`'s `from conftest_resets
+      import (...)` block. Follow `_reset_subagent_not_due_memo`: look the module
+      up with `sys.modules.get(...)` so the floor does not import it, clear the
+      container (or `cache_clear()` the function, or `_floor_monkeypatch.setattr`
+      the flag to its initial value), yield, clear again. A reset only in the
+      new value's own test file does not count: the next file is the one that
+      inherits it.
+
+      Does NOT count (do NOT flag any of these):
+      - a CONSTANT: a dict, list or set literal with content, a `frozenset`,
+        `tuple`, `MappingProxyType`, enum or compiled regex that no function
+        writes after import, whatever its name or case;
+      - a REGISTRY filled only at import time (decorator registration, a loop
+        at module scope, `register(...)` calls in module bodies) from code,
+        never from per-test input;
+      - a memo with no side effect whose answer is fully determined by its
+        arguments, whatever those arguments are and wherever a test got them
+        (a regex built from a `home` string passed in, a parse of the text
+        passed in), or that reads only a packaged resource by package-relative
+        path. A cached function used for its SIDE effect (an `lru_cache` that
+        logs a warning once per key) is a warn-once flag and IS flagged;
+      - a value an existing per-test floor already resets: its name and its
+        module both appear in `conftest.py` or `test/conftest*.py`, the files
+        the ratchet reads. Check them at the PR head before flagging. A reset
+        only in `test/integration/conftest.py` does not count: it runs per
+        gateway boot, for integration tests only;
+      - a line carrying `# process-cache-ok: <reason>` whose reason is true of
+        the code (the marker is how the ratchet's excuse is spelled; a safe
+        value from the bullets above does not need it);
+      - a monotonic generation counter that caches key on: putting an older
+        number back can match an entry built under other settings, so it is
+        left unpinned on purpose;
+      - locks, `threading.Event`, loggers, `ContextVar`s (governed by their own
+        reset rules), `__all__`, and type aliases;
+      - a name the diff MOVES or RENAMES whose reset moves with it in the same
+        PR, and a name the diff only reads or deletes. A moved name listed in
+        `test/process_cache_floor_baseline.txt` with no reset IS flagged: the
+        ratchet keys its baseline on `path::name`, so the move needs the reset;
+      - code under `if __name__ == "__main__":` or a CLI entry that no test
+        imports and calls.
+      When unsure whether a value is per-test, say why in an advisory finding
+      instead of blocking.
+
+      Name the value, the line, and the writer in the finding. See
+      docs/system-specs/common/testing-conventions.md § Order dependence and
+      shared state, and D11.
+
   - id: persist-before-you-publish
     blocking: true
     file-patterns:
@@ -1137,6 +1400,35 @@ custom-rules:
       is applied before it lands. FLAG a boolean success returned on a path where
       the write raised or returned falsy.
 
+  - id: no-implicit-state-machines
+    blocking: false
+    file-patterns:
+      - "src/kiro_crew/**/*.py"
+      - "website/src/**/*.ts"
+      - "website/src/**/*.tsx"
+    rule: |
+      When a change adds or changes a value that moves between states (a status
+      string, a phase field, a pair of boolean flags, a progress file), the
+      states and the allowed moves must live in ONE place: an enum plus a
+      transition table, or a single transition function. Not spread across
+      flags and writers.
+
+      A state machine nobody owns reaches states nobody designed: it gets
+      stuck, shows two states at once, reopens finished work, keeps copies
+      that drift, and loses state on restart.
+
+      Real defects this rule exists for, all found on main:
+      - the update popup stuck on "restarting", every exit disabled (#34434);
+      - chat showing Resume and Stop together on one turn (#34409);
+      - a closed work item reopened from a torn record;
+      - channel approvals kept in nine separate stores;
+      - "Resume all" losing paused members across a restart (#33467).
+
+      FLAG only new or changed code in the diff, never code that was already
+      there. Each flag names its fix: one owner for the value, a timeout or an
+      exit for a middle state, or one combined state value in place of two
+      flags.
+
   - id: a-ratchet-may-only-tighten
     blocking: true
     file-patterns:
@@ -1153,6 +1445,7 @@ custom-rules:
       - ".github/sync-io-in-async-fs-baseline.txt"
       - ".github/agent-sdk-boundary-baseline.txt"
       - ".github/docs-lint-baseline.txt"
+      - ".github/route-access-baseline.txt"
       - "website/src/i18n/untranslated-baseline.json"
       - "website/src/i18n/untranslated-strict-baseline.json"
       - "website/src/i18n/render-baseline.json"
@@ -1163,7 +1456,9 @@ custom-rules:
       site is a ratchet: it exists so that adding an unreviewed instance of some
       class fails. Re-pinning it because the diff added a legitimate instance is
       correct. LOOSENING it so the diff fits is not, and it is the most
-      comfortable way to ship the defect the ratchet was written to catch.
+      comfortable way to ship the defect the ratchet was written to catch. A pin
+      that EVERY legitimate addition must move is not a ratchet but a change
+      detector (CHANGE DETECTORS below).
 
       FLAG, in a test the diff touches:
       - a universal assertion (`for site in sites: assert ok(site)`) replaced by
@@ -1187,6 +1482,10 @@ custom-rules:
       comment naming the roles moves with it; a slice/region marker is widened so
       an extracted fragment still executes with every name it references defined;
       the assertion is genuinely re-derived and stated to be stronger; a
+      pin that CHANGE DETECTORS below classifies as a change detector (never a
+      shrink-only ratchet, a review list of dangerous sites, or a contract)
+      replaced by a per-member property over a set the test derives from source,
+      with a non-empty check -- that removes a copy, not a check; a
       `skipif` on a test this diff adds, and on that test alone (not one
       moved, renamed or split out of an existing test), whose reason names a
       host capability (an OS, kernel or platform facility, or an external
@@ -1197,8 +1496,61 @@ custom-rules:
       `jq`; a link, via `make_dir_link` or `make_escaping_link`) stays
       flagged: supply it.
 
+      A ratchet must also survive two changes merging without a test of the
+      combined tree: two edits that turn one line into the same new text merge
+      cleanly, so a record that is ONE shared number goes red on main when two
+      changes each add a site (both write `9` over `8`). FLAG, in a ratchet the
+      diff adds or rewrites: a module-level total the scan is compared with
+      when the sites could be recorded one line per file, site or change; a
+      hand-kept total asserted beside an exact table or set that already
+      decides it; a message that tells the author to record "the amount over"
+      a shared budget instead of the change's own delta. Do NOT flag a frozen
+      snapshot of a one-time event no later change edits. In a shrink-only
+      ratchet, moving a shared number to a keyed record whose every key stays
+      exact is tightening, not loosening (testing-conventions.md § Merge-safe
+      ratchets and counts); for a scan of what exists, one line per item is
+      still a change detector (CHANGE DETECTORS below).
+      `test/test_flake_pattern_ratchet.py` (K21) already refuses a new count
+      pinned `==` an integer literal of 10 or more, or `==` / `!=` an ALL-CAPS
+      `BASELINE` / `COUNT` / `TOTAL` / `EXPECTED` / `ROWS` constant, in a test
+      module that walks the product tree; flag what it cannot see: a pin held
+      by two one-sided `if total > X` / `if total < X` checks, a count in a
+      doc or registry compared with a constant, and a `# flake-ok` on such a
+      pin whose reason is not a frozen snapshot.
+
       When a ratchet cannot be satisfied without loosening it, that is the
       finding — say so on the PR instead of editing the ratchet.
+
+      CHANGE DETECTORS. A test may not copy by hand what the source already holds and compare
+      the copy with it: the size or the members of a registry, the steps of a
+      workflow, a module's imports or exports, the rows a page draws. Such a
+      change detector finds no bug; only a legal addition turns it red, every
+      new entry must edit it, and two changes that each add one break `main`
+      (one shared number) or conflict (one shared list).
+
+      FLAG, in lines the diff ADDS:
+      - `len(REG) == <int>`, `toHaveLength(<int>)`, `.length).toBe(<int>)` or
+        a pinned total where REG comes from product code or a parsed repo file;
+      - a literal list, set, tuple, dict or fixture file that enumerates every
+        member of such a set, compared for equality with it, including one
+        written one entry per line.
+
+      The fix: derive the set from its source in the test, assert the property
+      every member must hold (the bug the copy was meant to catch), and assert
+      the derived set is non-empty (per source when there are several). A
+      relation between two sets that both come from source is fine.
+
+      Do NOT flag: a shrink-only ratchet or baseline (new bad sites fail,
+      removing one lowers its line); a review list of dangerous call sites a
+      new entry must be added to on purpose; a contract (wire values, a
+      telemetry schema, persisted settings values, a public API, a platform
+      fact) with a comment or `flake-ok` naming it; a frozen snapshot of a
+      one-time split; a count that is the OUTPUT of code run on the test's own
+      inputs. `test/test_flake_pattern_ratchet.py` K22 / J7 already refuse a
+      new literal pin of a `kiro_crew` / product-module ALL-CAPS registry;
+      flag what they cannot see: a list read from a workflow, a module's AST,
+      the DOM, or a lower-case or private registry
+      (testing-conventions.md § No change-detector tests).
 
   - id: a-stopwatch-is-not-a-barrier
     blocking: false
@@ -1564,3 +1916,64 @@ custom-rules:
       Allowed (do NOT flag): rows whose text is the model's or a tool's own
       output, rows a dedicated card draws from structured meta, and assistant
       rows carrying the compaction card's own notice markers.
+
+  - id: a-route-declares-its-action-and-tier
+    blocking: true
+    file-patterns:
+      - "src/kiro_crew/dashboard/routes/**"
+      - "src/kiro_crew/dashboard/server_runtime/**/*.py"
+      - "src/kiro_crew/dashboard/route_access.py"
+      - "src/kiro_crew/**/routes*.py"
+      - ".github/route-access-baseline.txt"
+    rule: |
+      An HTTP route added to the gateway comes with a `RouteAccess(action,
+      tier)` entry in `ROUTES` in `kiro_crew.dashboard.route_access`
+      (docs/system-specs/modules/route-access.md).
+      `test/test_route_access_labels.py` decides whether an entry exists; this
+      rule judges whether it is right.
+
+      - FLAG a line added to `.github/route-access-baseline.txt`. The baseline
+        lists the routes that had no entry when the table arrived and only
+        shrinks; a new route gets an entry, not a baseline line.
+      - For each route this diff adds or re-paths, read the handler. FLAG an
+        action name that does not say what the handler does, and a `.read`
+        name on a handler that writes a file, starts a job or changes state,
+        whatever its HTTP method.
+      - FLAG a new route labelled `stable` or `preview` with no contract test
+        for its request and response in the diff, and a `/v1` route whose tier
+        disagrees with what docs/request-for-change/rfc-crew-api.md or its
+        OpenAPI file says about that route.
+
+      Allowed (do NOT flag): a route whose entry and handler agree; a baseline
+      line deleted because its route gained an entry or was removed; a diff
+      that touches these files and adds or re-paths no route.
+
+  - id: a-wheel-install-job-pins-its-python
+    blocking: false
+    file-patterns:
+      - ".github/workflows/**"
+    rule: |
+      A workflow job that installs this project (`pip install` of the built
+      wheel, of `.`, or of `-e .`) resolves the wheel's pins against whatever
+      interpreter runs pip. The runner image's own `python3` moves with the
+      image: on ubuntu 26.04 it is 3.14, where the only `pysqlite3-binary`
+      wheel is a version `setup.cfg` excludes, so the nightly platform-wheel
+      gate #39770 added failed on its first scheduled run (#40371). PR CI
+      never ran it, because `publish-cli.yml` runs only on the nightly and
+      release path. See "A job that installs the project's wheel pins its
+      Python" in docs/ci/ci-and-reviews.md.
+
+      - FLAG a new or edited step that runs `pip install` of this project, or
+        creates the venv such an install goes into, when the job has no
+        earlier SHA-pinned `actions/setup-python` step with an explicit
+        `python-version`, or when the step calls bare `python3` / `python`
+        instead of that step's interpreter.
+      - FLAG a PR that adds or changes a job in a workflow only the nightly
+        schedule, a release or a manual dispatch reaches (`nightly.yml`,
+        `publish-cli.yml`, `release.yml`, `release-lts.yml`, or a reusable
+        workflow only they call) when its description does not say how the
+        changed job was exercised or that it could not be.
+
+      Allowed (do NOT flag): stdlib-only steps that install nothing from this
+      project; installs of unrelated tools (`pip install zizmor`); comment-only
+      edits.

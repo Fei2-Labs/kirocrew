@@ -34,6 +34,16 @@ Four parts:
   the running turn (the request is still unanswered, so the steer is queued and
   not dropped); the transport then rejects through its floor-refusal branch.
 
+One more rule rides the same window, on KAS only (``_backend_of(...) == ACP_BACKEND_KAS``):
+a shell command is refused while a file write announced before it in the same
+batch (:func:`is_file_edit`) has not finished and the command names that file
+(its path, or a word ending in its basename; any command when the write names
+no path). KAS starts a batch's calls in no
+fixed order, so the command could run before the file exists; it also asks one
+permission at a time, so the command cannot be held until the write lands
+(that would hold back the write's own request). The model runs the command
+again in its next step (``DENY_CAUSE_BATCH_WRITE_RUN``).
+
 A call the agent spec auto-approves never reaches ``approve_tool``, so on KAS
 :func:`withhold_write_auto_approval` keeps each write-class MCP tool out of the
 projected auto-approval while the guard is on; the gate answers it instead
@@ -51,6 +61,7 @@ from __future__ import annotations
 
 import asyncio
 import bisect
+import functools
 import json
 import logging
 import time
@@ -61,19 +72,22 @@ from typing import Any
 
 from kiro_crew.acp._dispatch_parts.tool_call_provenance import (
     MAX_ACTIVE_TOOL_CALLS,
+    TOOL_CALL_CACHE_MAX_PATH_CHARS,
     liveness_key,
 )
 from kiro_crew.acp.batch_guard_tokens import (
     MAX_SCANNED_TEXT_CHARS,
     is_hex,
     is_minted,
+    json_pr_numbers,
     times_of,
     token_keys,
     tokens_of,
 )
-from kiro_crew.acp.program_name import windows_program_name
-from kiro_crew.constants import DENY_CAUSE_BATCH_READ_WRITE
+from kiro_crew.agent_sdk.backends import ACP_BACKEND_KAS
+from kiro_crew.constants import DENY_CAUSE_BATCH_READ_WRITE, DENY_CAUSE_BATCH_WRITE_RUN
 from kiro_crew.platform.tool_names import KIRO_CLI_NAME_BY_KAS_TOOL, KIRO_TOOL_ALIASES
+from kiro_crew.program_name import windows_program_name
 from kiro_crew.security import argv_rules as _argv_rules
 from kiro_crew.security import shell_commands as _shell_commands
 from kiro_crew.security import shell_normalizer as _shell
@@ -118,6 +132,12 @@ OPEN_MEMBER_TTL_SECS = 600.0
 AUDIT_SOURCE = "batch_guard"
 OUTCOME_REJECTED_BATCH_GUARD = "rejected_batch_guard"
 AUDIT_MECHANISM = "batch_write_guard"
+#: The refusal for a batched write the guard failed to judge (fail closed).
+UNJUDGED_REFUSAL = (
+    "Blocked by the batch guard: this write-class call could not be checked against "
+    "the other calls in its parallel tool batch. Nothing ran. Send this call again "
+    "on its own in your next step."
+)
 
 # ── Tables ──
 
@@ -139,12 +159,15 @@ _READ_BUILTINS: frozenset[str] = frozenset(
     }
 )
 _SHELL_BUILTINS: frozenset[str] = frozenset({"execute_bash", "execute_pwsh", "run_command"})
+#: The built-in writes that create or change a file a later command may run.
+_FILE_EDIT_BUILTINS: frozenset[str] = frozenset({"fs_write", "fs_append", "str_replace"})
 
 #: Kiro Crew's own MCP tools, keyed by ``(server, tool)``.
 _WRITE_MCP_TOOLS: frozenset[tuple[str, str]] = frozenset(
     {
         ("kirocrew-work", "work_report"),
         ("kirocrew-work", "work_ledger_record"),
+        ("kirocrew-work", "work_ask_record"),
         ("kirocrew-work", "work_ledger_rebuild"),
         ("kirocrew-dashboard", "session_send"),
         ("kirocrew-dashboard", "session_broadcast"),
@@ -170,6 +193,7 @@ _READ_MCP_TOOLS: frozenset[tuple[str, str]] = frozenset(
         ("kirocrew-work", "accept_eval"),
         ("kirocrew-dashboard", "session_status"),
         ("kirocrew-dashboard", "session_read_message"),
+        ("kirocrew-dashboard", "worker_capabilities"),
         ("kirocrew-dashboard", "chat_folder_tree"),
         ("kirocrew-core", "memory_recall"),
         ("kirocrew-core", "search_chat_history"),
@@ -473,6 +497,67 @@ def classify(event: Any, extra_write_commands: tuple[str, ...] = ()) -> str:
     return ""
 
 
+def is_file_edit(event: Any) -> bool:
+    """Whether *event* is a built-in file write (``fs_write``, ``fs_append``,
+    ``str_replace``, by kiro-cli or KAS name), or names no tool and has the ACP
+    kind ``edit``."""
+    server, name = _tool_identity(event)
+    if server:
+        return False
+    if name:
+        builtin = KIRO_TOOL_ALIASES.get(name, name)
+        return (
+            builtin in _FILE_EDIT_BUILTINS
+            or KIRO_CLI_NAME_BY_KAS_TOOL.get(builtin, "") in _FILE_EDIT_BUILTINS
+        )
+    return str(getattr(event, "tool_kind", "") or "") == "edit"
+
+
+def _edit_paths(event: Any) -> frozenset[str]:
+    """The target of a file write *event*, as each full path and its basename,
+    from its arguments' ``path`` (or ``file_path``) and the edit's diff path.
+
+    A path over :data:`TOOL_CALL_CACHE_MAX_PATH_CHARS` makes the target unknown
+    (empty), never a cut path: the member stays bounded, and an unknown target
+    refuses any command batched after the write."""
+    raw = getattr(event, "raw_tool_params", None)
+    found = [raw.get(k) for k in ("path", "file_path")] if isinstance(raw, dict) else []
+    found.append(getattr(event, "diff_path", ""))
+    out: set[str] = set()
+    for path in found:
+        if isinstance(path, str) and path.strip():
+            if len(path) > TOOL_CALL_CACHE_MAX_PATH_CHARS:
+                return frozenset()
+            out.add(path)
+            out.add(_basename(path))
+    out.discard("")
+    return frozenset(out)
+
+
+def _basename(word: str) -> str:
+    return word.rstrip("/\\").replace("\\", "/").rsplit("/", 1)[-1]
+
+
+#: Shell operators a word may be glued to (``hello.py>out.txt``), split off
+#: before the words of a command are compared with a write's path.
+_SHELL_GLUE = str.maketrans({c: " " for c in ";|&<>()`'\"="})
+
+
+def _command_names(command: str) -> frozenset[str]:
+    """Each word of *command* and its basename, for matching a write's path.
+
+    shortcut: a command reaching the file only through a name it builds (``import
+    hello``, a glob, ``$VAR``) is not matched and runs as on main; widen this if
+    such a race is seen.
+    """
+    out: set[str] = set()
+    for word in command[:MAX_CLASSIFIED_COMMAND_CHARS].translate(_SHELL_GLUE).split():
+        out.add(word)
+        out.add(_basename(word))
+    out.discard("")
+    return frozenset(out)
+
+
 def is_creator(event: Any, extra_write_commands: tuple[str, ...] = ()) -> bool:
     """Whether the RESULT of *event* carries new ids that a later call may quote:
     a ledger ``create``, a ``gh pr``/``issue create``, a ``git commit`` or
@@ -554,6 +639,23 @@ def _all_tokens(text: Any) -> frozenset[str]:
     return frozenset(tokens_of(text) | times_of(text))
 
 
+def _resume_at(text: str, end: int, stop: int) -> tuple[int, int]:
+    """Where to read *text* (up to *stop*) again once it was read up to *end*: the
+    :data:`_CHUNK_TAIL_CHARS` before it, so a token split at *end* is read whole,
+    and the two characters before those, so a separator's context (``-``, ``#``,
+    an escape such as ``\\n``) is kept; times are read from there, as one can be
+    glued to a word (``..._at_12:34:56``). Tokens are read from past a word cut
+    there at its front, so its tail is not read as a token of its own: when it
+    runs past *end*, it is longer than any token on every read."""
+    back = end - _CHUNK_TAIL_CHARS - 2
+    if back <= 0:
+        return 0, 0
+    start = back
+    while start < stop and (text[start].isalnum() or text[start] == "_"):
+        start += 1
+    return back, start
+
+
 def _is_time(token: str) -> bool:
     return len(token) == 8 and token[2] == ":" and token[5] == ":"
 
@@ -626,13 +728,23 @@ class SeenTokens:
 class _Member:
     """One call of the batch: its class, for a shell call its bounded command (so
     it can be classified again with the operator's prefixes), the tokens of its
-    arguments, whether it mints ids, and the tokens of its result."""
+    arguments, whether it mints ids, and the tokens of its result, with how much
+    of the result's cumulative text was read: its length, its last characters and
+    the hash of what precedes them."""
 
     klass: str
     command: str = ""
     tokens: frozenset[str] = frozenset()
     creator: bool = False
     output: frozenset[str] = frozenset()
+    #: A file write (:func:`is_file_edit`), for the write-then-run rule.
+    edit: bool = False
+    #: The write's target, as full paths and basenames (:func:`_edit_paths`);
+    #: empty when the frames named none.
+    paths: frozenset[str] = frozenset()
+    scanned: int = 0
+    scanned_tail: str = ""
+    scanned_hash: int = 0
 
     def class_with(self, extra_write_commands: tuple[str, ...]) -> str:
         if self.command and extra_write_commands:
@@ -685,6 +797,10 @@ class BatchWindow:
         #: echoes it (a refusal-recovery prompt quotes the refused call) does not
         #: make it seen. Bounded by :data:`MAX_BATCH_TOKENS`, oldest first.
         self._refused: OrderedDict[str, None] = OrderedDict()
+        #: Keys of calls whose ``tool_call`` could not be recorded (an error while
+        #: classifying it): a write among them is refused, not passed unjudged.
+        #: Bounded like the members; cleared each prompt turn.
+        self._unrecorded: set[str] = set()
 
     def _refused_filter(self) -> Callable[[str], bool]:
         """Whether a token names a refused guess: one a refusal named, or a cut
@@ -766,12 +882,20 @@ class BatchWindow:
         self._guessed = set()
 
     def dispatched(
-        self, call_id: str, klass: str, command: str = "", *, text: str = "", creator: bool = False
+        self,
+        call_id: str,
+        klass: str,
+        command: str = "",
+        *,
+        text: str = "",
+        creator: bool = False,
+        edit: bool = False,
+        paths: frozenset[str] = frozenset(),
     ) -> None:
         """A ``tool_call`` frame announced *call_id* with class *klass* (and, for a
         shell call, *command*; *text* is its argument text, the command when not
-        given; *creator* marks a call whose result mints ids). A second frame for
-        the same id updates it."""
+        given; *creator* marks a call whose result mints ids; *edit* a file
+        write, *paths* its target). A second frame for the same id updates it."""
         key = liveness_key(call_id)
         if not key:
             return
@@ -780,6 +904,8 @@ class BatchWindow:
             command[:MAX_CLASSIFIED_COMMAND_CHARS],
             self._tokens(text or command),
             creator,
+            edit=edit,
+            paths=paths,
         )
         if key in self._members:
             # A later frame for a call already held (a refinement, a repeat)
@@ -813,6 +939,11 @@ class BatchWindow:
             new.tokens or held.tokens,
             new.creator or held.creator,
             held.output,
+            new.edit or held.edit,
+            new.paths or held.paths,
+            held.scanned,
+            held.scanned_tail,
+            held.scanned_hash,
         )
 
     def refresh(
@@ -839,18 +970,84 @@ class BatchWindow:
             )
             self._members[key] = self._merged(self._members[key], new)
 
+    def mark_unrecorded(self, call_id: str) -> None:
+        """*call_id*'s ``tool_call`` could not be recorded; its write is refused."""
+        key = liveness_key(call_id)
+        if key and len(self._unrecorded) < MAX_ACTIVE_TOOL_CALLS:
+            self._unrecorded.add(key)
+
     def settled(self, call_id: str, output: str = "") -> None:
         """*call_id* reached a terminal status, with *output* its result text. It
         stays a member of its batch."""
         self._open.pop(liveness_key(call_id), None)
-        self.printed(call_id, output)
+        # The terminal text is read whole: a ``"pr"`` field nested in JSON is
+        # found by parsing all of it, which a cut of it cannot do.
+        self.printed(call_id, output, whole=True)
 
-    def printed(self, call_id: str, output: str) -> None:
+    def open_edit_before(self, call_id: str) -> bool:
+        """Whether a file write announced before *call_id* in this batch is still
+        open (not finished, or not even approved yet) and the command
+        (*call_id*'s held command) may read it: a word of the command is the
+        write's path, or ends in its basename. A write whose path the frames did
+        not name counts for any command. Never raises."""
+        key = liveness_key(call_id)
+        command = self._members.get(key)
+        if command is None:
+            return False
+        self._expire_open()
+        names = _command_names(command.command)
+        for held, member in self._members.items():
+            if held == key:
+                return False
+            if member.edit and held in self._open:
+                if not member.paths or member.paths & names:
+                    return True
+        return False
+
+    def printed(self, call_id: str, output: str, *, whole: bool = False) -> None:
         """*call_id* returned *output*, in a terminal update or one before it; the
-        call stays open until its terminal update."""
+        call stays open until its terminal update. *output* is cumulative, so
+        what it shares with the text already read is not read again: reading
+        resumes where it stops matching that text, :data:`_CHUNK_TAIL_CHARS`
+        before it. All of it is read when *whole*, or when what precedes the
+        remembered tail differs (a delta, a rewritten result)."""
         member = self._members.get(liveness_key(call_id))
-        if member is not None and output:
-            member.output = self._bounded(member.output | self._tokens(output))
+        if member is None or not output or not self._feeds():
+            return
+        if len(output) > MAX_SCANNED_TEXT_CHARS:
+            self.seen.complete = False
+        end = min(len(output), MAX_SCANNED_TEXT_CHARS)
+        start = 0
+        tail = member.scanned_tail
+        base = member.scanned - len(tail)
+        # The hash proves the text before the tail unchanged (keyed per process,
+        # so a result cannot be made to collide). The tail is compared one
+        # character at a time: a JSON-encoded result ends in its closing
+        # brackets, which the next cumulative update moves past.
+        if not whole and tail and hash(output[:base]) == member.scanned_hash:
+            start = base
+            for old, new in zip(tail, output[base:end]):
+                if old != new:
+                    break
+                start += 1
+        back, resume = _resume_at(output, start, end)
+        if back:
+            # A cut is never parsed as JSON (the ``,`` before it keeps
+            # tokens_of from trying): the ``"pr"`` field parse needs all of the
+            # text, so it reads the whole text on every update instead. The
+            # ``:`` before the times' cut refuses a time at its first character,
+            # whose left neighbour the cut lost.
+            found = frozenset(
+                tokens_of("," + output[resume:end])
+                | times_of(":" + output[back:end])
+                | json_pr_numbers(output)
+            )
+        else:
+            found = self._scanned(output[:end])
+        member.output = self._bounded(member.output | found)
+        member.scanned = end
+        member.scanned_tail = output[max(0, end - _CHUNK_TAIL_CHARS) : end]
+        member.scanned_hash = hash(output[: end - len(member.scanned_tail)])
 
     def note_text(self, text: str) -> None:
         """The model wrote *text*: seen once the current batch ends."""
@@ -898,6 +1095,7 @@ class BatchWindow:
         self._absorb()
         self._open.clear()
         self._overflowed = False
+        self._unrecorded.clear()
 
     def refusal_for(
         self, call_id: str, klass: str, extra_write_commands: tuple[str, ...] = ()
@@ -909,15 +1107,15 @@ class BatchWindow:
         read or a creator (with a complete :attr:`seen` set), or a returned peer
         that is not a plain write printed that token beyond its own arguments
         (proof). A to-the-second time refuses
-        only on proof. Never raises.
+        only on proof. Never raises: a write it cannot judge is refused.
         """
         if klass != WRITE:
             return None
         try:
             return self._refusal(liveness_key(call_id), extra_write_commands)
         except Exception:
-            logger.debug("batch guard: could not judge a write", exc_info=True)
-            return None
+            logger.warning("batch guard: could not judge a write; refusing it", exc_info=True)
+            return UNJUDGED_REFUSAL
 
     def _refusal(self, key: str, extra_write_commands: tuple[str, ...]) -> str | None:
         member = self._members.get(key)
@@ -1003,17 +1201,22 @@ def note_dispatched(window: BatchWindow | None, event: Any) -> None:
     """Feed a ``tool_call`` (or its refinement) into *window*. Never raises."""
     if window is None:
         return
+    call_id = ""
     try:
+        call_id = str(getattr(event, "tool_call_id", "") or "")
         command = _command_of(event) if _is_shell_call(event) else ""
         window.dispatched(
-            str(getattr(event, "tool_call_id", "") or ""),
+            call_id,
             classify(event),
             command,
             text=_input_text(event),
             creator=is_creator(event),
+            edit=is_file_edit(event),
+            paths=_edit_paths(event) if is_file_edit(event) else frozenset(),
         )
     except Exception:
-        logger.debug("batch guard: could not classify a tool call", exc_info=True)
+        logger.warning("batch guard: could not classify a tool call", exc_info=True)
+        window.mark_unrecorded(call_id)
 
 
 def note_text(window: BatchWindow | None, text: Any) -> None:
@@ -1079,16 +1282,24 @@ def update_text(update: Any) -> str:
 
 
 #: Refusal reasons a transport keeps for the caller of ``approve_tool`` to read.
-#: An entry is taken once; a caller that never asks leaves at most this many.
+#: An entry is taken once; a caller that never asks leaves at most this many per store.
 MAX_KEPT_REFUSALS = 64
 
+#: (transport attribute, transport read method) per refuser. Separate stores keep a
+#: floor refusal from being read as a guard refusal by consumers that settle by cause.
+BATCH_REFUSALS = ("_batch_refusals", "take_batch_refusal")
+FLOOR_REFUSALS = ("_floor_refusals", "take_floor_refusal")
 
-def _keep_refusal(transport: Any, request_id: Any, reason: str) -> None:
-    kept = getattr(transport, "_batch_refusals", None)
+
+def keep_refusal(
+    transport: Any, request_id: Any, reason: str, *, store: tuple[str, str] = BATCH_REFUSALS
+) -> None:
+    attr = store[0]
+    kept = getattr(transport, attr, None)
     if not isinstance(kept, dict):
         kept = {}
         try:
-            transport._batch_refusals = kept
+            setattr(transport, attr, kept)
         except Exception:
             return
     key = _refusal_key(request_id)
@@ -1096,6 +1307,9 @@ def _keep_refusal(transport: Any, request_id: Any, reason: str) -> None:
         return
     while len(kept) >= MAX_KEPT_REFUSALS:
         kept.pop(next(iter(kept)))
+        logger.debug(
+            "dropped the oldest kept refusal reason in %s (cap %d)", attr, MAX_KEPT_REFUSALS
+        )
     kept[key] = reason
 
 
@@ -1106,22 +1320,26 @@ def _refusal_key(request_id: Any) -> str:
     return liveness_key(str(request_id))
 
 
-def take_refusal(transport: Any, request_id: Any) -> str | None:
-    """The guard's reason for refusing *request_id* on *transport*, taken once.
+def take_refusal(
+    transport: Any, request_id: Any, *, store: tuple[str, str] = BATCH_REFUSALS
+) -> str | None:
+    """The reason kept in *store* for refusing *request_id* on *transport*, taken once.
 
     ``approve_tool`` answers a guard refusal with ``False``, as it answers a
     security-floor refusal; a caller that settles requests by cause
-    (``tool_permission``) reads the reason here to tell the two apart."""
-    kept = getattr(transport, "_batch_refusals", None)
+    (``tool_permission``) reads the guard's store here to tell the two apart."""
+    kept = getattr(transport, store[0], None)
     if not isinstance(kept, dict):
         return None
     reason = kept.pop(_refusal_key(request_id), None)
     return reason if isinstance(reason, str) else None
 
 
-def take_client_refusal(client: Any, request_id: Any) -> str | None:
-    """This guard's reason for the approval of *request_id* ``client`` just refused,
-    taken once, or ``None``.
+def take_client_refusal(
+    client: Any, request_id: Any, *, store: tuple[str, str] = BATCH_REFUSALS
+) -> str | None:
+    """The reason kept in *store* for the approval of *request_id* ``client`` just
+    refused, taken once, or ``None``.
 
     The single owner of asking a client for its kept reason: a provider that wraps
     the transport forwards ``take_batch_refusal`` to the transport holding the
@@ -1129,7 +1347,7 @@ def take_client_refusal(client: Any, request_id: Any) -> str | None:
     is read as nothing. Both the audit consumers (through :func:`refusal_outcome`)
     and ``tool_permission`` call this rather than repeat the steps.
     """
-    take = getattr(client, "take_batch_refusal", None)
+    take = getattr(client, store[1], None)
     if take is None:
         return None
     reason = take(request_id)
@@ -1150,7 +1368,7 @@ def refusal_outcome(reason: str | None) -> tuple[str, dict[str, str] | None]:
     if reason is not None:
         return OUTCOME_REJECTED_BATCH_GUARD, {
             "mechanism": AUDIT_MECHANISM,
-            "cause": DENY_CAUSE_BATCH_READ_WRITE,
+            "cause": cause_for(reason),
         }
     from kiro_crew.permission_floor import OUTCOME_REJECTED_TRANSPORT_FLOOR
 
@@ -1200,6 +1418,38 @@ def note_printed(window: BatchWindow | None, call_id: str, output: Any = "") -> 
 
 # ── Approval ──
 
+#: KAS runs the calls of one batch in no fixed order, so a shell command can start
+#: before a file write announced ahead of it has finished. KAS also asks one
+#: permission at a time, so holding the command until the write lands would
+#: block the write's own request; the command is refused instead.
+# shortcut: KAS only, where the race was measured; drop the rule once KAS runs a
+# batch's mutating calls in order.
+
+#: The refusal for a shell command batched after an unfinished file write.
+WRITE_RUN_REFUSAL = (
+    "Blocked by the batch guard: the file write in this same step has not finished. "
+    "Nothing ran. Run this command again in your next step."
+)
+
+
+def cause_for(reason: str) -> str:
+    """The deny cause of a batch-guard refusal *reason*."""
+    if reason == WRITE_RUN_REFUSAL:
+        return DENY_CAUSE_BATCH_WRITE_RUN
+    return DENY_CAUSE_BATCH_READ_WRITE
+
+
+def _backend_of(transport: Any) -> str:
+    """The ACP backend id of a client (``backend``) or a session handle (its
+    runtime's ``acp_backend``)."""
+    try:
+        value = getattr(transport, "backend", None)
+        if not isinstance(value, str):
+            value = getattr(getattr(transport, "_runtime", None), "acp_backend", None)
+    except Exception:
+        value = None
+    return value if isinstance(value, str) else ""
+
 
 def guard_settings() -> tuple[bool, tuple[str, ...]]:
     """``(enabled, extra write-command prefixes)`` from the ``hooks`` section.
@@ -1243,23 +1493,45 @@ async def screen_approval(transport: Any, event: Any) -> str | None:
     # Every approval, a read's included, refreshes the call's own member: the
     # permission request may resolve a tool its tool_call frame named only by
     # server, and a later write in the batch is judged against that.
+    key = liveness_key(call_id)
+    # A call whose arguments could not be recorded cannot be judged: a write
+    # among them is refused (fail closed), not judged on a stale or missing record.
+    unjudged = key in window._unrecorded
     try:
         command = _command_of(event) if _is_shell_call(event) else ""
         window.refresh(
             call_id, classify(event), command, text=_input_text(event), creator=is_creator(event)
         )
     except Exception:
-        logger.debug("batch guard: could not refresh a member", exc_info=True)
-    if len(window) < 2:
+        logger.warning("batch guard: could not refresh a member", exc_info=True)
+        unjudged = True
+    member = key in window._members
+    if not member and not unjudged:
         return None
-    if liveness_key(call_id) not in window._members:
+    # An unrecorded call's batch is the calls still open beside it: a finished
+    # batch's members do not make a solo call batched.
+    if (len(window) - 1 if member else len(window._open)) < 1:
         return None
     enabled, extra_write_commands = await asyncio.to_thread(guard_settings)
     if not enabled:
         return None
-    reason = window.refusal_for(
-        call_id, classify(event, extra_write_commands), extra_write_commands
-    )
+    reason: str | None
+    if (
+        _backend_of(transport) == ACP_BACKEND_KAS
+        and _is_shell_call(event)
+        and window.open_edit_before(call_id)
+    ):
+        reason = WRITE_RUN_REFUSAL
+    elif unjudged:
+        try:
+            klass = classify(event, extra_write_commands)
+        except Exception:
+            klass = WRITE
+        reason = UNJUDGED_REFUSAL if klass == WRITE else None
+    else:
+        reason = window.refusal_for(
+            call_id, classify(event, extra_write_commands), extra_write_commands
+        )
     if reason is None:
         return None
     from kiro_crew.deny_notice import steer_refusal_notice
@@ -1269,7 +1541,7 @@ async def screen_approval(transport: Any, event: Any) -> str | None:
             transport,
             str(getattr(event, "title", "") or ""),
             reason,
-            cause=DENY_CAUSE_BATCH_READ_WRITE,
+            cause=cause_for(reason),
         )
     except asyncio.CancelledError:
         # A cancel here skips the caller's reject, and an unanswered permission
@@ -1292,7 +1564,7 @@ async def screen_approval(transport: Any, event: Any) -> str | None:
         raise
     except Exception:
         logger.debug("batch guard: notice steer failed; the reject still runs", exc_info=True)
-    _keep_refusal(transport, getattr(event, "request_id", ""), reason)
+    keep_refusal(transport, getattr(event, "request_id", ""), reason)
     # A refused call never runs, and its own terminal update may never arrive:
     # settle it here, so the write the model resends alone starts a new batch.
     window.settled(call_id)
@@ -1319,7 +1591,7 @@ def audit_refusal(event: Any, reason: str, *, request_id: str | int = "") -> Non
             metadata={
                 "reason": permission_floor.loggable_reason(reason),
                 "mechanism": AUDIT_MECHANISM,
-                "cause": DENY_CAUSE_BATCH_READ_WRITE,
+                "cause": cause_for(reason),
             },
         )
     except Exception:
@@ -1369,6 +1641,29 @@ def _glob_matches(pattern: str, resource: str, *, unread: bool) -> bool:
     """
     if _UNREAD_GLOB_CHARACTERS.intersection(pattern):
         return unread
+    if len(pattern) > _MEMO_MAX_CHARS or len(resource) > _MEMO_MAX_CHARS:
+        return _glob_match_steps(pattern, resource)[0]
+    return _read_glob_matches(pattern, resource)
+
+
+#: The longest pattern or resource :func:`_read_glob_matches` keeps. A resource is
+#: an MCP server's own tool name, so an oversized one is matched uncached instead
+#: of pinning its text in the gateway: the cache then holds at most 4096 pairs of
+#: this size.
+_MEMO_MAX_CHARS = 256
+
+
+@functools.lru_cache(maxsize=4096)
+def _read_glob_matches(pattern: str, resource: str) -> bool:
+    """:func:`_glob_match_steps`'s answer alone, memoized.
+
+    A pure function of its two strings: it reads no file, setting or clock, so a
+    cached answer is the answer. Each new session's projection matches the same
+    hook and policy patterns against the same tool names again; the cache keeps
+    that work to the first session. Bounded in entries and, through its caller,
+    in the length of each string (:data:`_MEMO_MAX_CHARS`). The grant decision
+    built on it (:func:`_auto_approved`) is not cached.
+    """
     return _glob_match_steps(pattern, resource)[0]
 
 

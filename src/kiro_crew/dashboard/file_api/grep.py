@@ -11,7 +11,6 @@ import shutil
 import subprocess
 import threading
 import time
-import zipfile
 from pathlib import PurePath
 from typing import TYPE_CHECKING
 
@@ -58,6 +57,7 @@ if TYPE_CHECKING:
         platform_compat,
         popen_limited,
         read_bounded_json,
+        read_workbook_rows,
         redact,
         redact_log_via_context,
         redact_path_segments,
@@ -65,7 +65,6 @@ if TYPE_CHECKING:
         safe_read_prefix,
         sandbox_credential_targets,
         validate_provider_executable,
-        vet_zip_inventory_bytes,
         wrap_argv,
     )
 
@@ -135,7 +134,7 @@ def _grep_sensitive_globs(root: str) -> list[str]:
     return args
 
 
-def _grep_hit(path: str, line: int, preview: str, label: str = "") -> dict:
+def _grep_hit(path: str, line: int, preview: str, label: str = "", query: str = "") -> dict:
     """One result row.
 
     ``label`` names the location INSIDE a document; a text hit has none.
@@ -149,16 +148,32 @@ def _grep_hit(path: str, line: int, preview: str, label: str = "") -> dict:
     credential-shaped, which is why the file API's listings redact paths too. The
     sensitive-path fence covers credential STORES, not a secret pasted into an
     ordinary file. Redaction runs BEFORE the cut: half a token matches no pattern.
+
+    ``query`` is the text the search matched. A match that does not fit inside the
+    first ``_GREP_PREVIEW_CHARS`` characters of a long line (a minified script, a
+    log line, a long paragraph) would otherwise leave a preview that does not
+    contain it, so the window then starts a fifth of the cap before the match and a
+    leading ``…`` says the head was dropped. It is found in the REDACTED text with
+    the searches' own rule (a literal, case-folded); a match the redactor removed,
+    or a fold that changes the text's length, keeps the head cut.
     """
     from kiro_crew.security import redact as redact_composed
 
     safe = redact_composed(preview.rstrip("\r\n"))
+    shown = safe[:_GREP_PREVIEW_CHARS]
+    if query:
+        folded = safe.lower()
+        needle = query.lower()
+        found = folded.find(needle) if len(folded) == len(safe) else -1
+        start = found - _GREP_PREVIEW_CHARS // 5
+        if found >= 0 and found + len(needle) > _GREP_PREVIEW_CHARS and start > 0:
+            shown = "…" + safe[start : start + _GREP_PREVIEW_CHARS - 1]
     hit: dict = {
         # Segment-wise so two paths that both redact to a tag stay two rows; a
         # clean path is returned byte-for-byte.
         "file": redact_path_segments(path, redact),
         "line": line,
-        "preview": safe[:_GREP_PREVIEW_CHARS],
+        "preview": shown,
     }
     if label:
         from kiro_crew.security import redact as redact_composed
@@ -288,7 +303,7 @@ def _grep_rg_teardown(
         pass  # already reaped; raising here would cost the caller its answer
 
 
-def _grep_rg_hit_of(record_line: str) -> dict | None:
+def _grep_rg_hit_of(record_line: str, query: str = "") -> dict | None:
     """One ``rg --json`` line as a hit, or None when it is not a reportable match."""
     try:
         record = json.loads(record_line)
@@ -302,7 +317,7 @@ def _grep_rg_hit_of(record_line: str) -> dict | None:
     if not path or is_sensitive_path(path):
         return None
     text = (data.get("lines") or {}).get("text") or ""
-    return _grep_hit(path, int(data.get("line_number", 0)), text)
+    return _grep_hit(path, int(data.get("line_number", 0)), text, query=query)
 
 
 def _grep_rg(root: str, query: str, deadline: float) -> tuple[list[dict], bool] | None:
@@ -407,7 +422,7 @@ def _grep_rg(root: str, query: str, deadline: float) -> tuple[list[dict], bool] 
             if record_line == _GREP_RG_OVERSIZE:
                 oversize += 1
                 continue
-            hit = _grep_rg_hit_of(record_line)
+            hit = _grep_rg_hit_of(record_line, query)
             if hit is not None:
                 out.append(hit)
         if capped:
@@ -497,80 +512,45 @@ def _grep_python(root: str, query: str, deadline: float) -> tuple[list[dict], bo
             # By "\n" alone, as ripgrep counts: `splitlines` also breaks on \f, \v, a bare \r.
             for number, line in enumerate(raw.decode("utf-8", errors="replace").split("\n"), 1):
                 if pattern.search(line):
-                    out.append(_grep_hit(full, number, line))
+                    out.append(_grep_hit(full, number, line, query=query))
                     break
     return out, False
 
 
 def _grep_xlsx_segments(data: bytes, path: str, deadline: float) -> _DocSegments:
-    """One workbook as ``("Sheet1 · row 12", row text)`` segments.
+    """One workbook as ``("Sheet1 · row 12", row text)`` segments, cells joined by tabs.
 
-    Two gates run BEFORE openpyxl sees the bytes, because it opens the container
-    itself: the shared inventory vet bounds the declared member count, and the
-    ``infolist()`` sum bounds expansion, which the first does not. Both are the
-    sheet endpoint's own ceilings, not a second spelling of them. Neither bounds
-    TIME, and the character cap cannot see an EMPTY row, so the row loop also
-    watches the deadline: a workbook of millions of empty rows is one small
-    member that yields no text.
+    The walk is :func:`kiro_crew.workbook_rows.read_workbook_rows`, the one the
+    Knowledge Library reads workbooks with: it vets the archive against the sheet
+    endpoint's own ceilings before openpyxl sees the bytes, builds each row inside
+    ``_GREP_DOC_MAX_CHARS`` and watches the deadline, which the character cap
+    cannot see on a workbook of millions of empty rows. A refused or unreadable
+    workbook is a settled answer, not a short read. Rows read before a mid-read
+    failure are real and kept, and the answer says it is short. Each sheet title
+    is redacted whole before the walk bounds it for the row labels, because a
+    token cut short matches no pattern and ``_grep_hit`` would pass the cut piece.
     """
+    from kiro_crew.security import redact as redact_composed
+
     try:
-        vet_zip_inventory_bytes(data, max_members=_SHEET_MAX_MEMBERS)
-    except ZipInventoryRejected:
-        return (), True  # refused by policy: a settled answer, not a short read
-    try:
-        with zipfile.ZipFile(io.BytesIO(data)) as probe:
-            if sum(i.file_size for i in probe.infolist()) > _SHEET_MAX_EXPANDED_BYTES:
-                logger.warning("file_grep: workbook %s expands too large; skipped", path)
-                return (), True
-    except (OSError, zipfile.BadZipFile):
-        return (), True
-    # Imported only past both ceilings: ~100ms of parser setup that a refusal
-    # should not pay for.
-    try:
-        import openpyxl
-    except ImportError:
-        return (), True
-    try:
-        book = openpyxl.load_workbook(io.BytesIO(data), read_only=True, data_only=True)
+        walk = read_workbook_rows(
+            io.BytesIO(data),
+            deadline=deadline,
+            max_chars=_GREP_DOC_MAX_CHARS,
+            separator="\t",
+            stride=_GREP_ROW_DEADLINE_STRIDE,
+            scrub_title=redact_composed,
+            max_members=_SHEET_MAX_MEMBERS,
+            max_expanded_bytes=_SHEET_MAX_EXPANDED_BYTES,
+        )
+    except (ZipInventoryRejected, ImportError):
+        return (), True  # refused by policy, or no reader installed
     except Exception:
         logger.warning("file_grep: cannot read workbook %s", path, exc_info=True)
         return (), True
-    segments: list[tuple[str, str]] = []
-    budget = _GREP_DOC_MAX_CHARS
-    whole = True
-    try:
-        for sheet in book.worksheets:
-            for index, row in enumerate(sheet.iter_rows(values_only=True), 1):
-                if index % _GREP_ROW_DEADLINE_STRIDE == 0 and time.monotonic() >= deadline:
-                    return tuple(segments), False
-                # The row is assembled INSIDE the remaining budget, never joined
-                # first and capped after: openpyxl hands back the same shared
-                # string for every cell that references it, so a wide row is N
-                # references until a join makes it N copies -- and the expansion
-                # gate counts the string once, as one zip member.
-                cells: list[str] = []
-                for cell in row:
-                    if cell is None:
-                        continue
-                    piece = str(cell)
-                    if len(piece) >= budget:
-                        cells.append(piece[:budget])
-                        budget = 0
-                        break
-                    cells.append(piece)
-                    budget -= len(piece) + 1  # the tab that joins it
-                if not cells:
-                    continue
-                segments.append((f"{sheet.title} · row {index}", "\t".join(cells)))
-                if budget <= 0:
-                    return tuple(segments), False  # a match past the cap is hidden
-    except Exception:
-        # The rows already collected are real, but the reader did not see the rest.
-        logger.warning("file_grep: workbook %s failed mid-read", path, exc_info=True)
-        whole = False
-    finally:
-        book.close()
-    return tuple(segments), whole
+    if walk.failure is not None:
+        logger.warning("file_grep: workbook %s failed mid-read", path, exc_info=walk.failure)
+    return tuple(walk.rows), not walk.cut and walk.failure is None
 
 
 def _grep_pdf_segments(data: bytes, path: str, deadline: float) -> PdfExtraction:
@@ -709,7 +689,7 @@ def _grep_docs(root: str, query: str, deadline: float, taken: int) -> tuple[list
                 line_start = text.rfind("\n", 0, position) + 1
                 line_end = text.find("\n", position)
                 preview = text[line_start:] if line_end < 0 else text[line_start:line_end]
-                out.append(_grep_hit(full, 0, preview.strip(), label=label))
+                out.append(_grep_hit(full, 0, preview.strip(), label=label, query=query))
                 break
     return out, skipped, doc_truncated
 

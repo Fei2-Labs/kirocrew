@@ -1,7 +1,7 @@
 """The Instances routes that read a connected peer, and the proxy to it.
 
-The proxy path policy, the peer's capabilities, approval state and versions, its live
-session list, the redaction of a peer's replies, and ``api_instances_proxy``.
+The proxy path policy, the peer's capabilities, approval state, versions and bots, its
+live session list, the redaction of a peer's replies, and ``api_instances_proxy``.
 
 Owner of :mod:`kiro_crew.dashboard.handlers_instances`, which is its only import path:
 callers and tests reach every name here as ``handlers_instances.<name>``.
@@ -13,7 +13,7 @@ import asyncio
 import json
 import logging
 import re
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 from urllib.parse import unquote
 
 from aiohttp import web
@@ -282,8 +282,7 @@ def _cap_rows(payload: object, fields: dict[str, int]) -> list[dict[str, object]
     Allowlist, not passthrough: the browser gets the keys this gateway knows how
     to render and nothing else, so a peer on a build with extra fields cannot
     inject content into a picker. ``context_window`` is the one numeric field and
-    is coerced rather than clamped — a bogus value reads as "unknown", which the
-    frontend already handles by falling back to the reference window.
+    is coerced rather than clamped — a bogus value reads as "unknown" (0).
     """
     if not isinstance(payload, list):
         return []
@@ -344,6 +343,21 @@ async def api_instances_capabilities(request: web.Request) -> web.Response:
         _audit("capabilities", "denied", error="instances manager unavailable")
         return _manager_unavailable_response()
 
+    body = await read_peer_capabilities(mgr, instance_id)
+    # The remote pre-session picker can offer these levels before a live slot
+    # reports its config. Keep the hub's POST allowlist in sync with that offer.
+    if body["version_match"] and body["effort_levels"]:
+        body["effort_levels"] = register_reasoning_effort_values(body["effort_levels"])
+    _audit("capabilities", "success", request_id=instance_id)
+    return web.json_response(body)
+
+
+async def read_peer_capabilities(mgr: Any, instance_id: str) -> dict[str, Any]:
+    """The ``/capabilities`` reply body for *instance_id*, read through *mgr*.
+
+    Every peer string is clamped and redacted here. Also read by ``crew_list``
+    (``dashboard/handlers/remote_crew_list.py``), which shows a subset.
+    """
     paths = ("/api/version", "/api/agents", "/api/models", "/api/effort-levels", "/api/workspaces")
     results = await asyncio.gather(
         *(mgr.peer_capability(instance_id, path) for path in paths),
@@ -389,59 +403,51 @@ async def api_instances_capabilities(request: web.Request) -> web.Response:
     )
     version_match = versions_compatible(kiro_crew.__version__, peer_version)
     behind = _remote_is_behind(kiro_crew.__version__, peer_version)
-    # The remote pre-session picker can offer these levels before a live slot
-    # reports its config. Keep the hub's POST allowlist in sync with that offer.
-    if version_match and effort_levels:
-        effort_levels = register_reasoning_effort_values(effort_levels)
-
-    _audit("capabilities", "success", request_id=instance_id)
-    return web.json_response(
-        {
-            "instance_id": instance_id,
-            "version": peer_version,
-            "local_version": kiro_crew.__version__,
-            # The major.minor version gate, surfaced so the UI
-            # can explain a refusal BEFORE the user types a message rather than
-            # after their first send fails.
-            "version_match": version_match,
-            # Exact-version skew, independent of the compatibility gate above:
-            # a patch-behind peer still chats, but the header says it is behind.
-            "behind": behind,
-            # Mirror of behind: the peer runs a strictly newer build.
-            "ahead": _remote_is_behind(peer_version, kiro_crew.__version__),
-            "agents": _cap_rows(
-                _cap_list(agents_payload, "agents"),
-                {"name": 128, "description": _CAP_MAX_STR, "scope": 32, "model": 128},
-            ),
-            # What answers when the bound session has picked nothing. A local
-            # session falls back to THIS machine's default agent, which for a
-            # peer-bound session would name a crew the peer may not have — so the
-            # shelf needs the peer's own default to render honestly before the
-            # first pick.
-            "default_agent": (
-                _cap_str(agents_payload.get("default_agent"), 128)
-                if isinstance(agents_payload, dict)
-                else ""
-            ),
-            "models": _cap_rows(
-                _cap_list(raw.get("models"), "models"),
-                {
-                    "model_name": 128,
-                    "display_name": 128,
-                    "description": _CAP_MAX_STR,
-                    "context_window": 0,
-                },
-            ),
-            "effort_levels": effort_levels,
-            "workspaces": workspaces,
-            "default_workspace": (
-                _cap_str(workspaces_payload.get("default"), 128)
-                if isinstance(workspaces_payload, dict)
-                else ""
-            ),
-            "unavailable": unavailable,
-        }
-    )
+    return {
+        "instance_id": instance_id,
+        "version": peer_version,
+        "local_version": kiro_crew.__version__,
+        # The major.minor version gate, surfaced so the UI
+        # can explain a refusal BEFORE the user types a message rather than
+        # after their first send fails.
+        "version_match": version_match,
+        # Exact-version skew, independent of the compatibility gate above:
+        # a patch-behind peer still chats, but the header says it is behind.
+        "behind": behind,
+        # Mirror of behind: the peer runs a strictly newer build.
+        "ahead": _remote_is_behind(peer_version, kiro_crew.__version__),
+        "agents": _cap_rows(
+            _cap_list(agents_payload, "agents"),
+            {"name": 128, "description": _CAP_MAX_STR, "scope": 32, "model": 128},
+        ),
+        # What answers when the bound session has picked nothing. A local
+        # session falls back to THIS machine's default agent, which for a
+        # peer-bound session would name a crew the peer may not have — so the
+        # shelf needs the peer's own default to render honestly before the
+        # first pick.
+        "default_agent": (
+            _cap_str(agents_payload.get("default_agent"), 128)
+            if isinstance(agents_payload, dict)
+            else ""
+        ),
+        "models": _cap_rows(
+            _cap_list(raw.get("models"), "models"),
+            {
+                "model_name": 128,
+                "display_name": 128,
+                "description": _CAP_MAX_STR,
+                "context_window": 0,
+            },
+        ),
+        "effort_levels": effort_levels,
+        "workspaces": workspaces,
+        "default_workspace": (
+            _cap_str(workspaces_payload.get("default"), 128)
+            if isinstance(workspaces_payload, dict)
+            else ""
+        ),
+        "unavailable": unavailable,
+    }
 
 
 async def api_instances_approval_state(request: web.Request) -> web.Response:
@@ -559,6 +565,64 @@ async def api_instances_versions(request: web.Request) -> web.Response:
         )
     _audit("versions", "success")
     return web.json_response({"local_version": local, "instances": rows})
+
+
+async def api_instances_bots(request: web.Request) -> web.Response:
+    """GET /api/instances/bots — the bots on every CONNECTED crew, for the Bots page.
+
+    The page lists them in a section of their own, one group per crew, so a user
+    who remembers a bot but not which crew hosts it finds it in one place. One
+    ``/api/agents`` read per connected crew through
+    :meth:`SshTunnelManager.peer_capability`, the closed-path carrier the crew
+    window's header already reads that roster through, run concurrently: no
+    carrier path and no proxy prefix is added. A crew whose read fails carries the
+    carrier's code in ``error`` and no bots, so the page can say so rather than
+    leave the crew out. The rows are the crew's roster up to the row cap, not the
+    subset its own Bots page lists by default (they carry none of the fields that
+    page filters on); the rows past the cap are counted in ``omitted``.
+
+    Owner-only through ``_guard``: the reads run on each peer with the owner's
+    manager-held credential.
+    """
+    denied = _guard(request, "bots")
+    if denied is not None:
+        return denied
+    state: DashboardState = request.app["state"]
+    mgr = getattr(state, "instances_manager", None)
+    if mgr is None:
+        _audit("bots", "success", request_id="no-manager")
+        return web.json_response({"crews": []})
+    connected = [
+        iid
+        for iid, st in mgr.status_all().items()
+        if getattr(st, "state", None) is TunnelState.CONNECTED
+    ]
+    results = await asyncio.gather(
+        *(mgr.peer_capability(iid, "/api/agents") for iid in connected),
+        return_exceptions=True,
+    )
+    crews: list[dict[str, object]] = []
+    for iid, outcome in zip(connected, results):
+        bots: list[dict[str, object]] = []
+        read_error = ""
+        omitted = 0
+        if isinstance(outcome, BaseException):
+            logger.info("Peer bots read on %s raised (%s)", iid, type(outcome).__name__)
+            read_error = "capability_unreachable"
+        else:
+            ok, payload = outcome
+            if ok:
+                rows = _cap_list(payload, "agents")
+                bots = _cap_rows(rows, {"name": 128, "display_name": 128})
+                if isinstance(rows, list):
+                    omitted = max(0, len(rows) - _CAP_MAX_ROWS)
+            else:
+                read_error = (
+                    _cap_str(payload.get("code"), 64) if isinstance(payload, dict) else ""
+                ) or "capability_error"
+        crews.append({"id": iid, "bots": bots, "error": read_error, "omitted": omitted})
+    _audit("bots", "success")
+    return web.json_response({"crews": crews})
 
 
 #: Every field ``useInstanceSessions.ts`` reads off a peer slot, with the clamp
@@ -679,6 +743,11 @@ def _clean_peer_slot(row: object) -> dict[str, object] | None:
     # reads it. Only a real ``True`` counts: a string or number is dropped.
     if row.get("crew_mode_root") is True:
         out["crew_mode_root"] = True
+    # The peer's ``slack.show_in_session_list`` stamp on a Slack-born row, so this
+    # dashboard's person list leaves it out as the peer's own list does. Only a real
+    # ``True`` counts, and it can only hide the peer's own row.
+    if row.get("slack_list_hidden") is True:
+        out["slack_list_hidden"] = True
     return out
 
 
@@ -694,7 +763,12 @@ class PeerSlotsUnavailable(Exception):
     """
 
     def __init__(
-        self, code: str, message: str, status: int, audit_detail: str, outcome: str = "failure"
+        self,
+        code: str,
+        message: str,
+        status: int,
+        audit_detail: str,
+        outcome: str = "failure",
     ) -> None:
         super().__init__(message)
         self.code = code
@@ -904,6 +978,14 @@ async def api_instances_chat_slots(request: web.Request) -> web.Response:
         return _owner_denial_response(request, "remote-crew session list is owner-only")
     state: DashboardState = request.app["state"]
     instance_id = request.match_info.get("id", "")
+    # An id naming no registered crew is the caller's mistake, not a peer that is
+    # down: answer 404 as the status and restart routes do, rather than the 503
+    # the tunnel lookup gives for a crew it has no forward to.
+    # No manager keeps its own 503 from read_peer_slots below.
+    has_manager = getattr(state, "instances_manager", None) is not None
+    if has_manager and await asyncio.to_thread(_registry(state).get, instance_id) is None:
+        _audit("chat_slots", "denied", request_id=instance_id, error="not found")
+        return web.json_response({"error": "not found", "code": "instance_not_found"}, status=404)
     try:
         peer = await read_peer_slots(state, instance_id)
     except PeerSlotsUnavailable as e:
@@ -1042,7 +1124,8 @@ async def api_instances_proxy(request: web.Request) -> web.StreamResponse:
     if request.method.upper() not in _PROXY_METHODS:
         _audit("proxy", "denied", request_id=instance_id, error="method not allowed")
         return web.json_response(
-            {"error": "method not allowed", "code": "proxy_method_not_allowed"}, status=405
+            {"error": "method not allowed", "code": "proxy_method_not_allowed"},
+            status=405,
         )
     # The forwarded path is the CANONICAL one this returns, never the raw
     # match_info: vetting one string and sending another is the gap that let a
@@ -1114,9 +1197,17 @@ async def api_instances_proxy(request: web.Request) -> web.StreamResponse:
                 async for chunk in upstream.content.iter_any():
                     raw += chunk
                     if len(raw) > PROXY_REDACT_BUFFER_MAX_BYTES:
-                        _audit("proxy", "denied", request_id=instance_id, error="reply too large")
+                        _audit(
+                            "proxy",
+                            "denied",
+                            request_id=instance_id,
+                            error="reply too large",
+                        )
                         return web.json_response(
-                            {"error": "peer reply too large", "code": "proxy_reply_too_large"},
+                            {
+                                "error": "peer reply too large",
+                                "code": "proxy_reply_too_large",
+                            },
                             status=502,
                         )
                 try:
@@ -1124,7 +1215,12 @@ async def api_instances_proxy(request: web.Request) -> web.StreamResponse:
                         _redact_peer_payload, raw.decode("utf-8", "replace")
                     )
                 except ProxyReplyUnredactable:
-                    _audit("proxy", "denied", request_id=instance_id, error="reply unredactable")
+                    _audit(
+                        "proxy",
+                        "denied",
+                        request_id=instance_id,
+                        error="reply unredactable",
+                    )
                     return web.json_response(
                         {
                             "error": "peer reply could not be redacted",
@@ -1185,7 +1281,12 @@ async def api_instances_proxy(request: web.Request) -> web.StreamResponse:
                     if len(pending) > PROXY_REDACT_BUFFER_MAX_BYTES:
                         # Fail closed: an event too large to redact is dropped
                         # with the rest of the stream, never forwarded raw.
-                        _audit("proxy", "partial", request_id=instance_id, error="event too large")
+                        _audit(
+                            "proxy",
+                            "partial",
+                            request_id=instance_id,
+                            error="event too large",
+                        )
                         return resp
                 if pending:
                     tail = pending.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
@@ -1193,7 +1294,10 @@ async def api_instances_proxy(request: web.Request) -> web.StreamResponse:
                         await resp.write(await _redact_sse_event_async(tail))
                     except ProxyReplyUnredactable:
                         _audit(
-                            "proxy", "partial", request_id=instance_id, error="event unredactable"
+                            "proxy",
+                            "partial",
+                            request_id=instance_id,
+                            error="event unredactable",
                         )
                         return resp
             except ConnectionResetError:
@@ -1206,7 +1310,12 @@ async def api_instances_proxy(request: web.Request) -> web.StreamResponse:
                 # that just refused a write raises again, and that second
                 # exception escapes the handler. There is also nothing to audit
                 # as a success — the response never completed.
-                _audit("proxy", "partial", request_id=instance_id, error="client disconnected")
+                _audit(
+                    "proxy",
+                    "partial",
+                    request_id=instance_id,
+                    error="client disconnected",
+                )
                 return resp
             await resp.write_eof()
             _audit("proxy", "success", request_id=instance_id)

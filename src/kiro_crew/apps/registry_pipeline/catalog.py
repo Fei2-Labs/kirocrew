@@ -9,6 +9,7 @@ row an install or an update acts on.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import platform as _platform
 import re
@@ -30,17 +31,23 @@ from kiro_crew.apps.registry_pipeline.caches import (
     _installed_manifest_cache_path,
     _manifest_cache_path,
     _manifest_negative_cache_path,
+    _manifest_source_coordinates,
     _read_external_registry_cache,
+    _read_installed_manifest_cache,
+    _read_manifest_cache,
 )
 from kiro_crew.apps.registry_pipeline.checkout import _communicate_with_timeout
+from kiro_crew.apps.registry_pipeline.gh_credential import _github_https_repo
 from kiro_crew.apps.registry_pipeline.git_targets import (
     _FETCH_CAUSE_OTHER,
+    _GH_FETCH_CAUSES,
     _entry_git_url,
     _git_target_is_unsupported,
     _git_url_host,
     _normalize_git_target,
     _public_registry_name,
     _same_git_target,
+    _same_git_url_text,
     _strip_git_target_userinfo,
 )
 from kiro_crew.apps.registry_pipeline.indexes import (
@@ -49,23 +56,300 @@ from kiro_crew.apps.registry_pipeline.indexes import (
     _load_external_registries,
     _registry_fetch_failure,
 )
-from kiro_crew.apps.registry_pipeline.manifests import _resolve_manifest
+from kiro_crew.apps.registry_pipeline.manifests import (
+    _REGISTRY_ROW_KEYS,
+    _SSH_SIGN_IN_REFUSED,
+    _merge_manifest,
+    _resolve_manifest,
+)
 from kiro_crew.apps.registry_pipeline.sources import (
     _edition_registry_rows,
     _effective_registries,
     _is_pinned_registry_move,
     _load_registry_file,
 )
-from kiro_crew.apps.registry_pipeline.store_art import _prewarm_owner_tier_store_assets
+from kiro_crew.apps.registry_pipeline.store_art import (
+    _PREWARM_ROW_FIELDS,
+    _prewarm_owner_tier_store_assets,
+    _slim_prewarm_row,
+)
 from kiro_crew.apps.registry_pipeline.subprocess_env import _detect_probe_env
 from kiro_crew.apps.version import parse_version as _parse_version
 from kiro_crew.sandbox import (
+    app_backend_secret_mask_targets,
     create_subprocess_limited,
     sandboxed_spawn_argv,
     sandboxed_spawn_argv_async,
 )
 
 logger = logging.getLogger(_FACADE)
+
+# A manifest cache miss spawns a ``git clone``; on Windows asyncio's CreateProcess
+# runs on the loop thread, so an unbounded burst stalls the loop past its watchdog.
+_MANIFEST_RESOLVE_CONCURRENCY = 8
+
+
+async def _gather_bounded(entries: list[Any], resolve: Any) -> list[Any]:
+    gate = asyncio.Semaphore(_MANIFEST_RESOLVE_CONCURRENCY)
+
+    async def _one(entry: Any) -> Any:
+        # The fan-out's git children start with posix_spawn: a fork holds the GIL
+        # while it copies the gateway's memory, which stalls the loop on macOS.
+        # Imported here so the registry facade's name inventory stays as it is.
+        from kiro_crew.sandbox_rlimit import fork_free_spawns
+
+        async with gate:
+            with fork_free_spawns():
+                return await resolve(entry)
+
+    return await asyncio.gather(*[_one(e) for e in entries], return_exceptions=True)
+
+
+#: How long one store listing waits for its per-app ``app.json`` fetches. A cache
+#: miss costs a ``git clone``, and a source that fails can cost up to the clone
+#: timeout, so a listing that waited for every row of a large registry took
+#: minutes -- and the app page waits for the listing. A fetch still running at
+#: the budget keeps running and fills the cache for the next listing.
+_LISTING_MANIFEST_BUDGET = 5.0
+
+#: Listing fetches keyed by a SHA-256 of source coordinates and entry, while they
+#: run. A listing that arrives while an earlier one's fetches still run joins them
+#: instead of cloning the same source again. The digest keeps each key a fixed size
+#: whatever an external index puts in its rows; done fetches leave, and the cap
+#: bounds the count against a registry with more rows than any real one.
+_MANIFEST_FETCHES: dict[str, asyncio.Task[Any]] = {}
+_MANIFEST_FETCHES_MAX = 2048
+
+#: Listing batches still running past their budget. Held so the loop keeps a
+#: reference to them; each leaves when its fetches finish.
+_MANIFEST_BATCHES: set[asyncio.Future[Any]] = set()
+
+#: One gate per event loop for the shared fetches, so listings that overlap
+#: still run at most ``_MANIFEST_RESOLVE_CONCURRENCY`` clones in all.
+_MANIFEST_FETCH_GATE: dict[asyncio.AbstractEventLoop, asyncio.Semaphore] = {}
+
+
+#: What ``copy.deepcopy`` and ``json.dumps`` raise for a value an index nests too
+#: deep, or builds of types JSON never yields.
+_UNCOPYABLE_ROW_ERRORS = (RecursionError, TypeError, ValueError)
+
+
+def _forget_manifest_fetch(key: str, task: asyncio.Task[Any]) -> None:
+    if _MANIFEST_FETCHES.get(key) is task:
+        del _MANIFEST_FETCHES[key]
+
+
+def _bare_listing_row(entry: dict[str, Any]) -> dict[str, Any]:
+    """*entry* reduced to its name and the coordinates that are strings."""
+    return {k: entry[k] for k in _PREWARM_ROW_FIELDS if isinstance(entry.get(k), str)}
+
+
+def _own_listing_row(entry: dict[str, Any]) -> dict[str, Any]:
+    """A deep copy of listing row *entry*, or its bare row when it cannot be copied.
+
+    Every row a listing hands back goes through here, so a row an index nests past
+    ``user_json.MAX_DOCUMENT_NESTING`` shows bare instead of failing the whole listing.
+    The depth is measured before the copy, so the copy never runs near the
+    recursion limit, where a finalizer the collector runs mid-copy would fail.
+    """
+    import copy  # local: see ``_join_manifest_fetch``
+
+    from kiro_crew.user_json import exceeds_nesting  # local, like ``copy``
+
+    if not exceeds_nesting(entry):
+        try:
+            return copy.deepcopy(entry)
+        except _UNCOPYABLE_ROW_ERRORS:
+            pass
+    bare = _bare_listing_row(entry)
+    logger.warning("store listing shows %r bare: its row cannot be copied", bare.get("name"))
+    return bare
+
+
+def _waiter_listing_row(entry: dict[str, Any], merged: dict[str, Any]) -> dict[str, Any]:
+    """The merged row a fetch answered, with *entry*'s own registry keys.
+
+    The fetch holds only ``_PREWARM_ROW_FIELDS``, so the other registry keys
+    (``detectInstalled``, ``resources``, ``_index_author`` ...) come from the
+    waiter's entry, the values ``_merge_manifest`` keeps from it; the fetch keys
+    keep the merged values, which ``_merge_manifest`` cleaned (``repo``).
+    """
+    row = {
+        k: merged.get(k, v) if k in _PREWARM_ROW_FIELDS else v
+        for k, v in entry.items()
+        if k in _REGISTRY_ROW_KEYS
+    }
+    row.update((k, v) for k, v in merged.items() if k not in _REGISTRY_ROW_KEYS)
+    return row
+
+
+def _join_manifest_fetch(entry: dict[str, Any]) -> asyncio.Task[dict[str, Any] | None] | None:
+    """The shared ``_resolve_manifest`` task for *entry*, joined or started now.
+
+    The task answers the merged row, or ``None`` when ``_resolve_manifest`` handed
+    back its input unchanged (no clone URL, a failed or skipped fetch): each waiter
+    then answers its OWN entry. The task holds only the entry's digest and its
+    ``_PREWARM_ROW_FIELDS``, the keys a background fetch reads, so a row an index
+    pads with fields it never needs costs a fetch still running nothing beyond
+    those keys.
+
+    ``None`` instead of a task when ``_slim_prewarm_row`` rejects the entry (a fetch
+    key that is neither a string nor ``None``, or too long), the entry's key cannot
+    be computed, or ``_MANIFEST_FETCHES_MAX`` fetches already run: that row gets no
+    fetch and answers ``_stale_manifest_row``.
+    """
+    # Local imports: every module-level name here is re-exported by the registry
+    # facade, and stdlib modules are not part of its surface.
+    import hashlib
+
+    # The shared fetch works on its own dict of the fetch keys: the caller stamps
+    # trust fields on its entry (``_apply_trust_fields`` pops ``_index_author``)
+    # while a fetch past the budget still runs for listings that join it later.
+    # The task holds these strings past the listing, so they get a prewarm row's
+    # length cap: a padded row starts no fetch. A ``None`` key is kept as ``None``,
+    # since ``_resolve_manifest`` reads a missing ``branch`` as ``main``.
+    fetch_entry = _slim_prewarm_row(entry, allow_none=True)
+    if fetch_entry is None:
+        logger.info("store listing fetches no app.json for a row with a malformed source")
+        return None
+    loop = asyncio.get_running_loop()
+    # The whole entry is in the key, not only its coordinates: a seed row and an
+    # external row naming the same source differ in ``_registry``, which the fetch
+    # reads, and must not answer with each other's row.
+    try:
+        key = hashlib.sha256(
+            json.dumps(
+                [_manifest_source_coordinates(entry), entry], sort_keys=True, default=repr
+            ).encode()
+        ).hexdigest()
+    except _UNCOPYABLE_ROW_ERRORS:
+        logger.info(
+            "store listing fetches no app.json for %r: its row cannot be keyed", entry.get("name")
+        )
+        return None
+    task = _MANIFEST_FETCHES.get(key)
+    if task is None or task.get_loop() is not loop:
+        # Every fetch is in the map, so the cap bounds the fetches the background
+        # holds. A row that would pass it starts none and answers its fallback row.
+        if key not in _MANIFEST_FETCHES and len(_MANIFEST_FETCHES) >= _MANIFEST_FETCHES_MAX:
+            logger.info(
+                "store listing fetches no app.json for %r: %d fetches already run",
+                entry.get("name"),
+                len(_MANIFEST_FETCHES),
+            )
+            return None
+        gate = _MANIFEST_FETCH_GATE.get(loop)
+        if gate is None:
+            # Gates of closed loops are dropped here, so the map holds one entry.
+            _MANIFEST_FETCH_GATE.clear()
+            gate = _MANIFEST_FETCH_GATE[loop] = asyncio.Semaphore(_MANIFEST_RESOLVE_CONCURRENCY)
+
+        async def _gated() -> dict[str, Any] | None:
+            async with gate:
+                row = await _resolve_manifest(fetch_entry)
+            return None if row is fetch_entry else row
+
+        task = loop.create_task(_gated())
+        _MANIFEST_FETCHES[key] = task
+        task.add_done_callback(lambda done: _forget_manifest_fetch(key, done))
+    return task
+
+
+async def _resolve_manifest_once(entry: dict[str, Any]) -> dict[str, Any]:
+    """``_resolve_manifest``, shared by every listing that asks while it runs."""
+    # Shielded: a listing that stops waiting must not cancel a fetch it shares.
+    # Each waiter gets its own deep copy, because the listing stamps install status
+    # and trust fields on the row and ``_apply_trust_fields`` pops ``_index_author``;
+    # no row object crosses between the shared fetch and a listing.
+    task = _join_manifest_fetch(entry)
+    if task is None:
+        return await asyncio.to_thread(_stale_manifest_row, entry)
+    row = await asyncio.shield(task)
+    return _own_listing_row(entry if row is None else _waiter_listing_row(entry, row))
+
+
+def _stale_manifest_row(entry: dict[str, Any]) -> dict[str, Any]:
+    """A deep copy of *entry* dressed from its last cached manifest however old, else bare.
+
+    Reads exactly the caches ``_resolve_manifest`` reads, in its order: the source's
+    cache, then the installed checkout's, each whatever its age. Bare is the row a
+    failed fetch gives. A copy on every path, because the shared fetch for *entry*
+    may still be running. Blocking: reads the cache files.
+    """
+    if not _entry_git_url(entry):
+        return _own_listing_row(entry)
+    cached = _read_manifest_cache(entry, ignore_ttl=True) or _read_installed_manifest_cache(
+        entry, ignore_ttl=True
+    )
+    return _own_listing_row(_merge_manifest(entry, cached) if cached else entry)
+
+
+async def _gather_listing_manifests(
+    entries: list[dict[str, Any]], resolve: Any, deadline: float | None = None
+) -> list[Any]:
+    """``_gather_bounded`` for a store listing: answers by the listing's *deadline*.
+
+    *deadline* is on the running loop's clock. A listing computes it once, at
+    ``_LISTING_MANIFEST_BUDGET`` from its start, and hands it to each batch, so all
+    its batches together wait at most the budget. ``None`` gives this batch the
+    whole budget. A row still resolving at the deadline answers through
+    ``_stale_manifest_row``. Its fetch keeps running in the background and fills
+    the cache.
+
+    *resolve* is ``_resolve_manifest_once`` or a wrapper that calls it: at the
+    deadline the batch hands each row it has not settled to that row's shared fetch
+    (``_join_manifest_fetch``) and stops, so nothing past the listing holds the
+    caller's rows.
+    """
+    loop = asyncio.get_running_loop()
+    if deadline is None:
+        deadline = loop.time() + _LISTING_MANIFEST_BUDGET
+    settled: dict[int, Any] = {}
+
+    async def _settle(item: tuple[int, dict[str, Any]]) -> Any:
+        index, entry = item
+        settled[index] = await resolve(entry)
+        return settled[index]
+
+    batch = asyncio.ensure_future(_gather_bounded(list(enumerate(entries)), _settle))
+    _MANIFEST_BATCHES.add(batch)
+    batch.add_done_callback(_MANIFEST_BATCHES.discard)
+    try:
+        return await asyncio.wait_for(asyncio.shield(batch), max(0.0, deadline - loop.time()))
+    except TimeoutError:
+        pass
+    pending = [i for i in range(len(entries)) if i not in settled]
+    # The batch's waiters hold the caller's whole rows, so it does not outlive the
+    # listing. Each row it has not settled joins or starts its shared fetch, which
+    # holds only the keys the fetch reads and waits on the shared gate; the batch is
+    # then cancelled, and the shielded fetches keep running to fill the cache.
+    joined: list[asyncio.Task[Any]] = []
+    try:
+        for i in pending:
+            task = _join_manifest_fetch(entries[i])
+            if task is not None:
+                joined.append(task)
+    finally:
+        _MANIFEST_BATCHES.discard(batch)
+        batch.cancel()
+    fetches = asyncio.gather(*joined, return_exceptions=True)
+    _MANIFEST_BATCHES.add(fetches)
+    fetches.add_done_callback(_MANIFEST_BATCHES.discard)
+    logger.info(
+        "store listing answered with %d of %d app manifests still fetching",
+        len(pending),
+        len(entries),
+    )
+    stale = await asyncio.gather(
+        *(asyncio.to_thread(_stale_manifest_row, entries[i]) for i in pending),
+        return_exceptions=True,
+    )
+    # Each settled row is this listing's own copy (``_resolve_manifest_once``), and
+    # the batch, cancelled above, holds none of them.
+    results: list[Any] = [settled.get(i) for i in range(len(entries))]
+    for i, row in zip(pending, stale, strict=True):
+        results[i] = row if isinstance(row, dict) else _own_listing_row(entries[i])
+    return results
 
 
 # Source type prefix for registry-installed apps.
@@ -139,6 +423,8 @@ def _enrich_with_install_status(
     *detected* is a set of app names that were found via ``detectInstalled``
     shell commands (installed outside Kiro Crew's app manager).
     """
+    from kiro_crew.apps.market_source import is_market_source  # facade star import stays
+
     detected = detected or set()
     for entry in entries:
         name = entry.get("name", "")
@@ -160,7 +446,12 @@ def _enrich_with_install_status(
                 entry["origin"] = existing.get("origin", "registry")
             entry["resources"] = existing.get("resources", "gateway")
             entry["lifecycle"] = existing.get("lifecycle", "gateway")
-            entry["updateAvailable"] = _version_newer(
+            # A Kiro Space install is matched to this row by NAME only, so the row
+            # must not offer an update that would reinstall it from git.
+            from_market = is_market_source(existing.get("source"))
+            if from_market:
+                entry["installedFrom"] = "market"
+            entry["updateAvailable"] = not from_market and _version_newer(
                 entry.get("version", ""),
                 existing.get("version", ""),
             )
@@ -476,7 +767,12 @@ async def refresh_registries(repo: str | None = None) -> dict[str, Any]:
     UI can name the fix and where it applies. When *repo* is supplied but
     matches no configured registry, returns ``ok: False`` with
     ``not_found: True`` so the route can map it to HTTP 404.
+
+    It also forgets every remembered ssh sign-in refusal, so the listing it ends
+    with asks a destination again wherever this refresh expired a row's
+    failed-fetch marker; a registry it did not refetch keeps its markers.
     """
+    _SSH_SIGN_IN_REFUSED.clear()
     registries = await asyncio.to_thread(_effective_registries)
     if repo:
         registries = [r for r in registries if _same_git_target(r.repo, repo)]
@@ -526,6 +822,9 @@ async def refresh_registries(repo: str | None = None) -> dict[str, Any]:
                 host = _git_url_host(reg.repo)
                 if host:
                     row["host"] = host
+                github_repo = _github_https_repo(reg.repo)
+                if cause in _GH_FETCH_CAUSES and github_repo:
+                    row["repo"] = github_repo
             results.append(row)
             continue
         # Expire per-app manifest caches so fresh display info is refetched
@@ -668,6 +967,9 @@ async def _detect_installed_probe(
                 base_cmd,
                 mode="strict",
                 env=_detect_probe_env(),
+                # ``strict`` leaves run/ and .local_secret readable, and this shell string
+                # comes from a registry manifest.
+                extra_hidden_dirs=await asyncio.to_thread(app_backend_secret_mask_targets),
                 _prepare=sandboxed_spawn_argv,
             )
             proc = await create_subprocess_limited(
@@ -693,8 +995,11 @@ async def _append_external_registry_apps(
     rows: list[dict[str, Any]],
     reserved_names: set[Any],
     installed_map: dict[str, dict[str, Any]],
+    deadline: float | None = None,
 ) -> tuple[list[dict[str, Any]], set[str]]:
     """Append user-configured external-registry apps to *rows*; return ``(rows, detected)``.
+
+    *deadline* is the listing's manifest deadline (``_gather_listing_manifests``).
 
     The SINGLE site where external registries merge into a store listing, called
     by both ``list_registry`` (offline fallback) and ``list_catalog_apps`` (online
@@ -733,10 +1038,7 @@ async def _append_external_registry_apps(
     # installed version until that checkout moves. The index is then the only
     # listing input that has seen the registry's newer release.
     index_versions = [e.get("version") for e in kept]
-    resolved = await asyncio.gather(
-        *[_resolve_manifest(e) for e in kept],
-        return_exceptions=True,
-    )
+    resolved = await _gather_listing_manifests(kept, _resolve_manifest_once, deadline=deadline)
     kept = [r if isinstance(r, dict) else kept[i] for i, r in enumerate(resolved)]
     for row, index_version in zip(kept, index_versions, strict=True):
         # The index may only RAISE the version: a manifest fetched from the remote
@@ -811,6 +1113,8 @@ async def list_registry() -> list[dict[str, Any]]:
                         _entry_git_url(row),
                         _entry_git_url(entries[idx]),
                     )
+    except official_catalog.CatalogUnavailable as exc:
+        official_catalog.log_unavailable(logger, "no official catalog inventory this listing", exc)
     except Exception:  # noqa: BLE001 - degrade, never 500 the store
         # No catalog inventory this listing. That is the behaviour the store had
         # before this module existed (seed + built-ins discovered on disk), and it
@@ -843,11 +1147,21 @@ async def list_registry() -> list[dict[str, Any]]:
     # what the catalog already told us is the per-app network cost this document
     # exists to remove -- and it is O(N) in the number of third-party apps, which
     # is exactly the number the store is meant to grow.
-    resolved = await asyncio.gather(
-        *[_identity(e) if _is_catalog_row(e) else _resolve_manifest(e) for e in entries],
-        return_exceptions=True,
+    #
+    # Catalog rows never enter the listing's fetch queue either: one queued behind
+    # slow clones would hit the deadline and be dressed from the agent-writable
+    # manifest cache, over the catalog's own identity, version and permissions.
+    #
+    # One deadline for the whole listing, shared with the external batch below, so
+    # a cold listing waits ``_LISTING_MANIFEST_BUDGET`` in all, not once per batch.
+    deadline = asyncio.get_running_loop().time() + _LISTING_MANIFEST_BUDGET
+    fetch_at = [i for i, e in enumerate(entries) if not _is_catalog_row(e)]
+    resolved = await _gather_listing_manifests(
+        [entries[i] for i in fetch_at], _resolve_manifest_once, deadline=deadline
     )
-    entries = [r if isinstance(r, dict) else entries[i] for i, r in enumerate(resolved)]
+    for i, row in zip(fetch_at, resolved, strict=True):
+        if isinstance(row, dict):
+            entries[i] = row
 
     # Probe the seed/catalog rows, then append external registries at the single
     # shared merge site. Reserving every seed/catalog name means an external row
@@ -855,7 +1169,7 @@ async def list_registry() -> list[dict[str, Any]]:
     # site enforces.
     detected = await _detect_installed_probe(entries, installed_map)
     entries, external_detected = await _append_external_registry_apps(
-        entries, {e.get("name") for e in entries}, installed_map
+        entries, {e.get("name") for e in entries}, installed_map, deadline=deadline
     )
     detected |= external_detected
 
@@ -930,6 +1244,9 @@ def _catalog_installable_rows() -> dict[str, dict[str, Any]]:
             for row in official_catalog.inventory(entries)
             if isinstance(row.get("name"), str)
         }
+    except official_catalog.CatalogUnavailable as exc:
+        official_catalog.log_unavailable(logger, "cannot confirm catalog install coordinates", exc)
+        return {}
     except Exception:  # noqa: BLE001 - degrade to the seed, never 500 the store
         logger.warning("cannot confirm the catalog's install coordinates", exc_info=True)
         return {}
@@ -981,6 +1298,9 @@ async def list_catalog_apps() -> list[dict[str, Any]]:
     rows = await asyncio.to_thread(official_catalog.list_catalog_rows)
     if not rows:
         return []
+    # One manifest deadline for the whole listing, shared by the edition batch and
+    # the external batch, so a cold listing waits ``_LISTING_MANIFEST_BUDGET`` in all.
+    deadline = asyncio.get_running_loop().time() + _LISTING_MANIFEST_BUDGET
     installable = await asyncio.to_thread(_load_registry_file)
     seed_by_name = {
         e["name"]: e for e in installable if isinstance(e, dict) and isinstance(e.get("name"), str)
@@ -1010,9 +1330,8 @@ async def list_catalog_apps() -> list[dict[str, Any]]:
         # ``version`` come from the app's own app.json.
         for row in edition_rows:
             row["_index_author"] = row.get("author")
-        resolved_edition = await asyncio.gather(
-            *[_resolve_manifest(row) for row in edition_rows],
-            return_exceptions=True,
+        resolved_edition = await _gather_listing_manifests(
+            edition_rows, _resolve_manifest_once, deadline=deadline
         )
         edition_rows = [
             r if isinstance(r, dict) else edition_rows[i] for i, r in enumerate(resolved_edition)
@@ -1053,7 +1372,7 @@ async def list_catalog_apps() -> list[dict[str, Any]]:
     installed_map = {a["name"]: a for a in installed}
     fresh_installable, (external_rows, external_detected) = await asyncio.gather(
         _fresh_installable_rows(),
-        _append_external_registry_apps([], reserved_names, installed_map),
+        _append_external_registry_apps([], reserved_names, installed_map, deadline=deadline),
     )
     installable_names |= set(fresh_installable)
     rows = [
@@ -1405,10 +1724,10 @@ def _pinned_registry_entry(name: str, meta: dict[str, Any]) -> dict[str, Any] | 
     want_registry = str(meta.get("sourceRegistry", "") or "")
     candidates = _registry_app_candidates(name)
     for entry in candidates:
-        # Credentials select how git fetches the source; they are not the source
-        # identity. Rotation from one userinfo value to another must neither
-        # rebind the grant nor strand an update of the same repository.
-        if not _same_git_target(_entry_git_url(entry), want_url):
+        # Credentials select how git fetches the source, not which one, so rotating
+        # them must not strand an update. Any other change to the URL text (a ``.git``
+        # suffix too) may name another repository, so it is not the recorded source.
+        if not _same_git_url_text(_entry_git_url(entry), want_url):
             continue
         current_registry = str(entry.get("_registry", "") or "")
         if current_registry != want_registry and not _same_git_target(
@@ -1416,7 +1735,50 @@ def _pinned_registry_entry(name: str, meta: dict[str, Any]) -> dict[str, Any] | 
         ):
             continue
         return entry
+    reseed = _seed_respelled_by_catalog(name, candidates, want_url, want_registry)
+    if reseed is not None:
+        return reseed
     return _moved_between_pinned_registries(name, candidates, want_url, want_registry)
+
+
+def _seed_respelled_by_catalog(
+    name: str,
+    candidates: list[dict[str, Any]],
+    want_url: str,
+    want_registry: str,
+) -> dict[str, Any] | None:
+    """The catalog row for an app installed from a bundled seed the catalog respelled.
+
+    An app installed while only the bundled seed listed it records the seed's URL.
+    When the official catalog later lists the app under a loosely-equal spelling (a
+    ``.git`` suffix), :func:`_registry_app_candidates` drops the seed row in favour
+    of the catalog row (``_catalog_row_supersedes_seed``), so the exact-text match
+    above finds nothing and the app would never update again. It is still the app
+    the seed named and the user consented to, so resolve it to the catalog row for
+    its pin and metadata, but fetch from the recorded ``sourceUrl``: a respelled URL
+    is never fetched without fresh consent.
+    """
+    if want_registry:
+        # Seed and catalog rows are bundled and carry no registry id; a recorded
+        # external registry is not this case.
+        return None
+    seed_rows = [
+        entry
+        for entry in _load_registry_file()
+        if isinstance(entry, dict)
+        and entry.get("name") == name
+        and _same_git_url_text(_entry_git_url(entry), want_url)
+    ]
+    if not seed_rows:
+        return None
+    for entry in candidates:
+        if entry.get("_registry"):
+            # Only a bundled catalog row supersedes a seed row.
+            continue
+        if any(_catalog_row_supersedes_seed(seed, entry) for seed in seed_rows):
+            # Keep the catalog's pin and metadata; fetch from the consented URL.
+            return {**entry, "gitUrl": want_url, "repo": want_url}
+    return None
 
 
 def _moved_between_pinned_registries(
@@ -1443,7 +1805,7 @@ def _moved_between_pinned_registries(
         current = str(entry.get("_registry", "") or "")
         if not _is_pinned_registry_move(want_registry, current):
             continue
-        if not _same_git_target(_entry_git_url(entry), want_url):
+        if not _same_git_url_text(_entry_git_url(entry), want_url):
             continue
         logger.info(
             "app %r: recorded registry %r no longer lists it; resolving to pinned registry %r",

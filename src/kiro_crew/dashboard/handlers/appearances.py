@@ -357,7 +357,7 @@ async def _bundle_from_request(request: web.Request) -> tuple[Any, web.Response 
     try:
         body = await request.json()
     except (LookupError, RecursionError, ValueError):
-        # The same three client-input failures ``_shared.read_json_body``
+        # The same three client-input failures ``_shared_request_body.read_bounded_json``
         # narrows to: ``LookupError`` is an unknown ``charset=`` codec on the
         # request, which ``request.json()`` raises before parsing a byte --
         # left uncaught it is a 500 for a header the caller typed.
@@ -370,12 +370,13 @@ async def _bundle_from_request(request: web.Request) -> tuple[Any, web.Response 
 async def api_appearances_import(request: web.Request) -> web.Response:
     """POST /api/appearances/import — install a pack from an exported bundle.
 
-    The validation is ``pack_transfer.import_bundle``, untouched -- the id
-    guard, the per-file and total byte caps, the manifest check and the
-    refuse-rather-than-clobber rule on a colliding id all live there -- plus
-    one check the store wrapper adds in front of it: every file the manifest
-    references must be in the bundle (``bundle_reference_error``), so a 200
-    never installs a pack whose slots the slot route cannot serve.
+    The validation is ``appearance_packs.transfer.import_bundle``, untouched --
+    the id guard, the per-file and total byte caps, the manifest and reference
+    checks and the refuse-rather-than-clobber rule on a colliding id all live
+    there -- plus the checks ``bundle_reference_error`` adds in front of it,
+    which refuse a bundle the slot route could not draw from (a referenced file
+    in a format it does not draw or whose content does not decode, or no idle
+    state) or whose slots add up to more art than a pack may carry.
     """
     denied = await _require_owner(request, "appearances.import")
     if denied is not None:

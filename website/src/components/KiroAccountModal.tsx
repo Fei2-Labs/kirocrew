@@ -1,25 +1,29 @@
 import { useEffect, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { useNavigate } from 'react-router-dom'
 import { AlertCircle, AlertTriangle, ArrowRight, Coins, ExternalLink, Eye, EyeOff, Gift, Info, Loader2, RefreshCw, UserRound } from 'lucide-react'
 
 import { api } from '../api/client'
 import type { KasLoginStatus, KiroBonusCreditGrant, KiroCreditUsage, KiroUsageRefreshResponse } from '../api/client'
+import { emailInitials } from '../lib/emailInitials'
 import { isAccountOnly, parseKiroUsagePayload, type KiroAccountOnly } from '../api/kiroUsage'
-import { providerLabelFromWire } from './kasProviderLabel'
+import { accountProviderLabel, providerLabelFromWire } from './kasProviderLabel'
 import { forecastCreditRunOut } from '../api/creditForecast'
 import { providerUsageQuery } from '../api/providerUsageQuery'
 import { getAdapter } from '../providers/registry'
-import { KIRO_SIGN_IN_BACKEND, KIRO_SIGN_IN_PATH } from '../pages/developer/kiroSignInLink'
+import { KIRO_SIGN_IN_BACKEND } from '../pages/developer/kiroSignInLink'
+import { useOpenKiroSignIn } from '../pages/developer/useOpenKiroSignIn'
 import { configuredAcpBackend, kasInUse, type AcpBackendConfig } from '../api/acpBackend'
+import { useKiroSignInOffered } from '../pages/developer/useKiroSignInOffered'
 import { failedWithNoData } from '../api/queryState'
+import { isPermissionRefusal } from '../api/apiError'
 import { fmtCurrency, fmtDateFields, fmtNumber, fmtPercent, fmtTime } from '../i18n/format'
 import { i18nT } from '../i18n/t'
-import { safeGetItem, safeSetItem } from '../utils/safeStorage'
+import { usePersistedBool } from '../hooks/usePersistedBool'
+import { useTeammatePrincipal, useViewerIsNotOwner } from '../hooks/sharedCrew/useSharedCrew'
 import Clickable from './Clickable'
 import ErrorNotice from './ErrorNotice'
-import { useGuardedLeave } from './NavigationLeaveGuard'
 import Modal from './Modal'
+import { Btn } from './ui'
 
 // The usage view model is owned by `api/client.ts` next to the wire payload it
 // is normalized from, so this panel and the credits pill cannot drift apart.
@@ -31,9 +35,13 @@ export type { KiroBonusCreditGrant, KiroCreditUsage }
  * and none from the scrape; the pill shows this state only on a Kiro harness,
  * where the Refresh below can fill it), `'failed'` when
  * the fetch itself failed with nothing cached, `'signin-required'`
- * when no live Kiro credential could be read, or `'config-unreadable'` when the
- * gateway holds no reading AND the config read that decides whether this is a
- * Kiro harness at all failed -- so nothing can be shown as a fact, and the read
+ * when no live Kiro credential could be read, `'signin-rejected'` when the
+ * usage API refused the one that was, `'api-key'` when the sessions run on a
+ * `KIRO_API_KEY` and so spend credits no login here owns, `'no-limit'`
+ * when the usage service reports no credit limit for the account (so there is no
+ * balance to show), or `'config-unreadable'` when the gateway holds no reading
+ * AND the config read that decides whether this is a Kiro harness at all
+ * failed -- so nothing can be shown as a fact, and the read
  * is retried from here. `null` is the ONLY value that means "still loading" —
  * the others have nothing more to wait for, so spinning on them would repeat
  * the defect this distinction exists to remove.
@@ -45,6 +53,9 @@ export type KiroAccountUsage =
   | 'none'
   | 'failed'
   | 'signin-required'
+  | 'signin-rejected'
+  | 'api-key'
+  | 'no-limit'
   | 'config-unreadable'
 
 /** True only for an actual reading, so the sentinels cannot reach a field access. */
@@ -52,13 +63,18 @@ const isUsageReading = (usage: KiroAccountUsage): usage is KiroCreditUsage =>
   typeof usage === 'object' && usage !== null && !isAccountOnly(usage)
 
 /**
- * The no-reading states a refresh can fill. `'signin-required'` is excluded
- * because it takes the sign-in error surface before this is consulted: the
+ * The no-reading states a refresh can fill. `'signin-required'` and
+ * `'signin-rejected'` are excluded
+ * because they take the sign-in error surface before this is consulted: the
  * `/usage` read needs the same sign-in. `null` is still loading, so there is
  * nothing to refresh yet.
  */
 const canRefreshUsage = (usage: KiroAccountUsage): boolean =>
   usage === 'failed' || usage === 'none' || usage === 'config-unreadable'
+
+/** True for both no-usable-sign-in states: none was read, or the one read was refused. */
+const needsSignIn = (usage: KiroAccountUsage): boolean =>
+  usage === 'signin-required' || usage === 'signin-rejected'
 
 /**
  * Why a refresh did not produce a new reading, mapped to one plain sentence
@@ -115,7 +131,23 @@ interface KiroAccountModalProps {
 }
 
 const KIRO_ACCOUNT_URL = 'https://app.kiro.dev/settings/account'
-const KIRO_ACCOUNT_EMAIL_HIDDEN_KEY = 'kirocrew:account-email-hidden'
+
+/** The shared route from account details to Kiro's account and subscription page. */
+export function ManageKiroAccountLink() {
+  return (
+    <a
+      href={KIRO_ACCOUNT_URL}
+      target="_blank"
+      rel="noopener noreferrer"
+      className="inline-flex items-center gap-1 text-[12px] text-accent hover:underline"
+    >
+      {i18nT('app.manage_account')} <ExternalLink className="lucide-inline" />
+    </a>
+  )
+}
+
+/** The e-mail hide toggle, read through `usePersistedBool(key, true)` here and on the Kiro sign-in card, which live-syncs both. */
+export const KIRO_ACCOUNT_EMAIL_HIDDEN_KEY = 'kirocrew:account-email-hidden'
 
 function formatResetDate(value: string): string {
   const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value)
@@ -138,7 +170,15 @@ function formatResetDate(value: string): string {
  * refreshing, and nothing when there is nothing honest to project. A failed
  * read goes through `ErrorNotice` like every other failure in this panel.
  */
-function CreditForecastLine({ usage, onClose }: { usage: KiroCreditUsage; onClose: () => void }) {
+function CreditForecastLine({
+  usage,
+  onClose,
+  handoff,
+}: {
+  usage: KiroCreditUsage
+  onClose: () => void
+  handoff: boolean
+}) {
   // The registry's one adapter, not useProvider(): the context only ever
   // holds that same adapter, and reading it directly keeps this line
   // independent of every test that stubs the context with a bare `{ id }`.
@@ -149,7 +189,12 @@ function CreditForecastLine({ usage, onClose }: { usage: KiroCreditUsage; onClos
   if (error) {
     return (
       <div className="mt-2">
-        <ErrorNotice message={i18nT('components.kiroAccountModal.forecast_unavailable')} askAgent onHandoff={onClose} />
+        <ErrorNotice
+          impact="minor"
+          message={i18nT('components.kiroAccountModal.forecast_unavailable')}
+          askAgent={handoff}
+          onHandoff={handoff ? onClose : undefined}
+        />
       </div>
     )
   }
@@ -200,46 +245,6 @@ function formatCredits(value: number): string {
   return fmtNumber(value, { maximumFractionDigits: 2 })
 }
 
-function emailInitials(email: string): string {
-  const localPart = email.split('@', 1)[0] ?? ''
-  const parts = localPart.split(/[^A-Za-z0-9]+/).filter(Boolean)
-  if (parts.length >= 2) return `${parts[0][0]}${parts[1][0]}`.toUpperCase()
-  return (parts[0] ?? '?').slice(0, 2).toUpperCase()
-}
-
-function humanizeProviderId(value: string): string {
-  return value
-    .replace(/[_-]+/g, ' ')
-    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
-    .trim()
-}
-
-function accountProviderLabel(accountType?: string, startUrl?: string): string {
-  const rawType = accountType?.trim()
-  if (rawType?.startsWith('Social')) {
-    const socialProvider = humanizeProviderId(rawType.slice('Social'.length))
-    return socialProvider || i18nT('app.social_login')
-  }
-
-  const accountKind = rawType === 'IamIdentityCenter'
-    ? i18nT('app.iam_identity_center')
-    : rawType === 'BuilderId'
-      ? i18nT('app.builder_id')
-      : rawType?.toLowerCase().replace(/[^a-z0-9]/g, '') === 'externalidp'
-        // The organization's own sign-in: the sign-in flow's plain-language
-        // name for it ("Company SSO"), never the protocol's.
-        ? providerLabelFromWire('externalidp')
-        : rawType
-          ? humanizeProviderId(rawType)
-          : undefined
-
-  let issuerHost: string | undefined
-  if (startUrl) {
-    try { issuerHost = new URL(startUrl).host } catch { issuerHost = undefined }
-  }
-  return [accountKind, issuerHost].filter(Boolean).join(' · ')
-}
-
 function BonusCredits({ grants }: { grants: KiroBonusCreditGrant[] }) {
   if (grants.length === 0) return null
 
@@ -287,18 +292,78 @@ function BonusCredits({ grants }: { grants: KiroBonusCreditGrant[] }) {
   )
 }
 
-function AccountIdentity({ usage }: { usage: KiroAccountUsage }) {
-  const [emailHidden, setEmailHidden] = useState(
-    () => safeGetItem(KIRO_ACCOUNT_EMAIL_HIDDEN_KEY) !== '0',
+/** `CrewAccountNote`'s notice for a failed read of who this tab is, with Try again. */
+function AccountReadFailed({ message, testId, retry, handoff, onClose }: {
+  message: string
+  testId: string
+  retry: () => Promise<unknown>
+  handoff: boolean
+  onClose?: () => void
+}) {
+  return (
+    <ErrorNotice
+      className="mt-2 w-full text-left"
+      impact="minor"
+      message={message}
+      askAgent={handoff}
+      onHandoff={handoff ? onClose : undefined}
+      testId={testId}
+      actions={(
+        <Btn type="button" onClick={() => { void retry() }}>
+          {i18nT('components.agentImportFlow.try_again')}
+        </Btn>
+      )}
+    />
   )
+}
 
-  const toggleEmailVisibility = () => {
-    setEmailHidden(hidden => {
-      const next = !hidden
-      safeSetItem(KIRO_ACCOUNT_EMAIL_HIDDEN_KEY, next ? '1' : '0')
-      return next
-    })
+/** Under a named Kiro account, for a Shared Crew teammate: the account is the
+ *  Crew's sign-in, the same for every viewer, not the teammate's own. A failed
+ *  owner check says so with a retry, and so does a teammate's failed principal
+ *  read, which leaves the nav's account circle empty; `handoff` is the host's
+ *  draft decision. */
+export function CrewAccountNote({ handoff = false, onClose }: { handoff?: boolean; onClose?: () => void }) {
+  const { notOwner, failed, retry } = useViewerIsNotOwner()
+  const teammate = useTeammatePrincipal(notOwner)
+  if (failed) {
+    return (
+      <AccountReadFailed
+        message={i18nT('components.kiroAccountModal.owner_check_failed')}
+        testId="kiro-account-owner-check-error"
+        retry={retry}
+        handoff={handoff}
+        onClose={onClose}
+      />
+    )
   }
+  if (!notOwner) return null
+  return (
+    <>
+      <p className="mt-2 text-[12px] text-muted" data-testid="kiro-account-crew-account">
+        {i18nT('components.kiroAccountModal.crew_runs_on_account')}
+      </p>
+      {teammate.failed ? (
+        <AccountReadFailed
+          message={i18nT('components.kiroAccountModal.teammate_name_failed')}
+          testId="kiro-account-teammate-name-error"
+          retry={teammate.retry}
+          handoff={handoff}
+          onClose={onClose}
+        />
+      ) : null}
+    </>
+  )
+}
+
+/** The name a reading carries (its email, else its account), or `''` with no reading. */
+export function accountIdentityName(usage: KiroAccountUsage): string {
+  const reading = isUsageReading(usage) ? usage : undefined
+  return reading?.email || reading?.account || ''
+}
+
+export function AccountIdentity({ usage, handoff, onClose }: { usage: KiroAccountUsage; handoff?: boolean; onClose?: () => void }) {
+  const [emailHidden, setEmailHidden] = usePersistedBool(KIRO_ACCOUNT_EMAIL_HIDDEN_KEY, true)
+  const toggleEmailVisibility = () => setEmailHidden(!emailHidden)
 
   // A reading names the user and its provider; the account-only state names
   // only the provider (its account type).
@@ -359,6 +424,7 @@ function AccountIdentity({ usage }: { usage: KiroAccountUsage }) {
                 {i18nT('app.signed_in_with', { provider })}
               </div>
             )}
+            <CrewAccountNote handoff={handoff} onClose={onClose} />
           </>
         )}
       </div>
@@ -409,9 +475,9 @@ function useUsageRefresh() {
         setNotice({ kind: 'parked', minutes: Math.max(1, Math.ceil(secs / 60)) })
         return
       }
-      if (isAccountOnly(parsed)) {
-        // The sign-in has no balance to show. That state carries its own
-        // notice and offers no Refresh, so the outcome adds nothing to it.
+      if (isAccountOnly(parsed) || parsed === 'no-limit') {
+        // The sign-in (or its plan) has no balance to show. That state carries
+        // its own notice and offers no Refresh, so the outcome adds nothing to it.
         return
       }
       if (!isUsageReading(parsed)) {
@@ -512,9 +578,10 @@ const KIROCREW_CONFIG_QUERY = ['kirocrewConfig'] as const
  * reuses its answer rather than refetching it under the pill. `onKas` is true
  * only for a LOADED config where something runs on KAS (`kasInUse`), Bots
  * included; `mainOnKas` only when the main harness is that KAS, so its agents
- * run as Crew's own Kiro sign-in (the card in Settings > Agent Harness) and that
- * sign-in, never a kiro-cli login, is the account this popup names.
- * `signInQuery` reads that sign-in under the key the card's flow polls
+ * run as Crew's own Kiro sign-in (the card in Settings > Kiro account) and that
+ * sign-in, never a kiro-cli login, is the account this popup names. `offered`:
+ * the build offers that sign-in, which other features use whichever harness
+ * runs. `signInQuery` reads that sign-in under the key the card's flow polls
  * (`KasLoginGate`); `crewSignInStored` is true when it says one is stored,
  * usable or not.
  */
@@ -527,16 +594,29 @@ function useKasHarness() {
   const cfg = cfgQuery.data
   const onKas = cfg !== undefined && kasInUse(cfg)
   const mainOnKas = cfg !== undefined && onKas && configuredAcpBackend(cfg) === KIRO_SIGN_IN_BACKEND
+  const offered = useKiroSignInOffered() === true
   const signInQuery = useQuery<KasLoginStatus>({
     queryKey: ['kas-login'],
     queryFn: api.kasLoginStatus,
-    enabled: onKas,
+    enabled: onKas || offered,
     refetchOnMount: false,
   })
-  return { cfgQuery, onKas, mainOnKas, signInQuery, crewSignInStored: signInQuery.data?.authenticated === true }
+  return { cfgQuery, onKas, mainOnKas, offered, signInQuery, crewSignInStored: signInQuery.data?.authenticated === true }
 }
 
-function CreditUsage({ usage, onClose }: { usage: KiroAccountUsage; onClose: () => void }) {
+export function CreditUsage({
+  usage,
+  onClose,
+  handoff = true,
+  quiet = false,
+}: {
+  usage: KiroAccountUsage
+  onClose: () => void
+  handoff?: boolean
+  /** No reading yet is one gray line with a small Refresh beside it, not the
+   *  notice box (Settings > Kiro account, where nothing is a filled button). */
+  quiet?: boolean
+}) {
   const queryClient = useQueryClient()
   const refresh = useUsageRefresh()
   const { mainOnKas, signInQuery } = useKasHarness()
@@ -572,33 +652,62 @@ function CreditUsage({ usage, onClose }: { usage: KiroAccountUsage; onClose: () 
   // query re-read above has landed.
   const refreshNotice = refresh.notice === null
     ? null
-    : <ErrorNotice message={refreshNoticeMessage(refresh.notice)} askAgent onHandoff={onClose} />
+    : (
+      <ErrorNotice
+        message={refreshNoticeMessage(refresh.notice)}
+        askAgent={handoff}
+        onHandoff={handoff ? onClose : undefined}
+      />
+    )
   // Only a cache that has not warmed yet is still loading. A failed fetch and an
   // account with no plan both have nothing pending, so they get the static
   // notice rather than a skeleton that never resolves.
   if (usage === null) return <UsageSkeleton />
-  if (usage === 'signin-required' && mainOnKas) {
+  if (needsSignIn(usage) && mainOnKas) {
     // On KAS the remedy is Crew's own Kiro sign-in, not `kiro-cli login`; the
     // link row below leads to its card. Which notice comes from that sign-in's
     // own read: in flight is still loading, and a failed read is a failure. A
     // stored sign-in the usage read could not use is a failure too. With none
     // stored nothing failed, so that is the passive notice.
     if (signInQuery.data === undefined) {
+      // Not the owner: the sign-in read is refused, and the sign-in is not theirs to fix.
+      if (isPermissionRefusal(signInQuery.error)) {
+        return (
+          <div className="flex items-center gap-2 rounded-lg border border-border bg-bg-elevated/40 p-3.5 text-[13px] text-muted" data-testid="kiro-account-owner-only">
+            <Info className="lucide-inline shrink-0" aria-hidden="true" />{' '}
+            {i18nT('components.kasLogin.owner_only')}
+          </div>
+        )
+      }
       return failedWithNoData(signInQuery)
-        ? <ErrorNotice message={i18nT('components.kasLogin.sign_in_status_unavailable')} askAgent onHandoff={onClose} />
+        ? (
+          <ErrorNotice
+            impact="partial"
+            message={i18nT('components.kasLogin.sign_in_status_unavailable')}
+            askAgent={handoff}
+            onHandoff={handoff ? onClose : undefined}
+          />
+        )
         : <UsageSkeleton />
     }
-    return signInQuery.data.authenticated ? (
-      <ErrorNotice
-        message={i18nT('components.kiroAccountModal.credit_usage_sign_in_lapsed')}
-        noHandoffReason="on KAS every agent runs as this stored Kiro sign-in, which is what the usage read could not use, so the chat the hand-off would open fails on the same credential"
-      />
-    ) : (
-      <div className="flex items-center gap-2 rounded-lg border border-border bg-bg-elevated/40 p-3.5 text-[13px] text-muted">
-        <Info className="lucide-inline shrink-0" aria-hidden="true" />{' '}
-        {i18nT('components.kiroAccountModal.credit_usage_sign_in_to_see')}
-      </div>
-    )
+    if (signInQuery.data.authenticated) {
+      return (
+        <ErrorNotice
+          message={i18nT('components.kiroAccountModal.credit_usage_sign_in_lapsed')}
+          noHandoffReason="on KAS every agent runs as this stored Kiro sign-in, which is what the usage read could not use, so the chat the hand-off would open fails on the same credential"
+        />
+      )
+    }
+    // With none stored, agents run on kiro-cli's login. A credential the usage
+    // API refused is a failed read, so it takes the error notice below.
+    if (usage === 'signin-required') {
+      return (
+        <div className="flex items-center gap-2 rounded-lg border border-border bg-bg-elevated/40 p-3.5 text-[13px] text-muted">
+          <Info className="lucide-inline shrink-0" aria-hidden="true" />{' '}
+          {i18nT('components.kiroAccountModal.credit_usage_sign_in_to_see')}
+        </div>
+      )
+    }
   }
   // The two FAILURE states take the shared error surface and its agent
   // hand-off: an expired sign-in (the one unreadable state the user can act
@@ -607,12 +716,17 @@ function CreditUsage({ usage, onClose }: { usage: KiroAccountUsage; onClose: () 
   // user cannot see reads as a dead button. The remaining states report a
   // configuration the account is in rather than a failure to recover from, so
   // they stay on the passive notice.
-  if (usage === 'signin-required') {
+  if (needsSignIn(usage)) {
     return (
       <ErrorNotice
-        message={i18nT('components.kiroAccountModal.credit_usage_signin_required')}
-        askAgent
-        onHandoff={onClose}
+        // On KAS a refused credential was read and the usage API was asked, so
+        // it takes the sentence that says the sign-in is no longer valid; the
+        // link below leads to the sign-in. Elsewhere the remedy stays kiro-cli.
+        message={i18nT(usage === 'signin-rejected' && mainOnKas
+          ? 'components.kiroAccountModal.credit_usage_sign_in_lapsed'
+          : 'components.kiroAccountModal.credit_usage_signin_required')}
+        askAgent={handoff}
+        onHandoff={handoff ? onClose : undefined}
       />
     )
   }
@@ -621,6 +735,18 @@ function CreditUsage({ usage, onClose }: { usage: KiroAccountUsage; onClose: () 
   // user). That holds until the sign-in changes, so it is a configuration the
   // account is in, not a failure: the passive notice, and no Refresh, since
   // another read of the same sign-in answers the same.
+  if (usage === 'api-key') {
+    // Same passive shape as the account-only notice, and for the same reason:
+    // the key stays in place until the user removes it, so another read answers
+    // the same and there is no failure to recover from. It must be said, though:
+    // these chats bill the key's account, not any login named here.
+    return (
+      <div className="flex items-center gap-2 rounded-lg border border-border bg-bg-elevated/40 p-3.5 text-[13px] text-muted">
+        <Info className="lucide-inline shrink-0" aria-hidden="true" />{' '}
+        {i18nT('components.kiroAccountModal.credit_usage_api_key')}
+      </div>
+    )
+  }
   if (isAccountOnly(usage)) {
     return (
       <div className="flex items-center gap-2 rounded-lg border border-border bg-bg-elevated/40 p-3.5 text-[13px] text-muted">
@@ -637,6 +763,17 @@ function CreditUsage({ usage, onClose }: { usage: KiroAccountUsage; onClose: () 
       </div>
     )
   }
+  // A plan that reports no credit limit has no balance, and re-reading it
+  // answers the same: a configuration the account is in, like the state above,
+  // so the same passive notice and no Refresh.
+  if (usage === 'no-limit') {
+    return (
+      <div className="flex items-center gap-2 rounded-lg border border-border bg-bg-elevated/40 p-3.5 text-[13px] text-muted">
+        <Info className="lucide-inline shrink-0" aria-hidden="true" />{' '}
+        {i18nT('components.kiroAccountModal.credit_usage_no_limit')}
+      </div>
+    )
+  }
   if (usage === 'failed' || usage === 'config-unreadable') {
     // One notice at a time: a refresh outcome REPLACES the standing notice
     // instead of stacking under it, so the box never carries two alerts. The
@@ -649,11 +786,12 @@ function CreditUsage({ usage, onClose }: { usage: KiroAccountUsage; onClose: () 
           ? refreshNotice
           : (
             <ErrorNotice
+              impact="partial"
               message={i18nT(usage === 'config-unreadable'
                 ? 'components.kiroAccountModal.credit_usage_config_unreadable'
                 : 'components.kiroAccountModal.credit_usage_unavailable')}
-              askAgent
-              onHandoff={onClose}
+              askAgent={handoff}
+              onHandoff={handoff ? onClose : undefined}
             />
           )}
         {/* Refresh sits directly under the failure it can retry. */}
@@ -667,6 +805,14 @@ function CreditUsage({ usage, onClose }: { usage: KiroAccountUsage; onClose: () 
     // outcome REPLACES the standing box while it shows, so the notice is in the
     // same place whichever no-reading state the modal opened in.
     const outcomeReplacesNotice = refresh.notice !== null
+    if (quiet && !outcomeReplacesNotice) {
+      return (
+        <div className="flex items-center gap-3 text-[13px] text-muted" data-testid="kiro-credits-no-reading">
+          <span>{i18nT('components.kiroAccountModal.credit_usage_not_ready')}</span>
+          {canRefreshUsage(usage) && refreshButton(true)}
+        </div>
+      )
+    }
     return (
       <div className="flex flex-col gap-3">
         {outcomeReplacesNotice
@@ -722,7 +868,7 @@ function CreditUsage({ usage, onClose }: { usage: KiroAccountUsage; onClose: () 
           </span>
           {usage.resets && <span>{i18nT('app.resets')} {formatResetDate(usage.resets)}</span>}
         </div>
-        <CreditForecastLine usage={usage} onClose={onClose} />
+        <CreditForecastLine usage={usage} onClose={onClose} handoff={handoff} />
       </div>
       <div className="rounded-lg border border-border px-3">
         <DetailRow label={i18nT('app.overage_used')} value={`${fmtNumber(usage.overage)} ${i18nT('app.credits')}`} />
@@ -768,30 +914,30 @@ function CreditUsage({ usage, onClose }: { usage: KiroAccountUsage; onClose: () 
 /**
  * The way from this popup to Sign out and Switch account. This popup is where
  * people look for account actions, but the actions live on the Kiro sign-in
- * card in Settings > Agent Harness, so this links there instead of carrying a
- * second copy of the sign-in flow. The link opens the card's KAS row and rings
- * it, the same deep link the chat's "Sign in to Kiro" row uses. The label names
+ * card in Settings > Kiro account, so this links there instead of carrying a
+ * second copy of the sign-in flow. The link rings the card, the same deep link
+ * the chat's "Sign in to Kiro" row uses. The label names
  * Settings and the icon is an arrow: pressing it moves, it signs nothing out.
  *
- * Shown only on a LOADED config where something runs on KAS (`kasInUse`). That
- * card signs out Crew's own Kiro sign-in, which is the account this popup names
- * only when the main harness is KAS; on kiro-cli the popup names the kiro-cli
- * login, which the card cannot touch, so a link there would promise a sign-out
- * that does not happen. So where only Bots run on KAS the label names the Bots'
- * sign-in instead. On KAS with Crew's sign-in empty the same holds for sign-out,
+ * Shown on a LOADED config where something runs on KAS (`kasInUse`) or the
+ * build offers Kiro sign-in. That card signs out Crew's own Kiro sign-in, which
+ * is the account this popup names only when the main harness is KAS; on kiro-cli
+ * the popup names the kiro-cli login, which the card cannot touch, so a link
+ * there would promise a sign-out that does not happen. So where only Bots run on
+ * KAS the label names the Bots' sign-in instead, and where nothing does it names
+ * only the Kiro account page. On KAS with Crew's sign-in empty the same holds for sign-out,
  * so the label then offers only the switch, which that card's sign-in does
  * perform. With no usable sign-in at all (`signin-required`) the label offers
  * the sign-in itself. A failed config read says so here rather than dropping
  * the link silently.
  */
 function SignInSettingsLink({ onClose, usage }: { onClose: () => void; usage: KiroAccountUsage }) {
-  const navigate = useNavigate()
-  const leave = useGuardedLeave()
+  const openKiroSignIn = useOpenKiroSignIn()
   // Crew's sign-in stored: the card can sign that account out or switch it. Not
   // stored (or not yet known): the popup names kiro-cli's login, which the card
   // cannot sign out, but signing in there DOES switch the account agents run as
   // -- so the label promises only the switch.
-  const { cfgQuery, onKas, mainOnKas, crewSignInStored } = useKasHarness()
+  const { cfgQuery, onKas, mainOnKas, offered, signInQuery, crewSignInStored } = useKasHarness()
   if (cfgQuery.data === undefined) {
     // `config-unreadable` already carries this failure in the usage box above.
     if (!failedWithNoData(cfgQuery) || usage === 'config-unreadable') return null
@@ -805,22 +951,22 @@ function SignInSettingsLink({ onClose, usage }: { onClose: () => void; usage: Ki
       />
     )
   }
-  if (!onKas) return null
+  if (!onKas && !offered) return null
   return (
     <button
       type="button"
       // Through the page's leave guard: a refused leave (an unsaved draft the
       // user keeps) leaves both the popup and the route as they are.
-      onClick={() => leave(() => {
-        onClose()
-        navigate(KIRO_SIGN_IN_PATH)
-      }, KIRO_SIGN_IN_PATH)}
+      onClick={() => openKiroSignIn(onClose)}
       className="inline-flex cursor-pointer items-center gap-1 text-[12px] text-accent hover:underline focus-ring-accent"
       data-testid="kiro-account-sign-in-settings"
     >
-      {i18nT(!mainOnKas
+      {i18nT(!onKas || isPermissionRefusal(signInQuery.error)
+        // Not the owner: the page holds no sign-in action for them, so the link only names it.
+        ? 'components.kiroAccountModal.kiro_account_in_settings'
+        : !mainOnKas
         ? 'components.kiroAccountModal.bots_sign_in_in_settings'
-        : usage === 'signin-required'
+        : needsSignIn(usage)
           ? 'components.kiroAccountModal.sign_in_in_settings'
           : crewSignInStored
             ? 'components.kiroAccountModal.sign_out_or_switch'
@@ -838,18 +984,11 @@ export default function KiroAccountModal({ open, onClose, usage }: KiroAccountMo
       maxWidth={460}
     >
       <div className="flex flex-col gap-4">
-        <AccountIdentity usage={usage} />
+        <AccountIdentity usage={usage} handoff onClose={onClose} />
         <CreditUsage usage={usage} onClose={onClose} />
         <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
           <SignInSettingsLink onClose={onClose} usage={usage} />
-          <a
-            href={KIRO_ACCOUNT_URL}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="inline-flex items-center gap-1 text-[12px] text-accent hover:underline"
-          >
-            {i18nT('app.manage_account')} <ExternalLink className="lucide-inline" />
-          </a>
+          <ManageKiroAccountLink />
         </div>
       </div>
     </Modal>

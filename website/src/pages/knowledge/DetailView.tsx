@@ -1,6 +1,7 @@
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
+import { flushSync } from 'react-dom'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
-import { ChevronLeft, Copy, Download, Archive, X, RefreshCw, AlertCircle, Link2, ArrowUpRight, Tag } from 'lucide-react'
+import { ChevronLeft, Copy, Download, Archive, X, RefreshCw, Link2, ArrowUpRight, Tag } from 'lucide-react'
 import { Card, Btn, Badge, ContentSkeleton } from '../../components/ui'
 import Clickable from '../../components/Clickable'
 import MarkdownRenderer from '../../components/MarkdownRenderer'
@@ -13,6 +14,8 @@ import { fmtNumber } from '../../i18n/format'
 
 import { i18nT } from '../../i18n/t'
 import { useImeGuard } from '../../hooks/useImeGuard'
+import { useLatestMutationError } from '../../utils/latestMutationError'
+import { useConfirm } from '../../components/ConfirmDialog'
 function highlightEntities(text: string, entities: Entity[], onEntityClick?: (name: string) => void) {
   if (!entities?.length) return text
   const names = [...entities].sort((a, b) => b.name.length - a.name.length).map(e => e.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
@@ -90,11 +93,14 @@ function TagEditor({ itemId, currentTags }: { itemId: string; currentTags: strin
   // The Edit button that opens the field. Closing the field unmounts whatever
   // had focus in it (the input, or its Save or Cancel button), and a browser
   // then drops focus to document.body, so every close hands focus back here
-  // once the button has remounted (the pattern in MeetingTitle). The field has
-  // no blur handler, so there is no pointer-blur path to exclude.
+  // once the button has remounted. The field has no blur handler, so there is no
+  // pointer-blur path to exclude.
   const triggerRef = useRef<HTMLButtonElement | null>(null)
   const close = () => {
-    setEditing(false)
+    // Commit the close now: a save closes from its PATCH callback, outside any
+    // event, and a frame that ran before React's own commit would still find
+    // the field focused and skip the hand-off below.
+    flushSync(() => setEditing(false))
     // A closed editor has no save to explain, so its failure goes with it.
     saveMutation.reset()
     // Only take back focus the unmount dropped: a save can resolve after the
@@ -167,6 +173,14 @@ function isMarkdownContent(item: KnowledgeItem): boolean {
 
 export default function DetailView({ itemId, onBack, onEntityClick }: { itemId: string; onBack: () => void; onEntityClick?: (name: string) => void }) {
   const queryClient = useQueryClient()
+  const { confirm, confirmDialog, confirmOpen } = useConfirm()
+  // The archive or delete can finish after this view moved to another item or
+  // unmounted; only the view still showing that item navigates back.
+  const currentItemIdRef = useRef<string | null>(itemId)
+  useEffect(() => {
+    currentItemIdRef.current = itemId
+    return () => { currentItemIdRef.current = null }
+  }, [itemId])
   const { data: item, isLoading: loading, isError: loadFailed, error: loadError } = useQuery({
     queryKey: ['knowledge-item', itemId],
     queryFn: () => knowledgeApi<KnowledgeItem>(`/items/${itemId}`),
@@ -186,30 +200,42 @@ export default function DetailView({ itemId, onBack, onEntityClick }: { itemId: 
     onError: (_err, _vars, ctx) => {
       ctx?.prev.forEach(([key, data]) => queryClient.setQueryData(key, data))
     },
-    onSuccess: () => {
+    onSuccess: (_data, { id }) => {
       queryClient.invalidateQueries({ queryKey: ['knowledge-items'] })
-      queryClient.invalidateQueries({ queryKey: ['knowledge-item', itemId] })
-      onBack()
+      queryClient.invalidateQueries({ queryKey: ['knowledge-item', id] })
+      if (currentItemIdRef.current === id) onBack()
     },
   })
 
   const deleteMutation = useMutation({
     mutationFn: (id: string) => knowledgeApi(`/items/${id}`, { method: 'DELETE' }),
-    onMutate: async () => {
+    onMutate: async (id) => {
       await queryClient.cancelQueries({ queryKey: ['knowledge-items'] })
       const prev = queryClient.getQueriesData({ queryKey: ['knowledge-items'] })
-      queryClient.setQueriesData<{ items: KnowledgeItem[]; total: number }>({ queryKey: ['knowledge-items'] }, dropFromList)
+      queryClient.setQueriesData<{ items: KnowledgeItem[]; total: number }>({ queryKey: ['knowledge-items'] }, dropItemFrom(id))
       return { prev }
     },
     onError: (_err, _vars, ctx) => {
       ctx?.prev.forEach(([key, data]) => queryClient.setQueryData(key, data))
     },
-    onSuccess: () => {
+    onSuccess: (_data, id) => {
       queryClient.invalidateQueries({ queryKey: ['knowledge-items'] })
       queryClient.invalidateQueries({ queryKey: ['knowledge-stats'] })
-      onBack()
+      if (currentItemIdRef.current === id) onBack()
     },
   })
+
+  const actionError = useLatestMutationError(archiveMutation, deleteMutation)
+  const handleDelete = async () => {
+    if (deleteMutation.isPending || !item || confirmOpen) return
+    const id = item.id
+    const ok = await confirm({
+      title: i18nT('pages.knowledge.detailView.delete'),
+      body: i18nT('pages.knowledge.detailView.permanently_delete_this_item'),
+      confirmLabel: i18nT('pages.knowledge.detailView.delete'),
+    })
+    if (ok) deleteMutation.mutate(id)
+  }
 
   const { copied, copy } = useCopy()
   const copyContent = () => {
@@ -217,12 +243,13 @@ export default function DetailView({ itemId, onBack, onEntityClick }: { itemId: 
     copy(item.content || item.summary || item.title)
   }
 
-  if (loading) return <ContentSkeleton />
+  if (loading) return <>{confirmDialog}<ContentSkeleton /></>
   // A failed read is not a missing item: "not found" in front of an outage
   // sends the user looking for an item that is still there.
   if (loadFailed && !item) {
     return (
       <div className="animate-rise">
+        {confirmDialog}
         <button onClick={onBack} className="flex items-center gap-1 text-muted hover:text-text text-[13px] mb-3 bg-transparent border-none cursor-pointer"><ChevronLeft size={14} /> {i18nT('pages.knowledge.detailView.back_to_list')}</button>
         <ErrorNotice
           askAgent
@@ -233,10 +260,11 @@ export default function DetailView({ itemId, onBack, onEntityClick }: { itemId: 
       </div>
     )
   }
-  if (!item) return <div className="text-muted text-sm">{i18nT('pages.knowledge.detailView.item_not_found')}</div>
+  if (!item) return <>{confirmDialog}<div className="text-muted text-sm">{i18nT('pages.knowledge.detailView.item_not_found')}</div></>
 
   return (
     <div className="animate-rise">
+      {confirmDialog}
       <button onClick={onBack} className="flex items-center gap-1 text-muted hover:text-text text-[13px] mb-3 bg-transparent border-none cursor-pointer"><ChevronLeft size={14} /> {i18nT('pages.knowledge.detailView.back_to_list')}</button>
       {/* A failed refresh over the cached item: what is below may be out of date. */}
       <ErrorNotice
@@ -341,12 +369,15 @@ export default function DetailView({ itemId, onBack, onEntityClick }: { itemId: 
         {item.status === 'archived'
           ? <Btn aria-disabled={archiveMutation.isPending || undefined} aria-busy={archiveMutation.isPending || undefined} className="aria-disabled:opacity-30 aria-disabled:cursor-not-allowed" onClick={() => { if (!archiveMutation.isPending) archiveMutation.mutate({ id: item.id, status: 'active' }) }}><RefreshCw size={12} /> {i18nT('pages.knowledge.detailView.unarchive')}</Btn>
           : <Btn aria-disabled={archiveMutation.isPending || undefined} aria-busy={archiveMutation.isPending || undefined} className="aria-disabled:opacity-30 aria-disabled:cursor-not-allowed" onClick={() => { if (!archiveMutation.isPending) archiveMutation.mutate({ id: item.id, status: 'archived' }) }}><Archive size={12} /> {i18nT('pages.knowledge.detailView.archive')}</Btn>}
-        <Btn aria-disabled={deleteMutation.isPending || undefined} aria-busy={deleteMutation.isPending || undefined} className="aria-disabled:opacity-30 aria-disabled:cursor-not-allowed" onClick={() => { if (!deleteMutation.isPending && confirm(i18nT('pages.knowledge.detailView.permanently_delete_this_item'))) deleteMutation.mutate(item.id) }}><X size={12} /> {i18nT('pages.knowledge.detailView.delete')}</Btn>
+        <Btn aria-disabled={deleteMutation.isPending || undefined} aria-busy={deleteMutation.isPending || undefined} className="aria-disabled:opacity-30 aria-disabled:cursor-not-allowed" onClick={() => { void handleDelete() }}><X size={12} /> {i18nT('pages.knowledge.detailView.delete')}</Btn>
       </div>
-      {(archiveMutation.isError || deleteMutation.isError) && (
-        <div className="mt-2 text-[12px] text-danger flex items-center gap-1">
-          <AlertCircle size={12} /> {(archiveMutation.error || deleteMutation.error)?.message || i18nT('pages.knowledge.detailView.action_failed')}
-        </div>
+      {actionError != null && (
+        <ErrorNotice
+          askAgent
+          className="mt-2"
+          variant="inline"
+          message={(actionError instanceof Error ? actionError.message : '') || i18nT('pages.knowledge.detailView.action_failed')}
+        />
       )}
     </div>
   )

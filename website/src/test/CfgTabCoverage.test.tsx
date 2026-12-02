@@ -14,6 +14,8 @@ import { renderWithProviders } from './helpers'
 import { api } from '../api/client'
 import { AGENT_SANDBOX_HIGHLIGHT_ANCHOR } from '../hooks/useSettingHighlight'
 import { AGENT_SANDBOX_PATH } from '../pages/overview/agentSandboxLink'
+import { i18next } from '../i18n/all'
+import zh from '../i18n/locales/zh-CN.json'
 
 vi.mock('../api/client')
 
@@ -342,6 +344,20 @@ describe('KiroCrewCfgTab — numeric rows', () => {
 
     expect(vi.mocked(api).patchConfig).not.toHaveBeenCalled()
     expect(screen.queryByText('invalid')).toBeNull()
+  })
+
+  it('writes the seconds unit in the reader language', async () => {
+    // The unit after a seconds field comes from the catalog, so a Chinese reader
+    // sees 秒 rather than an English `s`.
+    await i18next.changeLanguage('zh-CN')
+    onTestFinished(() => i18next.changeLanguage('en'))
+    renderWithProviders(<><KiroCrewCfgTab /><AgentRunSettings /></>)
+
+    const cfgTab = zh.pages.overview.kiroCrewCfgTab
+    for (const label of [cfgTab.session_timeout, cfgTab.pool_ttl]) {
+      const input = await screen.findByRole('spinbutton', { name: label })
+      expect(input.nextElementSibling?.textContent).toBe('秒')
+    }
   })
 })
 
@@ -930,6 +946,20 @@ describe('KiroCrewCfgTab workspace actions', () => {
     await act(async () => { finish({ name: 'first' }) })
     expect(screen.getByRole('dialog')).toBeInTheDocument()
     expect(screen.getByLabelText('Name')).toHaveValue('second')
+  })
+
+  it('still refreshes the table when a warned create answers after Cancel', async () => {
+    let finish: (v: unknown) => void = () => {}
+    vi.mocked(api).createWorkspace = vi.fn(() => new Promise(r => { finish = r }))
+    await renderTab()
+    fireEvent.click(screen.getByRole('button', { name: 'New workspace' }))
+    fireEvent.change(await screen.findByLabelText('Name'), { target: { value: 'copied' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Create' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+    expect(api.kirocrewConfig).toHaveBeenCalledTimes(1)
+    await act(async () => { finish({ ok: true, name: 'copied', warnings: ['nothing was copied'] }) })
+    await waitFor(() => expect(api.kirocrewConfig).toHaveBeenCalledTimes(2))
   })
 
   it('keeps the typed name and shows the refusal when delete fails', async () => {

@@ -49,6 +49,7 @@ from kiro_crew.dashboard.chat_folders_records import (
     _validate_folder_tags,
     agent_creator_key,
     caller_home_slot,
+    clean_folder_chat_expiry_hours,
     clean_folder_default_prompt,
     create_folder_record,
     refuse_channel_reachable_agent,
@@ -62,7 +63,10 @@ from kiro_crew.dashboard.folder_ownership import (
     _is_descendant,
     _subtree_holds_foreign_folder,
 )
-from kiro_crew.dashboard.handlers._shared import read_bounded_json
+from kiro_crew.dashboard.handlers._shared import (
+    read_bounded_json,
+    require_owner_for_dashboard_caller,
+)
 from kiro_crew.dashboard.mate_folders import (
     MateFolderError,
     home_create_target,
@@ -72,6 +76,7 @@ from kiro_crew.dashboard.mate_folders import (
     mate_home_id,
     refuses_write_into,
 )
+from kiro_crew.dashboard.mate_subfolder_delete import delete_empty_bot_subfolder, is_person_browser
 from kiro_crew.dashboard.snapshot_commit import (
     VocabularyDeleteCancellations,
     slots_with_a_close_in_flight,
@@ -172,7 +177,7 @@ async def api_chat_folder_create(request: web.Request) -> web.Response:
     try:
         body = await request.json()
     except Exception:
-        return web.json_response({"error": "invalid JSON"}, status=400)
+        return web.json_response({"error": "invalid JSON", "code": "invalid_json"}, status=400)
     if not isinstance(body, dict):
         # ``[]``, ``"s"``, ``5``, ``true`` and ``null`` are all valid JSON, so
         # the parse above succeeds and the ``body.get()`` below would raise
@@ -234,6 +239,13 @@ async def api_chat_folder_create(request: web.Request) -> web.Response:
     )
     if refused is not None:
         return refused
+    # A dashboard session that is not the owner's (a channel allowlist link)
+    # carries the same empty principal as the person, so the check above admits
+    # it. Steering is a host-file read: only the owner or a teammate declares it.
+    if steering_dirs:
+        refused = await require_owner_for_dashboard_caller(request, "chat.folder_create")
+        if refused is not None:
+            return refused
     parent_id = str(body.get("parent_id") or "")
     project_dir = str(body.get("project_dir") or "")
     if refuses_write_into(state._folders, parent_id, request_app):
@@ -260,6 +272,7 @@ async def api_chat_folder_create(request: web.Request) -> web.Response:
             default_agent=str(body.get("default_agent") or "").strip(),
             default_destination_crew=clean_crew_ref(body.get("default_destination_crew")),
             default_prompt=body.get("default_prompt"),
+            chat_expiry_hours=body.get("chat_expiry_hours"),
             color=str(body.get("color") or ""),
             icon=icon_val,
             request_app=request_app,
@@ -339,7 +352,7 @@ async def api_chat_folder_update(request: web.Request) -> web.Response:
     try:
         body = await request.json()
     except Exception:
-        return web.json_response({"error": "invalid JSON"}, status=400)
+        return web.json_response({"error": "invalid JSON", "code": "invalid_json"}, status=400)
     if not isinstance(body, dict):
         # ``[]``, ``"s"``, ``5``, ``true`` and ``null`` are all valid JSON, so
         # the parse above succeeds and the ``body.get()`` below would raise
@@ -438,6 +451,11 @@ async def api_chat_folder_update(request: web.Request) -> web.Response:
     if "default_prompt" in body:
         try:
             changes["default_prompt"] = clean_folder_default_prompt(body["default_prompt"])
+        except FolderCreateError as exc:
+            return web.json_response({"error": str(exc), "code": exc.code}, status=400)
+    if "chat_expiry_hours" in body:
+        try:
+            changes["chat_expiry_hours"] = clean_folder_chat_expiry_hours(body["chat_expiry_hours"])
         except FolderCreateError as exc:
             return web.json_response({"error": str(exc), "code": exc.code}, status=400)
     reparenting = "parent_id" in body
@@ -557,6 +575,11 @@ async def api_chat_folder_update(request: web.Request) -> web.Response:
             folder_id=fid,
             agent=request.get("internal_auth") is True,
         )
+        if refused is not None:
+            return refused
+        # Clearing included: the folder is the owner's, so a non-owner
+        # dashboard session (see the create route) changes no part of the list.
+        refused = await require_owner_for_dashboard_caller(request, "chat.folder_steering_dirs")
         if refused is not None:
             return refused
         resolved_steering, steering_err = await asyncio.to_thread(
@@ -694,6 +717,8 @@ async def api_chat_folder_update(request: web.Request) -> web.Response:
             target.pop("icon", None)
         if not target.get("default_prompt"):
             target.pop("default_prompt", None)
+        if not target.get("chat_expiry_hours"):
+            target.pop("chat_expiry_hours", None)
         if not target.get("steering_dirs"):
             # Empty list clears the key entirely, so "absent means none" stays
             # the single on-disk representation (mirrors color/tags). PATCH with
@@ -1262,8 +1287,15 @@ async def api_chat_folder_delete(request: web.Request) -> web.Response:
     if target is None:
         return web.json_response({"error": "not found"}, status=404)
     principal = folder_principal(state, request)
-    if is_mate_home(target) or refuses_write_into(state._folders, fid, principal):
+    if is_mate_home(target):
         return _mate_home_locked()
+    if refuses_write_into(state._folders, fid, principal):
+        # Inside a Bot's home: only the person's browser may delete it, and
+        # only empty. An internal request is an agent tool call, even one
+        # running in the person's own session.
+        if not is_person_browser(principal, request):
+            return _mate_home_locked()
+        return await delete_empty_bot_subfolder(state, request, fid)
     request_app = _effective_request_app(state, request)
     # Answered before a single slot is unfiled, so the common refusal costs no
     # rollback. Sound pre-lock because ``owner_app`` is stamped at create and no

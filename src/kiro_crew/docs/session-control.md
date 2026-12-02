@@ -5,18 +5,18 @@ another one, change its model, reload its agent process, color it, leave it a no
 one under itself in the sidebar. The tools come from the
 `kirocrew-dashboard` MCP server, so an agent that does not mount that server
 never has them — exactly like any other MCP server. This page is the reference
-for all 40 of its tools, written for the agent that is about to use them.
+for every one of its tools, written for the agent that is about to use them.
 
 The server is defined in `src/kiro_crew/mcp_dashboard.py` and its `mcp_dashboard_*`
 owner modules. Two halves:
 
 - **Session control** — `session_create`, `session_fork`, `session_send`,
-  `session_read_message`, `session_summary`, `session_stop`, `session_end_wait`, `session_retry`,
+  `session_read_message`, `session_summary`, `session_queue`, `session_run_queued`, `session_stop`, `session_end_wait`, `session_retry`,
   `session_continue`, `session_set_model`, `session_reload`, `session_rename`, `session_generate_title`,
   `session_set_color`, `session_set_note`, `session_close`, `session_revive`, `session_history_list`,
   `session_broadcast`,
   `session_status`, `session_adopt`, `session_handoff`, `session_release`,
-  `session_move_to_column`, `work_dispatch`. These reach another session.
+  `session_move_to_column`, `work_dispatch`, `crew_list`, `worker_capabilities`. These reach another session.
 - **Sidebar shape** — `chat_folder_tree`, `chat_folder_create`,
   `chat_folder_move`, `chat_folder_update`, `chat_folder_move_session`, `chat_folder_delete`,
   `chat_tag_list`, `chat_tag_create`, `chat_tag_update`, `chat_tag_assign`,
@@ -56,6 +56,7 @@ conductor: a session that can dispatch but cannot edit a file. Always pass
 | `model` | no | Model the session starts on, pinned as if the person picked it in the model dropdown (same guard; refused with `model_rejected` when the picker would refuse it). Omitted, it is filled as below |
 | `reasoning_effort` | no | Reasoning effort the session starts at, one of the five standard levels: `low`, `medium`, `high`, `xhigh`, `max`. Any other value is refused with `effort_rejected` before anything is created. Omitted, it is filled as below |
 | `backend` | no | Harness (agent backend) the session runs on, spelled as `spawn_run`'s `backend` takes it: `kiro`, `claude`, `codex`, ... It is kept for the session's whole life (every turn, restart, reset and compaction), it outranks a Bot's own harness setting, and a `spawn_run` from that session with no `backend` (and no `crew`) starts its child on it too. One that is unknown, not allowed by policy or not installed is refused before anything is created (`unknown_backend`, `backend_not_installed`, `backend_restart_required`), listing the ones that can start. `model` must then be an id that harness serves (`model_rejected`). Not taken with `crew` (`backend_with_crew`). Omit to run on the default harness. Offered only while the feature preview `dashboard.feature_previews.session_harness` is on (Settings > Developer > Feature previews > Agent Harness for worker chats); off, it is not in the schema and one passed is refused with code session_harness_preview_off (HTTP 403) and nothing is created |
+| `skills` | no | Up to 32 skill keys whose triggers may fire in the new session; `skills.max_triggered` still caps them, and `skill_search` and `$key` still reach the whole skill scope. Only for a `kirocrew-worker` or a Bot's own worker (`skills_not_for_agent` otherwise). A key outside the session's skill scope refuses the create (`unknown_skills`), with nothing created. Omit for the usual trigger matching |
 | `autocompact_pct` | no | Context-usage percent (5 to 90) at which the NEW session auto-compacts, set as its own override as if the person set "Auto-compact at" in its context meter. Only the new session gets it; the global `session.autocompact_pct` and every other session are unchanged. The tool schema refuses an out-of-range value before any request reaches the dashboard. The reply is `Error: autocompact_pct: must be <= 90.0`, or `Error: autocompact_pct: must be >= 5.0` for a value below the range. Omit to follow the agent's own default, else the global value |
 | `message` | no | The new session's first message, delivered in the same call through `session_send`'s own path: same authorization, same size limit (`message_too_long`), same `[sent by session …]` line. A message `session_send` would refuse is refused before anything is created, and so is any message from an agent that auto-approves `session_create` but not `session_send` (`message_needs_send_approval`). If the session opens but delivery fails, the reply still names the key and the delivery error, and the session is kept |
 
@@ -130,8 +131,12 @@ Two things it deliberately does not take:
   agent, model, memory store and mode, project and folder — exactly what a human
   fork inherits, and for the same reason: a transcript belongs to the memory
   boundary it was written in, and a fork must stay inside it. A session bound to
-  a different agent is `session_create`'s job. One difference: a person's fork of a
-  pinned session is pinned, but a fork you make is never pinned.
+  a different agent is `session_create`'s job. Like a human fork, it also keeps
+  the source's sidebar color, so it sits in the same color group. One difference:
+  a person's fork of a pinned session is pinned (unless the owner turned off
+  `dashboard.fork_inherits_pin`), but a fork you make is never pinned. A person can also fork into a stricter memory mode (**Fork as
+  incognito**, **Fork as temporary**); `session_fork` sends no memory mode, so
+  your fork keeps the source's.
 - **No tail fork.** Only the head (everything up to the fork point) is offered.
 
 Forking another session is a **read** of its transcript, so naming a `source`
@@ -168,9 +173,26 @@ Three outcomes, and the reply tells you which one happened:
 | busy | `false` | Queued; it runs when the current turn ends |
 | busy | `true` | Injected into the running turn, so the target reads it mid-work |
 
-A steer that cannot be injected **falls back to the queue** rather than being
-dropped, and the reply says that explicitly. `steer` is ignored on an idle
-target, because the message starts a turn either way.
+A steer that cannot be injected at the instant of the send is **held as a
+pending steer** and injected at the target's next tool-call boundary in the same
+turn, retried at every boundary until it lands. The reply says `pending-steer`,
+and the target's `session_status` row later shows `delivered@<time>`. Only if the
+turn ends first does the held message take the end-of-turn queue, and the next
+turn then starts at once. The `steer_receipts` on a status row carry a short hash
+id and a state, never the text, and `session_status` lists only the sessions the
+caller itself manages. Sending the same steer again returns the same pending
+steer instead of delivering a second copy. A hard stop of the target discards its
+held steers: each sender gets the discard notice a queued message gets and its
+receipt reads `discarded@<time>`. A held steer survives a gateway restart as a
+queue card at the head of the target's queue, unless it was already handed to
+the harness, so a restart never runs it twice. While
+`agent.peer_steer_loss_recovery` is off, a held peer steer injected into a Claude
+Code, Codex, Goose, Pi or OpenCode turn can still be dropped by that harness; its
+sender is told it may not have run and the receipt reads `unconfirmed@<time>`. A
+steer sent while the target's turn is ending is queued
+for its next turn, not held, and so is a steer to a target whose harness cannot
+take one. `steer` is ignored on an idle target, because
+the message starts a turn either way.
 
 A queued message is checked again just before it runs. If the target gained a
 channel link or mirror in the meantime, the message is dropped instead of run,
@@ -196,7 +218,7 @@ whatever the step would be refused on its own. It is not auto-approved.
 | `title`, `acceptance` | yes | As `action=create` takes them |
 | `agent` | yes | The worker's agent, as `session_create` takes it |
 | `seed` | yes | The seed prompt, sent only after the bind succeeded |
-| `agent_kind`, `folder`, `model`, `reasoning_effort`, `backend` | no | As `session_create` takes them |
+| `agent_kind`, `folder`, `model`, `reasoning_effort`, `backend`, `skills` | no | As `session_create` takes them |
 | **session_title** | no | The session's sidebar title; defaults to `title` |
 
 The reply names the `item_id` and `worker_session_key`. A failure names the step
@@ -306,7 +328,7 @@ Takes no arguments. The roster of sessions you stood up, and what each is doing.
 | `status` | Meaning | What to do |
 |---|---|---|
 | `working` | A turn is in flight | Wait |
-| `queued` | Idle, messages waiting to run | Wait; a steer would land on nothing |
+| `queued` | Idle, messages waiting that will run on their own (a card restored after a restart waits for a person, so it reads `idle`) | Wait; a steer would land on nothing |
 | `idle` | Open and doing nothing | This is the one that needs a decision, unless the row's `looping` is true: its own loop (a `monitor_start` waiting on CI) will wake it, so wait |
 | `closed` | The crew log has it, the dashboard does not, and its last life ended by a deliberate tab close (carries `closed_at`) | It finished and closed its tab; nothing to re-dispatch |
 | `lost` | The crew log has it, the dashboard does not, and it did not close cleanly — a turn was open, a process recycle or destroy tore it down, or its lifecycle could not be read | Re-dispatch it |
@@ -439,6 +461,154 @@ Each goal carries the panel's state word (`in-progress`, `needs-you`, `done`,
 failed (`verified=false`); a completed goal never checked either way reads
 `done`.
 
+### `session_queue`
+
+| Argument | Required | Meaning |
+|---|---|---|
+| `target` | yes | Session key, or its exact title, of a session you manage |
+| `action` | no | `list` (default) or `move` |
+| `entry` | for `move` | Queue entry id from `list` |
+| `position` | for `move` | 0-based position; 0 runs next, past the end means last |
+
+`session_send` to a busy session answers `started: false` and puts the message in
+the target's queue. `session_queue` is how the sender sees that queue and reorders
+its own entries in it by priority. In the example, the login fix should run
+before the changelog update. Moving `q-5e6f` to position 0 is refused
+(`move_blocked`), because it would pass the person's `q-3c4d`. Move `q-1a2b` to
+position 2 instead: moving your own entry later is how you reorder around a
+person's message. The queue becomes `q-3c4d`, `q-5e6f`, `q-1a2b`, and the
+person's message still runs first.
+
+```
+📥 `chat-7` — fix the build (still working), 3 queued
+0  q-1a2b  yours   "Then update the changelog for the build fix"
+1  q-3c4d  person  "stop after this one, I'll take over"
+2  q-5e6f  yours   "Fix the failing login test first, it blocks the release"
+```
+
+- `list` shows the first 50 queued entries in run order; any beyond that are
+  counted in `omitted`, not listed. `yours` marks entries you queued;
+  `person` marks a message the session's own human typed; `other` is anything
+  else (another session, an app, a scheduled job). Excerpts are redacted and cut
+  to 200 characters.
+- `move` puts one of YOUR entries at `position`. It can always move later. It can
+  move earlier only past your own entries, so it never jumps ahead of a person's
+  message or another session's (`move_blocked`).
+- A `move` behaves exactly like the queue card's own drag. It changes the queue in memory, tells open tabs, and is saved by the next
+  periodic flush. A gateway restart before that flush can bring the old queue
+  order back, just as it can after a person drags a card.
+
+A person's queued message is never movable here, and neither is
+another session's (`not_your_entry`). Neither is a steer of yours that missed
+its turn and was put back in the queue: its steer row already promises it will
+run. Ownership is what `session_send` writes on an entry it queues: your slot
+key, your tab identity, and a queued-send mark that a requeued steer never
+carries. The restore path drops the sender stamp on purpose, so entries that
+were queued before a gateway restart list as `other` and only the person can
+move them.
+
+There is no `cancel` here. A queued `session_send` to a worker on your work
+ledger can already be recorded as your answer to its report, so removing it
+could leave a decision the worker never gets. To correct a queued message, send
+the correction with `session_send` and leave it after the message it corrects:
+the target then reads the correction last. Moving it ahead would make the older
+message run last and undo the correction.
+
+The target must be a session you manage: one you created, or one handed to you
+with `session_handoff`. With `agent.session_manager_chain` on, it can also be a
+session managed by a session you manage, down the line. With the switch off,
+once you hand a session on, you lose its queue as you do its transcript
+(`not_creator`); with it on, you keep it while you still manage the session you
+handed it to. It passes the
+same gate as the other session tools: an archived session is not open
+(`target_not_found`), and scheduled-run, incognito, app-scoped, channel-linked
+and mirrored sessions are refused.
+
+### `crew_list`
+
+Takes one optional argument, `logins` (boolean). Advertised only while `work_ledger.remote_dispatch` is on, and open only to the owner's own conductor-mode chat, the same caller rules as `crew=` on the session tools. It lists every remote crew registered on this hub: its id and name, its connection state, its version and whether it matches this hub's major.minor, and, for a connected crew whose version matches, the crew's headroom snapshot (free memory and disk, load per CPU, posture), its own count of open hub workers (`open_workers`), the open bindings this hub holds on it (`bound_here`), its tags (the operator's `work_ledger.remote_dispatch_tags`, the names `requires.tags` matches; a tag that is not 1-32 of `a-z0-9_-`, starting with a letter or digit, with a letter is dropped), and its agent and model names. With `logins: true` it also shows each crew's login states, the ones `requires.logins` matches: `gh`, `glab` or `az`, each `valid`, `expired` or `unknown` (still checking); any other name or word is dropped, so no account or token is shown. Logins are opt-in because each crew runs its login checks first, waiting up to a few seconds; a plain call never waits on them. A crew too old to report logins shows `logins` in `unread`. It lists at most 32 crews and counts the rest. A crew that is not connected is listed but not read. A read that failed is named in `unread`; a slow model catalog costs only the agent and model names, never the version gate or the headroom. It reads what placement and the crew window's header already read; it writes nothing.
+
+### `worker_capabilities`
+
+Takes three optional arguments: `agent` and `backend` (as `session_create` takes
+them; omitted, the ones `session_create` would pick) and `query` (a server, tool
+or skill name or keyword, at most 100 characters). Template additions count only on a backend that
+reads them at spawn. It answers for the worker your next `session_create` or
+`work_dispatch` would open: a Bot's own chat, and its worker that conducts, get
+the Bot's worker whatever `agent` names, as `session_create` does. With no
+`query` it lists that worker's MCP server names. With a `query` it says yes or no,
+names the worker's servers whose name or one of whose tools contains it (a tool
+hit as `server/tool`), and names the switched-on servers this gateway has that
+match while the worker lacks them. Names only, 30 per list and then a count, so
+the answer stays a line or two. A tool match is a hint: tool names are compared
+literally and gateway-wide per-tool switch-offs are not read, so the worker's MCP
+report after the dispatch stays the authority.
+
+A `query` is also answered for skills, because a conductor or a Bot's own chat
+loads only the skills it names itself and cannot see one that only its worker
+reaches. The yes or no stays about servers and tools. Beside it the answer names
+the matching skill keys the worker can load and the installed ones it cannot,
+with the way to add one: for a
+Bot's worker, a `request_capabilities` card or the Bot's **Abilities**; for any
+other worker, mapping the skill to its agent under **Customize → Custom agents →
+Skills**. What a worker can load depends on what was added to it:
+
+| Worker | Skills it can load |
+|---|---|
+| A Bot's worker, no skill added under Abilities | every installed skill |
+| A Bot's worker, skills added under Abilities | only the added skills |
+| `kirocrew-worker` | what the default agent maps, or every installed skill when it maps none |
+| Any other agent | what it maps; with none mapped, the `~/.kiro/skills` and trusted workspace `.kiro/skills` folders on Kiro CLI and KAS, and none elsewhere |
+
+On KAS a worker that maps no skill also loads the `~/.kiro/skills` and trusted
+workspace folders, which KAS reads by itself. A Bot's worker never runs on Kiro
+CLI.
+
+Keys only, 30 per list and then a count. When the worker's skills cannot be read
+just now the answer says so instead of saying no.
+
+It writes nothing. It passes the caller checks
+`session_status` passes, so a channel-linked, mirrored, incognito or app-scoped
+session is refused. It is auto-approved for conductors, team leads and Bots.
+
+### `session_run_queued`
+
+| Argument | Required | Meaning |
+|---|---|---|
+| `target` | yes | Session key, or its exact title, of a session you manage |
+| `queue_id` | yes | Id of an entry you queued, from `session_queue`'s listing |
+
+`session_queue` reorders your waiting messages; `session_run_queued` runs one of
+them now. It is the queue card's "run now" button.
+
+- **Running target:** the current turn is stopped, as `session_stop` stops it,
+  and its work is discarded. Your entry goes to the front and runs when that turn
+  ends, even while the target's sub-agents are still out, and the rest of the
+  queue stays in its order behind it. A stop card appears in the target's
+  transcript. The reply says `stopping`, or `idle` when the target had no active
+  turn to cancel (your entry is at the front and runs when the turn ends).
+- **Idle target** (one held by attached sub-agents): your entry starts now and
+  nothing is stopped (`started`). While a person has a queued message open in its
+  editor, or a conversation reset is pending on the target, the call is refused
+  (`queue_held`) and your entry stays queued: try again shortly.
+- **Compacting target:** declined as the Stop button is. Nothing is stopped, the
+  reply says `compacting`, and you can call again once the compaction finishes.
+  If the compaction began after the call was accepted, your entry is already at
+  the front and stays there.
+
+The stop is the cooperative one and the call is safe to re-send: a repeat while
+the stop is still pending changes nothing and never escalates to a hard kill.
+
+Only your own entries qualify, by the same rule as `session_queue`'s `move`: a
+person's queued message, another session's, or a steer of yours that was put
+back in the queue is refused (`not_your_entry`), and so is any entry queued
+before a gateway restart. Unlike a `move`, which never passes a person's entry
+(`move_blocked`), this call puts your entry ahead of a person's waiting message:
+running it first is the point. On a running target, the entry also waits while a
+person has a queued message open in its editor or a conversation reset is
+pending, and runs once that ends. The target must be a session you manage (`not_creator`
+otherwise), and an old relay chat is refused (`relay_archive_read_only`).
+
 ### `session_adopt` and `session_release`
 
 Both take only `target`. They change where a session sits in the sidebar and
@@ -490,7 +660,8 @@ own.
 ### `session_handoff`
 
 Takes `target` and `to`. It makes `to` the session that MANAGES `target`: from then
-on `to` can send to, read, summarize, stop, close, adopt, release and hand on the
+on `to` can send to, read, summarize, see and reorder the queue of, run a queued
+message on, stop, close, adopt, release and hand on the
 target. With `agent.session_manager_chain` off (the default), a fenced session
 (see the `not_creator` row below) can no longer do those on a session it handed
 away; with it on, it keeps that reach while it still manages `to`. An agent in a person's own tab is not fenced for
@@ -505,6 +676,14 @@ CREATED the target does not change, so `session_fork`, `session_rename` and
 `session_set_model` stay with the creator, and the new manager cannot open
 sessions against the creator's memory. The target moves under `to` in the
 sidebar, and its transcript gets one note saying who manages it now.
+
+Pass `bind: true` to also give `to` the right to bind the target to its
+work-ledger items, which by default stays with the creator. Only the session that
+holds that right may pass it (`not_bind_holder` otherwise), and a target that
+conducts its own ledger moves only under a session whose ledger sits above it
+(`depth_exceeded`). Your own open item for the target is then closed as
+abandoned, unless it waits on a person, and from then on you cannot bind it. A
+later handoff without `bind` gives the right back to the creator.
 
 The new manager cannot hand the session back to the one that gave it. `to` must
 be a session the caller manages, and the giver manages the new manager, not the
@@ -521,6 +700,8 @@ manages itself.
 | `self_manager` | `to` is the target itself. |
 | `already_manager` | `to` already manages the target. |
 | `would_cycle` | The target manages `to`, directly or up the line, so the handoff would make a loop. |
+| `not_bind_holder` | HTTP 403. You passed `bind: true` but do not hold the right to bind the target. |
+| `depth_exceeded` | HTTP 409. With `bind: true`: the target conducts a ledger that `to`'s own ledger is not above. |
 | `handoff_write_failed` | HTTP 500: the new manager could not be saved, so nothing changed. |
 
 With `agent.session_manager_chain` on (off by default), a session also reaches the
@@ -646,7 +827,7 @@ running or queued sub-agent by id and state, and says when some could not be
 checked. The tool never stops anything itself. To force the change, call
 `session_stop`, then retry once the target is idle.
 
-Also refused: `auto` and `Auto (Jev)` (`model_owner_only`), because with the Jev
+Also refused: `auto` and `Auto (decision model)` (`model_owner_only`), because with the Jev
 preview on a slot on `auto` hands each turn's model to Jev routing, which only the
 owner may arm; and a read-only relay archive (`relay_archive_read_only`).
 
@@ -874,6 +1055,12 @@ tabs are refused to them (`not_creator`). Archived, scheduled-run, incognito,
 app-scoped, channel-linked and mirrored sessions are refused with the same codes
 the other session tools use. The scheduled-run refusal (`unattended_target`)
 covers the caller too: a cron run's own session is not renamable, even by itself.
+An agent without this server renames its own session with the core `chat_rename`
+tool instead. It follows the same title rules, works in incognito and temporary
+sessions too, renames only on a turn you sent yourself, is not available in a
+conductor mode chat or a Bot's own chat, and never replaces a title someone set
+by hand. It runs inside the chat turn, so its credential redaction follows the
+Settings → Security → Redaction switch, as the rest of the turn does.
 
 A title over 200 characters, an empty title, one made only of invisible
 characters, or one containing control characters, text-direction controls or
@@ -883,7 +1070,7 @@ rather than cut down (`invalid_title`). The
 zero-width joiner and non-joiner and the tag characters stay allowed, because
 emoji sequences, flag emoji and scripts such as Persian need them. The stored title
 passes through `_scrub_text`, the scrub the dashboard applies to stored fields.
-It redacts credentials and exfiltration URLs, and a secret split by an
+It redacts credentials, inside URLs too, and a secret split by an
 invisible character (such as a zero-width joiner) is still redacted. A title
 that redaction lengthens past 200 characters is refused (`invalid_title`)
 rather than cut, so a stored title never holds a torn `[REDACTED]` marker.
@@ -1117,7 +1304,7 @@ gateway-issued key counts. Refusals you should expect, by code:
 | `ambiguous_target` | The string matches more than one session across the three forms below. Address it by its session key |
 | `self_target` | A session cannot control itself. session_close and session_release are the exceptions: both accept the caller as the target |
 | `not_creator` | The caller is fenced to sessions it created itself (a Bot's DM slot, a scheduled run, and anything either of them created) |
-| `workspace_mismatch` | Peers must be in the same workspace — that is the memory boundary |
+| `workspace_mismatch` | Peers must be in the same workspace — that is the memory boundary. When you are also fenced from the target, the message names that reason too, since moving workspaces would not clear it |
 | `ephemeral_target` | Incognito and temporary sessions are not addressable |
 | `app_scoped_target` | App-scoped sessions are not addressable, in either direction |
 | `unattended_caller` / `unattended_target` | Scheduled runs cannot be controlled; a cron caller reaches only what it created |
@@ -1139,7 +1326,7 @@ gateway-issued key counts. Refusals you should expect, by code:
 | `memory_delegation_denied` | HTTP 403: session_create named a Bot's agent the caller may not bind (a cron, a fenced deputy, a peer member, a member thread on the shared store naming a member with private memory). The member's memory binding cannot be changed in Settings. Re-send with `agent_kind: "template"` to run that name's shared template on your own memory (a `kirocrew-worker` needs no memory of its own), or ask the owner to make the create from their own tab. The tool reply says the same |
 | `agent_kind_requires_agent` | `agent_kind` was given without `agent`. The namespace qualifies an explicit selection, not an inherited caller agent |
 | `invalid_agent_kind` | `agent_kind` is not `template`, the one value it takes |
-| `model_owner_only` | HTTP 403: `auto` and **Auto (Jev)** can only be picked by the owner from the model picker |
+| `model_owner_only` | HTTP 403: `auto` and **Auto (decision model)** can only be picked by the owner from the model picker |
 | `model_rejected` | The model id is missing, malformed, looks like a credential, or is one the target's backend would refuse |
 | `effort_rejected` | session_create or session_set_model: `reasoning_effort` is not one of the five standard levels (low, medium, high, xhigh, max). On session_set_model `""` is refused too; set it from the target's effort dropdown |
 | `target_replaced` | HTTP 409: the target was replaced by another session under the same key while the call ran (or, for title generation, closed); nothing was changed. Try again |
@@ -1179,7 +1366,7 @@ are blocked and refused at dispatch in the same way, because they rearrange the
 person's board.
 `session_broadcast` is blocked for that reason multiplied by the fleet, and
 `session_status` because its rows carry other sessions' titles — the names of the
-user's private work, in front of whoever is in the thread.
+user's private work, in front of whoever is in the thread, and `crew_list` for the same reason: it names the person's machines and their agents, as `worker_capabilities` names their MCP servers.
 
 A session linked to a messaging thread (Slack, Telegram, Discord and the rest)
 is refused when it calls `session_create`: `linked_session_caller`, or
@@ -1194,10 +1381,10 @@ retry.
 
 | Knob | Default | Effect |
 |---|---|---|
-| `agent.session_control` | `true` | The whole surface. Turn it off to withdraw the capability from every agent at once without editing a spec, except Bot DM sessions and the owner's own-tab Conductor, which keep driving workers they created unless `agent.member_dispatch` is also off |
+| `agent.session_control` | `true` | The whole surface. Turn it off to withdraw the capability from every agent at once without editing a spec, except Bot DM sessions and the owner's own-tab Conductor, which keep driving workers they created unless `agent.member_dispatch` is also off. Switch it in Settings > Developer > Feature Previews > Session control; a change applies on the next call, running sessions included |
 | `agent.session_manager_chain` | `false` | Let a session reach the whole line of sessions under it through `session_handoff`, and hand a closed manager's sessions up |
 | `agent.member_dispatch` | `true` | A Bot's DM session, and the Conductor in the owner's own dashboard tab, drive workers they created even when session control is off. Turn it off to put both back under the switch |
-| `agent.crew_panel` | `true` | A Bot publishes its own webview, shown in that member's drawer on the Crew page. Its own mount and its own switch, so withdrawing session control leaves the drawer alone and withdrawing the drawer leaves session control alone |
+| `agent.crew_panel` | `true` | A Bot publishes its own webview, shown on the **Dashboard** tab of its thread on the Bots page. Its own mount and its own switch, so withdrawing session control leaves the drawer alone and withdrawing the drawer leaves session control alone |
 
 Rate limits are per caller, per verb, over a 300-second window: **20** session
 creates (forks included), **10** folder creates, **10** tag creates, **10** board-column creates. Capacity ceilings sit behind
@@ -1206,6 +1393,24 @@ the default of `session.max_per_creator`: the owner raises it, up to 450, in
 Settings > Chat > Sessions > Sessions per creator, and the change applies to
 the next create with no restart. An agent can only propose the change on a
 card that you apply.
+
+A Bot also has its own limit: how many of its own worker sessions may be open
+at once (`max_workers` on its record, 1 to 32; 0, the default, sets no limit,
+except while the Bot's workers can conduct, `worker_conducts` on its record and
+**Workers can conduct** on its settings page: then 0 means at most 4).
+Its own worker sessions are the ones that run on its worker template. Its owner
+sets it on the Bot's settings page under **Workers at once**; no Bot tool can
+change it. Those worker sessions are not all it counts: it counts every open
+session that runs as the Bot and that an agent opened with `session_create`,
+`session_revive` or `session_fork`: its worker sessions, and the sessions they
+open on another template or as the Bot itself, at any depth. The Bot's own chat, the chats you open, and sessions that
+do not run as a Bot are not counted. A call that would leave one more of those
+sessions open past the limit is refused with `bot_worker_cap_reached` (HTTP
+409), and nothing is created. Runs started with `spawn_run` or
+`spawn_sub_agents` are not counted: `agent.max_subagents` bounds them (a spawn
+past it waits in the queue), and so does the spawn depth limit. A session keeps
+its seat until it is closed, even after its work is done: close one that has
+finished (`session_close`), then try again.
 
 ## Combining two chats
 

@@ -96,9 +96,26 @@ _FEATURES = frozenset(
         "kirocrew.memory.recalled",
         "kirocrew.lesson.injected",
         "kirocrew.skill.lazy_load.count",
-        "kirocrew.app.task.completed",
+        # Entity is app_public_id: a built-in or store name, else `private`;
+        # entity_version is app_public_version.
+        "kirocrew.app.installed",
+        "kirocrew.app.updated",
+        "kirocrew.app.uninstalled",
+        # Entity / entity_version as above; kind is the session_kind.
+        "kirocrew.app.session_started",
+        # Adds a turn's seconds; duration is app_duration_bucket.
+        "kirocrew.app.run_time",
+        # Adds a turn's credits when the backend billed any.
+        "kirocrew.app.credits",
+        "kirocrew.app.present",
+        # Owner views only: sent through the owner-gated /api/telemetry/app-view.
+        "kirocrew.app.opened",
+        "kirocrew.app.foreground_time",
         "kirocrew.channel.message.received",
         "kirocrew.ui.control.clicked",
+        # First run, one count per finished step (metrics/feature_usage.py):
+        # `step` and `action` are tuple-backed enums with `other` as the remainder.
+        "kirocrew.onboarding.step",
     }
 )
 
@@ -156,9 +173,37 @@ _RECOMMENDATIONS = frozenset(
     }
 )
 
+# Chat runtime sharing, the week of numbers that decides whether the preview
+# goes on by default (metrics/chat_runtime_share.py). `tenants`, `delay` and `rss`
+# are fixed buckets; every other value is a tuple-backed enum with `other` as
+# the remainder. No session key, pid, path or model id is an attribute. Adoption
+# itself is kirocrew.inventory.config.toggle{key=preview_chat_runtime_sharing}.
+_CHAT_RUNTIME_SHARE = frozenset(
+    {
+        "kirocrew.chat_runtime_share.toggled",
+        "kirocrew.chat_runtime_share.placed",
+        "kirocrew.chat_runtime_share.processes",
+        "kirocrew.chat_runtime_share.tenants",
+        "kirocrew.chat_runtime_share.rss_sampled",
+        "kirocrew.chat_runtime_share.reclaimed",
+        "kirocrew.chat_runtime_share.process_died",
+        "kirocrew.chat_runtime_share.turn_started",
+        "kirocrew.chat_runtime_share.turn_ended",
+        "kirocrew.chat_runtime_share.kas_queued",
+        "kirocrew.kas.engine_install",
+    }
+)
+
 #: The v1 export allowlist: every metric a product destination may receive.
 PRODUCT_METRICS: "frozenset[str]" = (
-    _SESSIONS | _CREW | _WORK | _FEATURES | _INVENTORY | _VOICE | _RECOMMENDATIONS
+    _SESSIONS
+    | _CREW
+    | _WORK
+    | _FEATURES
+    | _INVENTORY
+    | _VOICE
+    | _RECOMMENDATIONS
+    | _CHAT_RUNTIME_SHARE
 )
 
 # PENDING -- reviewed for export but NOT exportable yet. Each one joins

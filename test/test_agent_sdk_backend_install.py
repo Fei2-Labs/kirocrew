@@ -70,6 +70,7 @@ def _stub_resolvers(
     pi_cli=("/usr/local/bin/pi", "/usr/bin"),
     codex_acp=(["node", "/n/codex-acp.js"], "/usr/bin"),
     self_served=None,
+    antigravity=(True, True),
 ):
     """Patch the spawn resolvers on the module the driver imports from.
 
@@ -93,6 +94,11 @@ def _stub_resolvers(
     # HAS the codex adapter installed the real resolver answers ``installed`` and the
     # test fails for a property of the machine rather than of the code.
     monkeypatch.setattr(client, "_resolve_codex_acp_bin", lambda: codex_acp)
+    monkeypatch.setattr(
+        probe.acp_driver,
+        "antigravity_components_resolve",
+        lambda: antigravity,
+    )
     # The self-served harnesses, stubbed through the ONE resolver they share. The
     # default answers every MEMBER of the launch table rather than naming harnesses,
     # so onboarding one needs no edit here -- and every member needs an answer for
@@ -348,6 +354,21 @@ class TestCopilotReleaseProbe:
         )
         assert _row(wrong, frozenset())["found_version"] == "1.0.103"
         assert _row(clamped, frozenset())["found_version"] == ""
+
+    @pytest.mark.parametrize("host_backend, cause", [("none", "host"), ("namespace", "setting")])
+    def test_the_status_row_says_when_the_launch_refuses_the_harness_here(
+        self, monkeypatch, host_backend, cause
+    ):
+        """A harness every session start refuses here says so, and whose fix it is."""
+        from kiro_crew import sandbox
+        from kiro_crew.dashboard.handlers.acp_backend_status import _row
+
+        monkeypatch.setattr(sandbox, "credential_mask_applies", lambda _mode: False)
+        monkeypatch.setattr(sandbox, "detect_backend", lambda: host_backend)
+        codex = probe.BackendInstallState(ACP_BACKEND_CODEX, "codex", probe.INSTALLED)
+        kiro = probe.BackendInstallState(ACP_BACKEND_KIRO, "kiro", probe.INSTALLED)
+        assert _row(codex, frozenset())["sandbox_refusal"] == cause
+        assert _row(kiro, frozenset())["sandbox_refusal"] == ""
 
 
 class TestPiVerdicts:
@@ -1009,18 +1030,13 @@ class TestEndpointPayloadShape:
         assert response.status == 200
 
         rows = json.loads(response.text or "{}")["backends"]
-        assert [r["policy_id"] for r in rows] == [
-            "claude",
-            "codex",
-            "copilot",
-            "deepseek",
-            "goose",
-            "kas",
-            "kiro",
-            "opencode",
-            "pi",
-            "strands",
-        ]
+        from kiro_crew.agent_sdk.backends import ACP_BACKENDS_KNOWN, POLICY_ID_BY_BACKEND
+
+        # One row per known backend, sorted, under its policy spelling: the kiro
+        # backend's ``""`` id never reaches the wire.
+        policy_ids = [r["policy_id"] for r in rows]
+        assert policy_ids == sorted(POLICY_ID_BY_BACKEND.get(b, b) for b in ACP_BACKENDS_KNOWN)
+        assert "kiro" in policy_ids and "" not in policy_ids
         for row in rows:
             assert set(row) == {
                 "id",
@@ -1033,6 +1049,7 @@ class TestEndpointPayloadShape:
                 # Non-empty only on a wrong-release MISSING verdict (Copilot's pin).
                 "found_version",
                 "restart_required",
+                "sandbox_refusal",
                 "auth",
                 # The capability card, spread into the row rather than nested:
                 # each of these four is read on its own by the panel. What each
@@ -1085,6 +1102,8 @@ class TestEndpointPayloadShape:
             "install_command": "",
             "found_version": "",
             "restart_required": False,
+            # Kiro CLI is not an enforced harness, so no host refuses it.
+            "sandbox_refusal": "",
             # Compared against the declaration rather than a literal copy of the
             # remedy: the string is rendered verbatim by the panel, so a literal
             # here would pin the WORDING, and every reword of the operator advice
@@ -1105,6 +1124,7 @@ class TestEndpointPayloadShape:
         assert by_policy["claude"]["selectable"] is False
         assert by_policy["claude"]["independent_setup"] is True
         assert by_policy["kas"]["independent_setup"] is False
+        assert by_policy["mimocode"]["independent_setup"] is True
         assert by_policy["claude"]["installed"] == "missing"
         assert by_policy["claude"]["missing_components"] == [
             probe.COMPONENT_CLAUDE_ACP_ADAPTER,

@@ -17,8 +17,14 @@
    the accent colour, sized to the surrounding text. */
 .streaming-caret{display:inline-block;width:2px;height:1.05em;margin-left:1px;vertical-align:text-bottom;border-radius:1px;background:var(--accent);animation:caret-blink 1.1s step-end infinite}
 @keyframes caret-blink{0%,50%{opacity:1}50.01%,100%{opacity:0}}
+/* Reduced motion hides the sweep layer rather than stopping it: the gradient
+   peaks at 50% and the mask is opaque from 40% on, so an untransformed layer
+   (what `animation:none`, or index.css's 0.01ms cut, leaves) is the band's
+   brightest frame parked mid-span. The static `.streaming-glow` highlight
+   stays as the streaming cue. */
 @media (prefers-reduced-motion:reduce){
   .streaming-caret{animation:none;opacity:.9}
+  .streaming-glow::before{animation:none;opacity:0}
 }
 
 /* ── Tool-pill entrance fade ──
@@ -190,6 +196,14 @@ html[data-font-family="custom"][data-custom-ligatures="off"] body{font-variant-l
    always <pre>, so without these selectors the OFF rule's `none` would leak
    into rendered code and diffs by inheritance. */
 .msg-content code,.msg-content pre,.msg-content .code-block,.msg-content .diff-block{font-variant-ligatures:normal}
+
+/* Lexical keeps a U+200B after an open IME composition; an alias face (font-faces.css)
+   has no space glyph, so it merges U+200B into the glyph before and the caret lands
+   mid-glyph. These are --font-body and --mono with the Latin face ahead of the aliases
+   ('KC Straight Quotes' stays first), pinned by composerImeFonts.test.ts. Only Lexical
+   holds U+200B, so the shared [data-composer-typo] hook keeps --font-body. */
+:is(html:not([data-font-family]),html[data-font-family="sans"]) [data-lexical-composer]{font-family:var(--theme-font-sans, 'KC Straight Quotes','Space Grotesk',var(--script-fallbacks),-apple-system,BlinkMacSystemFont,sans-serif)}
+html[data-font-family="mono"] [data-lexical-composer],html:not([data-font-family="opendyslexic"]) [data-lexical-composer] .font-mono{font-family:var(--theme-font-mono, 'JetBrains Mono',var(--script-fallbacks-mono),ui-monospace,SFMono-Regular,monospace)}
 
 /* ── Code in messages ── */
 .msg-content code{font-family:var(--mono);font-size:.9em}

@@ -2,7 +2,8 @@
 
 :func:`_emit_directive` encodes a validated directive into the tool result and publishes
 the call out of band. ``nothing_to_do``, ``set_project``, ``reset_conversation``,
-``chat_tag`` and ``suggest_followup`` validate their arguments and return its marker; the
+``chat_tag``, ``chat_rename`` and ``suggest_followup`` validate their arguments and return
+its marker; the
 session-aware consumer applies the directive to its own session, so none of them resolves
 a session identity. The monitoring tools emit theirs through the same function.
 
@@ -17,6 +18,7 @@ from typing import Any
 
 from kiro_crew import mcp_core, session_directive
 from kiro_crew.validation import (
+    CHAT_RENAME_SCHEMA,
     CHAT_TAG_SCHEMA,
     NOTHING_TO_DO_SCHEMA,
     RESET_CONVERSATION_SCHEMA,
@@ -137,11 +139,25 @@ def nothing_to_do(name: str, args: dict[str, Any]) -> str:
     return _emit_directive(
         "nothing_to_do",
         payload,
-        "Quiet end requested for this turn. Write nothing and call nothing "
-        "after this: the turn is over. The consumer records the quiet step; "
-        "if it refuses, the normal empty-reply handling applies instead.",
+        f"Quiet end requested for this turn. Reply with exactly "
+        f"{session_directive.QUIET_END_TOKEN} and nothing else, and call nothing "
+        "after this: the turn is over. Kiro Crew drops that token, so nobody "
+        "sees it. The consumer records the quiet step; if it refuses, the "
+        "normal empty-reply handling applies instead.",
         after_text=QUIET_END_AFTER_TEXT_REMINDER,
     )
+
+
+#: The one wording, shared by the replies of set_project, chat_tag and
+#: suggest_followup, of the turns the user-origin gate
+#: (``directive_origin.user_origin_gate_admits``) refuses.
+#: The model reads only the reply: the gate runs after the tool has returned.
+_REFUSED_TURNS = (
+    "A message from a messaging channel may be refused as well, and any other "
+    "turn (a heartbeat, a goal check-in, a worker report, a monitor wake, a "
+    "cron job, a sub-agent, a task run, a turn an app started, a message "
+    "another session sent) is refused and changes nothing"
+)
 
 
 def set_project(name: str, args: dict[str, Any]) -> str:
@@ -151,10 +167,11 @@ def set_project(name: str, args: dict[str, Any]) -> str:
     return _emit_directive(
         "set_project",
         {"project": args.get("path", ""), "clear": bool(args.get("clear"))},
-        "Project change requested for this session; if the path is valid "
-        "and permitted it takes effect on the next message (cold-start with "
-        "the new CWD and project steering). An invalid or sensitive path is "
-        "rejected when this turn's result is processed.",
+        "Project change requested for this session. It takes effect on the "
+        "next message (cold-start with the new CWD and project steering) only "
+        "when a person sent this turn and the path is valid and permitted. "
+        f"{_REFUSED_TURNS}. An invalid or sensitive path is rejected when this "
+        "turn's result is processed.",
     )
 
 
@@ -168,10 +185,15 @@ def reset_conversation(name: str, args: dict[str, Any]) -> str:
     return _emit_directive(
         "reset_conversation",
         {},
-        "Conversation reset requested for this session; if this turn is "
-        "user-facing it takes effect at a turn boundary, and the next message "
-        "starts with no memory of this conversation. The transcript is not "
-        "deleted — write down anything that must carry forward.",
+        "Conversation reset requested for this session. It takes effect at a "
+        "turn boundary on a turn a person sent from a dashboard chat, or on a "
+        "goal or ledger conductor's own patrol wake as the tool description "
+        "allows; the next message then starts with no memory of this "
+        "conversation. A message from a messaging channel may be refused as "
+        "well, and any other turn (a heartbeat, a goal check-in, a worker "
+        "report, a monitor wake, a cron job, a sub-agent) is refused and "
+        "clears nothing. The transcript is not deleted — write down anything "
+        "that must carry forward.",
     )
 
 
@@ -192,10 +214,32 @@ def chat_tag(name: str, args: dict[str, Any]) -> str:
     return _emit_directive(
         "chat_tag",
         payload,
-        "Board tag change requested for this session; if the tags are "
-        "agent-writable it takes effect when this turn's result is processed, "
-        "and the result reports the session's resulting tags. A human-only tag, "
-        "an unknown tag, or a headless caller (cron/subagent) is refused.",
+        "Board tag change requested for this session; on a turn a person sent, "
+        "if the tags are agent-writable it takes effect when this turn's result "
+        "is processed, and the result reports the session's resulting tags. A "
+        f"human-only tag or an unknown tag is refused. {_REFUSED_TURNS}.",
+    )
+
+
+def chat_rename(name: str, args: dict[str, Any]) -> str:
+    args = validate_tool_args(args, CHAT_RENAME_SCHEMA)
+    # Stateless: the session-aware consumer (chat_runner) renames ITS OWN slot,
+    # and there is no target to pass. The title rules and the session refusals
+    # are the consumer's, the same ones ``session_rename`` applies.
+    # The model reads only this text: the outcome is applied after the tool
+    # returns, so the refusals it may meet are named here for it to relay.
+    return _emit_directive(
+        "chat_rename",
+        {"title": args["title"]},
+        "Rename requested for this session only (it is not available in a "
+        "conductor mode chat or a Bot's own chat); unless the person set its current "
+        "title by hand, it takes effect when this turn's result is processed, "
+        "and the result reports the title as stored. A title the person set by "
+        "hand is kept, and an invalid title, a session that cannot be renamed, "
+        "a turn no person sent (a cron job, sub-agent, task run, monitor wake or "
+        "a message an app sent), or a turn a channel opened or another session, "
+        "an app or a channel steered a message into is refused, so tell the "
+        "person the rename was requested rather than done.",
     )
 
 
@@ -209,8 +253,9 @@ def suggest_followup(name: str, args: dict[str, Any]) -> str:
     return _emit_directive(
         "suggest_followup",
         {"items": items},
-        "Follow-up card requested for this session. It is delivered to a "
-        "connected dashboard client only; if none is attached the card is "
-        "dropped, so restate the follow-ups in your reply text if they "
-        "must not be lost. End your turn now.",
+        "Follow-up card requested for this session. It is shown only on a "
+        "turn a person sent, and only to a connected dashboard client; if "
+        f"none is attached the card is dropped. {_REFUSED_TURNS} (no card "
+        "is shown). Restate the follow-ups in your reply text if they must "
+        "not be lost. End your turn now.",
     )

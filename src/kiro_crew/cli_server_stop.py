@@ -40,6 +40,11 @@ from kiro_crew.service import controller as service_controller
 
 _SHUTDOWN_RESPONSE_MAX_BYTES = 4096
 
+#: Bound on the Windows ``taskkill /T`` that stops the gateway's tree. The walk
+#: grows fast with the tree: 11.9 s for about 1,500 processes and 158.8 s for
+#: about 2,300 on a real host, so the bound leaves room past that.
+_STOP_TREE_TIMEOUT_SECS = 600.0
+
 
 def _request_gateway_shutdown(port: int) -> bool:
     """Request graceful shutdown through the gateway's self-authenticating API.
@@ -744,6 +749,9 @@ def _stop(cli_port: int | None = None, *, expect_pid: int | None = None) -> None
 
     sent: set[int] = set()
     denied: list[int] = []
+    # taskkill's exit code for each denied pid, in ``denied`` order (Windows).
+    denied_taskkill_exits: list[int | None] = []
+    timed_out: list[int] = []
     for pid in pids:
         if platform_compat.IS_WINDOWS:
             # No POSIX signals or graceful shutdown for a detached console-less
@@ -752,18 +760,29 @@ def _stop(cli_port: int | None = None, *, expect_pid: int | None = None) -> None
             # kill_pid would orphan them). kill_process_tree raises
             # ProcessLookupError / PermissionError / OSError on non-zero
             # taskkill exit — same shape POSIX uses.
+            alive_before = platform_compat.pid_exists(pid)
             try:
-                platform_compat.kill_process_tree(pid, platform_compat.SIGTERM)
+                platform_compat.kill_process_tree(
+                    pid, platform_compat.SIGTERM, timeout=_STOP_TREE_TIMEOUT_SECS
+                )
                 sent.add(pid)
             except ProcessLookupError:
-                pass  # already gone
-            except PermissionError:
+                # taskkill /T exits 128 when any process of the tree is gone by
+                # the time it reaches it, the gateway included, so a gateway it
+                # just ended also lands here. Alive a moment ago means stopped.
+                if alive_before:
+                    sent.add(pid)
+            except TimeoutError:
+                timed_out.append(pid)
+            except PermissionError as exc:
                 denied.append(pid)
-            except OSError:
+                denied_taskkill_exits.append(getattr(exc, "taskkill_exit", None))
+            except OSError as exc:
                 # Generic taskkill failure — re-check liveness rather than
                 # guessing whether the pid is denied vs really gone.
                 if platform_compat.pid_exists(pid):
                     denied.append(pid)
+                    denied_taskkill_exits.append(getattr(exc, "taskkill_exit", None))
             continue
         try:
             os.kill(pid, signal.SIGTERM)
@@ -792,15 +811,40 @@ def _stop(cli_port: int | None = None, *, expect_pid: int | None = None) -> None
         print(f"✅ {_verb} gateway (pid {', '.join(str(p) for p in sorted(sent))}).")
         _stop_mcp_gateway_daemon()
     if denied:
+        resources = f"pids={denied} port={port}"
+        if platform_compat.IS_WINDOWS:
+            resources += f" taskkill_exit={denied_taskkill_exits}"
         sel().log_api_access(
             caller="cli",
             operation="gateway_stop",
             outcome="denied",
             source="cli",
-            resources=f"pids={denied} port={port}",
+            resources=resources,
+        )
+        # Windows has no sudo: taskkill is denied across an elevation
+        # boundary, so the remedy is an elevated terminal.
+        remedy = (
+            "run it again from an Administrator terminal"
+            if platform_compat.IS_WINDOWS
+            else "try: sudo kirocrew stop"
+        )
+        print(f"❌ No permission to stop pid {', '.join(str(p) for p in denied)} — {remedy}")
+        sys.exit(1)
+    if timed_out:
+        # Not a refusal: taskkill was still walking the tree when its bound ran
+        # out, so the gateway may be half stopped. Saying "No permission" here
+        # sent operators to an Administrator terminal for nothing.
+        sel().log_api_access(
+            caller="cli",
+            operation="gateway_stop",
+            outcome="denied",
+            source="cli",
+            resources=f"pids={timed_out} port={port} reason=taskkill_timeout",
         )
         print(
-            f"❌ No permission to stop pid {', '.join(str(p) for p in denied)} — try: sudo kirocrew stop"
+            f"❌ Stopping pid {', '.join(str(p) for p in timed_out)} did not finish within "
+            f"{_STOP_TREE_TIMEOUT_SECS:g} s (taskkill was still ending its processes). "
+            "Run kirocrew stop again."
         )
         sys.exit(1)
     if not sent:
@@ -820,6 +864,17 @@ def _manual_stop_command(pid: int) -> str:
     if platform_compat.IS_WINDOWS:
         return f"taskkill /PID {pid} /T"
     return f"kill -TERM {pid}"
+
+
+def _force_stop_command(pids: list[int], *, posix_sep: str = " ") -> str:
+    """The command an operator runs to force-kill *pids* on this platform.
+
+    POSIX keeps each caller's existing ``kill -9`` text, pid separator
+    included, so only the Windows wording differs.
+    """
+    if platform_compat.IS_WINDOWS:
+        return "taskkill " + " ".join(f"/PID {pid}" for pid in pids) + " /T /F"
+    return "kill -9 " + posix_sep.join(str(pid) for pid in pids)
 
 
 def _refuse_if_lock_held(operation: str, port: int) -> None:
@@ -926,8 +981,8 @@ def _stop_mcp_gateway_daemon() -> None:
     backends kept speaking a wire shape the new gateway did not read. Stopping
     it here, synchronously, means the replacement always spawns its own.
 
-    Best-effort: a stop that finds no daemon, or one this user may not signal,
-    is reported and never fails the command that called it.
+    Best-effort: every outcome but ``absent`` prints one line, and none fails
+    the command that called it.
     """
     try:
         from kiro_crew.mcp_gateway.daemon_control import stop_daemon
@@ -948,6 +1003,8 @@ def _stop_mcp_gateway_daemon() -> None:
         )
     elif outcome == "unverified":
         print("⚠️  Something other than gatewayd answers the MCP gateway socket; left it alone.")
+    elif outcome == "unreachable":
+        print("⚠️  Could not reach the MCP gateway daemon to stop it; nothing was signalled.")
 
 
 def _pid_exited(pid: int) -> bool:

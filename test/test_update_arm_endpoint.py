@@ -15,6 +15,7 @@ import pytest
 from aiohttp import web
 
 from kiro_crew import update_next_start
+from kiro_crew.dashboard.handlers import updates
 from kiro_crew.dashboard.state import DashboardState
 
 
@@ -43,7 +44,9 @@ def _verdict():
 
     original = dict(_update_info)
     _update_info.clear()
-    _update_info.update({"latest_version": "9.9.9", "update_available": True})
+    _update_info.update(
+        {"latest_version": "9.9.9", "update_available": True, "check_status": "succeeded"}
+    )
     yield
     _update_info.clear()
     _update_info.update(original)
@@ -56,9 +59,31 @@ def _install_shape(monkeypatch, managed_by: str, provider: object | None = None)
 
     monkeypatch.setattr(
         "kiro_crew.platform.update_capability.derive_capability",
-        lambda **_kw: SimpleNamespace(managed_by=managed_by),
+        # The fields the route reads; an "electron" shape is the app-hosted one,
+        # which defers to the desktop app (as derive_capability reports it).
+        lambda **_kw: SimpleNamespace(
+            managed_by=managed_by, defers=managed_by == "electron", can_apply=False
+        ),
     )
     monkeypatch.setattr(update_provider, "resolve_provider", lambda: provider)
+
+
+@pytest.mark.asyncio
+async def test_a_headless_desktop_install_with_an_overridden_source_needs_the_host(
+    tmp_path, monkeypatch, spies
+) -> None:
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(
+        "kiro_crew.platform.update_capability.derive_capability",
+        lambda **_kw: SimpleNamespace(managed_by="electron", defers=False, can_apply=False),
+    )
+
+    resp, _state = await _post(tmp_path, monkeypatch, {"when": "next-start"})
+
+    assert resp.status == 409
+    assert json.loads(resp.body)["code"] == "host_approval_required"
+    assert not update_next_start.read().armed
 
 
 @pytest.fixture(autouse=True)
@@ -161,6 +186,151 @@ async def test_there_is_nothing_to_arm_when_the_check_found_no_update(
 
 
 @pytest.mark.asyncio
+async def test_before_the_first_check_the_arm_runs_it_and_arms_its_version(
+    tmp_path, monkeypatch, spies
+) -> None:
+    from kiro_crew.dashboard.handlers import _update_info
+
+    _update_info.clear()
+
+    async def _check() -> None:
+        _update_info.update(
+            {"latest_version": "9.9.9", "update_available": True, "check_status": "succeeded"}
+        )
+
+    monkeypatch.setattr(updates, "_do_update_check", _check)
+
+    resp, _state = await _post(tmp_path, monkeypatch, {"when": "next-start"})
+
+    assert resp.status == 202
+    assert update_next_start.read().armed_version == "9.9.9"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "code"),
+    [("unchecked", "update_check_pending"), ("failed", "arm_check_failed")],
+)
+async def test_an_arm_without_a_check_result_is_refused_and_writes_nothing(
+    tmp_path, monkeypatch, spies, status, code
+) -> None:
+    from kiro_crew.dashboard.handlers import _update_info
+
+    _update_info.clear()
+    _update_info.update({"check_status": status})
+    monkeypatch.setattr(updates, "_do_update_check", AsyncMock(return_value=None))
+
+    resp, _state = await _post(tmp_path, monkeypatch, {"when": "next-start"})
+
+    assert resp.status == 409
+    assert json.loads(resp.body)["code"] == code
+    assert update_next_start.read().armed is False
+    assert not update_next_start._state_path().exists()
+
+
+@pytest.mark.asyncio
+async def test_a_check_that_names_no_version_arms_nothing(tmp_path, monkeypatch, spies) -> None:
+    from kiro_crew.dashboard.handlers import _update_info
+
+    _update_info.update({"latest_version": ""})
+
+    resp, _state = await _post(tmp_path, monkeypatch, {"when": "next-start"})
+
+    assert resp.status == 409
+    assert json.loads(resp.body)["code"] == "update_check_pending"
+    assert not update_next_start._state_path().exists()
+
+
+@pytest.mark.asyncio
+async def test_a_desktop_hosted_gateway_records_the_version_the_desktop_names(
+    tmp_path, monkeypatch, spies
+) -> None:
+    from kiro_crew.dashboard.handlers import _update_info
+
+    _update_info.clear()
+    monkeypatch.setenv("KIROCREW_DESKTOP_GATEWAY", "1")
+    check = AsyncMock()
+    monkeypatch.setattr(updates, "_do_update_check", check)
+
+    resp, _state = await _post(tmp_path, monkeypatch, {"when": "next-start", "version": "2.0.0"})
+
+    assert resp.status == 202
+    assert json.loads(resp.body)["version"] == "2.0.0"
+    assert update_next_start.read().armed_version == "2.0.0"
+    check.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_a_version_from_a_gateway_the_desktop_does_not_host_is_not_trusted(
+    tmp_path, monkeypatch, spies
+) -> None:
+    monkeypatch.delenv("KIROCREW_DESKTOP_GATEWAY", raising=False)
+
+    resp, _state = await _post(tmp_path, monkeypatch, {"when": "next-start", "version": "2.0.0"})
+
+    assert resp.status == 202
+    assert update_next_start.read().armed_version == "9.9.9"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("version", [3, "x" * 65])
+async def test_a_malformed_version_is_refused(tmp_path, monkeypatch, spies, version) -> None:
+    resp, _state = await _post(tmp_path, monkeypatch, {"version": version})
+
+    assert resp.status == 400
+    assert json.loads(resp.body)["code"] == "invalid_body"
+    assert update_next_start.read().armed is False
+
+
+@pytest.mark.asyncio
+async def test_a_cancel_naming_the_stamp_disarms_and_a_stale_stamp_does_not(
+    tmp_path, monkeypatch, spies
+) -> None:
+    monkeypatch.setenv("KIROCREW_HOME", str(tmp_path))
+    armed = update_next_start.arm("9.9.9")
+
+    resp, _state = await _post(
+        tmp_path, monkeypatch, {"when": "cancel", "armed_at": armed.armed_at - 1.0}
+    )
+    assert resp.status == 409
+    assert json.loads(resp.body)["code"] == "arm_changed"
+    assert update_next_start.read().armed is True
+
+    resp, _state = await _post(
+        tmp_path, monkeypatch, {"when": "cancel", "armed_at": armed.armed_at}
+    )
+    assert resp.status == 200
+    assert update_next_start.read().armed is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stamp", ["soon", True, [1]])
+async def test_a_malformed_cancel_stamp_is_refused(tmp_path, monkeypatch, spies, stamp) -> None:
+    monkeypatch.setenv("KIROCREW_HOME", str(tmp_path))
+    update_next_start.arm("9.9.9")
+
+    resp, _state = await _post(tmp_path, monkeypatch, {"when": "cancel", "armed_at": stamp})
+
+    assert resp.status == 400
+    assert json.loads(resp.body)["code"] == "invalid_body"
+    assert update_next_start.read().armed is True
+
+
+@pytest.mark.asyncio
+async def test_cancel_needs_no_check_result(tmp_path, monkeypatch, spies) -> None:
+    from kiro_crew.dashboard.handlers import _update_info
+
+    _update_info.clear()
+    check = AsyncMock()
+    monkeypatch.setattr(updates, "_do_update_check", check)
+
+    resp, _state = await _post(tmp_path, monkeypatch, {"when": "cancel"})
+
+    assert resp.status == 200
+    check.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_a_stop_in_progress_arms_nothing(tmp_path, monkeypatch, spies) -> None:
     with patch("kiro_crew.dashboard.handlers.updates.shutdown_event") as ev:
         ev.is_set.return_value = True
@@ -211,3 +381,44 @@ async def test_cancel_works_on_any_layout(tmp_path, monkeypatch, spies) -> None:
     resp, _state = await _post(tmp_path, monkeypatch, {"when": "cancel"})
 
     assert resp.status == 200 and not update_next_start.read().armed
+
+
+@pytest.mark.asyncio
+async def test_a_cancel_with_the_record_held_past_the_read_retry_is_a_retryable_busy_answer(
+    tmp_path, monkeypatch, spies
+) -> None:
+    from kiro_crew import atomic_write
+
+    await _post(tmp_path, monkeypatch, {"when": "next-start"})
+    before = (tmp_path / update_next_start.STATE_FILE).read_text()
+
+    def held(path, **kwargs):
+        raise PermissionError("[WinError 32] the record is held open")
+
+    monkeypatch.setattr(atomic_write, "read_bytes_with_retry", held)
+    resp, _state = await _post(tmp_path, monkeypatch, {"when": "cancel"})
+
+    assert resp.status == 503
+    assert json.loads(resp.body)["code"] == "update_record_busy"
+    assert (tmp_path / update_next_start.STATE_FILE).read_text() == before
+
+
+@pytest.mark.asyncio
+async def test_an_arm_with_the_record_held_past_the_read_retry_still_arms(
+    tmp_path, monkeypatch, spies
+) -> None:
+    from kiro_crew import atomic_write
+
+    await _post(tmp_path, monkeypatch, {"when": "next-start"})
+    update_next_start.note_boot_attempt()
+
+    def held(path, **kwargs):
+        raise PermissionError("[WinError 32] the record is held open")
+
+    monkeypatch.setattr(atomic_write, "read_bytes_with_retry", held)
+    resp, _state = await _post(tmp_path, monkeypatch, {"when": "next-start"})
+
+    assert resp.status == 202
+    assert json.loads(resp.body) == {"ok": True, "armed": True, "version": "9.9.9"}
+    armed = update_next_start.read()
+    assert (armed.armed_version, armed.attempts) == ("9.9.9", 0)

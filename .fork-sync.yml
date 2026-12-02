@@ -1367,19 +1367,98 @@ divergences:
       read `workflow_policy.forward_ssh_agent()` on every spawn so the operator's
       opt-in applies without a gateway restart (#33153).
     why: "Changing the keystone opt-in must take effect without restarting."
-    pinned_by: "NONE FOUND -- verify before relying on this entry"
+    pinned_by: "test/test_workflow_policy.py (the per-spawn read), test/test_sandbox_refactor_facade.py (both functions forwarded)"
     decided: 2026-11-08
     note: |
-      OPEN, NOT RESOLVED. This file drifted from upstream in the WRONG direction as
-      well: upstream's `sandbox_spawn.py` folds env-var case on Windows
-      (`fold = os.name == "nt"`) in `scrub_env` and `scrub_agent_denied_env`, and
-      keeps the module constant `_SPAWN_SCRUB_ENV_PREFIXES`; this fork has neither.
-      A lower-case spelling of a credential name can therefore survive the scrub on
-      Windows. At the next sync take upstream's file and re-apply only the
-      per-spawn `forward_ssh_agent()` read on top of it; do not pick a side.
-      `test_sandbox_refactor_facade.py` fails 4 cases until then (the moved-name
-      inventory still lists `_SPAWN_SCRUB_ENV_PREFIXES`). Keystone file: read
-      docs/system-specs/modules/security.md first.
+      RESOLVED at the 2026-12-02 sync (upstream 0.16.0): `sandbox_spawn.py` is
+      upstream's file (Windows env-name case folding in `scrub_env` and
+      `scrub_agent_denied_env`, the `_SPAWN_SCRUB_ENV_PREFIXES` constant, the
+      `_log_dropped_aws_keys` once-per-process line) with only the two fork
+      functions and the run-coordinator hidden-dir mask in
+      `sandboxed_spawn_argv` re-applied. The constant is kept as upstream's
+      static, fully-scrubbed set; every scrub path reads the function. Keep it
+      that way: take upstream's file, re-apply the functions, do not pick a side.
+
+  - id: fork-build-stamp
+    what: |
+      `src/kiro_crew/BUILD_VERSION` is a committed `base.N` stamp
+      (`<upstream __version__>.N`) that makes every fork push read as a newer
+      effective version than the upstream release it is based on (fe68bd64cd).
+    why: |
+      `_apply_build_version_file` IGNORES a stamp whose base is not the current
+      `__version__` (it logs "does not name a build of kiro_crew ..."), so a sync
+      that moves `__version__` and leaves the stamp alone silently drops the fork
+      build identity and the fleet's update gate compares bare upstream versions.
+    pinned_by: "test/test_build_version_override.py (the base.N parse); NOTHING pins that the committed stamp names the current base -- check it by hand at every sync"
+    decided: 2026-12-02
+    note: |
+      Every sync that changes `__version__`: rewrite BUILD_VERSION to
+      `<new base>.1`. 2026-12-02: 0.13.0.1 -> 0.16.0.1.
+
+  - id: spec-adapter-client-composes-with-served-class
+    what: |
+      `acp/client_spec_adapter.SpecAdapterAcpClient` (the fork's pre-spawn
+      agent-profile admission + tool-gate floor for public-spec backends)
+      composes with upstream's per-backend client class instead of replacing it:
+      its `__new__` looks the backend up in `AcpClient._client_class_by_backend`
+      and builds `SpecAdapter<Served>` over it, and its overrides call
+      `super(SpecAdapterAcpClient, self)`.
+    why: |
+      Upstream (2026-12 sync) split the client into `serves=`-registered
+      subclasses (claude, goose, opencode, deepseek, mimocode) dispatched by
+      `AcpClient.__new__` only when the class built IS `AcpClient`. The fork's
+      class was built directly, so the merge was textually clean and every spec
+      backend lost its served class -- and claude/goose/opencode were refused at
+      construction (seeds-settings / reads-back-mode / defers-shell-permission).
+    pinned_by: "test/test_spec_adapter_client_dispatch.py"
+
+  - id: opencode-backend-hooks-not-identity
+    what: |
+      OpenCode-specific behaviour NEVER rides a shared `self._is_opencode`
+      identity test. Upstream deletes the identity property for every backend
+      that gains a served per-backend class, and pins
+      `not hasattr(AcpClient, "_is_opencode")`. Backend-specific logic lives in
+      per-backend hooks filled by `client_opencode_session.py` and bound on
+      `OpencodeAcpClient`: `_compose_spec_mcp_servers` (the mirror composes
+      remote transports itself; the shared stdio merger would corrupt them) and
+      `_merge_configured_models` (BYOK model rows from the operator's opencode
+      config).
+    why: |
+      The fork's spec-MCP delivery used `self._is_opencode` in the shared
+      `_gated_session_mcp_servers`, and the BYOK model merge did the same in
+      `_merge_configured_models` — both broke upstream's per-backend
+      architecture pin at the 2026-12 sync. Re-homed into hooks 2026-12-02.
+    pinned_by: "test/test_acp_opencode_backend.py::test_a_resumed_session_is_not_gated_on_a_kiro_transcript, test/test_acp_spec_mcp_delivery.py"
+
+  - id: stub-claim-ordering-test-follows-resume-gate
+    what: |
+      Upstream's `test_acp_client_stub_claim.py` expects `session/load` for
+      goose/pi restores; the fork's `client-native-resume-capability-gate`
+      (fail-closed for both) means those sessions take `session/new` instead.
+      The test is re-anchored at each sync: the restore expectation keys off
+      `acp_backends.supports(backend, CAP_NATIVE_RESUME)`, while the actual
+      invariant — `_claim_stubs_before_session()` lands immediately before
+      whichever request starts the stubs — is architecture-independent and
+      unchanged.
+    why: |
+      The claim-ordering invariant holds for both paths (restore at
+      client_start.py and session/new alike), so the upstream test's VALUE is
+      preserved; only the backend-specific request choice differs, and that is
+      the documented divergence, not a regression.
+    pinned_by: "test/test_acp_client_stub_claim.py::test_the_claim_lands_before_the_request_that_starts_the_stubs"
+    decided: 2026-12-02
+
+    decided: 2026-12-02
+    note: |
+      Same pattern for the next backend that gains a served class: if upstream
+      deletes `_is_<backend>` from the shared class, grep the fork for it and
+      re-home every use into the class's hooks before resolving anything else.
+
+    decided: 2026-12-02
+    note: |
+      Lesson for the next sync: when upstream changes HOW a base class is
+      selected or constructed, grep the fork for subclasses of it and check
+      each still reaches upstream's selection.
 
 toolchain:
   python: ".venv/bin/python3"

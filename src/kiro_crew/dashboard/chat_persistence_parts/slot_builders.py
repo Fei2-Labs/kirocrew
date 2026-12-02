@@ -33,6 +33,7 @@ if TYPE_CHECKING:
         _has_validated_effort_marker,
         _is_app_owned_channel_row,
         _load_restore_cfg,
+        _local_turn_generation,
         _member_restore_identity,
         _metadata_codec,
         _normalize_slot_key,
@@ -64,6 +65,36 @@ if TYPE_CHECKING:
 _IDENTITY_UNRESOLVED: tuple[str, str] = ("", "__unresolved__")
 
 
+async def _commit_tab_id_backfills(
+    conv_log: ConversationLog, pending_backfills: list[tuple[str, dict]], *, driver: str
+) -> None:
+    """Commit the tab-id backfills a restore driver collected, before it returns.
+
+    Each backfill is an ``os.replace`` of the whole transcript. Left in flight,
+    it overlaps whatever the caller does next with the slot: an on-loop read
+    of a file still mid-replace raises ``PermissionError`` on Windows, and a
+    turn's admission reads the session's execution carrier outside the
+    transcript lock while that replace holds it. So every async driver that
+    can mint one awaits it here, one at a time and off the loop.
+
+    ``update_metadata_if(require_existing=True)``, not ``update_metadata``: a
+    ``DELETE /api/sessions/{key}`` during the restore must not be undone by
+    recreating a metadata-only transcript that reopens as an empty tab.
+    Best-effort: the slot already holds this metadata, so a failure is logged.
+    """
+    for key, fields in pending_backfills:
+        try:
+            await asyncio.to_thread(
+                conv_log.update_metadata_if,
+                key,
+                fields,
+                lambda _meta: True,
+                require_existing=True,
+            )
+        except Exception:  # noqa: BLE001 - best-effort metadata backfill
+            logger.warning("%s: tab-id backfill failed for %s", driver, key, exc_info=True)
+
+
 def _prefetch_rehydrate_inputs(
     conv_log: ConversationLog,
     history_key: str,
@@ -71,6 +102,7 @@ def _prefetch_rehydrate_inputs(
     adopt_closed: bool = False,
     kiro_model_map: dict[str, str] | None = None,
     with_status: bool = False,
+    tail_window_above: int | None = None,
 ) -> tuple[
     dict, bool, list[dict] | None, dict[str, str] | None, tuple[str, str] | None, str | None, bool
 ]:
@@ -96,6 +128,13 @@ def _prefetch_rehydrate_inputs(
     *messages* and *model_map* are ``None`` when there is nothing to build — no
     metadata, an unreadable read, or a session closed with ✕ that the caller did
     not opt to adopt — so a caller can decide without a second disk round trip.
+    *tail_window_above*, when set, reads only the newest window of a transcript
+    chain larger than that many bytes (:func:`slot_window_tail.read_window_tail`);
+    the older rows stay on disk and page in on scroll, except for a tab whose
+    metadata carries a local-turn marker or deferred notes, which reads in full.
+    The messages value is then
+    a ``WindowTail``, which the window load accepts. A chain the page read
+    refuses takes the full read.
     *member_identity* is the prefetched ``_member_restore_identity`` answer
     (dm.json is file IO too, and the apply half is loop-affine); it is resolved
     only when there is something to build.
@@ -107,15 +146,29 @@ def _prefetch_rehydrate_inputs(
     if not readable or not meta or (meta.get("closed") and not adopt_closed):
         return meta or {}, readable, None, None, None, None, False
     _seed_session_tree(meta)
+    messages: Any = None
+    # A local-turn marker or held notes are settled against the loaded rows, so a
+    # window that omits the rows they refer to would duplicate or re-deliver them.
+    if (
+        tail_window_above is not None
+        and not _local_turn_generation(meta)
+        and not meta.get("deferred_notes")
+        and _window_tail.chain_bytes(conv_log, history_key) > tail_window_above
+    ):
+        messages = _window_tail.read_window_tail(conv_log, history_key, _WINDOW_ROWS)
+    if messages is None:
+        messages = conv_log.read_messages_chained(history_key)
     return (
         meta,
         readable,
-        conv_log.read_messages_chained(history_key),
+        messages,
         kiro_model_map if kiro_model_map is not None else _build_kiro_model_map(),
         # The transcript key is "dashboard:" + slot name; identity is a
         # property of the slot name.
         _member_restore_identity(history_key.removeprefix("dashboard:")),
-        _restored_agent_name(str(meta.get("linked_session_key") or history_key), meta),
+        _restored_agent_name(
+            _metadata_codec.own_linked_session_key(meta, history_key) or history_key, meta
+        ),
         _has_validated_effort_marker(meta.get("reasoning_effort")),
     )
 
@@ -439,13 +492,13 @@ def _rehydrate_slot_from_history(
     per tab; omit it and one is built on demand for single-slot callers.
 
     *pending_backfills* collects the ``(key, fields)`` of any tab-id metadata
-    backfill this slot mints, instead of firing it off the loop here. The async
-    open-slot driver passes a list and DRAINS it (its ``os.replace`` committed)
-    before it returns, so a caller's immediate on-loop transcript read right
-    after restore cannot land inside that replace window and trip a Windows
-    sharing violation. When ``None`` (every synchronous caller) the backfill
-    fires off the loop as before. Mirrors the drain :func:`_apply_recent_session`
-    performs for the recent-session driver.
+    backfill this slot mints, instead of firing it off the loop here. Every async
+    driver (the open-slot and recent-session restores, and
+    :func:`rehydrate_slot_from_history_async`) passes a list and commits it with
+    :func:`_commit_tab_id_backfills` before it returns, so what the caller does
+    next with the slot -- an on-loop transcript read, or a turn whose admission
+    reads the execution carrier -- cannot land inside that replace window. When
+    ``None`` (every synchronous caller) the backfill fires off the loop.
 
     Unlike ``state.get_or_create_slot`` (which creates a fresh, empty slot with
     default ``memory_mode='persistent'``), this helper reads the session's
@@ -632,6 +685,7 @@ async def rehydrate_slot_from_history_async(
 
     published = None
     registered = False
+    pending_backfills: list[tuple[str, dict]] = []
     try:
         published = await _rehydrate_slot_from_history_noted(
             state,
@@ -639,6 +693,7 @@ async def rehydrate_slot_from_history_async(
             kiro_model_map=kiro_model_map,
             adopt_closed=adopt_closed,
             on_noted=_noted,
+            pending_backfills=pending_backfills,
         )
         # Read before the exit work's first await: whether the body's slot
         # holds the key right now is the evidence the recheck below needs.
@@ -665,6 +720,11 @@ async def rehydrate_slot_from_history_async(
         await asyncio.shield(
             asyncio.to_thread(_takeover_ordering.retry_owed_unstamp, state, slot_name)
         )
+    # Exit work too, so a deletion during it is the retired case below.
+    if state.conversation_log is not None:
+        await _commit_tab_id_backfills(
+            state.conversation_log, pending_backfills, driver="rehydrate_slot_from_history_async"
+        )
     # Synchronous, after the last await: a slot that held the key as the body
     # returned and does not hold it now was retired meanwhile.
     if registered and state._slots.get(slot_name) is not published:
@@ -679,6 +739,7 @@ async def _rehydrate_slot_from_history_noted(
     kiro_model_map: dict[str, str] | None = None,
     adopt_closed: bool = False,
     on_noted: Callable[[TakeoverNote], None] | None = None,
+    pending_backfills: list[tuple[str, dict]] | None = None,
 ) -> _ChatSlot | None:
     """:func:`_rehydrate_slot_from_history` with the disk reads off the loop.
 
@@ -803,7 +864,7 @@ async def _rehydrate_slot_from_history_noted(
     # ``dashboard:`` session that does not exist.
     _claims = await asyncio.to_thread(
         _read_mcp_app_claims,
-        session_key_for(slot_name, str(meta.get("linked_session_key") or "")),
+        session_key_for(slot_name, _metadata_codec.own_linked_session_key(meta, history_key)),
     )
     # Tab-close race: the close records its tombstone at once but persists
     # ``closed`` after its own awaits, so this metadata may still say open and a
@@ -847,6 +908,7 @@ async def _rehydrate_slot_from_history_noted(
         _prefetched_member_identity=_member_id,
         _prefetched_agent=agent,
         _prefetched_effort_marker=effort_marker,
+        pending_backfills=pending_backfills,
     )
     if _restored is not None:
         # Claim recovery belongs HERE, not in each caller: this function is how
@@ -854,7 +916,7 @@ async def _rehydrate_slot_from_history_noted(
         # history rehydration -- `channel_slots.surface_channel_session` reaches a
         # slot by its own route, so "the only way" would overstate it -- and it has
         # eight such callers (members, messaging, files, two in the Slack
-        # gateway, Issue Radar, Spec Builder). Hooking them one at a time is how
+        # gateway, Issue Radar, the app SDK's `restore`). Hooking them one at a time is how
         # the bulk drivers were first wired and two of four were missed; a caller
         # added later would silently restore a row whose flag the crash lost.
         #
@@ -976,7 +1038,7 @@ def _prefetch_recent_session(
     slot_name = _recent_session_slot_name(key) or ""
     member_identity = _member_restore_identity(slot_name)
     agent = _restored_agent_name(
-        str(meta.get("linked_session_key") or slot_transcript_key(slot_name or key)),
+        _metadata_codec.own_linked_session_key(meta, key) or slot_transcript_key(slot_name or key),
         meta,
     )
     effort_marker = _has_validated_effort_marker(meta.get("reasoning_effort"))

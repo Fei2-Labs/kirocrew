@@ -238,6 +238,7 @@ class FakeTransport:
         self.pending_message_id: dict[int, str] = {}
         self.pending_original: dict[int, tuple[str, tuple[str, ...]]] = {}
         self.pending_voice_note: set[int] = set()
+        self.pending_images: dict[int, tuple[str, ...]] = {}
         #: Text and voice sends in order, so a test can see which landed first.
         self.outbound: list[str] = []
         self.voice: list[tuple[str, bytes, str]] = []
@@ -255,6 +256,10 @@ class FakeTransport:
         self.sent.append((jid, text))
         self.outbound.append("text")
         return "mid-1"
+
+    # The real transport sends an already-converted chunk as it is; this fake
+    # converts nothing either way.
+    send_rendered = send_message
 
     async def send_voice(self, jid: str, data: bytes, mimetype: str) -> str:
         self.voice.append((jid, data, mimetype))
@@ -331,6 +336,28 @@ def test_session_key_is_namespaced_and_stable():
     k2 = d._session_key(_DM)
     assert k1 == k2
     assert "whatsapp" in k1
+
+
+def test_a_typed_trust_reply_grants_through_the_dispatchers_own_manager():
+    """The reply grants before the request resolves, so it must reach the same
+    manager the decider's ``trusted`` predicate reads, or the next tool asks."""
+    from kiro_crew.messaging import approval, session_trust
+
+    d, _client, sessions, _transport = _make()
+    writes: list[tuple[str, str]] = []
+    sessions.set_approval_policy = lambda key, policy: writes.append((key, policy))
+    key = d._session_key(_DM, is_operator=True)
+
+    async def reply() -> str:
+        approval.open_approval(key, "r1", conversation_id=_DM)
+        return d._consume_approval_reply(_msg("3"))
+
+    try:
+        assert asyncio.run(reply()) == approval.RECEIPT_TRUSTED
+        assert writes == [(key, "auto")]
+    finally:
+        approval.reset_for_tests()
+        session_trust.clear_trusted_sessions()
 
 
 def test_group_scope_uses_forum_chat_type_in_session_key():
@@ -532,6 +559,46 @@ def test_busy_session_folds_into_current_reply_when_steerable():
     assert any("folded" in t.lower() for _, t in transport.sent)
 
 
+@pytest.mark.parametrize("voice", [False, True], ids=["photo", "voice-note"])
+def test_a_busy_message_whose_text_names_its_media_is_not_steered(tmp_path, voice):
+    """The transport deletes the media once dispatch returns, before the running
+    turn reads a steer, so a steered path names a deleted file. A voice note's
+    text is its transcript and names no file, so it still folds in."""
+    from kiro_crew.messaging.attachments import IngestResult, append_attachment_context
+    from kiro_crew.whatsapp.transport_dispatch import BUSY_NOTE
+
+    class Steering(FakeProvider):
+        supports_steer = True
+
+        def __init__(self):
+            super().__init__()
+            self.steered: list[str] = []
+
+        def has_active_turn(self):
+            return True
+
+        async def steer(self, text):
+            self.steered.append(text)
+            return True
+
+    # Built the way whatsapp/transport.py builds it from the ingest result.
+    if voice:
+        transcript = "[Voice memo transcription]\nuse the other one\n[End of transcription]"
+        result = IngestResult(audio_paths=[str(tmp_path / "note.ogg")], text_blocks=[transcript])
+    else:
+        result = IngestResult(image_paths=[str(tmp_path / "photo.jpg")])
+    text = append_attachment_context("" if voice else "see this", result)
+    inbound = _msg(text)
+    inbound.attachments = list(result.temp_paths)
+    provider = Steering()
+    d, _client, _sessions, transport = _make(provider=provider, busy=True)
+    asyncio.run(d.handle_message(inbound))
+    assert provider.steered == ([text] if voice else [])
+    assert [t for _, t in transport.sent] == (
+        ["Folded into the current reply."] if voice else [BUSY_NOTE]
+    )
+
+
 def test_busy_flips_free_reprocesses_the_message():
     """If the session frees between is_busy checks, the message is re-handled."""
     provider = FakeProvider("late reply")
@@ -600,7 +667,7 @@ def test_persist_turn_writes_user_and_assistant_rows():
             self.rows: list[tuple[str, str]] = []
             self.title = ""
 
-        def append(self, key, role, text, mid=None):
+        def append(self, key, role, text, mid=None, ingested_images=()):
             self.rows.append((role, text))
 
         def set_title(self, key, title):
@@ -1495,3 +1562,23 @@ def test_a_hand_written_false_keeps_the_billed_voice_reply_off():
 
     assert _build_whatsapp_config({"auto_reply_to_voice": "false"}).auto_reply_to_voice is False
     assert _build_whatsapp_config({"auto_reply_to_voice": True}).auto_reply_to_voice is True
+
+
+@pytest.mark.parametrize("conv, warmed", [(_GROUP, [1]), (_DM, [])])
+def test_a_group_message_starts_the_embedding_model_load_itself(monkeypatch, conv, warmed):
+    """A group message is admitted with no route, so admission does not warm the model.
+
+    The dispatcher does it instead (a DM's routed admission already did).
+    """
+    import kiro_crew.whatsapp.transport_dispatch as wa_dispatch
+
+    calls: list[int] = []
+    monkeypatch.setattr(wa_dispatch, "warm_embedder_for_person_soon", lambda: calls.append(1))
+    d, _client, _sessions, transport = _make()
+    inbound = _msg("hi", conv=conv)
+    transport.pending_original[id(inbound)] = ("hi", ())
+    transport.pending_verdicts[id(inbound)] = GroupVerdict(respond=True)
+
+    _captured_turn(monkeypatch, d, inbound)
+
+    assert calls == warmed

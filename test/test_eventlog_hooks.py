@@ -266,7 +266,11 @@ class TestEmitAnswersWhetherTheEventLanded:
             landed = eventlog_hooks.emit("alice", "Alice", "member/message", {"text": "hi"})
 
         assert landed is False
-        reported = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+        reported = [
+            r.getMessage()
+            for r in caplog.records
+            if r.name == "kiro_crew.eventlog_hooks" and r.levelno >= logging.WARNING
+        ]
         assert reported, "a dropped event was not reported above debug"
         assert "DROPPED" in reported[0] and "alice" in reported[0]
 
@@ -284,7 +288,11 @@ class TestEmitAnswersWhetherTheEventLanded:
             landed = eventlog_hooks.emit("alice", "Alice", MEMBER_MESSAGE, {"text": "hi"})
 
         assert landed is True
-        assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+        assert not [
+            r
+            for r in caplog.records
+            if r.name == "kiro_crew.eventlog_hooks" and r.levelno >= logging.WARNING
+        ]
         assert get_service().last_seq("alice") >= 0
 
 
@@ -320,7 +328,11 @@ class TestThePendingQueueIsBounded:
             eventlog_hooks.drain_for_shutdown()
 
         assert pending <= 4
-        reported = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+        reported = [
+            r.getMessage()
+            for r in caplog.records
+            if r.name == "kiro_crew.eventlog_hooks" and r.levelno >= logging.WARNING
+        ]
         assert reported, "an overflowing append queue was not reported"
         assert "DROPPED" in reported[0]
         # ONE line per episode, not one per dropped append: a deep burst would
@@ -341,7 +353,11 @@ class TestThePendingQueueIsBounded:
             eventlog_hooks.drain_for_shutdown()
 
         assert len(ran) == 5
-        assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+        assert not [
+            r
+            for r in caplog.records
+            if r.name == "kiro_crew.eventlog_hooks" and r.levelno >= logging.WARNING
+        ]
 
 
 class TestThisProcessDoesNotRetainAMemberLogsWriteLease:
@@ -1323,20 +1339,41 @@ class TestTheDrainWaitsForAReservationNotJustARegisteredFuture:
 
     def test_a_drain_with_nothing_outstanding_still_returns_at_once(self, monkeypatch):
         # CONTROL. Polling until the deadline whatever the state would satisfy the
-        # test above and add the full drain timeout to every clean shutdown.
-        import time
-
+        # test above and add the full drain timeout to every clean shutdown. "At
+        # once" is asserted as no wait at all: either way the drain can wait (a
+        # sleep between polls, a wait on the futures) is refused if it is taken.
         import kiro_crew.eventlog_hooks as hooks
 
         monkeypatch.setattr(hooks, "_reserved", 0)
         hooks._inflight.clear()
+        waits: list[str] = []
 
-        started = time.monotonic()
+        def _refuse(name: str):
+            def wait(*args: object, **kwargs: object) -> object:
+                waits.append(name)
+                raise AssertionError(f"a clean drain called {name}, so it waited")
+
+            return wait
+
+        class _With:
+            """*real*, except for the names given; every other name reads through."""
+
+            def __init__(self, real: object, **override: object) -> None:
+                self._real = real
+                self.__dict__.update(override)
+
+            def __getattr__(self, name: str) -> object:
+                return getattr(self._real, name)
+
+        # Every other name the module reads stays the real one.
+        futures = _With(hooks.concurrent.futures, wait=_refuse("concurrent.futures.wait"))
+        monkeypatch.setattr(hooks, "time", _With(hooks.time, sleep=_refuse("time.sleep")))
+        monkeypatch.setattr(hooks, "concurrent", _With(hooks.concurrent, futures=futures))
+
         answer = hooks.drain_for_shutdown(timeout=5.0)
-        elapsed = time.monotonic() - started
 
         assert answer is True
-        assert elapsed < 0.5, f"a clean drain took {elapsed:.2f}s, so it polled needlessly"
+        assert waits == []
 
 
 class TestTheCeilingHoldsWhenTwoCallersInterleave:

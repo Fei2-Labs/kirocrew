@@ -129,19 +129,19 @@ _BASE_MEMBERS: dict[str, tuple[str, bool, bool, str]] = {
         "function",
         True,
         False,
-        "(self, key: 'str', include_history: 'bool' = True, *, prefs_window: 'PrefsWindow | None' = None) -> '_ConsolidationRefusedSentinel | None'",
+        "(self, key: 'str', include_history: 'bool' = True, *, prefs_window: 'PrefsWindow | None' = None, defer_unattended: 'bool' = False) -> '_ConsolidationRefusedSentinel | None'",
     ),
     "_count_off_loop": (
         "function",
         True,
         False,
-        "(self, key: 'str', claim: '_CountClaim', *, floor: 'int | None', floor_generation: 'int | None' = None) -> 'tuple[int, int] | None'",
+        "(self, key: 'str', claim: '_CountClaim', *, floor: 'int | None', floor_generation: 'int | None' = None) -> 'tuple[int, int, int] | None'",
     ),
     "_count_rows": (
         "function",
         False,
         False,
-        "(self, key: 'str', floor: 'int | None', floor_generation: 'int | None' = None) -> 'tuple[int, int] | None'",
+        "(self, key: 'str', floor: 'int | None', floor_generation: 'int | None' = None) -> 'tuple[int, int, int] | None'",
     ),
     "_dedupe_candidate": (
         "function",
@@ -233,6 +233,7 @@ _BASE_MEMBERS: dict[str, tuple[str, bool, bool, str]] = {
         "(self, key: 'str', token: 'str') -> 'None'",
     ),
     "_release_count": ("function", False, False, "(self, claim: '_CountClaim') -> 'None'"),
+    "_release_environment_backoff": ("function", False, False, "(self) -> 'None'"),
     "_renew_consolidation_lease": (
         "function",
         False,

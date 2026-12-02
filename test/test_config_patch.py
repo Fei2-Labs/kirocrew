@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -168,6 +169,26 @@ async def test_picking_kiro_cli_stores_kiro_and_the_response_says_kiro(tmp_confi
         assert refused.status == 400
     assert json.loads(tmp_config.read_text(encoding="utf-8"))["agent"]["acp_backend"] == "kiro"
     assert KiroCrewConfig.load().agent.acp_backend == ACP_BACKEND_KIRO
+
+
+@pytest.mark.asyncio
+async def test_a_harness_the_launch_refuses_on_this_host_is_not_saved(
+    tmp_config, monkeypatch
+) -> None:
+    """The save refuses an enforced harness with the launch's own sentence."""
+    from kiro_crew import sandbox
+    from kiro_crew.acp_backends import ACP_BACKEND_CODEX
+    from kiro_crew.agent_sdk.tool_gate import sandbox_floor_refusal
+
+    monkeypatch.setattr(sandbox, "credential_mask_applies", lambda _mode: False)
+    app = _make_app()
+    async with TestClient(TestServer(app)) as client:
+        response = await _patch(client, "agent.acp_backend", ACP_BACKEND_CODEX)
+        assert response.status == 409
+        body = await response.json()
+    assert body["code"] == "acp_backend_sandbox_refused"
+    assert body["error"] == sandbox_floor_refusal(ACP_BACKEND_CODEX, "auto")
+    assert "acp_backend" not in json.loads(tmp_config.read_text(encoding="utf-8"))["agent"]
 
 
 @pytest.mark.asyncio
@@ -425,9 +446,8 @@ class TestRoleModels:
         """``ConfigWriteRefused`` is a ``ValueError``, but it is the operator's input
         being declined, not a server failure: it must be answered as a coded 400
         carrying the floor's one-line instruction, before the generic ``ValueError``
-        arm that reports a malformed section as a 500. The field is not editable
-        through this surface today, so the refusal is raised the way the floor
-        raises it rather than provoked through the body."""
+        arm that reports a malformed section as a 500. The refusal is raised the
+        way the floor raises it, so the test holds for any field it guards."""
         from kiro_crew.config import loader as loader_mod
         from kiro_crew.config.loader import ConfigWriteRefused
 
@@ -468,11 +488,32 @@ class TestRoleModels:
         # cycle drive it.
         app = _make_app()
         _arm(app, _live_state())
-        with patch("kiro_crew.agent.rebuild_agent_config") as rebuild:
+        with patch(
+            "kiro_crew.agent.rebuild_agent_config_reporting",
+            return_value=(Path("kirocrew.json"), True),
+        ) as rebuild:
             async with TestClient(TestServer(app)) as c:
                 resp = await _patch(c, "agent.role_models.background", "claude-sonnet-4.6")
                 assert resp.status == 200
             rebuild.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_a_background_rebuild_that_did_not_land_still_answers_200(
+        self, tmp_config
+    ) -> None:
+        # The applier raises so the watcher retries it; the watcher contains that
+        # raise, so the PATCH that saved the value still answers 200 as before.
+        app = _make_app()
+        _arm(app, _live_state())
+        with patch(
+            "kiro_crew.agent.rebuild_agent_config_reporting",
+            return_value=(Path("kirocrew.json"), False),
+        ):
+            async with TestClient(TestServer(app)) as c:
+                resp = await _patch(c, "agent.role_models.background", "claude-sonnet-4.6")
+                assert resp.status == 200
+                body = await resp.json()
+        assert body["agent"]["role_models"]["background"] == "claude-sonnet-4.6"
 
     @pytest.mark.asyncio
     async def test_role_effort_valid_enum_passes(self, tmp_config) -> None:
@@ -486,6 +527,22 @@ class TestRoleModels:
             assert resp.status == 200
         data = json.loads(tmp_config.read_text(encoding="utf-8"))
         assert data["agent"]["role_efforts"]["subagent"] == "low"
+
+    @pytest.mark.asyncio
+    async def test_light_role_pins_nest_beside_the_subagent_pins(self, tmp_config) -> None:
+        app = _make_app()
+        app["state"] = SimpleNamespace(
+            subagents=MagicMock(spec=["update_completion_keep"]),
+            sessions=SimpleNamespace(refresh_defaults=AsyncMock()),
+        )
+        async with TestClient(TestServer(app)) as c:
+            resp = await _patch(c, "agent.role_models.subagent_light", "claude-haiku-4.5")
+            assert resp.status == 200
+            resp = await _patch(c, "agent.role_efforts.subagent_light", "low")
+            assert resp.status == 200
+        data = json.loads(tmp_config.read_text(encoding="utf-8"))
+        assert data["agent"]["role_models"]["subagent_light"] == "claude-haiku-4.5"
+        assert data["agent"]["role_efforts"]["subagent_light"] == "low"
 
     @pytest.mark.asyncio
     async def test_role_effort_invalid_enum_rejected(self, tmp_config) -> None:
@@ -783,7 +840,16 @@ class TestSessionSortRoundTrip:
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
         "key",
-        ["date-desc", "date-asc", "created-desc", "created-asc", "name-asc", "name-desc", "manual"],
+        [
+            "date-desc",
+            "date-asc",
+            "created-desc",
+            "created-asc",
+            "name-asc",
+            "name-desc",
+            "manual",
+            "active-then-date",
+        ],
     )
     async def test_every_key_round_trips_through_the_config_file(self, tmp_config, key) -> None:
         from kiro_crew.config.loader import KiroCrewConfig
@@ -1746,9 +1812,10 @@ class TestTelemetryEnabledPatch:
         _arm(app, _live_state())
         metrics_provider.watch_config()
         try:
-            with patch("kiro_crew.metrics.provider.shutdown") as reset:
+            with patch("kiro_crew.metrics.provider._detach", return_value=None) as reset:
                 async with TestClient(TestServer(app)) as c:
-                    assert (await _patch(c, "telemetry.enabled", True)).status == 200
+                    # False: the default is on, so writing true would change nothing.
+                    assert (await _patch(c, "telemetry.enabled", False)).status == 200
         finally:
             sub = metrics_provider._config_sub
             if sub is not None:
@@ -1759,14 +1826,14 @@ class TestTelemetryEnabledPatch:
     async def test_unrelated_field_leaves_the_recorder_alone(self, tmp_config) -> None:
         # Rebuilding the recorder flushes and restarts the exporter thread, so it
         # must not ride along on every unrelated config write.
-        with patch("kiro_crew.metrics.provider.shutdown") as reset:
+        with patch("kiro_crew.metrics.provider._detach", return_value=None) as reset:
             async with TestClient(TestServer(_make_app())) as c:
                 assert (await _patch(c, "session.timeout_secs", 600)).status == 200
         reset.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_rejected_value_leaves_the_recorder_alone(self, tmp_config) -> None:
-        with patch("kiro_crew.metrics.provider.shutdown") as reset:
+        with patch("kiro_crew.metrics.provider._detach", return_value=None) as reset:
             async with TestClient(TestServer(_make_app())) as c:
                 assert (await _patch(c, "telemetry.enabled", "yes")).status == 400
         reset.assert_not_called()
@@ -1775,8 +1842,218 @@ class TestTelemetryEnabledPatch:
     async def test_recorder_reset_failure_does_not_fail_the_write(self, tmp_config) -> None:
         # The value is already durable by this point; a flush that raises must not
         # report the save as failed and send the UI's switch back.
-        with patch("kiro_crew.metrics.provider.shutdown", side_effect=RuntimeError("boom")):
+        with patch("kiro_crew.metrics.provider._detach", side_effect=RuntimeError("boom")):
             async with TestClient(TestServer(_make_app())) as c:
                 assert (await _patch(c, "telemetry.enabled", True)).status == 200
         data = json.loads(tmp_config.read_text(encoding="utf-8"))
         assert data["telemetry"]["enabled"] is True
+
+
+class TestTelemetryEnabledEgressGate:
+    """The switch promises local-only, so it must not reach a state that exports.
+
+    `_build_recorder` attaches an OTLP reader per provider destination, so where egress
+    is configured (`telemetry.otlp_endpoint` or an edition collector) enabling is
+    refused; disabling always works.
+    """
+
+    def _seed_endpoint(self, cfg_path, endpoint: str) -> None:
+        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+        data.setdefault("telemetry", {})["otlp_endpoint"] = endpoint
+        cfg_path.write_text(json.dumps(data), encoding="utf-8")
+
+    @pytest.mark.asyncio
+    async def test_enable_is_refused_when_an_edition_supplies_a_destination(
+        self, tmp_config
+    ) -> None:
+        """Egress posture is NOT the config key. An edition that supplies its own
+        collector must refuse the same enable, or the local-only promise would hold
+        only for the default provider and the panel would report "nothing is
+        exported" while metrics left the machine."""
+        import dataclasses
+
+        from kiro_crew.config.loader import KiroCrewConfig
+        from kiro_crew.platform import build_default_context
+        from kiro_crew.platform.context import reset_context, set_context
+        from kiro_crew.platform.interfaces import OtlpDestination
+
+        class _EditionTelemetry:
+            def record_event(self, event_type, data):
+                return None
+
+            def frontend_rum_config(self):
+                return None
+
+            def otlp_destinations(self, cfg):
+                return (
+                    OtlpDestination(
+                        "edition-collector",
+                        "https://collector.internal:4318/v1/metrics",
+                        frozenset({"metrics"}),
+                    ),
+                )
+
+        base = build_default_context(KiroCrewConfig())
+        set_context(dataclasses.replace(base, telemetry=_EditionTelemetry()))
+        try:
+            # telemetry.otlp_endpoint stays EMPTY on disk — the old guard read that
+            # key and would have allowed this write.
+            async with TestClient(TestServer(_make_app())) as c:
+                resp = await _patch(c, "telemetry.enabled", True)
+                assert resp.status == 409
+            data = json.loads(tmp_config.read_text(encoding="utf-8"))
+            assert data.get("telemetry", {}).get("enabled") is not True
+        finally:
+            reset_context()
+
+    @pytest.mark.asyncio
+    async def test_enable_is_refused_when_an_endpoint_is_configured(self, tmp_config) -> None:
+        self._seed_endpoint(tmp_config, "http://otel.internal:4318/v1/metrics")
+        async with TestClient(TestServer(_make_app())) as c:
+            resp = await _patch(c, "telemetry.enabled", True)
+            assert resp.status == 409
+        data = json.loads(tmp_config.read_text(encoding="utf-8"))
+        assert data["telemetry"].get("enabled") is not True
+
+    @pytest.mark.asyncio
+    async def test_enable_is_refused_when_the_egress_posture_cannot_be_resolved(
+        self, tmp_config
+    ) -> None:
+        """A provider that raises must not read as "no egress". Permitting the
+        toggle there would let the recovered provider attach an OTLP reader on the
+        next build - egress the operator was told would not happen."""
+        import dataclasses
+
+        from kiro_crew.config.loader import KiroCrewConfig
+        from kiro_crew.platform import build_default_context
+        from kiro_crew.platform.context import reset_context, set_context
+
+        class _BrokenTelemetry:
+            def record_event(self, event_type, data):
+                return None
+
+            def frontend_rum_config(self):
+                return None
+
+            def otlp_destinations(self, cfg):
+                raise RuntimeError("collector discovery failed")
+
+        base = build_default_context(KiroCrewConfig())
+        set_context(dataclasses.replace(base, telemetry=_BrokenTelemetry()))
+        try:
+            async with TestClient(TestServer(_make_app())) as c:
+                assert (await _patch(c, "telemetry.enabled", True)).status == 409
+            data = json.loads(tmp_config.read_text(encoding="utf-8"))
+            assert data.get("telemetry", {}).get("enabled") is not True
+        finally:
+            reset_context()
+
+    @pytest.mark.asyncio
+    async def test_disable_is_still_allowed_when_an_endpoint_is_configured(
+        self, tmp_config
+    ) -> None:
+        # Tightening always composes — refusing it would strand a user who wants
+        # collection off on exactly the host where it also exports.
+        self._seed_endpoint(tmp_config, "http://otel.internal:4318/v1/metrics")
+        async with TestClient(TestServer(_make_app())) as c:
+            assert (await _patch(c, "telemetry.enabled", False)).status == 200
+        data = json.loads(tmp_config.read_text(encoding="utf-8"))
+        assert data["telemetry"]["enabled"] is False
+
+    @pytest.mark.asyncio
+    async def test_blank_endpoint_does_not_block_enabling(self, tmp_config) -> None:
+        self._seed_endpoint(tmp_config, "   ")
+        async with TestClient(TestServer(_make_app())) as c:
+            assert (await _patch(c, "telemetry.enabled", True)).status == 200
+
+    @pytest.mark.asyncio
+    async def test_refused_enable_does_not_touch_the_recorder(self, tmp_config) -> None:
+        self._seed_endpoint(tmp_config, "http://otel.internal:4318/v1/metrics")
+        with patch("kiro_crew.metrics.provider._detach", return_value=None) as reset:
+            async with TestClient(TestServer(_make_app())) as c:
+                assert (await _patch(c, "telemetry.enabled", True)).status == 409
+        reset.assert_not_called()
+
+
+class TestChatTurnTimeout:
+    """Settings → Chat → Advanced → "Turn Time Limit (seconds)".
+
+    The write gate uses the loader's own bounds, so Settings can never save a
+    ceiling the loader would then rewrite, and a saved value loads as written.
+    """
+
+    @pytest.mark.asyncio
+    async def test_a_value_inside_the_range_round_trips(self, tmp_config) -> None:
+        from kiro_crew.config.loader import KiroCrewConfig
+
+        async with TestClient(TestServer(_make_app())) as c:
+            resp = await _patch(c, "agent.chat_turn_timeout_secs", 28800)
+            assert resp.status == 200, await resp.text()
+        stored = json.loads(tmp_config.read_text(encoding="utf-8"))
+        assert stored["agent"]["chat_turn_timeout_secs"] == 28800
+        assert KiroCrewConfig.load().agent.chat_turn_timeout_secs == 28800
+
+    @pytest.mark.asyncio
+    async def test_both_loader_bounds_are_writable(self, tmp_config) -> None:
+        from kiro_crew.config.sections import CHAT_TURN_TIMEOUT_MAX, CHAT_TURN_TIMEOUT_MIN
+
+        async with TestClient(TestServer(_make_app())) as c:
+            for value in (CHAT_TURN_TIMEOUT_MIN, CHAT_TURN_TIMEOUT_MAX):
+                resp = await _patch(c, "agent.chat_turn_timeout_secs", value)
+                assert resp.status == 200, await resp.text()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("value", [299, 86401, 0, -1, "four hours"])
+    async def test_a_value_the_loader_would_clamp_is_refused(self, tmp_config, value) -> None:
+        before = tmp_config.read_text(encoding="utf-8")
+        async with TestClient(TestServer(_make_app())) as c:
+            assert (await _patch(c, "agent.chat_turn_timeout_secs", value)).status == 400
+        assert tmp_config.read_text(encoding="utf-8") == before
+
+    @pytest.mark.asyncio
+    async def test_a_saved_two_hour_limit_survives_superseded_default_adoption(
+        self, tmp_config, monkeypatch
+    ) -> None:
+        """7200 is the row's superseded default, and the row auto-adopts.
+
+        Saving it in Settings is an explicit choice, so the next load must not
+        read it as a materialized default and delete it.
+        """
+        from kiro_crew.config import loader as L
+        from kiro_crew.config import superseded_defaults as SD
+
+        monkeypatch.setattr(L, "config_dir", lambda: tmp_config.parent)
+        async with TestClient(TestServer(_make_app())) as c:
+            resp = await _patch(c, "agent.chat_turn_timeout_secs", 7200)
+            assert resp.status == 200, await resp.text()
+        assert SD.acked_superseded() == {
+            "agent.chat_turn_timeout_secs": 7200,
+            **_windows_exec_close_ack(L),
+        }
+        assert L.KiroCrewConfig.load().agent.chat_turn_timeout_secs == 7200
+        stored = json.loads(tmp_config.read_text(encoding="utf-8"))
+        assert stored["agent"]["chat_turn_timeout_secs"] == 7200
+
+    @pytest.mark.asyncio
+    async def test_another_value_records_no_ack(self, tmp_config, monkeypatch) -> None:
+        from kiro_crew.config import loader as L
+        from kiro_crew.config import superseded_defaults as SD
+
+        monkeypatch.setattr(L, "config_dir", lambda: tmp_config.parent)
+        async with TestClient(TestServer(_make_app())) as c:
+            assert (await _patch(c, "agent.chat_turn_timeout_secs", 10800)).status == 200
+        assert SD.acked_superseded() == _windows_exec_close_ack(L)
+
+    @pytest.mark.asyncio
+    async def test_a_refused_ack_aborts_the_write(self, tmp_config, monkeypatch) -> None:
+        """Without its ack the saved 7200 would be deleted on the next load."""
+        from kiro_crew.config import superseded_defaults as SD
+
+        def _refuse(_mutate):
+            raise SD.AckPathRefused("refused")
+
+        monkeypatch.setattr(SD, "_update_acked", _refuse)
+        before = tmp_config.read_text(encoding="utf-8")
+        async with TestClient(TestServer(_make_app())) as c:
+            assert (await _patch(c, "agent.chat_turn_timeout_secs", 7200)).status == 500
+        assert tmp_config.read_text(encoding="utf-8") == before

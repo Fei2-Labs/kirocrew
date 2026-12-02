@@ -3,6 +3,7 @@ import { useQuery } from '@tanstack/react-query'
 import { ChevronDown, ChevronLeft, ChevronRight, Download, ExternalLink, FileText, Film, Moon, Music, Sparkles, Sun } from 'lucide-react'
 
 import { i18nT } from '../i18n/t'
+import { fmtNumber } from '../i18n/format'
 import { ExcalidrawBlock } from './ExcalidrawBlock'
 import ErrorNotice from './ErrorNotice'
 import FileDownloadLink from './FileDownloadLink'
@@ -13,8 +14,9 @@ import { useLanguageGeneration } from '../i18n/useLanguageGeneration'
 import { useIsDark } from '../hooks/useIsDark'
 import { usePinchZoom, wheelZoomFactor } from '../hooks/usePinchZoom'
 import { usePagerFocus } from '../hooks/usePagerFocus'
+import { useScrollEdges } from '../hooks/useScrollEdges'
 import { IS_MAC } from '../hooks/useKeyboardShortcuts'
-import { pathBasename } from '../utils/pathBasename'
+import { pathBasename, uploadDisplayName } from '../utils/pathBasename'
 import { AUDIO_EXTS, VIDEO_EXTS } from '../utils/mediaExts'
 import { SvgShadow } from './SvgShadow'
 import {
@@ -227,7 +229,7 @@ function ZoomableImage({ filePath }: { filePath: string }) {
         <img
           ref={imgRef}
           src={'/api/file-raw?path=' + encodeURIComponent(filePath)}
-          alt={pathBasename(filePath)}
+          alt={uploadDisplayName(filePath) ?? pathBasename(filePath)}
           className={`max-w-full max-h-full object-contain ${zoomed ? (dragging ? 'cursor-grabbing' : 'cursor-grab') : ''}`}
           style={{ transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})` }}
           draggable={false}
@@ -322,7 +324,7 @@ export const CsvViewer = memo(function CsvViewer({ content, filePath }: { conten
           ))}
         </tbody>
       </table>
-      {body.length > 500 && <div className="text-center text-muted text-[11px] py-2">{i18nT('components.fileRenderers.showing_first_rows', { shown: 500, count: body.length })}</div>}
+      {body.length > 500 && <div className="text-center text-muted text-[11px] py-2">{i18nT('components.fileRenderers.showing_first_rows', { count: body.length, shown: fmtNumber(500), total: fmtNumber(body.length) })}</div>}
     </div>
   )
 })
@@ -352,7 +354,7 @@ export const JsonViewer = memo(function JsonViewer({ content }: { content: strin
           askAgent
           testId="json-viewer-error"
         />
-        <div className="text-[11px] text-muted mb-1 font-mono">{content.length > preview.length ? i18nT('components.fileRenderers.showing_raw_content_truncated_count', { count: content.length, shown: preview.length }) : i18nT('components.fileRenderers.showing_raw_content_count', { count: content.length })}</div>
+        <div className="text-[11px] text-muted mb-1 font-mono">{content.length > preview.length ? i18nT('components.fileRenderers.showing_raw_content_truncated_count', { count: fmtNumber(content.length), shown: fmtNumber(preview.length) }) : i18nT('components.fileRenderers.showing_raw_content_count', { count: fmtNumber(content.length) })}</div>
         <pre className="text-[13px] font-mono whitespace-pre-wrap break-all text-text">{preview}{content.length > preview.length ? '\n…' : ''}</pre>
       </div>
     )
@@ -389,7 +391,7 @@ function JsonString({ value }: { value: string }) {
       >
         {expanded
           ? i18nT('components.fileRenderers.json_string_show_less')
-          : i18nT('components.fileRenderers.json_string_show_all', { count: value.length })}
+          : i18nT('components.fileRenderers.json_string_show_all', { count: value.length, n: fmtNumber(value.length) })}
       </button>
     </>
   )
@@ -411,7 +413,7 @@ function JsonNode({ value, depth }: { value: unknown; depth: number }) {
       <button className="text-muted hover:text-text cursor-pointer bg-transparent border-none font-mono text-sm" aria-expanded={open} onClick={() => setOpen(!open)}>
         {open
           ? <ChevronDown size={12} className="lucide-inline" aria-hidden="true" />
-          : <ChevronRight size={12} className="lucide-inline" aria-hidden="true" />} {bracket[0]}{!open && <span className="text-muted"> {i18nT('components.fileRenderers.items_count', { count: entries.length })} {bracket[1]}</span>}
+          : <ChevronRight size={12} className="lucide-inline" aria-hidden="true" />} {bracket[0]}{!open && <span className="text-muted"> {i18nT('components.fileRenderers.items_count', { count: entries.length, n: fmtNumber(entries.length) })} {bracket[1]}</span>}
       </button>
       {open && (
         <div style={{ paddingLeft: 16 }}>
@@ -422,7 +424,7 @@ function JsonNode({ value, depth }: { value: unknown; depth: number }) {
               <JsonNode value={v} depth={depth + 1} />
             </div>
           ))}
-          {entries.length > 200 && <div className="text-muted">… {i18nT('components.fileRenderers.more_count', { count: entries.length - 200 })}</div>}
+          {entries.length > 200 && <div className="text-muted">… {i18nT('components.fileRenderers.more_count', { count: entries.length - 200, n: fmtNumber(entries.length - 200) })}</div>}
         </div>
       )}
       {open && <span className="text-muted">{bracket[1]}</span>}
@@ -449,14 +451,14 @@ export const JsonlViewer = memo(function JsonlViewer({ content }: { content: str
 
   return (
     <div ref={containerRef} onScroll={onScroll} className="h-full overflow-auto p-3 bg-bg-elevated border border-border rounded-md space-y-2">
-      <div className="text-muted text-[11px]">{i18nT('components.fileRenderers.lines_count', { count: lines.length })}</div>
+      <div className="text-muted text-[11px]">{i18nT('components.fileRenderers.lines_count', { count: lines.length, n: fmtNumber(lines.length) })}</div>
       {lines.slice(0, visible).map((line, i) => (
         <div key={i} className="border-b border-border/50 pb-2">
           <JsonViewer content={line} />
         </div>
       ))}
       {visible < lines.length && (
-        <div className="text-muted text-xs text-center py-2">{i18nT('components.fileRenderers.scroll_for_more_count', { count: lines.length - visible })}</div>
+        <div className="text-muted text-xs text-center py-2">{i18nT('components.fileRenderers.scroll_for_more_count', { count: fmtNumber(lines.length - visible) })}</div>
       )}
     </div>
   )
@@ -553,8 +555,7 @@ function OfficeCard({ filePath, showBigDownload, hideHint, compact }: {
 }) {
   // Split on BOTH separators — Kiro Crew ships native on Windows where paths
   // arrive as `C:\Users\…\report.docx`, and a `/`-only split would surface the
-  // whole path as the "filename". Matches the pattern in MarkdownRenderer.tsx
-  // and VectorMemoryCard.tsx.
+  // whole path as the "filename". Matches the pattern in MarkdownRenderer.tsx.
   const filename = filePath.split(/[\\/]/).pop() || filePath
   // `BIN` fallback: the binary card is reached by a byte sniff, not by an
   // extension list, so `coredump` and `a.out` land here with nothing to show.
@@ -757,9 +758,21 @@ function OfficeHeading({ level, text }: { level: number; text: string }) {
  * Cell text keeps its newlines — a cell can hold several paragraphs. */
 function OfficeTable({ rows, truncatedCols }: { rows: string[][]; truncatedCols?: boolean }) {
   const [head, ...body] = rows
+  // Cells are plain text, so nothing inside ever takes focus: while the table
+  // hides columns the scroller itself is the named Tab stop the arrow keys
+  // scroll. A table that fits gets no stop.
+  const [attachScroller, edges, , attachTable] = useScrollEdges<HTMLDivElement>()
+  const clipped = edges.left || edges.right
   return (
-    <div className="my-2 overflow-x-auto">
-      <table className="min-w-full border-collapse">
+    <div
+      ref={attachScroller}
+      className="my-2 overflow-x-auto"
+      // eslint-disable-next-line jsx-a11y/no-noninteractive-tabindex -- the tab stop IS the fix: a scroller that hides columns and holds nothing focusable is skipped by an engine that does not focus scrollers itself and unnamed in one that does, and axe's scrollable-region-focusable asks for the explicit stop.
+      tabIndex={clipped ? 0 : undefined}
+      role={clipped ? 'region' : undefined}
+      aria-label={clipped ? i18nT('components.markdownRenderer.table_region') : undefined}
+    >
+      <table ref={attachTable} className="min-w-full border-collapse">
         {head && (
           <thead>
             <tr>
@@ -1487,11 +1500,11 @@ export const SheetViewer = memo(function SheetViewer({ filePath }: { filePath: s
       </div>
       {sheet && (sheet.truncated_rows || sheet.truncated_cols || payload.truncated_sheets) && (
         <div className="text-center text-muted text-[11px] py-1.5 border-t border-border bg-chrome shrink-0">
-          {sheet.truncated_rows && i18nT('components.fileRenderers.sheet_showing_rows', { shown: sheet.rows.length })}
+          {sheet.truncated_rows && i18nT('components.fileRenderers.sheet_showing_rows', { shown: fmtNumber(sheet.rows.length) })}
           {sheet.truncated_rows && (sheet.truncated_cols || payload.truncated_sheets) ? ' · ' : ''}
           {sheet.truncated_cols && i18nT('components.fileRenderers.sheet_cols_truncated')}
           {sheet.truncated_cols && payload.truncated_sheets ? ' · ' : ''}
-          {payload.truncated_sheets && i18nT('components.fileRenderers.sheet_tabs_truncated', { shown: payload.sheets.length, total: payload.total_sheets })}
+          {payload.truncated_sheets && i18nT('components.fileRenderers.sheet_tabs_truncated', { shown: fmtNumber(payload.sheets.length), total: fmtNumber(payload.total_sheets) })}
           {(sheet.truncated_rows || sheet.truncated_cols || payload.truncated_sheets) && (
             <>
               {' · '}

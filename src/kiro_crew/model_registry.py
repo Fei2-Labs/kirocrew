@@ -23,14 +23,15 @@ Context windows: :func:`model_window` is the SINGLE authority every consumer
 backfill, the live meter) resolves through. Its fallback order is live
 ``usage_update.size`` > kiro ``--list-models`` cache (:func:`refresh_kiro_windows`,
 persisted) > static registry ``window`` literal > ``[1m]`` heuristic > ``None``.
-There is no silent 200k default: a genuinely-unknown window returns ``None`` and
-callers substitute :data:`REFERENCE_WINDOW_TOKENS` (1M), so an unknown model is
-never wrongly shrunk. Auto-compaction is percentage-driven and does NOT read
-this — it must stay that way.
+There is no silent 200k default: a genuinely-unknown window returns ``None``; the
+budget scaler substitutes :data:`REFERENCE_WINDOW_TOKENS` (1M), so an unknown model is
+never wrongly shrunk, and ``/api/models`` leaves that row's window out.
+Auto-compaction is percentage-driven and does NOT read this — it must stay that way.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import math
@@ -87,6 +88,11 @@ _FALLBACK_PROVIDER_IDS: dict[str, str] = {
     "claude-sonnet-5.5": "global.anthropic.claude-sonnet-5-5[1m]",
     "claude-sonnet-5-5": "global.anthropic.claude-sonnet-5-5[1m]",
     "claude-sonnet-5-5[1m]": "global.anthropic.claude-sonnet-5-5[1m]",
+    "haiku-5.5-1m": "global.anthropic.claude-haiku-5-5[1m]",
+    "haiku": "global.anthropic.claude-haiku-5-5[1m]",
+    "claude-haiku-5.5": "global.anthropic.claude-haiku-5-5[1m]",
+    "claude-haiku-5-5": "global.anthropic.claude-haiku-5-5[1m]",
+    "claude-haiku-5-5[1m]": "global.anthropic.claude-haiku-5-5[1m]",
     "fable-5.1-1m": "global.anthropic.claude-fable-5-1[1m]",
     "claude-fable-5.1": "global.anthropic.claude-fable-5-1[1m]",
     "claude-fable-5-1": "global.anthropic.claude-fable-5-1[1m]",
@@ -113,7 +119,7 @@ _FALLBACK_PROVIDER_IDS: dict[str, str] = {
 # ``claude_code`` only: on the ``acp`` (kiro) path these spellings are distinct
 # models (see ``to_acp_id``), so an ``acp`` caller still folds. ``haiku`` is
 # included so Claude Code serves its real Haiku rather than the registry's
-# Sonnet fold for ``claude-haiku-4.5``.
+# versioned Haiku 5.5 id, or the Sonnet fold for ``claude-haiku-4.5``.
 CLAUDE_CODE_PASSTHROUGH_ALIASES: frozenset[str] = frozenset({"sonnet", "opus", "haiku", "fable"})
 
 _REGISTRY: dict[str, dict[str, Any]] = {}
@@ -1002,6 +1008,16 @@ def same_registered_model(a: str, b: str) -> bool:
     return ka is None or kb is None or ka == kb
 
 
+#: Digests of the ``(value, provider)`` pairs whose pass-through :func:`to_provider_id`
+#: has logged in this process. Every config load translates the same configured ids
+#: again, so the DEBUG line names each pair once. Request handlers pass ids too, so an
+#: entry is a 16-byte digest whatever the id's length, and the count is bounded: when
+#: full the memory is cleared, which costs at most one repeat of a line that is still
+#: true. A race between two threads costs at most one duplicate line.
+_PASSTHROUGH_LOGGED_MAX = 256
+_passthrough_logged: set[bytes] = set()
+
+
 def to_provider_id(canonical_or_id: str, provider: str) -> str:
     """Translate a canonical key (or alias / known provider id) to a provider id.
 
@@ -1037,10 +1053,21 @@ def to_provider_id(canonical_or_id: str, provider: str) -> str:
         if rescued is not None:
             return rescued
     # Unrecognized: pass through unchanged rather than clobbering an explicit
-    # choice. Log once so an unexpected value is still diagnosable.
-    logger.debug(
-        "Model %r not in registry for provider %s; passing through", canonical_or_id, provider
-    )
+    # choice. Log once per (value, provider) so an unexpected value is still
+    # diagnosable without repeating on every config load. Remember a pair only
+    # when the line is written, so turning DEBUG on later still shows it.
+    if logger.isEnabledFor(logging.DEBUG):
+        pair = f"{provider}\0{canonical_or_id}".encode("utf-8", "replace")
+        seen = hashlib.sha256(pair).digest()[:16]
+        if seen not in _passthrough_logged:
+            if len(_passthrough_logged) >= _PASSTHROUGH_LOGGED_MAX:
+                _passthrough_logged.clear()
+            _passthrough_logged.add(seen)
+            logger.debug(
+                "Model %r not in registry for provider %s; passing through",
+                canonical_or_id,
+                provider,
+            )
     return canonical_or_id
 
 
@@ -1165,7 +1192,7 @@ def model_window(canonical_or_id: str, *, live_tokens: int | None = None) -> int
     5. Supplementary map — Bedrock/legacy ids (:data:`_SUPPLEMENTARY_WINDOWS`),
        exact then longest-substring.
     6. ``[1m]``/``-1m`` heuristic -> 1M (forward-compat for an unlisted 1M id).
-    7. ``None`` — genuinely unknown. Callers treat None as
+    7. ``None`` — genuinely unknown. The budget scaler treats None as
        :data:`REFERENCE_WINDOW_TOKENS` (never a silent 200k), so an unknown
        model keeps the full budget rather than being wrongly shrunk.
 

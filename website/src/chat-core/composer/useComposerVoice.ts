@@ -38,6 +38,7 @@ import { parseSpeechProviders, speechProviderNotice } from '../../lib/speechProv
 import { dictationSeparator, spliceDictationText } from '../../lib/dictationText'
 import { useVoiceInput, voiceInputSupported, type TranscriptOrigin } from '../../hooks/useVoiceInput'
 import { usePushToTalk } from '../../hooks/usePushToTalk'
+import { DICTATION_MUTE_TOGGLE_EVENT } from '../../lib/dictationMute'
 import type { StopIntent } from '../../lib/pttSession'
 import { deliveringHeld, redeliverPending } from '../../hooks/voiceTranscriptInbox'
 import { haptic } from '../../lib/haptic'
@@ -218,7 +219,7 @@ export function useComposerVoice(host: ComposerVoiceHost) {
   const isComposerFor = useCallback((target: string | null) =>
     isComposerForRef.current ? isComposerForRef.current(target) : target === sessionIdRef.current, [])
 
-  const { data: sttCfg } = useQuery({
+  const { data: sttCfg, refetch: refetchSttCfg } = useQuery({
     queryKey: ['sttConfig'],
     queryFn: () => api.sttConfig() as Promise<SttConfig>,
   })
@@ -295,6 +296,10 @@ export function useComposerVoice(host: ComposerVoiceHost) {
   // for a moment so the composer can say "dictation added" — otherwise a user
   // who assumed the utterance was lost re-dictates and finds it doubled.
   const [heldLanded, setHeldLanded] = useState(false)
+  // The current dictation has produced words, during capture or after Stop, so
+  // its wait is transcription under way rather than the model getting ready.
+  // Latched until the next capture starts; typing in the composer never sets it.
+  const [transcriptStarted, setTranscriptStarted] = useState(false)
   // The session the redelivery effect below last ran for, so it redelivers on a
   // session change and not on mount.
   const redeliveredForRef = useRef(sessionId)
@@ -615,6 +620,7 @@ export function useComposerVoice(host: ComposerVoiceHost) {
     // than appending, so letting it keep firing cannot duplicate anything —
     // it is what turns the last unstable hypothesis into the real transcript.
     if (sttDisarmedRef.current) return
+    if (text.trim()) setTranscriptStarted(true)
     // Snapshot the pre-dictation text AND caret on the first partial
     // (before setInput, so the updater stays pure — no ref mutation inside a
     // function React may invoke twice) so every later partial and the final
@@ -833,7 +839,14 @@ export function useComposerVoice(host: ComposerVoiceHost) {
     // audio that never gets transcribed. Point the user at the enable setting
     // instead — unless this came from the keyboard (see `silent`).
     if (!sttConfigLoaded || !sttEnabled || !sttAvailable) {
-      if (!opts?.silent) setVoiceSetupOpen(true)
+      if (opts?.silent) return
+      // The cached answer can be from page load: the query never goes stale on
+      // its own, and signing in (here or in a terminal) does not refresh it. Ask
+      // again, and explain only if voice still cannot run. A press that finds it
+      // ready now changes the button, so the next press records.
+      void refetchSttCfg().then(({ data }) => {
+        if (!data?.enabled || data.available === false) setVoiceSetupOpen(true)
+      })
       return
     }
     // Exclusive sessions: the mic is a single shared device, so refuse to
@@ -854,6 +867,7 @@ export function useComposerVoice(host: ComposerVoiceHost) {
     // already in the composer, and this capture is about to add to them.
     releaseSubmitRef.current = null
     lastPartialTextRef.current = ''
+    setTranscriptStarted(false)
     // Reset stale snapshot from a prior session that ended without
     // finals — otherwise onPartial sees a non-null ref, skips
     // re-snapshotting, and text typed between sessions is dropped.
@@ -879,7 +893,7 @@ export function useComposerVoice(host: ComposerVoiceHost) {
     // Only THIS start's settle clears the latch it set.
     return Promise.resolve(started).finally(() => { if (gen === startGenRef.current) startingRef.current = false })
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [voice.transcribing, voice.start, sttEnabled, sttConfigLoaded, sttAvailable, instanceId])
+  }, [voice.transcribing, voice.start, sttEnabled, sttConfigLoaded, sttAvailable, instanceId, refetchSttCfg])
 
   /** Stop voice capture. Always allowed — only starting is gated. */
   const stopCapture = voice.stop
@@ -934,6 +948,36 @@ export function useComposerVoice(host: ComposerVoiceHost) {
     // needed here because the split into startVoice/stopVoice left this list
     // genuinely exhaustive.
   }, [voice.recording, startVoice, stopVoice])
+  /**
+   * The desktop app reports that the OS session locked. A recording this
+   * composer owns stops as a draft: no intent, so it never sends, even with
+   * `stt.submit_on_release` on. The person was not there to choose to send it.
+   * Only the owning composer stops it, since every mounted composer hears the
+   * same message. Absent in a browser, where nothing can see a screen lock.
+   */
+  useEffect(() => {
+    const subscribe = typeof window !== 'undefined' ? window.electronAPI?.onSessionLocked : undefined
+    if (!subscribe) return
+    return subscribe(() => {
+      const live = voiceRef.current
+      if (live.recording && live.sessionOwner === sessionIdRef.current) stopVoice()
+    })
+  }, [stopVoice])
+  /**
+   * Mute or unmute the recording this composer owns. The microphone stays open
+   * and the timer keeps running; only what is sent changes. Inert without a
+   * live recording of this composer's own, which is also what keeps the
+   * shortcut from acting for a chat that is not capturing.
+   */
+  const toggleVoiceMute = useCallback(() => {
+    const live = voiceRef.current
+    if (!live.recording || live.sessionOwner !== sessionIdRef.current) return
+    live.setMuted(!live.muted)
+  }, [])
+  useEffect(() => {
+    window.addEventListener(DICTATION_MUTE_TOGGLE_EVENT, toggleVoiceMute)
+    return () => window.removeEventListener(DICTATION_MUTE_TOGGLE_EVENT, toggleVoiceMute)
+  }, [toggleVoiceMute])
   // Cancel (discard) the in-progress dictation — Esc. Batch simply drops the
   // pending audio (the hook's onstop skips transcription), so nothing lands in
   // the composer. Streaming additionally disarms the draining final AND removes
@@ -1265,6 +1309,7 @@ export function useComposerVoice(host: ComposerVoiceHost) {
     startVoice,
     stopVoice,
     toggleVoice,
+    toggleVoiceMute,
     cancelVoice,
     disarmForSend,
     micBusyElsewhere,
@@ -1273,6 +1318,8 @@ export function useComposerVoice(host: ComposerVoiceHost) {
     micBusyElsewhereSession,
     /** True for a moment after a HELD transcript landed in this composer. */
     heldLanded,
+    /** The current dictation has produced words (see `transcriptStarted`). */
+    transcriptStarted,
     /** The push-to-talk key the mic may name, or null (see `pttBinding`). */
     pttBinding,
     /** STT is loaded, on and able to run, so a press of the mic would record. */
@@ -1319,6 +1366,9 @@ export function composerVoiceInputProps(cv: ComposerVoice) {
   const { voice, voiceOwned, polishError, clearVoiceError } = cv
   return {
     voiceRecording: voiceOwned && voice.recording,
+    /* The owned recording is muted: the mic is open but nothing is sent. */
+    voiceMuted: voiceOwned && voice.recording && voice.muted,
+    onVoiceToggleMute: cv.toggleVoiceMute,
     voiceTranscribing: voiceOwned && voice.transcribing,
     /* Whether the utterance in flight can still be called off, read from its own
        transport rather than from the streaming setting — the setting describes
@@ -1336,6 +1386,8 @@ export function composerVoiceInputProps(cv: ComposerVoice) {
     voiceBusyElsewhereSession: cv.micBusyElsewhereSession,
     /* A held dictation just landed here: the composer shows a brief cue. */
     voiceHeldLanded: cv.heldLanded,
+    /* This composer's dictation has produced words: its drain is transcribing. */
+    voiceTranscriptStarted: voiceOwned && cv.transcriptStarted,
     /* The push-to-talk key the mic may name; null where pressing it would not
        record here. */
     voicePttBinding: cv.pttBinding,
@@ -1355,9 +1407,10 @@ export function composerVoiceInputProps(cv: ComposerVoice) {
     voiceDictationPanel: cv.sttDictationPanel,
     voiceSubmitOnRelease: cv.submitOnRelease,
     voiceSlideToSend: cv.slideToSend,
-    voiceStreaming: voice.streamEnabled,
+    /** Transport of this composer's recording in flight. The saved streaming
+     *  setting describes only the next recording. */
+    voiceTransport: voiceOwned ? voice.transport : null,
     voiceSampleRef: voice.sampleRef,
-    voicePartial: voiceOwned ? voice.partial : '',
     voiceDownload: voiceOwned ? voice.download : null,
     voiceCaretRef: cv.voiceCaretRef,
     voicePendingCaretRef: cv.voicePendingCaretRef,

@@ -11,6 +11,7 @@ import { isModelUnavailable } from '../../lib/modelUnavailable'
 import type { InjectKind } from '../../pages/chat/RecoveryCard'
 import type { SendAttempt, SlotState } from './state'
 import { safeKey } from './wire'
+import { rowSendIds } from '../../utils/rowSendIds'
 import { isPendingCoordinatorApproval } from './coordinatorApprovals'
 import { selectSlotSubagentsActive } from './subagents'
 import { slotRowByKey } from '../slotIndex'
@@ -46,16 +47,17 @@ const EMPTY_SEND_ATTEMPTS: SendAttempt[] = []
 /** The prompts this tab submitted in `slot`, oldest first (see `ChatState.sendAttempts`). */
 export const selectSendAttempts = (state: RootState, slot: string | null | undefined): SendAttempt[] =>
   (slot ? state.chat.sendAttempts?.[safeKey(slot)] : undefined) ?? EMPTY_SEND_ATTEMPTS
+const rowCarriesSend = (m: ChatMessage, sendId: string): boolean => rowSendIds(m.meta).includes(sendId)
 /** Only a server-confirmed row for THIS send proves delivery, even if the POST
  *  subsequently fails. An optimistic bubble or identical text proves nothing. */
 export const selectSendConfirmed = (state: RootState, slot: string, sendId: string): boolean =>
-  selectSlotMessages(state, slot).some(m => m.role === 'user' && m.meta?.sendId === sendId && !m.meta?.optimistic)
+  selectSlotMessages(state, slot).some(m => m.role === 'user' && rowCarriesSend(m, sendId) && !m.meta?.optimistic)
 /** Queue custody is confirmed acceptance, but does not prove a turn started. */
 export const selectSendAccepted = (state: RootState, slot: string, sendId: string): boolean =>
   selectSendConfirmed(state, slot, sendId) || selectSlotMessages(state, slot).some(m =>
-    m.role === 'queued' && m.meta?.sendId === sendId && !m.meta?.optimistic)
+    m.role === 'queued' && rowCarriesSend(m, sendId) && !m.meta?.optimistic)
 export const selectSlotStreamState = (state: RootState, slot: string): SlotState =>
-  slot === state.chat.activeSlot ? state.chat.slotState : (state.chat.slotRun[slot]?.state ?? 'idle')
+  slot === state.chat.activeSlot ? state.chat.slotState : (state.chat.slotRun?.[slot]?.state ?? 'idle')
 /** The turn-start count for `slot` (see `ChatState.runEpoch`): the identity a
  *  settlement captures so a late answer about one turn cannot idle the next. */
 export const selectSlotRunEpoch = (state: RootState, slot: string): number =>
@@ -64,6 +66,13 @@ export const selectSlotRunEpoch = (state: RootState, slot: string): number =>
  *  screen (`pendingTurnSlot`) or not (its run entry's `pendingTurn`). */
 export const selectPendingTurn = (state: RootState, slot: string): boolean =>
   state.chat.pendingTurnSlot === slot || !!state.chat.slotRun?.[safeKey(slot)]?.pendingTurn
+/** Whether the chat page's transcript for `slot`, the active chat, is its
+ *  loaded page: no switch to it is in flight and its last open did not fail.
+ *  A failed open leaves an empty pane that a retry's page fills later, and
+ *  reads loaded once a live row reaches that pane first. */
+export const selectPageLoaded = (state: RootState, slot: string): boolean =>
+  !state.chat.slotLoading && state.chat.slotSwitchTarget !== slot &&
+  (state.chat.slotOpenFailed !== slot || state.chat.messages.length > 0)
 
 const EMPTY_TOOLLOG: ToolActivity[] = []
 /** Per-slot tool log, falling back to the global active mirror. */
@@ -90,6 +99,13 @@ export const selectSlotPendingApproval = (state: RootState, slot: string | null)
   return null
 }
 
+/** Whether `slot`'s own turn is running, sub-agents aside. A composer send
+ *  while only sub-agents run still starts a turn (the gateway exempts it from
+ *  their hold), so this, not `selectComposerBusy`, says whether Stop may cancel
+ *  it. */
+export const selectSlotTurnRunning = (state: RootState, slot: string): boolean =>
+  selectSlotStreamState(state, slot) !== 'idle' || (slot === state.chat.activeSlot && state.chat.slotRunning)
+
 /**
  * Single source of truth for "is this slot's composer busy" — the signal that
  * queues the next message (busy affordance) and skips the optimistic user
@@ -104,8 +120,7 @@ export const selectSlotPendingApproval = (state: RootState, slot: string | null)
  */
 export const selectComposerBusy = (state: RootState, slot: string | null): boolean => {
   if (!slot) return state.chat.slotRunning
-  if (selectSlotStreamState(state, slot) !== 'idle') return true
-  if (slot === state.chat.activeSlot && state.chat.slotRunning) return true
+  if (selectSlotTurnRunning(state, slot)) return true
   if (selectSlotSubagentsActive(state, slot)) return true
   const dashSlot = slotRowByKey(state.dashboard.slots, slot)
   return !!dashSlot?.subagents_running
@@ -135,6 +150,7 @@ export const selectProjectChipLocked = (state: RootState, slot: string | null): 
 const TURN_INJECT_DISPATCHED: Readonly<Record<InjectKind, boolean>> = {
   cron: true,
   mcp_app: true,
+  resource: true,
   recovery: true,
   synthesis: true,
   user_replay: true,
@@ -306,6 +322,13 @@ export const isQuietEndRow = (m: ChatMessage): boolean => {
   return meta?.ends_turn === true && absentOr(meta.tool_name, QUIET_END_TOOL) && absentOr(meta.mcp_server, QUIET_END_SERVER)
 }
 
+/** `meta.kind` of the notice row an agent harness's advisory is shown as: text the
+ *  harness sends in place of reply text, such as a hook's block reason. Mirrors
+ *  `HARNESS_ADVISORY_KIND` in `src/kiro_crew/dashboard/system_notices.py`. */
+export const HARNESS_ADVISORY_KIND = 'harness_advisory'
+export const isHarnessAdvisoryRow = (m: ChatMessage): boolean =>
+  m.role === 'notice' && (m.meta as { kind?: unknown } | undefined)?.kind === HARNESS_ADVISORY_KIND
+
 export const selectTurnInterrupted = (state: RootState, slot?: string | null): boolean => {
   // `slot` is the session to ask about, the active one when omitted (see
   // `selectContinuable`); `selectSlotMessages` reads the active mirror for it.
@@ -317,6 +340,9 @@ export const selectTurnInterrupted = (state: RootState, slot?: string | null): b
   // A drained sub-agent completion (role `subagent`) opens a turn of its own,
   // so a refused-model card older than it settles only its own turn.
   let sawLaterOpener = false
+  // A harness's advisory of the newest turn answers it as an assistant row does,
+  // whichever side of an error row the runner landed it on.
+  let sawAdvisory = false
   for (let i = msgs.length - 1; i >= 0; i--) {
     const m = msgs[i]
     if (m.role === 'subagent') sawLaterOpener = true
@@ -352,11 +378,12 @@ export const selectTurnInterrupted = (state: RootState, slot?: string | null): b
     // CONTINUE_SCAN_SKIP, where `inject` stays for the selectors that look
     // through continuations to the prior user floor. Mirrors
     // `is_turn_interrupted` in `dashboard/state_parts/transcript_rows.py`.
-    if (m.role === 'inject' && m.content && TURN_INJECT_KINDS.has((m.meta as { injectKind?: unknown } | undefined)?.injectKind)) return true
+    if (m.role === 'inject' && m.content && TURN_INJECT_KINDS.has((m.meta as { injectKind?: unknown } | undefined)?.injectKind)) return sawAdvisory ? sawTrailingError : true
     // A monitor loop's cycle row always dispatches a turn; unanswered, it is
     // the same shape as an unanswered user row. Decided before the skip set,
     // where `nudge` stays for the selectors that look through it.
-    if (m.role === 'nudge' && m.content) return true
+    if (m.role === 'nudge' && m.content) return sawAdvisory ? sawTrailingError : true
+    if (isHarnessAdvisoryRow(m) && m.content) { sawAdvisory = true; continue }
     if (CONTINUE_SCAN_SKIP.has(m.role)) continue
     if ((m.role === 'user' || m.role === 'assistant') && m.content) {
       const meta = m.meta as { kind?: string; notice?: string } | undefined
@@ -384,6 +411,7 @@ export const selectTurnInterrupted = (state: RootState, slot?: string | null): b
       // client-side and never sent, so no transcript the server can produce
       // carries a row for it to read, and the two cannot disagree.
       if (m.meta?.optimistic) return false
+      if (sawAdvisory) return sawTrailingError
       // A `/compact` answered by its compaction notice is a FINISHED turn --
       // unless an error row trails the notice, the same evidence the
       // plain-assistant branch honors. First-whitespace-token match using
@@ -399,6 +427,23 @@ export const selectTurnInterrupted = (state: RootState, slot?: string | null): b
   // tool rows here. A trailing error row is still the evidence the assistant
   // branch honors, so it decides the same way.
   return sawTrailingError
+}
+
+/**
+ * Whether the composer may offer Resume for `slot`: the transcript shows an
+ * interruption (`selectTurnInterrupted`) AND the gateway does not say
+ * otherwise. The `slots` row carries the gateway's own reading, `interrupted`,
+ * worked out by `is_turn_interrupted` over the server transcript. An idle row
+ * that says `interrupted: false` means the turn handed the floor back, so a tab
+ * whose transcript still ends on the user's row has missed the rows that
+ * answered it. Offering Resume there would rerun a turn that finished. A row
+ * that is running, has no `interrupted` field (an older gateway), or is not in
+ * the list leaves the transcript's reading as it was.
+ */
+export const selectResumeInterrupted = (state: RootState, slot?: string | null): boolean => {
+  if (!selectTurnInterrupted(state, slot)) return false
+  const row = slotRowByKey(state.dashboard.slots, slot ?? state.chat.activeSlot)
+  return !(row && row.running === false && row.interrupted === false)
 }
 
 /**

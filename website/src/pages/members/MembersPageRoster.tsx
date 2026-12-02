@@ -51,6 +51,7 @@ import { type ChatSlot } from '../../types'
 import { useAppSelector } from '../../store'
 import { type MembersPageProfileFlight } from './MembersPageProfile'
 import { CrewmateEmptyHero, MemberRow } from './MembersPageRosterRows'
+import OtherCrewsBots from './OtherCrewsBots'
 import { ROSTER_MAX, ROSTER_MIN, type GoneNotice, type PostCreateFailure, type TFn } from './membersPageModel'
 import { type MembersPageDrawers } from './useMembersPageDrawers'
 import { type MembersPageLayout } from './useMembersPageLayout'
@@ -449,6 +450,10 @@ interface MembersPageRosterColumnProps {
   openQuick: () => void
   postCreateError: PostCreateFailure | null
   createHeld: string | null
+  /** Import from file is the owner's (a relay teammate's view): its doors are hidden. */
+  importHeld: boolean
+  /** The owner check behind `importHeld` failed: said on the roster. */
+  ownerCheckFailed: boolean
   slotKeyOf: (m: MemberRosterRow) => string
   /** The crewmate whose face is centre stage in the first Mate's entrance
    *  (#23207), so its row holds the face unpainted until it lands; `''` for none. */
@@ -459,7 +464,7 @@ interface MembersPageRosterColumnProps {
 export function MembersPageRosterColumn({
   rosterRead, teamsRead, layout, drawers, rosterView, rosterSignals, profileFlight, navigation, teamView,
   activeName, scrollActiveRowIntoView, gone, createOpen, openAdvanced, openQuick, postCreateError, createHeld,
-  slotKeyOf, faceOnStageFor,
+  importHeld, ownerCheckFailed, slotKeyOf, faceOnStageFor,
 }: MembersPageRosterColumnProps) {
   const { t } = useTranslation()
   const [importing, setImporting] = useState(false)
@@ -606,7 +611,7 @@ export function MembersPageRosterColumn({
                   </DropdownMenuItem>
                   {/* Import from file, the same dialog the switcher opens, so the
                       phone roster (where the switcher is hidden) reaches it too. */}
-                  {createHeld === null && (
+                  {createHeld === null && !importHeld && (
                     <DropdownMenuItem onSelect={() => setImporting(true)} data-testid="member-add-import">
                       <FileUp size={13} className="lucide-inline text-muted shrink-0" aria-hidden="true" />
                       <span {...uiLocation('members.add-menu.import')}>{t('pages.membersPage.import_from_file')}</span>
@@ -677,6 +682,19 @@ export function MembersPageRosterColumn({
             {/* A failed team read renders the roster FLAT, which is not "no teams"
                 -- it is unknown, and said here on the roster the grouping lives
                 on. No draft on this page, so the hand-off is safe. */}
+            {/* The owner check behind Import from file failed, so the door is held:
+                said here, where it would have been, not dropped. No draft on this
+                page, so the hand-off is safe. */}
+            {ownerCheckFailed && (
+              <div className="px-4 pb-2">
+                <ErrorNotice
+                  message={t('pages.membersPage.owner_check_failed')}
+                  variant="inline"
+                  askAgent
+                  testId="member-roster-owner-check-error"
+                />
+              </div>
+            )}
             {teamsNoticeShown && (
               <div className="px-4 pb-2">
                 <ErrorNotice
@@ -858,7 +876,7 @@ export function MembersPageRosterColumn({
                 // instead (see the DM thread section), so the two panes never
                 // show the same hero twice on a wide viewport.
                 <li className="md:hidden">
-                  <CrewmateEmptyHero onCreate={openQuick} onAdvanced={openAdvanced} held={createHeld} onImport={() => setImporting(true)} />
+                  <CrewmateEmptyHero onCreate={openQuick} onAdvanced={openAdvanced} held={createHeld} onImport={importHeld ? undefined : () => setImporting(true)} />
                 </li>
               )}
               {loadError && (
@@ -882,7 +900,12 @@ export function MembersPageRosterColumn({
                   />
                   {/* The plain retry first: a failed read is usually transient,
                       and "ask about it" alone reads as the only way out. */}
-                  <Btn onClick={() => void rosterQuery.refetch()} data-testid="member-roster-retry">
+                  <Btn
+                    onClick={() => { if (!rosterQuery.isFetching) void rosterQuery.refetch() }}
+                    aria-disabled={rosterQuery.isFetching || undefined}
+                    className="aria-disabled:opacity-30 aria-disabled:cursor-not-allowed"
+                    data-testid="member-roster-retry"
+                  >
                     {t('pages.membersPage.roster_load_retry')}
                   </Btn>
                 </li>
@@ -965,11 +988,20 @@ export function MembersPageRosterColumn({
                         names: fmtList(hiddenNames),
                       })
                     : t('pages.membersPage.hidden_more_hint', {
-                        count: hiddenCount - hiddenNames.length,
-                        names: fmtList(hiddenNames, { type: 'unit', style: 'short' }),
+                        // "N more bots" is the list's last item, so each language
+                        // places its one conjunction and its own separator.
+                        names: fmtList([
+                          ...hiddenNames,
+                          t('pages.membersPage.hidden_more_count', { count: hiddenCount - hiddenNames.length }),
+                        ]),
                       })}
                 </li>
               )}
+              {/* The bots on the user's other crews, in a section of their own
+                  below the local list; nothing when there is no other crew. It
+                  waits for the local rows, and a star, origin or status filter
+                  leaves it out: its rows carry none of those. */}
+              {rowsReady && loaded && !narrowed && <OtherCrewsBots search={filter} />}
             </ul>
             </ListDock>
             {/* Window-splitter between roster and thread: the same component as the

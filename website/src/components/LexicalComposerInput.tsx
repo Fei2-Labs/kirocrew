@@ -47,7 +47,7 @@ import { INPUT_TYPO } from './PasteHighlightLayer'
 import { MacLineEdgePlugin } from './composerLineEdge'
 import { createImeLatch } from '../hooks/useImeGuard'
 import { IS_MAC } from '../hooks/useKeyboardShortcuts'
-import type { StopTurnOnEscape } from './chat-input/stopKey'
+import type { ComposerEscapeKey } from './chat-input/optimizeEscape'
 import { BACKSPACE_KEY, DELETE_KEY } from './domDeleteKeys'
 import type { ComposerControl, ComposerSelection } from './composerControl'
 import type { MentionKeyMods } from './chat-input/props'
@@ -142,12 +142,11 @@ interface LexicalComposerInputProps {
    *  result of removing the touched mention(s) whole, or null when the edit
    *  touches no staged mention (then the editor's own delete runs). */
   onMentionKey?: (text: string, selStart: number, selEnd: number, key: string, mods: MentionKeyMods) => { value: string; caret: number } | null
-  /** A bare Escape: stop the running turn. The SAME precedence gate the
-   *  textarea's keydown runs (useComposerStopKey), so the binding behaves
-   *  identically in both editors; it returns true when it claimed the key and
-   *  false when a picker, dictation, an approval, a dialog, IME composition or
-   *  voice read-back owns Escape, or no turn is running (#22315). */
-  onEscapeStop?: StopTurnOnEscape
+  /** A bare Escape: the composer's Escape gate (chat-input/optimizeEscape.ts),
+   *  the SAME gate the textarea's keydown runs, so both editors behave alike.
+   *  It returns true when it claimed the key (it cancelled an in-flight
+   *  optimize). Escape never stops a running turn. */
+  onEscapeKey?: ComposerEscapeKey
 }
 
 function $replaceComposerValue(value: string, blocks: PasteBlock[]): void {
@@ -278,15 +277,17 @@ function $applyListLineBreak(): boolean {
   return true
 }
 
-// The number rewrites below the edited item, last to first: each sits after
-// the edit, so writing them never moves an offset still to be used.
+// The rewrites below the edited item, last to first: each sits after the edit,
+// so writing them never moves an offset still to be used. A write with nothing
+// to insert takes indentation away.
 function $applyRenumber(edit: ListLineBreakEdit): void {
   for (const write of [...(edit.renumber ?? [])].reverse()) {
-    const digits = $createRangeSelection()
-    $setPointAtOffset(digits.anchor, write.start)
-    $setPointAtOffset(digits.focus, write.end)
-    $setSelection(digits)
-    digits.insertRawText(write.insert)
+    const span = $createRangeSelection()
+    $setPointAtOffset(span.anchor, write.start)
+    $setPointAtOffset(span.focus, write.end)
+    $setSelection(span)
+    if (write.insert) span.insertRawText(write.insert)
+    else span.removeText()
   }
 }
 
@@ -373,8 +374,8 @@ function ComposerControlPlugin({
   useEffect(() => {
     if (!controlRef && !onSelectionChange) return
     const control: ComposerControl = {
-      focus: () => {
-        editor.getRootElement()?.focus()
+      focus: (options) => {
+        editor.getRootElement()?.focus(options)
         editor.focus()
       },
       getRootElement: () => editor.getRootElement(),
@@ -492,8 +493,8 @@ function InteractionPlugin({
   showFullPastes,
   onEndUndoBurst,
   onMentionKey,
-  onEscapeStop,
-}: Pick<LexicalComposerInputProps, 'blocks' | 'onBlocksChange' | 'onChange' | 'onSend' | 'onOptimizeChord' | 'onUploadFiles' | 'sentMessages' | 'historyScope' | 'onEditLastRequest' | 'disabled' | 'readOnly' | 'sendOnEnter' | 'showFullPastes' | 'onEndUndoBurst' | 'onMentionKey' | 'onEscapeStop'>) {
+  onEscapeKey,
+}: Pick<LexicalComposerInputProps, 'blocks' | 'onBlocksChange' | 'onChange' | 'onSend' | 'onOptimizeChord' | 'onUploadFiles' | 'sentMessages' | 'historyScope' | 'onEditLastRequest' | 'disabled' | 'readOnly' | 'sendOnEnter' | 'showFullPastes' | 'onEndUndoBurst' | 'onMentionKey' | 'onEscapeKey'>) {
   const [editor] = useLexicalComposerContext()
   const endUndoBurstRef = useRef(onEndUndoBurst)
   endUndoBurstRef.current = onEndUndoBurst
@@ -503,8 +504,8 @@ function InteractionPlugin({
   onMentionKeyRef.current = onMentionKey
   // Same ref pattern: the stop gate's identity changes whenever the running
   // state does, which must not re-register the command block.
-  const onEscapeStopRef = useRef(onEscapeStop)
-  onEscapeStopRef.current = onEscapeStop
+  const onEscapeKeyRef = useRef(onEscapeKey)
+  onEscapeKeyRef.current = onEscapeKey
   const blocksRef = useRef(blocks)
   const rawPasteRef = useRef(false)
   const historyCursorRef = useRef<PromptHistoryCursor | null>(null)
@@ -801,9 +802,6 @@ function InteractionPlugin({
       historyCursorRef.current = cursor
       const historyDirection = direction === 'up' ? 'older' : 'newer'
       if (!promptHistoryKeyEngages(historyDirection, current, selection.start, cursor !== null)) return false
-      // A held ↑ scrolling up through the user's own draft stops at its start;
-      // a fresh press recalls, and a held ↑ keeps walking recalled prompts.
-      if (direction === 'up' && event.repeat && !cursor && current !== '') return false
       const step = stepPromptHistory(sentMessages, cursor, historyDirection, current, blocksRef.current)
       if (!step) return false
       event.preventDefault()
@@ -827,18 +825,17 @@ function InteractionPlugin({
       event => navigateHistory(event, 'down'),
       COMMAND_PRIORITY_HIGH,
     )
-    // Escape stops the running turn (#22315), through the same precedence
-    // gate as the textarea. The composition verdict is THIS editor's: Lexical's
-    // own flag, the shared latch (which outlives `compositionend` on WebKit)
-    // and the native flags, so an Escape that only cancels an IME candidate
-    // window never also stops the turn. A modified Escape is not the binding.
+    // A bare Escape goes through the composer's Escape gate, the same one the
+    // textarea runs. The composition verdict is THIS editor's: Lexical's own
+    // flag, the shared latch (which outlives `compositionend` on WebKit) and
+    // the native flags. A modified Escape is not the binding.
     const unregisterEscape = editor.registerCommand(
       KEY_ESCAPE_COMMAND,
       event => {
-        const stop = onEscapeStopRef.current
-        if (!stop || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return false
+        const gate = onEscapeKeyRef.current
+        if (!gate || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return false
         const composing = editor.isComposing() || latch.isLatched() || event.isComposing || event.keyCode === 229
-        return stop(event, { native: event, composing })
+        return gate(event, { native: event, composing })
       },
       COMMAND_PRIORITY_HIGH,
     )
@@ -897,7 +894,7 @@ export default function LexicalComposerInput({
   historyScope,
   onEditLastRequest,
   onMentionKey,
-  onEscapeStop,
+  onEscapeKey,
 }: LexicalComposerInputProps) {
   const initialValueRef = useRef({ value, blocks })
   const lastEmittedRef = useRef({ value, blocks })
@@ -938,6 +935,7 @@ export default function LexicalComposerInput({
               data-composer-input=""
               data-lexical-composer=""
               data-composer-typo=""
+              tabIndex={readOnly && !disabled ? 0 : undefined}
               className={`relative w-full min-h-[44px] max-h-[50vh] overflow-y-auto border-none bg-transparent text-text outline-hidden whitespace-pre-wrap break-words ${INPUT_TYPO}`}
               style={maxHeight === null ? undefined : { maxHeight: `min(${maxHeight}px, 50vh)` }}
             />
@@ -981,7 +979,7 @@ export default function LexicalComposerInput({
           sendOnEnter={sendOnEnter}
           onEndUndoBurst={onEndUndoBurst}
           onMentionKey={onMentionKey}
-          onEscapeStop={onEscapeStop}
+          onEscapeKey={onEscapeKey}
         />
       </div>
     </LexicalComposer>

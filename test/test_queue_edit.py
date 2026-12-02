@@ -63,7 +63,12 @@ class TestQueueEditHelper:
         id2 = slot.queue_append("same")
         slot.queue_edit_by_id(id2, "changed")
         assert slot._queue[0] == {"id": id1, "content": "same", "kind": ""}
-        assert slot._queue[1] == {"id": id2, "content": "changed", "kind": ""}
+        assert slot._queue[1] == {
+            "id": id2,
+            "content": "changed",
+            "kind": "",
+            "edit_rev": 1,
+        }
 
     @pytest.mark.parametrize(
         "callback_name",
@@ -77,6 +82,29 @@ class TestQueueEditHelper:
         assert slot.queue_edit_by_id(qid, "replacement text") is False
         assert slot._queue[0]["content"] == "decision answer"
         assert callback in slot._queue[0].values()
+
+    def test_an_edit_that_changes_a_re_sends_words_drops_its_prompt_hooks_stamp(self):
+        """No prompt hook saw the editor's words, so the edited re-send is a new prompt;
+        an edit that keeps the words keeps the stamp."""
+        from kiro_crew.dashboard.chat_utils import SYNTHETIC_RECOVERY_KIND, RecoveryPayload
+        from kiro_crew.dashboard.slot_queue_repository import PROMPT_HOOKS_RAN_META
+
+        slot = _ChatSlot("s1")
+        stamp = {PROMPT_HOOKS_RAN_META: True}
+        kept, edited = (
+            slot.queue_insert(
+                i,
+                "re-sent words",
+                kind=SYNTHETIC_RECOVERY_KIND,
+                payload=RecoveryPayload.ORIGINAL,
+                meta=dict(stamp),
+            )
+            for i in (0, 1)
+        )
+        assert slot.queue_edit_by_id(kept, "re-sent words") is True
+        assert slot.queue_edit_by_id(edited, "better words") is True
+        assert [q["meta"].get(PROMPT_HOOKS_RAN_META) for q in slot._queue] == [True, None]
+        assert [q["payload"] for q in slot._queue] == [RecoveryPayload.ORIGINAL] * 2
 
 
 class TestEditQueuedMessagesHelper:
@@ -251,7 +279,37 @@ class TestQueueEditEndpoint:
 
         state.broadcast_ws.assert_any_call(
             "queue_edit",
-            {"slot": "chat-1", "queue_id": qid, "content": "new"},
+            {"slot": "chat-1", "queue_id": qid, "content": "new", "editRev": 1},
+        )
+
+    @pytest.mark.asyncio
+    async def test_edit_frames_count_the_revision(self):
+        state = _make_state()
+        slot = state.get_or_create_slot("chat-1")
+        qid = slot.queue_append("old")
+        state.broadcast_ws = MagicMock()
+
+        with patch("kiro_crew.sel.sel") as mock_sel:
+            mock_sel.return_value = MagicMock()
+            app = _make_app(state)
+            async with TestClient(TestServer(app)) as client:
+                first = await client.patch(
+                    f"/api/chat/slots/chat-1/queue/{qid}", json={"content": "a"}
+                )
+                second = await client.patch(
+                    f"/api/chat/slots/chat-1/queue/{qid}", json={"content": "b"}
+                )
+                assert "editRev" not in await first.json()
+                assert "editRev" not in await second.json()
+
+        state.broadcast_ws.assert_any_call(
+            "queue_edit",
+            {"slot": "chat-1", "queue_id": qid, "content": "a", "editRev": 1},
+        )
+
+        state.broadcast_ws.assert_any_call(
+            "queue_edit",
+            {"slot": "chat-1", "queue_id": qid, "content": "b", "editRev": 2},
         )
 
     @pytest.mark.asyncio
@@ -278,4 +336,5 @@ class TestQueueEditEndpoint:
             "content": "edited",
             "kind": "",
             "_directive_user_origin": True,
+            "edit_rev": 1,
         }
