@@ -1446,6 +1446,29 @@ divergences:
       preserved; only the backend-specific request choice differs, and that is
       the documented divergence, not a regression.
     pinned_by: "test/test_acp_client_stub_claim.py::test_the_claim_lands_before_the_request_that_starts_the_stubs"
+
+  - id: review-lane-fork-guard-every-step
+    what: |
+      Every step of the five AI review lanes (claude/codex/design/
+      first-principles/ux-review.yml) carries the fork guard
+      `github.repository == 'kirodotdev/KiroCrew' &&` in its `if` — including
+      measurement-only steps like `uses: ./.github/actions/gh-rate-limit`.
+      A local action needs the checkout the guard skips, so an unguarded step
+      does not no-op on the fork: it fails the whole lane with
+      "Can't find 'action.yml'".
+    why: |
+      Upstream added the gh-rate-limit measurement step in 0.14-0.16; the
+      2026-12 union merge brought it in without the fork guard, and all five
+      lanes failed on the fork's own same-repo PRs (a fork same-repo PR
+      satisfies `head.repo.full_name == github.repository`, so the unguarded
+      step ran). Re-applied the guard to the step in all five files.
+    pinned_by: "test/test_ai_review_workflows_fork_stage2.py"
+    decided: 2026-12-02
+    note: |
+      Sync rule: when upstream adds ANY step to these five workflows, the
+      guard must be re-applied to it in the same resolution, and
+      test_ai_review_workflows_fork_stage2.py is the pin that checks.
+
     decided: 2026-12-02
 
     decided: 2026-12-02
