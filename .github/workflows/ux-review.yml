@@ -102,7 +102,7 @@ jobs:
       # that cannot be installed or written is skipped; it never fails the job.
       # Pinned identical in every job by test_gh_call_counter.py.
       - name: Count GitHub API calls (measurement only)
-        if: github.event.pull_request.head.repo.full_name == github.repository
+        if: github.repository == 'kirodotdev/KiroCrew' && github.event.pull_request.head.repo.full_name == github.repository
         continue-on-error: true
         run: |
           real="$(command -v gh || true)"
@@ -2622,7 +2622,7 @@ jobs:
       # a `--paginate` call is one `rest` however many pages it read, and
       # calls made by actions (claude-code-action's octokit) are not seen.
       - name: Report GitHub API call counts
-        if: always() && github.event.pull_request.head.repo.full_name == github.repository
+        if: always() && github.repository == 'kirodotdev/KiroCrew' && github.event.pull_request.head.repo.full_name == github.repository
         continue-on-error: true
         run: |
           f="$RUNNER_TEMP/gh-call-count/calls"

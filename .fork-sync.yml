@@ -1457,11 +1457,14 @@ divergences:
       does not no-op on the fork: it fails the whole lane with
       "Can't find 'action.yml'".
     why: |
-      Upstream added the gh-rate-limit measurement step in 0.14-0.16; the
-      2026-12 union merge brought it in without the fork guard, and all five
-      lanes failed on the fork's own same-repo PRs (a fork same-repo PR
-      satisfies `head.repo.full_name == github.repository`, so the unguarded
-      step ran). Re-applied the guard to the step in all five files.
+      Upstream added measurement/prefetch steps in 0.14-0.16
+      (gh-rate-limit, Count/Report GitHub API calls, codex's prefetch) and the
+      2026-12 union merge brought them in without the fork guard, so the lanes
+      failed on the fork's own same-repo PRs (a fork same-repo PR satisfies
+      `head.repo.full_name == github.repository`, so the unguarded steps ran --
+      prefetch dying on a base tree it never checked out). Guard re-applied to
+      every new step in all five files, across single-line, `>-`-folded and
+      `always() &&` condition shapes alike.
     pinned_by: "test/test_ai_review_workflows_fork_stage2.py"
     decided: 2026-12-02
     note: |
