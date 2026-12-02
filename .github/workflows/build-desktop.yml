@@ -320,7 +320,7 @@ jobs:
         # two annotations carried two DIFFERENT keys. Same job, different step.
         # (The x64 leg stayed quiet only because ci.yml's linux-packaging job
         # already writes that key, so both post steps hit and skip saving.)
-        uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         # cache disabled explicitly: setup-uv's default (enable-cache: auto)
         # turns the cache ON for hosted runners, and this workflow only ever
         # runs on a publish path, so a restored entry would reach signed bytes
@@ -463,7 +463,7 @@ jobs:
 
       - name: Install uv
         # Exactly ONE setup-uv per job, cache off -- see build-desktop.
-        uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           enable-cache: false
 
