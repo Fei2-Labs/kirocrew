@@ -482,14 +482,12 @@ _KAS = BackendDescriptor(
     # one of these is a behaviour change and needs its own evidence, not a guess
     # about what a remote service probably supports.
     capabilities={
-        # Measured against ACP_BACKENDS_SESSION_SHARING, which excludes KAS.
-        # Taking the multiplexed AcpRuntime arm is NOT the same capability:
-        # `ACP_BACKENDS_ACP_RUNTIME` is a deliberate superset, since running on
-        # the shared runtime is necessary for session sharing but not sufficient
-        # — KAS is held out until keep-aware teardown lands. An earlier revision
-        # of this row read SUPPORTED because it measured the start arm instead of
-        # the advertised capability.
-        CAP_SESSION_SHARING: Level.UNAVAILABLE,
+        # Keep-aware teardown landed upstream: ``AcpSessionProvider.shutdown``
+        # destroys the handle inside ``keep_record_on_teardown`` and the close
+        # leaves the engine-side record a same-process or restarted load resumes
+        # from (measured by ``test_kas_subagent_sharing_real.py``), so KAS is a
+        # member of ``ACP_BACKENDS_SESSION_SHARING`` and this row agrees with it.
+        CAP_SESSION_SHARING: Level.SUPPORTED,
         # Wired: AcpRuntime.create_session / load_session send
         # ``_meta.kiro.customAgents`` from ``build_kas_custom_agents`` and
         # activate the injected mode via session/set_mode. DEGRADED because
@@ -605,10 +603,16 @@ _ANTIGRAVITY = BackendDescriptor(
     # 1.4.4) but ``auto_edit``/``yolo`` suppress it, and reads ran without
     # asking even in ``default`` — no routing guarantee is established here.
     routing=Routing.UNVERIFIED,
-    signin_command="",
+    # No sign-in subcommand exists: the runtime itself opens Google sign-in in
+    # the browser on the first chat (agent_sdk/host_auth.py, verified on 1.4.4),
+    # so the vendor binary is the honest answer to "what do I run".
+    signin_command="agy_acp_server",
     install_command="",
     registry_id="",
-    credential_leaves=(),
+    credential_leaves=(
+        ".gemini/antigravity-acp/acp_token.json",
+        ".gemini/antigravity-acp/acp_business_token.json",
+    ),
     process_markers=("antigravity",),
     permission_config_id="",
     permission_config_value="",
@@ -634,10 +638,12 @@ _MIMOCODE = BackendDescriptor(
     # Xiaomi's own binary serves ACP (``mimo acp``); its tool-permission route
     # is not measured, so no routing guarantee is established here.
     routing=Routing.UNVERIFIED,
-    signin_command="",
-    install_command="",
+    # Verified on disk against a scratch home: this is the run that writes
+    # the credential leaf below (agent_sdk/host_auth.py).
+    signin_command="mimo providers login --provider xiaomi",
+    install_command="npm i -g @mimo-ai/cli@0.1",
     registry_id="",
-    credential_leaves=(),
+    credential_leaves=(".local/share/mimocode/auth.json",),
     process_markers=("mimo",),
     permission_config_id="",
     permission_config_value="",

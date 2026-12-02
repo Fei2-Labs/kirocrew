@@ -226,7 +226,7 @@ def single_worker_cron_pool(monkeypatch):
 
     def _occupy() -> None:
         entered.set()
-        release.wait(timeout=30)
+        release.wait(timeout=default_timeout())
 
     ex.cron_executor().submit(_occupy)
     assert entered.wait(timeout=5), "blocker never claimed the only worker"
@@ -363,7 +363,7 @@ async def test_execution_timeout_is_still_enforced_as_a_backstop():
     release = threading.Event()
     try:
         with pytest.raises(asyncio.TimeoutError) as excinfo:
-            await ex.run_in_cron_pool(lambda: release.wait(5), timeout=0.3, queue_timeout=10)
+            await ex.run_in_cron_pool(lambda: release.wait(default_timeout()), timeout=0.3, queue_timeout=10)
         assert not isinstance(excinfo.value, ex.CronQueueTimeout)
     finally:
         # Release the worker BEFORE shutting the pool down: shutdown uses
@@ -471,7 +471,7 @@ async def test_cancelling_the_caller_does_not_kill_a_job_already_running():
 
     def slow() -> str:
         entered.set()
-        release.wait(5)
+        release.wait(default_timeout())
         finished.set()
         return "done"
 

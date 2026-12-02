@@ -32,6 +32,7 @@ from kiro_crew.acp.types import (
     ACP_BACKENDS_KNOWN,
 )
 from kiro_crew.acp_backends import selectable_backends
+from kiro_crew.testing.wait import default_timeout
 
 
 def test_descriptors_and_known_ids_agree_in_both_directions() -> None:
@@ -159,8 +160,13 @@ def test_session_sharing_matches_the_advertised_set_not_the_runtime_arm() -> Non
 
 def test_kas_distinguishes_measured_absence_from_unverified_inheritance() -> None:
     """KAS must not turn a shared code path into a verified backend claim."""
+    # CAP_SESSION_SHARING graduated to SUPPORTED when keep-aware teardown
+    # landed upstream (``AcpSessionProvider.shutdown`` keeps the engine-side
+    # record a restarted load resumes from; ``test_kas_subagent_sharing_real.py``
+    # measured it), which is what ``ACP_BACKENDS_SESSION_SHARING`` membership
+    # now records.
     measured = {
-        backends.CAP_SESSION_SHARING: Level.UNAVAILABLE,
+        backends.CAP_SESSION_SHARING: Level.SUPPORTED,
         backends.CAP_AGENT_PROFILES: Level.DEGRADED,
         backends.CAP_MID_TURN_STEER: Level.SUPPORTED,
     }
@@ -358,7 +364,7 @@ class TestCachedRegistryAdapters:
             capture_output=True,
             text=True,
             encoding="utf-8",
-            timeout=30,
+            timeout=default_timeout(),
             check=False,
         )
         assert packed.returncode == 0, packed.stderr
@@ -380,7 +386,7 @@ class TestCachedRegistryAdapters:
             capture_output=True,
             text=True,
             encoding="utf-8",
-            timeout=30,
+            timeout=default_timeout(),
             check=False,
         )
         assert result.returncode == 0, result.stderr

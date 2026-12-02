@@ -42,6 +42,8 @@ from kiro_crew.sandbox import (  # noqa: E402
     wrap_argv_async,
 )
 
+from kiro_crew.testing.wait import async_wait_until, default_timeout  # noqa: E402
+
 
 class _CapturedExecutor:
     """Executor test double whose future can be settled by the test."""
@@ -117,7 +119,7 @@ class TestSandboxOffLoopCancellation:
             task = asyncio.create_task(sandboxed_spawn_argv_off_loop(["/bin/true"]))
             # Wait for the worker to enter the stub (implies awaiter is
             # suspended at the shielded hop).
-            await asyncio.to_thread(entered.wait, 10)
+            await async_wait_until(entered.is_set, timeout=default_timeout())
             task.cancel()
             release.set()
             with pytest.raises(asyncio.CancelledError):
@@ -134,7 +136,7 @@ class TestSandboxOffLoopCancellation:
         fake, entered, release, created = self._blocking_sandbox(tmp_path)
         with patch("kiro_crew.sandbox.sandboxed_spawn_argv", side_effect=fake):
             task = asyncio.create_task(shielded_prepare_off_loop(_prepare(["/bin/true"])))
-            await asyncio.to_thread(entered.wait, 10)
+            await async_wait_until(entered.is_set, timeout=default_timeout())
             task.cancel()
             release.set()
             with pytest.raises(asyncio.CancelledError):
@@ -151,7 +153,7 @@ class TestSandboxOffLoopCancellation:
                 task = asyncio.create_task(
                     shielded_prepare_off_loop(_prepare(["/bin/true"]), executor=pool)
                 )
-                await asyncio.to_thread(entered.wait, 10)
+                await async_wait_until(entered.is_set, timeout=default_timeout())
                 task.cancel()
                 release.set()
                 with pytest.raises(asyncio.CancelledError):
@@ -200,7 +202,7 @@ class TestShieldedPrepareOffLoop:
         # Let the wrapper submit its work, then cancel from the future's done
         # callback. This makes the cancellation happen after preparation has
         # settled while the wrapper is still suspended at its shielded await.
-        await asyncio.to_thread(executor.submitted.wait, 10)
+        await async_wait_until(executor.submitted.is_set, timeout=default_timeout())
         executor.future.add_done_callback(lambda _future: task.cancel())
         executor.future.set_result((["wrapped"], {}, str(cleanup)))
         with pytest.raises(asyncio.CancelledError):
@@ -231,10 +233,10 @@ class TestShieldedPrepareOffLoop:
 
         with patch("kiro_crew.sandbox.os.unlink", side_effect=unlink):
             task = asyncio.create_task(shielded_prepare_off_loop(prepare, executor=executor))
-            await asyncio.to_thread(prepared.wait, 10)
+            await async_wait_until(prepared.is_set, timeout=default_timeout())
             task.cancel()
             release_prepare.set()
-            await asyncio.to_thread(entered_unlink.wait, 10)
+            await async_wait_until(entered_unlink.is_set, timeout=default_timeout())
             task.cancel()
             task.cancel()
             release_unlink.set()

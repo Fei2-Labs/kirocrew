@@ -454,7 +454,7 @@ async def test_locked_shadow_burst_uses_bounded_pool_without_starving_default_ex
     path = tmp_path / "coordinator.db"
     observer = SQLiteRunCoordinator(path)
     await observer.get_run("missing")
-    monkeypatch.setattr(sqlite_module, "_BUSY_TIMEOUT_MS", 1000)
+    monkeypatch.setattr(sqlite_module, "_BUSY_TIMEOUT_MS", 1000)  # flake-ok: deliberate acceleration of the busy-retry the test exercises, not a wait the test depends on
 
     blocker = sqlite3.connect(path)
     blocker.execute("BEGIN IMMEDIATE")
