@@ -144,7 +144,15 @@ class TestTheScanStaysDiffScoped:
         assert 'merge_base="$(git merge-base "$base_now" "$HEAD_SHA")"' in script
         assert 'echo "sha=$merge_base" >> "$GITHUB_OUTPUT"' in script
         (scan,) = [step for step in steps if "semgrep scan" in str(step.get("run"))]
-        assert scan["env"]["SEMGREP_BASELINE_REF"] == "${{ steps.diffbase.outputs.sha }}"
+        # A sync pull request scans against the upstream merge-base of its head
+        # instead: the merge-base diff there is every upstream commit since the
+        # last sync, which upstream's own lane already scanned one PR at a time,
+        # and no runner finishes it. ``upstream_sha`` is empty for an ordinary
+        # pull request, so the fallback order IS the pin: the merge-base is the
+        # base unless the step resolved a nearer upstream one.
+        assert scan["env"]["SEMGREP_BASELINE_REF"] == (
+            "${{ steps.diffbase.outputs.upstream_sha || steps.diffbase.outputs.sha }}"
+        )
 
     def test_the_rule_tests_run_on_the_fixtures(self) -> None:
         harness = [run for run in _sast_run_steps() if "--test" in run]

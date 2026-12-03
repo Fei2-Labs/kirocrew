@@ -353,7 +353,9 @@ jobs:
 
       - name: Semgrep scan (diff only)
         env:
-          SEMGREP_BASELINE_REF: ${{ steps.diffbase.outputs.sha }}
+          # A sync pull request scans only the fork's delta on upstream (the
+          # script's notice says when); everything else scans the standard base.
+          SEMGREP_BASELINE_REF: ${{ steps.diffbase.outputs.upstream_sha || steps.diffbase.outputs.sha }}
         run: |
           semgrep scan \
             --config p/python \

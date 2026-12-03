@@ -114,6 +114,10 @@ class _Origin:
         )
         # Stripping GIT_* drops the suite's maintenance entries and global file.
         self.env.update(git_maintenance_off_entries(self.env))
+        # The upstream probe defaults to github.com; point it at a path that
+        # does not exist so the cases run it fast and inert unless they build
+        # a local upstream on purpose.
+        self.env.setdefault("CODE_REVIEW_UPSTREAM_URL", str(tmp / "no-such-upstream"))
         # HOME is replaced, so a version-manager shim first on PATH would read its
         # tools from the fake HOME and fail; the running interpreter's dir goes first.
         self.env["PATH"] = os.pathsep.join(
@@ -282,6 +286,27 @@ def _diff_base(
     return work, res, sha
 
 
+def _diff_base_outputs(
+    o: _Origin, case: dict, job: str, env_extra: dict[str, str] | None = None
+) -> tuple[Path, subprocess.CompletedProcess, dict[str, str]]:
+    """The step's whole GITHUB_OUTPUT, for the outputs beyond ``sha``."""
+    work = _checked_out(o, case, job)
+    out = o.tmp / f"out-full-{work.name}"
+    out.write_text("", encoding="utf-8")
+    step = next(s for s in _steps(job) if s.get("name") == DIFF_STEP)
+    env = {
+        "BASE_TIP": case["base_tip"],
+        "HEAD_SHA": case["head"],
+        "GITHUB_OUTPUT": str(out),
+        **(env_extra or {}),
+    }
+    res = _run(o, work, step["run"], env)
+    outputs = dict(
+        line.split("=", 1) for line in out.read_text(encoding="utf-8").splitlines() if "=" in line
+    )
+    return work, res, outputs
+
+
 #: Every git read the four jobs make after the diff-base step; MB is the merge-base.
 READS = (
     ("diff", "--name-only", "MB..HEAD"),
@@ -343,7 +368,9 @@ def test_only_a_merge_commit_of_the_pr_head_moves_the_base_off_base_sha(world) -
         res = _run(o, work, step["run"], env)
         assert res.returncode == 0, res.stdout + res.stderr
         assert "::notice::" not in res.stdout, res.stdout
-        assert out.read_text(encoding="utf-8") == f"sha={rebased['base_tip']}\n"
+        # An ordinary pull request moves no upstream sync point, so the scan
+        # output is present and empty: every consumer falls back to sha.
+        assert out.read_text(encoding="utf-8") == f"sha={rebased['base_tip']}\nupstream_sha=\n"
 
 
 def test_the_rule_greps_run_on_the_fetched_history(world) -> None:
@@ -664,3 +691,80 @@ def test_a_checker_runs_the_base_tips_copy_and_a_failed_read_fails_the_step(
         assert got.returncode != 0 and "copy" not in got.stdout, got.stdout + got.stderr
     else:
         assert got.returncode == 0 and got.stdout == f"{says}\n", got.stdout + got.stderr
+
+
+def _build_upstream(o: _Origin, tmp: Path, name: str = "upstream-repo") -> tuple[Path, list[str]]:
+    """A second repository standing in for kirodotdev/KiroCrew, with three commits.
+
+    The probe fetches it with the same partial-clone and sha-in-want capabilities
+    the harness already grants origin.
+    """
+    up = tmp / name
+    o.git("init", "-q", "-b", "main", str(up), cwd=tmp)
+    for key in ("uploadpack.allowFilter", "uploadpack.allowAnySHA1InWant"):
+        o.git("config", key, "true", cwd=up)
+    o.git("config", "commit.gpgsign", "false", cwd=up)
+    shas = []
+    for i in (1, 2, 3):
+        (up / f"u{i}.py").write_text(f"u{i} = 1\n", encoding="utf-8")
+        o.git("add", f"u{i}.py", cwd=up)
+        o.git("commit", "-q", "-m", f"u{i}", cwd=up)
+        shas.append(o.git("rev-parse", "HEAD", cwd=up).strip())
+    return up, shas
+
+
+def test_a_pull_request_that_moves_the_upstream_sync_point_scans_the_fork_delta(world) -> None:
+    """A sync PR's Semgrep base is the upstream merge-base of its head, not fork main.
+
+    The fork delta above upstream is the only content upstream's own lanes have
+    not scanned, and the only content whose size the lane can actually finish.
+    """
+    o, cases, _ = world
+    up, (u1, u2, u3) = _build_upstream(o, o.tmp)
+    # The base already carries u2 (the last sync); the head merges u3.
+    o.git("fetch", "-q", up.as_uri(), "refs/heads/main")
+    o.git("checkout", "-q", "--detach", "main")
+    o.git("merge", "-q", "--no-ff", "--allow-unrelated-histories", "-m", "sync u2", u2)
+    sync_base = o.git("rev-parse", "HEAD").strip()
+    o.git("checkout", "-q", "--detach", sync_base)
+    o.git("merge", "-q", "--no-ff", "-m", "sync u3", u3)
+    head = o.git("rev-parse", "HEAD").strip()
+    case = {"name": "sync", "base_tip": sync_base, "parent": sync_base, "head": head, "pr": 90}
+    case["merge"] = o.pull(90, sync_base, head)
+
+    work, res, outputs = _diff_base_outputs(
+        o, case, "sast", {"CODE_REVIEW_UPSTREAM_URL": up.as_uri()}
+    )
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert outputs.get("upstream_sha") == u3, (outputs, res.stdout)
+    # The sync point's tree is fully local after the step: a diff against the
+    # head reads every file the scan would, with no fetch left to make.
+    o.git("remote", "set-url", "origin", (o.tmp / "gone").as_uri(), cwd=work)
+    got = o.git("diff", "--name-only", u3, head, cwd=work, env={"GIT_NO_LAZY_FETCH": "1"})
+    # u3's own files reach the head unchanged, so they are not in the scan diff;
+    # the fork's files upstream never had are the delta the scan covers.
+    assert "u3.py" not in got.splitlines(), got
+    assert "src/shared.py" in got.splitlines(), got
+    o.git("checkout", "-q", "main")
+
+
+def test_an_ordinary_pull_request_gets_no_upstream_scan_base(world) -> None:
+    """The sync point does not move when the PR carries no upstream merge."""
+    o, cases, _ = world
+    up, _shas = _build_upstream(o, o.tmp, "upstream-repo-ordinary")
+    case = next(c for c in cases if c["name"] == "normal")
+    work, res, outputs = _diff_base_outputs(
+        o, case, "sast", {"CODE_REVIEW_UPSTREAM_URL": up.as_uri()}
+    )
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert outputs.get("upstream_sha") == "", outputs
+
+
+def test_an_unreachable_upstream_leaves_the_standard_base(world) -> None:
+    """A failed probe is the pre-existing behavior, never a new failure."""
+    o, cases, _ = world
+    case = next(c for c in cases if c["name"] == "normal")
+    # The harness default already points at a path that does not exist.
+    work, res, outputs = _diff_base_outputs(o, case, "sast")
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert outputs.get("upstream_sha") == "", outputs

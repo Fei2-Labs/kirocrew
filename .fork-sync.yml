@@ -1447,6 +1447,29 @@ divergences:
       the documented divergence, not a regression.
     pinned_by: "test/test_acp_client_stub_claim.py::test_the_claim_lands_before_the_request_that_starts_the_stubs"
 
+  - id: sast-scan-base-follows-upstream-on-sync
+    what: |
+      `.github/scripts/code-review-history.sh` emits a second output
+      `upstream_sha`, and the Semgrep step scans against it when present. The
+      probe fetches upstream main (blobless, single-shot, anonymous) and
+      activates only when the pull request moves the upstream sync point
+      forward — a sync merge. Ordinary pull requests and upstream itself never
+      move it, so the output stays empty and the scan keeps the standard
+      merge-base. The probe's failure notices are stderr detail, never
+      `::notice::` annotations.
+    why: |
+      Semgrep's `--baseline-commit` scan scales with the diff. A sync pull
+      request diffs every upstream commit since the last sync (17,722 files
+      for 0.13→0.16) — content upstream's own lane already scanned one PR at
+      a time — and no runner finishes it inside the 30-minute cap. The only
+      unreviewed content is the fork's delta on upstream (682 files), so the
+      scan base follows the upstream merge-base of the head. Verified on the
+      0.16 sync: pinned semgrep 1.78.0 with the lane's six configs over that
+      delta reported 12 findings, every one byte-identical in pre-sync fork
+      main — zero introduced by the sync.
+    pinned_by: test/test_code_review_history_fetch.py (probe activation,
+      inert ordinary case, unreachable upstream) and
+      test/test_mock_pid_gate_wiring.py (fallback order pin).
   - id: review-lane-fork-guard-every-step
     what: |
       Every step of the five AI review lanes (claude/codex/design/
