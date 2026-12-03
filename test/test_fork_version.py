@@ -237,7 +237,9 @@ def test_a_git_timeout_degrades_silently(monkeypatch):
     monkeypatch.setattr(platform_compat, "trusted_git_bin", lambda: "/usr/bin/git")
 
     def _timeout(*args, **kwargs):
-        raise subprocess.TimeoutExpired(cmd="git", timeout=1)  # flake-ok: exception payload construction, no wait happens
+        raise subprocess.TimeoutExpired(
+            cmd="git", timeout=1
+        )  # flake-ok: exception payload construction, no wait happens
 
     monkeypatch.setattr(subprocess, "run", _timeout)
     assert fork_version.fork_revision() == ("", False)

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
-import { Activity, RefreshCw } from 'lucide-react'
+import { Activity, ChevronRight, RefreshCw } from 'lucide-react'
 import {
   autoTriagePipelineApi,
   type CrewFabricItem, type RepoRef,
@@ -1054,7 +1054,7 @@ function EmptyState() {
       <div className="flex flex-col gap-1.5 text-[12px] text-muted mx-auto max-w-md">
         {rows.map((r, i) => (
           <div key={i} className="flex items-start gap-2">
-            <span className="text-accent flex-shrink-0 mt-0.5">▸</span>
+            <ChevronRight size={12} className="lucide-inline text-accent flex-shrink-0 mt-0.5" />
             <span>{r}</span>
           </div>
         ))}

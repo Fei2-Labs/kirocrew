@@ -461,7 +461,7 @@ const LEGACY: readonly Legacy[] = [
   },
   { re: /^⚠\uFE0F? (?<primary>.+?) is throttled — running on (?<fallback>.+?) until .+? recovers\.$/u, token: 'model_throttled_fallback' },
   {
-    re: /^⚠\uFE0F? (?<primary>.+?) keeps returning server errors — running on (?<fallback>.+?) until .+? recovers\.$/u,
+    re: /^⚠\uFE0F? (?<primary>.+?) keeps returning server errors — running on (?<fallback>.+?) until .+? recovers\.$/u,  // emoji-ok: matches the gateway's fallback notice text
     token: 'model_server_error_fallback',
   },
   { re: /^⟳ The agent lost this chat's session — reconnecting…$/u, token: 'session_reconnecting' },
@@ -558,7 +558,7 @@ const LEGACY: readonly Legacy[] = [
   },
   {
     // The first wording is what older transcripts stored; keep matching it.
-    re: /^📌 Agent switch to (?<agent>.+?) was blocked — this chat is in (?:Crew Mode, which stays on its conductor\. The next turn restarts on the conductor|conductor mode, which stays on its own agent\. The next turn restarts on that agent)\.$/u,
+    re: /^📌 Agent switch to (?<agent>.+?) was blocked — this chat is in (?:Crew Mode, which stays on its conductor\. The next turn restarts on the conductor|conductor mode, which stays on its own agent\. The next turn restarts on that agent)\.$/u,  // emoji-ok: matches the gateway's agent-switch notice text
     token: 'agent_switch_blocked_crew_mode',
   },
   {

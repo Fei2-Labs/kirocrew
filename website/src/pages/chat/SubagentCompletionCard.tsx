@@ -85,10 +85,10 @@ export const CARD_CHIP = CHIP
 function legibleDigest(body: string): string {
   return body
     .replace(
-      /^(— `[^`\n]+`) ✅ /gm,
+      /^(— `[^`\n]+`) ✅ /gm,  // emoji-ok: matches the completion summary the gateway writes
       (_match, head: string) => `${head} ${i18nT('pages.chat.subagentCompletionCard.completed')} · `,
     )
-    .replace(/ [❌⏹] · /g, ' · ')
+    .replace(/ [❌⏹] · /g, ' · ')  // emoji-ok: matches the completion summary the gateway writes
 }
 
 const SubagentCompletionCard = memo(function SubagentCompletionCard({

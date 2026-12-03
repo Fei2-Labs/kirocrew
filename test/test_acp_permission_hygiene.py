@@ -191,7 +191,9 @@ async def test_client_allow_always_only_still_approves(tmp_path, monkeypatch) ->
 
     monkeypatch.setattr(permission_floor, "refusal_for", lambda _event: None)
     client = AcpClient(work_dir=tmp_path)
-    client._permission_gate_events[2] = SimpleNamespace(offered_allow={"once": "allow_always", "always": "allow_always"})
+    client._permission_gate_events[2] = SimpleNamespace(
+        offered_allow={"once": "allow_always", "always": "allow_always"}
+    )
     client._permission_options[2] = {"once": "allow_always", "always": "allow_always"}
     client._send_response = AsyncMock()
     await client.approve_tool(2)

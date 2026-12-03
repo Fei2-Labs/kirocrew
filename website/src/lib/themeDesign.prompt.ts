@@ -114,7 +114,7 @@ const THEME_PROMPT_GROUPS: { title: string; vars: [string, string][] }[] = [
 /** A well-formed reply, shown to the model as the shape to copy. */
 const EXAMPLE_REPLY = [
   '/* name: Harbor Dusk */',
-  '/* emoji: ⚓ */',
+  '/* emoji: ⚓ */',  // emoji-ok: the string teaches the model the glyph-comment format it must reproduce
   '.dark {',
   '  --bg: #10151c;',
   '  --text: #dfe6ee;',

@@ -363,7 +363,9 @@ async def test_execution_timeout_is_still_enforced_as_a_backstop():
     release = threading.Event()
     try:
         with pytest.raises(asyncio.TimeoutError) as excinfo:
-            await ex.run_in_cron_pool(lambda: release.wait(default_timeout()), timeout=0.3, queue_timeout=10)
+            await ex.run_in_cron_pool(
+                lambda: release.wait(default_timeout()), timeout=0.3, queue_timeout=10
+            )
         assert not isinstance(excinfo.value, ex.CronQueueTimeout)
     finally:
         # Release the worker BEFORE shutting the pool down: shutdown uses
