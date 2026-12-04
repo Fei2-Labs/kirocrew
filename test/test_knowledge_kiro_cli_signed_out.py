@@ -81,7 +81,7 @@ def whoami(monkeypatch):
 
 
 def _start(monkeypatch, exc: BaseException, backend: str) -> None:
-    monkeypatch.setattr(llm_pool, "AcpClient", lambda **kw: _Client(exc, backend))
+    monkeypatch.setattr(llm_pool, "create_acp_worker_client", lambda **kw: _Client(exc, backend))
     worker = AcpWorker(sandbox_mode="off", acp_backend=backend)
     asyncio.run(worker._spawn_client(backend, "off"))
 

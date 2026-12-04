@@ -224,7 +224,12 @@ def test_fallback_texts_avoid_internal_vocabulary() -> None:
 
 
 def _legacy_entries() -> list[tuple[re.Pattern[str], str]]:
-    pairs = re.findall(r"re:\s*/(\^.*?\$)/u,\s*token:\s*'([a-z_]+)'", _table("LEGACY"))
+    # A row may carry the fork's `emoji-ok` justification as a trailing comment
+    # between the pattern and its token (scripts/check_emoji_icons.py requires it
+    # on a line matching an emoji glyph); the comment is not part of the entry.
+    pairs = re.findall(
+        r"re:\s*/(\^.*?\$)/u,(?:[^\S\n]*//[^\n]*)?\s*token:\s*'([a-z_]+)'", _table("LEGACY")
+    )
     assert pairs, "LEGACY parsed as empty"
     return [(re.compile(src.replace("(?<", "(?P<")), token) for src, token in pairs]
 
