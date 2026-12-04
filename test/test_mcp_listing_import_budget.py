@@ -171,11 +171,18 @@ FORBIDDEN_BEFORE_THE_LIST = (
 #: local-assignment value helpers into the new sibling ``security.shell_normalizer_values``
 #: to stay under the 2,000-line cap, and imports them back; the module count rose by that
 #: one file and nothing new loads.
+#: Raised by 2 for each server on this fork: the fork's spec-adapter factory seam
+#: (``config.loader_adapter_factory``) and its ACP worker driver
+#: (``agent_sdk.drivers.acp_worker``) load with the config and driver packages every
+#: listing already imports; those two files are the whole rise.
+#: Raised by 1 more for ``mcp-core``: the line-cap split of ``hook_runtime.gate_tiers``
+#: moved the gate table's soundness checks into the owner ``hook_runtime.gate_table``,
+#: which ``hooks`` imports with the rest of its owners; nothing new loads.
 PACKAGE_MODULE_CEILING = {
-    "mcp-core": 513,
-    "mcp-cron": 377,
-    "mcp-guide": 371,
-    "mcp-mate": 374,
+    "mcp-core": 516,
+    "mcp-cron": 379,
+    "mcp-guide": 373,
+    "mcp-mate": 376,
 }
 
 #: The modules that read the two live values in the spawn tools' descriptions. They are
