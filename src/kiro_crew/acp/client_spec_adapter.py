@@ -25,6 +25,8 @@ from __future__ import annotations
 
 import asyncio
 import functools
+from collections.abc import Hashable
+from typing import cast
 
 from kiro_crew.acp import backends as acp_backends
 from kiro_crew.acp import spec_agent_guard, tool_gate
@@ -32,14 +34,14 @@ from kiro_crew.acp.client_class import AcpClient
 from kiro_crew.acp.transport_errors import AcpToolGateUnroutable
 
 
-async def _spec_adapter_initialize_session(self: AcpClient) -> None:
+async def _spec_adapter_initialize_session(self: "SpecAdapterAcpClient") -> None:
     """Complete the shared handshake, then arm adapter-only permission routing."""
     await super(SpecAdapterAcpClient, self)._initialize_session()
     # ensure_ready awaits this override before exposing the client to a prompt.
     await self._apply_session_permission_routing()
 
 
-async def _spec_adapter_spawn(self: AcpClient) -> None:
+async def _spec_adapter_spawn(self: "SpecAdapterAcpClient") -> None:
     # The agent-profile and tool-routing checks need the session directory,
     # but no child may exist until both checks have passed.
     await asyncio.to_thread(self._work_dir.mkdir, parents=True, exist_ok=True)
@@ -68,7 +70,7 @@ async def _spec_adapter_spawn(self: AcpClient) -> None:
 
 
 @functools.cache
-def _admitted_class_for(base: type[AcpClient]) -> type[AcpClient]:
+def _admitted_class_for(base: Hashable) -> type[AcpClient]:
     """The spec-adapter admission composed onto a served per-backend class.
 
     The composed class is a subclass of both, so ``AcpClient.__new__``'s
@@ -76,9 +78,10 @@ def _admitted_class_for(base: type[AcpClient]) -> type[AcpClient]:
     and its siblings) while the adapter's pre-spawn checks still run first.
     Cached: one composed class per base, so ``type(client)`` is stable.
     """
+    base_cls = cast(type[AcpClient], base)
     return type(
-        f"SpecAdapter{base.__name__}",
-        (SpecAdapterAcpClient, base),
+        f"SpecAdapter{base_cls.__name__}",
+        (SpecAdapterAcpClient, base_cls),
         {"__module__": "kiro_crew.acp.client"},
     )
 
@@ -102,7 +105,7 @@ class SpecAdapterAcpClient(AcpClient):
             backend = kwargs.get("acp_backend", args[7] if len(args) > 7 else "")
             served = AcpClient._client_class_by_backend.get(backend)
             if served is not None:
-                cls = _admitted_class_for(served)
+                cls = cast(type[SpecAdapterAcpClient], _admitted_class_for(cast(Hashable, served)))
         # AcpClient.__new__ runs the per-backend refusal checks against the
         # composed class, which inherits the served class's session contract.
         return AcpClient.__new__(cls, *args, **kwargs)

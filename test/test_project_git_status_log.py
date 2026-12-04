@@ -931,7 +931,6 @@ class TestGitStatus:
 # ── /api/project/git/log tests ──
 
 
-
 class TestGitLog:
     @pytest.mark.asyncio
     async def test_non_repo_returns_repo_false(self, outside_any_repo, mock_sel):
@@ -1063,9 +1062,7 @@ class TestGitLogDiscoveryBoundary:
 
         repo = tmp_path / "not a git repository"
         repo.mkdir()
-        diagnostic = (
-            f"fatal: detected dubious ownership in repository at '{repo}'\n"
-        ).encode()
+        diagnostic = (f"fatal: detected dubious ownership in repository at '{repo}'\n").encode()
         monkeypatch.setattr(
             files_mod,
             "popen_limited",
@@ -1249,9 +1246,7 @@ class TestGitLogDiscoveryBoundary:
         assert not files_mod._is_not_a_repo_verdict(
             "fatal: detected dubious ownership in repository at '/not a git repository'"
         )
-        assert not files_mod._is_not_a_repo_verdict(
-            "fatal: bad config line 1 in file .git/config"
-        )
+        assert not files_mod._is_not_a_repo_verdict("fatal: bad config line 1 in file .git/config")
 
 
 class TestFilterDriverRefusal:

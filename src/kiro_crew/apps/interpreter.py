@@ -196,12 +196,9 @@ def _venv_is_usable(root: Path) -> bool:
     cleanup_path = None
     try:
         argv, cleanup_path = sandbox.wrap_argv(
-            argv,
-            cleanup_path=sandbox.wrap_argv(
-                [str(venv_py), "-I", "-B", "-c", probe],
-                mode="standard",
-                extra_hidden_dirs=sandbox.app_backend_secret_mask_targets(),
-            ),
+            [str(venv_py), "-I", "-B", "-c", probe],
+            mode="standard",
+            extra_hidden_dirs=sandbox.app_backend_secret_mask_targets(),
         )
         argv = sandbox.cgroup_scope_argv(argv)
         # Bounded capture: the probe executable is app-controlled and

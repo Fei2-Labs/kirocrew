@@ -8,7 +8,6 @@ callers use; this plain module sits outside the owner composition, as
 from __future__ import annotations
 
 import asyncio
-import dataclasses
 import json
 import logging
 import os

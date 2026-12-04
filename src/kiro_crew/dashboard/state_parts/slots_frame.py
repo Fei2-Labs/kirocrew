@@ -1266,7 +1266,6 @@ def _build_rows(
     under_construction = getattr(self, "_slots_under_construction", None) or ()
     queued_by_slot = _published_queued_by_slot(subs)
     queued_reason_by_slot = _published_queued_reason_by_slot(subs)
-    saved_creators: dict[str, str] = {}
     # ``slack.show_in_session_list`` off: Slack-born rows carry the list filter's stamp.
     stamp_slack = slack_row_stamper()
     # Per-slot row memos and key derivations for this pass; their global and

@@ -1240,22 +1240,6 @@ if TYPE_CHECKING:
         api_portability_import,
         api_portability_preview,
     )
-    from kiro_crew.dashboard.handlers.security import (  # noqa: F401
-        api_denied_command_builtin_toggle,
-        api_denied_command_user_add,
-        api_denied_command_user_delete,
-        api_denied_command_user_toggle,
-        api_denied_commands_disable_all,
-        api_denied_commands_list,
-        api_governance_policy,
-        api_trusted_app_grant,
-        api_trusted_app_revoke,
-        api_trusted_apps_allow_all,
-        api_trusted_apps_list,
-        api_trusted_registries_list,
-        api_trusted_registry_grant,
-        api_trusted_registry_revoke,
-    )
     from kiro_crew.dashboard.handlers.session_storage import (  # noqa: F401
         api_session_inventory,
         api_session_inventory_detail,

@@ -47,17 +47,6 @@ from kiro_crew import crew_teams as teams_mod  # noqa: F401
 from kiro_crew import model_registry, model_scope, workload_identity
 from kiro_crew._facade_compose import compose as _facade_compose
 from kiro_crew.acp.client import advertised_model_ids, model_is_unusable
-from kiro_crew.acp_backends import (  # noqa: F401 - selectable_backend_values is a facade name
-    ACP_BACKEND_CLAUDE,
-    ACP_BACKEND_KAS,
-    ACP_BACKEND_KIRO,
-    ACP_BACKEND_PROMPT_HANDLER_COMMANDS,
-    ACP_BACKENDS_LOCAL_HARNESS_COMMANDS,
-    ACP_BACKENDS_MODEL_AT_LAUNCH,
-    model_registry_namespace,
-    selectable_backend_values,
-    selectable_stored_backend_values,
-)
 from kiro_crew.agent import (  # noqa: F401
     AGENT_FILENAME,
     OWNED_KIRO_AGENT_FILES,
@@ -93,6 +82,7 @@ from kiro_crew.agent_files import (  # noqa: F401
 )
 from kiro_crew.agent_sdk.backends import (  # noqa: F401 - selectable_backend_values is a facade name
     ACP_BACKEND_CLAUDE,
+    ACP_BACKEND_KAS,
     ACP_BACKEND_KIRO,
     ACP_BACKEND_PROMPT_HANDLER_COMMANDS,
     ACP_BACKENDS_LOCAL_HARNESS_COMMANDS,
@@ -105,9 +95,7 @@ from kiro_crew.agent_sdk.backends import (  # noqa: F401 - selectable_backend_va
 from kiro_crew.agent_sdk.capabilities import capabilities_for, capabilities_of
 from kiro_crew.agent_sdk.drivers.acp import (  # noqa: F401 - facade names
     EntitlementRevalidating,
-    advertised_model_ids,
     catalog_row_would_drop,
-    model_is_unusable,
     resolve_kiro_bin_for_spawn,
     resolve_pin_spelling,
     resolve_ssh_auth_sock,

@@ -10,7 +10,6 @@ a protocol timeout, so it is deliberately absent and this test keeps it absent.
 
 from __future__ import annotations
 
-import os
 import stat
 import sys
 from pathlib import Path
