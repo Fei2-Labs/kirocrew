@@ -29,8 +29,8 @@ from kiro_crew.acp.types import (
     OUTCOME_SELECTED,
     JsonRpcMessage,
 )
-from kiro_crew.testing.wait import default_timeout
 from kiro_crew.testing.ids import UNALLOCATABLE_PID
+from kiro_crew.testing.wait import default_timeout
 
 
 @pytest.mark.parametrize(
