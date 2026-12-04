@@ -264,10 +264,10 @@ jobs:
           # package-lock.json mirrors its .woke.yml entry for the same reason: a
           # lockfile lists third-party package names verbatim, and JSON has no
           # comment to mark one.
-          # git_publication_protected_desc names the literal branches the
-          # git-publication floor refuses (main, master, mainline) in every
-          # locale; elsewhere such a name carries `wokeignore:rule=master`, which
-          # a JSON catalog cannot hold, so that one key is dropped by name.
+          # git_publication_protected_desc lists, in every locale, the literal
+          # branch names the git-publication floor refuses. Elsewhere a literal
+          # branch name carries an inline wokeignore comment, which a JSON
+          # catalog cannot hold, so that one key is dropped by name.
           git diff "$BASE".."$HEAD" --unified=0 --diff-filter=ACMR \
             -- ':(exclude)THIRD-PARTY-NOTICES' ':(exclude)CHANGELOG.md' ':(exclude)*.lock' ':(exclude)**/package-lock.json' ':(exclude).woke.yml' ':(exclude)AUTOSDE.yaml' ':(exclude)website/AUTOSDE.yaml' ':(exclude)src/kiro_crew/_vendor/**' ':(exclude)test/fixtures/denied_commands_golden.json' \
             | grep '^+[^+]' | sed 's/^+//' \
