@@ -14,7 +14,8 @@ from pathlib import Path
 
 import pytest
 
-from kiro_crew.dashboard.handlers import usage
+from kiro_crew.dashboard.handlers import usage, usage_sessions
+from kiro_crew.testing.clock import ManualClock
 
 
 @pytest.fixture()
@@ -106,9 +107,13 @@ class TestOwnRecordsFallback:
             assert key in result["today"]
             assert key in result["this_week"]
 
-    def test_this_week_window(self, shards: Path) -> None:
-        recent = datetime.now().astimezone().strftime("%Y-%m-%d")
-        old = (datetime.now().astimezone() - timedelta(days=30)).strftime("%Y-%m-%d")
+    def test_this_week_window(self, shards: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        fixed_now = datetime(2026, 8, 10, 12, 0)
+        ManualClock(start=fixed_now.timestamp()).install(
+            monkeypatch, usage_sessions, time=False, datetime=True
+        )
+        recent = fixed_now.strftime("%Y-%m-%d")
+        old = (fixed_now - timedelta(days=30)).strftime("%Y-%m-%d")
         _write(shards, recent, [{"slot": "new"}])
         _write(shards, old, [{"slot": "old"}])
         result = usage._sessions_from_own_records()

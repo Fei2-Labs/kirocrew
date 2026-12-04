@@ -11,6 +11,7 @@ and ``_release_is_newer`` orders by effective version before the sha tiebreak.
 
 from __future__ import annotations
 
+import hashlib
 import json
 from types import SimpleNamespace
 
@@ -137,8 +138,12 @@ class TestApplyNeverRestartsARunningGateway:
         monkeypatch.setattr(
             updates_fork, "_release_is_newer", lambda tag: (True, "0.14.0", "abc123")
         )
-        monkeypatch.setattr(updates_fork, "_find_wheel_url", lambda rel: "https://example/x.whl")
-        monkeypatch.setattr("urllib.request.urlretrieve", lambda *a, **k: None)
+        monkeypatch.setattr(
+            updates_fork,
+            "_find_wheel_asset",
+            lambda rel: ("https://example/x.whl", "sha256:" + "0" * 64),
+        )
+        monkeypatch.setattr(updates_fork, "_download_wheel", lambda *a, **k: "")
 
         class _Ok:
             returncode = 0
@@ -157,6 +162,83 @@ class TestApplyNeverRestartsARunningGateway:
         assert body["restart_required"] is True
         assert body["message"] == "Installed. Restart the gateway to run it."
         assert not state._background_tasks
+
+
+class TestWheelAssetIntegrity:
+    def test_find_wheel_asset_reads_the_github_digest(self):
+        asset = {
+            "name": "kirocrew-0.14.0-py3-none-any.whl",
+            "browser_download_url": "https://example/x.whl",
+            "digest": "sha256:" + "a" * 64,
+        }
+        assert updates_fork._find_wheel_asset({"assets": [asset]}) == (
+            "https://example/x.whl",
+            "sha256:" + "a" * 64,
+        )
+
+    def test_download_writes_the_wheel_when_the_digest_matches(self, monkeypatch, tmp_path):
+        payload = b"wheel-bytes" * 100
+        expected = hashlib.sha256(payload).hexdigest()
+
+        class _Response:
+            def __init__(self, chunks):
+                self._chunks = list(chunks)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self, _size=-1):
+                return self._chunks.pop(0) if self._chunks else b""
+
+        monkeypatch.setattr(
+            "urllib.request.urlopen",
+            lambda _req, timeout: _Response([payload[:100], payload[100:]]),
+        )
+        wheel = tmp_path / "x.whl"
+        assert updates_fork._download_wheel("https://example/x.whl", str(wheel), expected) == ""
+        assert wheel.read_bytes() == payload
+
+    def test_download_refuses_a_digest_mismatch(self, monkeypatch, tmp_path):
+        class _Response:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self, _size=-1):
+                return b""
+
+        monkeypatch.setattr("urllib.request.urlopen", lambda _req, timeout: _Response())
+        error = updates_fork._download_wheel(
+            "https://example/x.whl", str(tmp_path / "x.whl"), "0" * 64
+        )
+        assert error == "downloaded wheel sha256 mismatch"
+
+    @pytest.mark.asyncio
+    async def test_apply_refuses_a_wheel_asset_without_a_digest(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(updates_fork.tempfile, "mkdtemp", lambda **k: str(tmp_path))
+        monkeypatch.setattr(updates, "require_owner_dashboard_request", lambda *a, **k: _none())
+        monkeypatch.setattr(updates_fork, "_wheel_lane_refusal", lambda: _none())
+        monkeypatch.setattr(updates_fork, "_fetch_latest_release", lambda: _release())
+        monkeypatch.setattr(
+            updates_fork, "_release_is_newer", lambda tag: (True, "0.14.0", "abc123")
+        )
+        monkeypatch.setattr(
+            updates_fork, "_find_wheel_asset", lambda rel: ("https://example/x.whl", "")
+        )
+
+        def _download_never(*args, **kwargs):  # pragma: no cover - must not run
+            raise AssertionError("a wheel without a digest must not be downloaded")
+
+        monkeypatch.setattr(updates_fork, "_download_wheel", _download_never)
+        request = SimpleNamespace(app={"state": SimpleNamespace(_background_tasks=set())})
+        resp = await updates_fork.api_update_fork_apply(request)
+        assert resp.status == 502
+        assert json.loads(resp.text)["code"] == "fork_release_wheel_digest_missing"
 
 
 async def _none():
