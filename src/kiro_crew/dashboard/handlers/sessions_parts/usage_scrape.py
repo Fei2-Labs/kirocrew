@@ -16,6 +16,7 @@ import json
 import logging
 import os
 import re
+from typing import Any
 
 from kiro_crew.cloud.login_target import parse_whoami_output
 from kiro_crew.config.loader import inject_kiro_cli_api_key
@@ -776,3 +777,22 @@ async def _fetch_whoami_or_none(kiro_bin: str) -> dict[str, object] | None:
                 os.remove(cleanup)
             except OSError:
                 pass
+
+
+def usage_billed_elsewhere(state: Any) -> bool:
+    """Whether the active harness bills its own vendor account rather than Kiro.
+
+    A spec-adapter harness bills its own vendor account, so the Kiro credit
+    figure is never available there -- and reaching for it would spend real
+    money on the billed `kiro-cli chat --no-interactive ... /usage` scrape
+    every 30 seconds. Answer unavailable without refreshing; the cache is
+    left intact so switching back to Kiro still serves the last good value.
+    An UNKNOWN backend (no readable property, a MagicMock store) keeps the
+    existing behaviour: it must not hide a balance the operator is really
+    spending.
+    """
+    from kiro_crew.agent_sdk.drivers.acp_registry import harness_status
+    from kiro_crew.dashboard.state import active_acp_backend
+
+    backend = active_acp_backend(getattr(state, "sessions", None))
+    return backend is not None and not harness_status(backend)[1]

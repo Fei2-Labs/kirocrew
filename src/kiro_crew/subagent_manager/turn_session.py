@@ -1,7 +1,8 @@
 """What a sub-agent's turn does on its session before the stream starts.
 
 ``run_turn._run_inner_impl`` calls these in order: the tool-approval policy the run
-inherits (``resolve_parent_policy``), the session it runs on, shared or dedicated
+inherits (``resolve_parent_policy``), the backend and model kwargs of its provider
+factory (``spawn_backend_kwargs``), the session it runs on, shared or dedicated
 (``acquire_session``, which holds a new session until its agent spec's MCP servers report,
 at most ``UNATTENDED_MCP_WAIT_SECS``), the cleanup identity of that session (``capture_cleanup_identity``),
 the child's memory, crew activity and folder steering (``prepare_child_context``), the
@@ -247,6 +248,42 @@ async def resolve_parent_policy(self: RunEventCoordinator, info: SubagentInfo) -
         lineage = ()
     info._approval_lineage = (lineage or ()) if parent_policy == "auto" else None
     return parent_policy, ask_key
+
+
+def spawn_backend_kwargs(
+    self: RunEventCoordinator, info: SubagentInfo, eff_model: str
+) -> dict[str, Any]:
+    """The backend/model factory kwargs of one spawn, for the provider factory.
+
+    The per-spawn backend (spawn_run ``backend``). ``is not None``: ``""``
+    is a Kiro request and must reach the factory under a non-Kiro default.
+    """
+    extra_kwargs: dict[str, Any] = {}
+    if info.backend is not None:
+        extra_kwargs["backend_override"] = info.backend
+        if eff_model:
+            extra_kwargs["model"] = eff_model
+    else:
+        # A dedicated child stays on its LIVE parent's harness: shared-runtime
+        # multiplexing is the kiro-family arm, so a spec-adapter parent's child
+        # would otherwise cold-start on the factory snapshot -- and a Settings
+        # switch mid-run would redirect it onto a harness its parent never ran,
+        # carrying a model pin that harness cannot serve. The kwargs are inert
+        # on the shared arm, where no provider is constructed.
+        parent_backend, advertised = _facade().parent_live_harness(
+            self._manager._sessions, info.parent_session_key
+        )
+        if parent_backend is not None:
+            extra_kwargs.update(
+                _facade().dedicated_child_factory_kwargs(
+                    parent_backend=parent_backend,
+                    advertised=advertised,
+                    preferred_model=eff_model,
+                )
+            )
+        elif eff_model:
+            extra_kwargs["model"] = eff_model
+    return extra_kwargs
 
 
 async def acquire_session(

@@ -207,9 +207,9 @@ _NEW_OWNER_DEFS: dict[str, tuple[str, ...]] = {
         GateFacts _tier_unverifiable_shell _tier_targets _rule_sensitive_path
         _rule_sensitive_bash _rule_exfil _tier_param_paths _tier_write_protected
         _tier_deny_rules _tier_mcp_auto_deny _tier_search_target _tier_governance
-        _tier_app_own_server _tier_operator_grants _tier_read_only shell_rules
-        gate_tier_problems
+        _tier_app_own_server _tier_operator_grants _tier_read_only
         """.split()),
+    "gate_table": ("shell_rules", "gate_tier_problems"),
     "safe_reads": ("screen_windows_linked_ancestors", "_note_validated_read_refusal"),
     "script_hooks": ("_script_hook_enabled_from",),
     "tool_identity": ("ToolCall",),

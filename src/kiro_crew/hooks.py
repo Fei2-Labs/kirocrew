@@ -67,6 +67,7 @@ from kiro_crew.config.fields import _coerce_bool  # noqa: F401
 # of their functions on these globals. See :mod:`kiro_crew.hook_runtime`.
 from kiro_crew.hook_runtime import denied_commands as _owner_denied_commands
 from kiro_crew.hook_runtime import descriptor_identity as _owner_descriptor_identity
+from kiro_crew.hook_runtime import gate_table as _owner_gate_table
 from kiro_crew.hook_runtime import gate_tiers as _owner_gate_tiers
 from kiro_crew.hook_runtime import governance_gate as _owner_governance_gate
 from kiro_crew.hook_runtime import hook_dispatch as _owner_hook_dispatch
@@ -98,6 +99,10 @@ from kiro_crew.hook_runtime.descriptor_identity import (  # noqa: F401
     _opened_file_matches_validated_path,
     _opened_path_within_root,
     _validated_name_holds,
+)
+from kiro_crew.hook_runtime.gate_table import (  # noqa: F401
+    gate_tier_problems,
+    shell_rules,
 )
 
 # compose() runs the gate tiers on this module's globals, so every helper a tier
@@ -135,9 +140,7 @@ from kiro_crew.hook_runtime.gate_tiers import (  # noqa: F401
     _tier_unverifiable_shell,
     _tier_write_protected,
     _write_target_uncovered,
-    gate_tier_problems,
     grant_spec_builtin,
-    shell_rules,
 )
 from kiro_crew.hook_runtime.governance_gate import (  # noqa: F401
     _audit_governance,
@@ -1487,6 +1490,7 @@ _facade_compose(
     (
         _owner_denied_commands,
         _owner_descriptor_identity,
+        _owner_gate_table,
         _owner_gate_tiers,
         _owner_governance_gate,
         _owner_hook_dispatch,
