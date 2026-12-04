@@ -117,7 +117,6 @@ if TYPE_CHECKING:  # every owner-defined name in _EXPORTS, for type checkers and
         _update_check_response,
         api_update_check_now,
     )
-    from kiro_crew.dashboard.handlers.updates_step_up import _APPROVE_LANE  # noqa: F401
     from kiro_crew.dashboard.handlers.updates_fork import _TAG_RE  # noqa: F401
     from kiro_crew.dashboard.handlers.updates_fork import FORK_REPO  # noqa: F401
     from kiro_crew.dashboard.handlers.updates_fork import RELEASES_API  # noqa: F401
@@ -130,6 +129,7 @@ if TYPE_CHECKING:  # every owner-defined name in _EXPORTS, for type checkers and
     from kiro_crew.dashboard.handlers.updates_fork import api_update_fork_apply  # noqa: F401
     from kiro_crew.dashboard.handlers.updates_fork import api_update_fork_check  # noqa: F401
     from kiro_crew.dashboard.handlers.updates_fork import logger  # noqa: F401
+    from kiro_crew.dashboard.handlers.updates_step_up import _APPROVE_LANE  # noqa: F401
     from kiro_crew.dashboard.handlers.updates_step_up import _OFFERED_MAX_CHARS  # noqa: F401
     from kiro_crew.dashboard.handlers.updates_step_up import _ONE_CLICK_LANE  # noqa: F401
     from kiro_crew.dashboard.handlers.updates_step_up import HOLD_CALLER  # noqa: F401
@@ -245,18 +245,18 @@ if TYPE_CHECKING:  # names it serves from outside the family, from their homes
     from kiro_crew.dashboard.status_counts import cached_status_snapshot  # noqa: F401
     from kiro_crew.dashboard.urls import is_loopback  # noqa: F401
     from kiro_crew.dashboard.ws_event_scope import DASHBOARD_USER_AUDITEE  # noqa: F401
+    from kiro_crew.dashboard.ws_event_scope import app_origin_frame  # noqa: F401
     from kiro_crew.dashboard.ws_event_scope import audit_owner_only_withheld  # noqa: F401
+    from kiro_crew.dashboard.ws_event_scope import audit_teammate_withheld  # noqa: F401
     from kiro_crew.dashboard.ws_event_scope import owner_only_note  # noqa: F401
+    from kiro_crew.fork_version import is_fork_build  # noqa: F401
+    from kiro_crew.fork_version import strip_local  # noqa: F401
     from kiro_crew.gateway_restart import resolve_restart_launcher  # noqa: F401
     from kiro_crew.git_divergence import DivergenceUnreadable  # noqa: F401
     from kiro_crew.git_divergence import count_divergence  # noqa: F401
-    from kiro_crew.git_tmp_packs import UPDATE_FETCH_TIMEOUT_S  # noqa: F401
-    from kiro_crew.dashboard.ws_event_scope import app_origin_frame  # noqa: F401
-    from kiro_crew.dashboard.ws_event_scope import audit_teammate_withheld  # noqa: F401
-    from kiro_crew.fork_version import is_fork_build  # noqa: F401
-    from kiro_crew.fork_version import strip_local  # noqa: F401
     from kiro_crew.git_divergence import divergence_count_args  # noqa: F401
     from kiro_crew.git_divergence import parse_divergence_counts  # noqa: F401
+    from kiro_crew.git_tmp_packs import UPDATE_FETCH_TIMEOUT_S  # noqa: F401
     from kiro_crew.platform import feed_trust  # noqa: F401
     from kiro_crew.platform.update_capability import AUTO_EFFECT_UNKNOWN  # noqa: F401
     from kiro_crew.platform.update_capability import CHECK_DEFERRED  # noqa: F401

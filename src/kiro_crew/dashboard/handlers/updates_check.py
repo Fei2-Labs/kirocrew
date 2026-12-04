@@ -55,13 +55,13 @@ from kiro_crew.dashboard.handlers.updates_verdict import (
     remediation_command,
 )
 from kiro_crew.fork_version import is_fork_build
-from kiro_crew.git_tmp_packs import UPDATE_FETCH_TIMEOUT_S
 from kiro_crew.git_divergence import (
     DivergenceUnreadable,
     count_divergence,
     divergence_count_args,
     parse_divergence_counts,
 )
+from kiro_crew.git_tmp_packs import UPDATE_FETCH_TIMEOUT_S
 from kiro_crew.platform import feed_trust
 from kiro_crew.platform.update_capability import (
     CHECK_DEFERRED,

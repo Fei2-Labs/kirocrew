@@ -44,10 +44,10 @@ from kiro_crew.mcp_tools.control_parts.directive import (
     set_project,
     suggest_followup,
 )
-from kiro_crew.mcp_tools.control_parts.mcp_wait import mcp_server_wait
 from kiro_crew.mcp_tools.control_parts.handoff import (
     session_handoff,
 )
+from kiro_crew.mcp_tools.control_parts.mcp_wait import mcp_server_wait
 from kiro_crew.mcp_tools.control_parts.monitor import (
     autonudge_stop,
     monitor_inspect,

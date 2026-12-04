@@ -41,7 +41,6 @@ from kiro_crew.sandbox import (  # noqa: E402
     wrap_argv,
     wrap_argv_async,
 )
-
 from kiro_crew.testing.wait import async_wait_until, default_timeout  # noqa: E402
 
 

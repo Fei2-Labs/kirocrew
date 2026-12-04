@@ -1472,6 +1472,9 @@ divergences:
     pinned_by: test/test_code_review_history_fetch.py (probe activation,
       inert ordinary case, unreachable upstream) and
       test/test_mock_pid_gate_wiring.py (fallback order pin).
+  - id: flake-ratchet-base-follows-upstream-on-sync
+    what: fast-gate.yml's Flake Pattern Ratchet job runs the code-review-history.sh probe (pull_request only) and exports FLAKE_RATCHET_BASE=upstream_sha when the pull request moves the upstream sync point forward. Without it the merge commit's first parent is the fork's own main, so every flake shape the upstream merge carries (K20/K22 counts in upstream-written tests) reads as newly added and the lane can never go green on a sync. Ordinary pull requests leave the variable unset and the resolver's first-parent precedence is unchanged. Same class as sast-scan-base-follows-upstream-on-sync.
+    pinned_by: test/test_code_review_history_fetch.py
   - id: review-lane-fork-guard-every-step
     what: |
       Every step of the five AI review lanes (claude/codex/design/

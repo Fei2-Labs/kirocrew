@@ -481,6 +481,16 @@ jobs:
           # parent IS the base the tree was merged onto, which is what the
           # ratchet's own resolver reads, so no second fetch and no env.
           fetch-depth: 2
+      - name: Resolve diff base (merge-base)
+        id: diffbase
+        # pull_request only: on push and merge_group runs BASE_TIP is empty and
+        # the probe's own base resolution does not apply; the ratchet's first-
+        # parent resolution is already correct there.
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_TIP: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: bash .github/scripts/code-review-history.sh
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
@@ -501,9 +511,15 @@ jobs:
           PYTHONPATH: ${{ github.workspace }}
         run: |
           echo "::remove-matcher owner=python::"
-          # No FLAKE_RATCHET_BASE: scripts/ratchet_scope.py's resolver reads the
-          # checked-out merge commit's first parent on a pull_request, push or
-          # merge_group run, and depth 2 above is what makes it readable.
+          # FLAKE_RATCHET_BASE is set only when the probe above proves this PR
+          # moves the upstream sync point forward: on a sync the merge commit's
+          # first parent is the fork's own main, so every flake shape upstream
+          # carries would count as newly added. Ordinary pull requests leave it
+          # unset and scripts/ratchet_scope.py's resolver reads the checked-out
+          # merge commit's first parent, which depth 2 above makes readable.
+          if [ -n "${{ steps.diffbase.outputs.upstream_sha }}" ]; then
+            export FLAKE_RATCHET_BASE="${{ steps.diffbase.outputs.upstream_sha }}"
+          fi
           # Self-test first, as every gate here does: the detectors' positive,
           # negative and mutation cases, and the base resolver's own cases.
           python -m pytest -q -n0 --no-cov test/test_flake_pattern_ratchet.py \

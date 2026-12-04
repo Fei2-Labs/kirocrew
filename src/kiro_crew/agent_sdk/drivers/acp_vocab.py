@@ -73,12 +73,12 @@ from kiro_crew.acp.transport_errors import (
     AcpTimeoutError,
 )
 from kiro_crew.acp.types import (
+    ACP_BACKENDS_AUTO_MODEL,
     EVENT_HARNESS_NOTICE,
     EVENT_MODEL_FALLBACK,
     EVENT_STRUCTURED_STATUS,
     EVENT_SUBAGENT_ACTIVITY,
     EVENT_SUBAGENT_LIST,
-    ACP_BACKENDS_AUTO_MODEL,
     PROVIDER_LABEL_CLAUDE,
     PROVIDER_LABEL_DEFAULT,
     PROVIDER_LABEL_KAS,

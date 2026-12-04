@@ -56,9 +56,9 @@ from kiro_crew.acp.spec_tools_allowlists import (
     spec_write_globs,
 )
 from kiro_crew.acp.types import (
-    ACP_BACKEND_KAS,
     ACP_BACKEND_CLAUDE,
     ACP_BACKEND_GOOSE,
+    ACP_BACKEND_KAS,
     ACP_BACKEND_KIRO,
     ACP_BACKEND_MIMOCODE,
     ACP_BACKEND_OPENCODE,

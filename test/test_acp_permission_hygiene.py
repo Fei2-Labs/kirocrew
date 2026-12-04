@@ -16,8 +16,6 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from kiro_crew.testing.wait import default_timeout
-
 from kiro_crew.acp._dispatch import (
     permission_answerable_on_handle,
     permission_frame_session_id,
@@ -31,6 +29,7 @@ from kiro_crew.acp.types import (
     OUTCOME_SELECTED,
     JsonRpcMessage,
 )
+from kiro_crew.testing.wait import default_timeout
 
 
 @pytest.mark.parametrize(
