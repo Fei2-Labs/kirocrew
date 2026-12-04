@@ -306,7 +306,7 @@ def _pin_kill_and_reap_group_probe(_floor_monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def _pin_fork_revision(monkeypatch):
+def _pin_fork_revision(_floor_monkeypatch):
     """Stop the fork revision from being derived off the developer's checkout.
 
     ``kiro_crew.fork_version`` answers "which commit are these bytes" by asking
@@ -342,9 +342,9 @@ def _pin_fork_revision(monkeypatch):
     if crew_package is not None:
         build_info = types.ModuleType("kiro_crew._build_info")
         build_info.FORK_STAMPED = False
-        monkeypatch.setitem(sys.modules, "kiro_crew._build_info", build_info)
-        monkeypatch.delattr(crew_package, "_build_info", raising=False)
-    monkeypatch.setattr(fork_version, "_cached", ("", False))
+        _floor_monkeypatch.setitem(sys.modules, "kiro_crew._build_info", build_info)
+        _floor_monkeypatch.delattr(crew_package, "_build_info", raising=False)
+    _floor_monkeypatch.setattr(fork_version, "_cached", ("", False))
 
 
 @floor_guard

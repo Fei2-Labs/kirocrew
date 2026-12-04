@@ -107,8 +107,8 @@ class TestOwnRecordsFallback:
             assert key in result["this_week"]
 
     def test_this_week_window(self, shards: Path) -> None:
-        recent = datetime.now().strftime("%Y-%m-%d")
-        old = (datetime.now() - timedelta(days=30)).strftime("%Y-%m-%d")
+        recent = datetime.now().astimezone().strftime("%Y-%m-%d")
+        old = (datetime.now().astimezone() - timedelta(days=30)).strftime("%Y-%m-%d")
         _write(shards, recent, [{"slot": "new"}])
         _write(shards, old, [{"slot": "old"}])
         result = usage._sessions_from_own_records()

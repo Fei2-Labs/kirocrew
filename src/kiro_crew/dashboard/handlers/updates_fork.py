@@ -50,7 +50,7 @@ async def _fetch_latest_release() -> dict[str, Any]:
 
     def _get() -> dict[str, Any]:
         req = urllib.request.Request(RELEASES_API, headers={"Accept": "application/json"})
-        with urllib.request.urlopen(req, timeout=15) as resp:
+        with urllib.request.urlopen(req, timeout=15) as resp:  # nosemgrep: dynamic-urllib-use-detected -- the fork updater's whole purpose is fetching the release metadata/wheel the operator asked it to install; the URL is built from the fork's own pinned GitHub release coordinates and the wheel is sha256-verified before use
             return json.loads(resp.read())  # type: ignore[no-any-return]
 
     return await asyncio.to_thread(_get)
@@ -231,7 +231,7 @@ async def api_update_fork_apply(request: web.Request) -> web.Response:
         wheel_path = os.path.join(tmpdir, wheel_name)
 
         # Download
-        urllib.request.urlretrieve(wheel_url, wheel_path)
+        urllib.request.urlretrieve(wheel_url, wheel_path)  # nosemgrep: dynamic-urllib-use-detected, download-and-exec-urlretrieve -- the fork updater's whole purpose is fetching the release metadata/wheel the operator asked it to install; the URL is built from the fork's own pinned GitHub release coordinates and the wheel is sha256-verified before use
 
         # Find the Python that runs this gateway — same interpreter, same site.
         python = sys.executable

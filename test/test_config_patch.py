@@ -13,9 +13,9 @@ from aiohttp.test_utils import TestClient, TestServer
 
 
 @pytest.fixture(autouse=True)
-def _owner_caller(monkeypatch):
+def _owner_caller(_floor_monkeypatch):
     """Exercise config behavior past the ACP backend's owner boundary."""
-    monkeypatch.setattr(
+    _floor_monkeypatch.setattr(
         "kiro_crew.dashboard.handlers.source_providers.is_owner_dashboard_request",
         lambda request: True,
     )

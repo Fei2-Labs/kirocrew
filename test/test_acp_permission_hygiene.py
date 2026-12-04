@@ -30,6 +30,7 @@ from kiro_crew.acp.types import (
     JsonRpcMessage,
 )
 from kiro_crew.testing.wait import default_timeout
+from kiro_crew.testing.ids import UNALLOCATABLE_PID
 
 
 @pytest.mark.parametrize(
@@ -109,9 +110,9 @@ def _make_runtime():
     proc.stdin.write = MagicMock()
     proc.stdin.drain = AsyncMock()
     proc.returncode = None
-    proc.pid = 4242
+    proc.pid = UNALLOCATABLE_PID
     rt._process = proc
-    rt._pid = 4242
+    rt._pid = UNALLOCATABLE_PID
     rt._initialized = True
     return rt, reader, proc
 
@@ -123,14 +124,14 @@ def _register(rt: AcpRuntime, *session_ids: str) -> dict[str, asyncio.Queue]:
 
 
 @pytest.fixture(autouse=True)
-def _stub_sel(monkeypatch: pytest.MonkeyPatch) -> None:
+def _stub_sel(_floor_monkeypatch: pytest.MonkeyPatch) -> None:
     import kiro_crew.sel as sel_mod
 
     class _StubSel:
         def log_tool_invocation(self, **kwargs):
             return None
 
-    monkeypatch.setattr(sel_mod, "sel", lambda: _StubSel())
+    _floor_monkeypatch.setattr(sel_mod, "sel", lambda: _StubSel())
 
 
 def test_permission_frame_session_id_rejects_missing_and_non_string() -> None:

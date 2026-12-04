@@ -83,9 +83,9 @@ class TestReleaseIsNewer:
     """Version ordering decides; sha only breaks a same-version tie."""
 
     @pytest.fixture(autouse=True)
-    def _pin_build(self, monkeypatch):
-        monkeypatch.setattr(kiro_crew, "__version__", "0.13.0.1")
-        monkeypatch.setattr(updates_fork, "_current_fork_sha", lambda: "fe68bd64")
+    def _pin_build(self, _floor_monkeypatch):
+        _floor_monkeypatch.setattr(kiro_crew, "__version__", "0.13.0.1")
+        _floor_monkeypatch.setattr(updates_fork, "_current_fork_sha", lambda: "fe68bd64")
 
     def test_an_older_release_is_not_an_upgrade(self):
         # The reported bug: latest release v0.13.0 vs running 0.13.0.1 used to
