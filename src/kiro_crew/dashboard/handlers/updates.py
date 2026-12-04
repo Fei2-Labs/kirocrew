@@ -117,11 +117,14 @@ if TYPE_CHECKING:  # every owner-defined name in _EXPORTS, for type checkers and
         _update_check_response,
         api_update_check_now,
     )
+    from kiro_crew.dashboard.handlers.updates_fork import _SHA256_DIGEST_RE  # noqa: F401
     from kiro_crew.dashboard.handlers.updates_fork import _TAG_RE  # noqa: F401
     from kiro_crew.dashboard.handlers.updates_fork import FORK_REPO  # noqa: F401
     from kiro_crew.dashboard.handlers.updates_fork import RELEASES_API  # noqa: F401
     from kiro_crew.dashboard.handlers.updates_fork import _current_fork_sha  # noqa: F401
+    from kiro_crew.dashboard.handlers.updates_fork import _download_wheel  # noqa: F401
     from kiro_crew.dashboard.handlers.updates_fork import _fetch_latest_release  # noqa: F401
+    from kiro_crew.dashboard.handlers.updates_fork import _find_wheel_asset  # noqa: F401
     from kiro_crew.dashboard.handlers.updates_fork import _find_wheel_url  # noqa: F401
     from kiro_crew.dashboard.handlers.updates_fork import _parse_tag  # noqa: F401
     from kiro_crew.dashboard.handlers.updates_fork import _release_is_newer  # noqa: F401
