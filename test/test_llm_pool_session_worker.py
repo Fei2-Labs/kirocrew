@@ -132,7 +132,7 @@ def oneliner(monkeypatch):
 def no_acp_client(monkeypatch):
     """Any Kiro CLI (or other) ``AcpClient`` the pool builds fails the test."""
     client = MagicMock(side_effect=AssertionError("the pool built an AcpClient"))
-    monkeypatch.setattr(llm_pool_mod, "AcpClient", client)
+    monkeypatch.setattr(llm_pool_mod, "create_acp_worker_client", client)
     return client
 
 
