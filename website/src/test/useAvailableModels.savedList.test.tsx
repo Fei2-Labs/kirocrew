@@ -160,7 +160,9 @@ describe('saved model list while /api/models loads', () => {
     save(['auto', 'model-a'])
     holdModels()
     const { result } = renderModels('claude')
-    expect(names(result.current.data)).toEqual(['auto'])
+    // Fork divergence acp-auto-withholding: a non-kiro namespace never shows the
+    // auto sentinel, so the first paint is empty rather than upstream's ['auto'].
+    expect(names(result.current.data)).toEqual([])
     expect(kirocrewConfig).not.toHaveBeenCalled()
   })
 

@@ -215,7 +215,6 @@ export default function ServicesTab() {
         { label: i18nT('pages.servicesTab.threads'), value: d?.thread_count != null ? fmtNumber(d.thread_count) : '—' },
         { label: i18nT('pages.servicesTab.cpu'), value: d?.proc_cpu_pct != null ? fmtPercent(d.proc_cpu_pct / 100, { maximumFractionDigits: 1 }) : '—' },
         { label: i18nT('pages.servicesTab.mcp_processes'), value: mcpValue },
-        { label: i18nT('pages.servicesTab.mcp_processes'), value: mcpBreakdown },
         // The active ACP backend, so a session's harness is discoverable without
         // opening Settings. Read from the same `GET /api/acp-backends` the
         // Settings card uses — a second source could disagree with it, and the

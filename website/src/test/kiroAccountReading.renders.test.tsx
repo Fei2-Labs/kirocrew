@@ -2,6 +2,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import React from 'react'
 import { act, renderHook, waitFor } from '@testing-library/react'
 import { QueryClient, QueryClientProvider, type Query } from '@tanstack/react-query'
+import { Provider } from 'react-redux'
+import { createTestStore } from './helpers'
 import { KIRO_USAGE_WARMING_POLL_MS } from '../api/kiroUsage'
 import { useKiroAccountReading } from '../hooks/useKiroAccountReading'
 
@@ -25,9 +27,10 @@ const unanswered = () => Object.assign(new Error('kiro_prerequisite_required'), 
 
 function mount() {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  const store = createTestStore()
   let renders = 0
   function Wrapper({ children }: { children: React.ReactNode }) {
-    return <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+    return <Provider store={store}><QueryClientProvider client={queryClient}>{children}</QueryClientProvider></Provider>
   }
   const view = renderHook(() => { renders += 1; return useKiroAccountReading() }, { wrapper: Wrapper })
   return { queryClient, renders: () => renders, ...view }

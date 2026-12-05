@@ -168,6 +168,13 @@ function rememberServesAuto(servesAuto: boolean): void {
  * exactly as it did before any adapter existed. Defaulting to `false` would strip
  * the Auto row from a fresh kiro browser during a cold start or a transient 503 —
  * changing the Kiro path to accommodate an added harness, which H1 forbids.
+ *
+ * The exposure that buys is one response wide. Every shape that identifies a
+ * non-kiro backend carries `serves_auto`, including the degraded 503 — which the
+ * gateway returns BEFORE any subprocess spawn, so it arrives promptly rather than
+ * after a cold-start timeout. The answer is then sticky in localStorage, so only
+ * the very first paint of a never-before-seen browser can show an Auto row on an
+ * adapter that lacks it.
  */
 export function servesAutoModel(): boolean {
   try {
@@ -426,6 +433,26 @@ function rowWindow(m: RawModel): number {
  *  isPricedMultiplier). */
 function rowMultiplier(m: RawModel): number | undefined {
   return isPricedMultiplier(m.rate_multiplier) ? m.rate_multiplier : undefined
+}
+
+/** Did the gateway refuse because the active ACP backend's model namespace is
+ *  not knowable yet, rather than because the call transiently failed?
+ *
+ *  Reads the raw body STRUCTURALLY rather than testing `e instanceof ApiError`:
+ *  class identity is not reliable here. It does not survive a partial module
+ *  mock, and it breaks across bundle realms where two copies of the module each
+ *  define their own class object. The `body` field is the contract.
+ *
+ *  Matched on the machine-readable `code`, never the message: the human text is
+ *  translated into 12 locales and localized prose is not a protocol. */
+function isBackendNamespaceUnavailable(e: unknown): boolean {
+  const body = (e as { body?: unknown } | null)?.body
+  if (typeof body !== 'string') return false
+  try {
+    return JSON.parse(body)?.code === 'acp_backend_models_unavailable'
+  } catch {
+    return false
+  }
 }
 
 export class AcpAdapter implements ProviderAdapter {
@@ -741,6 +768,32 @@ export class AcpAdapter implements ProviderAdapter {
       // backend's sign-in, so only the configured list sets the flag.
       markModelsDegraded(health, true, err instanceof Error ? err.message : '')
       if (configured) markModelsAuthRequired(this.id, apiErrorCode(err) === 'kiro_prerequisite_required')
+      if (isBackendNamespaceUnavailable(err)) {
+        // This refusal names a non-kiro namespace that no live session has listed
+        // yet. Missing capability metadata cannot make the kiro-only `auto`
+        // sentinel safe to offer, so an absent flag reads as "does not serve it".
+        let named: string | null = null
+        let servesAuto = false
+        try {
+          const envelope = JSON.parse((err as { body?: string }).body ?? '') as {
+            backend?: unknown
+            serves_auto?: unknown
+          }
+          if (typeof envelope.backend === 'string') {
+            named = envelope.backend
+            servesAuto = envelope.backend === '' || envelope.serves_auto === true
+          }
+        } catch {
+          // The code predicate already parsed the body; malformed extras name no
+          // namespace.
+        }
+        if (configured) {
+          if (named !== null) rememberBackend(named)
+          rememberServesAuto(servesAuto)
+        } else {
+          explicitServesAuto = servesAuto
+        }
+      }
       return (configured ? readCachedModels() : null) ?? autoFallback()
     }
   }

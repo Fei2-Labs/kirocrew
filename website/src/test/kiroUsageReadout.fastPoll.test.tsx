@@ -7,8 +7,6 @@ import { Provider } from 'react-redux'
 import { createTestStore } from './helpers'
 import { KIRO_USAGE_STEADY_POLL_MS, KIRO_USAGE_WARMING_POLL_MS } from '../api/kiroUsage'
 import { useKiroUsageReadout } from '../shell/topbar/kiroUsageReadout'
-import { Provider } from 'react-redux'
-import { createTestStore } from './helpers'
 
 /**
  * The credit pill's query must poll at `kiroUsageRefetchInterval`'s cadence.

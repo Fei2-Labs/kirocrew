@@ -136,11 +136,19 @@ export function useKiroAccountReading() {
   // absence of an answer, so hiding it demands a SETTLED verdict: while the
   // config is unread, a dash the user can open beats silently dropping the only
   // surface that reports the failure.
-  const usageSegmentHidden = kiroUsageState === 'none' || kiroUsageState === 'api-key'
-    ? !kiroCreditSurface
-    : kiroUsageState === 'failed'
-      ? kirocrewCfgLoaded && !kiroCreditSurface
-      : false
+  // The harness's own `kiro_credits: false` is a SETTLED negative verdict and
+  // short-circuits every reading state, a real cached reading included: the
+  // usage cache can still hold the balance a previous Kiro harness drew down,
+  // and that stale reading must not resurrect a segment no turn is spending
+  // from. The reading-state branches below only arbitrate when the harness
+  // frame carries no verdict.
+  const usageSegmentHidden = activeHarness?.kiro_credits === false
+    ? true
+    : kiroUsageState === 'none' || kiroUsageState === 'api-key'
+      ? !kiroCreditSurface
+      : kiroUsageState === 'failed'
+        ? kirocrewCfgLoaded && !kiroCreditSurface
+        : false
   // The modal only CLOSES on a settled verdict. A modal opened while the cache
   // was warming would otherwise be left over a pill that has just disappeared,
   // with nothing under it to refresh -- but an unloaded config is a pending
