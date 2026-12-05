@@ -20,7 +20,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from redaction_structured_cases import session_token
 
-from kiro_crew.dashboard.handlers import agents
+from kiro_crew.dashboard.handlers import agents, agents_kiro_catalog
 from kiro_crew.kiro_prerequisite import KiroPrerequisiteService
 
 # A synthetic session token from the same helper and seed as
@@ -99,7 +99,7 @@ def _poll(tmp_path: Path, stderr: str):
 
 
 def _messages(caplog: pytest.LogCaptureFixture) -> list[str]:
-    return [r.getMessage() for r in caplog.records if r.name == agents.logger.name]
+    return [r.getMessage() for r in caplog.records if r.name == agents_kiro_catalog.logger.name]
 
 
 def _head_lines(caplog: pytest.LogCaptureFixture) -> list[str]:

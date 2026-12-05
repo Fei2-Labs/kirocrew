@@ -746,7 +746,7 @@ class TestASpecThatNeverSticks:
         _template(agents_dir)
         made: list[acp_client.AcpClient] = []
         monkeypatch.setattr(
-            llm_pool, "AcpClient", _reinjecting_factory(workspace, agents_dir, made)
+            llm_pool, "create_acp_worker_client", _reinjecting_factory(workspace, agents_dir, made)
         )
         pool = llm_pool.LLMPool(pool_size=2)
 
@@ -781,7 +781,7 @@ class TestASpecThatNeverSticks:
         _template(agents_dir)
         made: list[acp_client.AcpClient] = []
         monkeypatch.setattr(
-            llm_pool, "AcpClient", _reinjecting_factory(workspace, agents_dir, made)
+            llm_pool, "create_acp_worker_client", _reinjecting_factory(workspace, agents_dir, made)
         )
         pool = llm_pool.LLMPool(pool_size=1)
         with pytest.raises(llm_pool.KnowledgeSpecUnconfirmed):
@@ -789,7 +789,7 @@ class TestASpecThatNeverSticks:
         assert len(made) == 1
 
         # The tool that rewrote the file is gone; the window passes.
-        monkeypatch.setattr(llm_pool, "AcpClient", _client_factory(workspace, made))
+        monkeypatch.setattr(llm_pool, "create_acp_worker_client", _client_factory(workspace, made))
         clock.advance(llm_pool.SPEC_REFUSAL_COOLDOWN_SECS + 1)
         monkeypatch.setattr(AcpWorker, "is_alive", lambda self: self._client is not None)
 
@@ -806,7 +806,7 @@ class TestASpecThatNeverSticks:
         _template(agents_dir)
         made: list[acp_client.AcpClient] = []
         monkeypatch.setattr(
-            llm_pool, "AcpClient", _reinjecting_factory(workspace, agents_dir, made)
+            llm_pool, "create_acp_worker_client", _reinjecting_factory(workspace, agents_dir, made)
         )
         pool = llm_pool.LLMPool(pool_size=1)
 
@@ -851,7 +851,7 @@ class TestAnAliasRewrittenAtEveryLaunch:
         made: list[acp_client.AcpClient] = []
         monkeypatch.setattr(
             llm_pool,
-            "AcpClient",
+            "create_acp_worker_client",
             _client_factory(
                 workspace, made, lambda prepared: _inject(_alias_path(agents_dir, prepared))
             ),
@@ -887,7 +887,7 @@ class TestTheRefusalNamesTheResolvedSpec:
         copy = agents_dir / "kirocrew-knowledge-copy.json"
         copy.write_text(json.dumps({"name": AGENT_NAME, "tools": ["*"]}), encoding="utf-8")
         made: list[acp_client.AcpClient] = []
-        monkeypatch.setattr(llm_pool, "AcpClient", _client_factory(workspace, made))
+        monkeypatch.setattr(llm_pool, "create_acp_worker_client", _client_factory(workspace, made))
         pool = llm_pool.LLMPool(pool_size=1)
 
         with pytest.raises(llm_pool.KnowledgeSpecUnconfirmed) as caught:
