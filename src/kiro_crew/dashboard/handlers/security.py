@@ -576,7 +576,19 @@ def _workflow_policy_payload() -> dict:
 
 
 async def api_workflow_policy_get(request: web.Request) -> web.Response:
-    """GET /api/security/workflow-policy — the loosening opt-ins (read, no audit)."""
+    """GET /api/security/workflow-policy — the loosening opt-ins.
+
+    A successful read writes no audit row; a refusal goes through the shared
+    dashboard-owner gate, which audits it. Which loosening controls are open is
+    a map for an attacker, so it is the owner's (or a teammate's) view. App
+    tokens and internal callers keep their own controls, as the sibling
+    security reads do.
+    """
+    from kiro_crew.dashboard.handlers._shared import require_owner_for_dashboard_caller
+
+    denied = await require_owner_for_dashboard_caller(request, "security.workflow_policy.read")
+    if denied is not None:
+        return denied
     return web.json_response(await asyncio.to_thread(_workflow_policy_payload))
 
 

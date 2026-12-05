@@ -112,9 +112,10 @@ class _GitStub:
         if Path(argv[0]).name == "kiro-cli":
             # The pinned absolute path is argv0, never the bare name.
             return subprocess.CompletedProcess(argv, 0, "", "")
-        if argv[1:] == ["-I", "-X", "utf8", "-c", "import kiro_crew"]:
+        if argv[1:] == ["-I", "-B", "-X", "utf8", "-c", "import kiro_crew"]:
             # The full-reinstall success contract probes the target interpreter
-            # in isolation from the caller's CWD and PYTHONPATH.
+            # in isolation from the caller's CWD and PYTHONPATH, with bytecode
+            # writes off because -I also makes it ignore PYTHONPYCACHEPREFIX.
             return subprocess.CompletedProcess(argv, 0, b"", b"")
         if "pip" in argv:
             # BYTES, like the real call: the install captures without text=True so

@@ -38,7 +38,12 @@ from kiro_crew.dashboard.chat_utils import effective_session_key
 from kiro_crew.dashboard.handlers import session_control as sc_routes
 from kiro_crew.dashboard.handlers import work_ledger as routes
 from kiro_crew.testing.wait import async_wait_until, await_until
-from kiro_crew.validation import SESSION_HANDOFF_SCHEMA, ValidationError, validate_tool_args
+from kiro_crew.validation import ValidationError, validate_tool_args
+
+# Two different tools share the facade name ``SESSION_HANDOFF_SCHEMA`` in this
+# fork. The facade serves the external-agent handoff; this suite pins the
+# dashboard's move-a-session schema, so import that owner directly.
+from kiro_crew.validation_parts.messaging_session_schemas import SESSION_HANDOFF_SCHEMA
 
 
 @pytest.fixture(autouse=True)

@@ -373,6 +373,7 @@ FOLLOWUP_OWNER_DATA: frozenset[tuple[str, str]] = frozenset(
         ("GET", "/api/security/denied-commands"),
         ("GET", "/api/security/tool-grants"),
         ("GET", "/api/security/posture"),
+        ("GET", "/api/security/workflow-policy"),
         ("GET", "/api/governance/policy"),
         ("GET", "/api/config/schema"),
         # chat uploads

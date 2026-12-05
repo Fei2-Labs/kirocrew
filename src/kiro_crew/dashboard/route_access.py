@@ -201,6 +201,25 @@ ROUTES: Final[dict[tuple[str, str], RouteAccess]] = {
     # Any dashboard caller (handlers/updates_check.py): the machine owner's click runs
     # the manual check; every other caller is answered as GET is.
     ("POST", "/api/update/check"): RouteAccess("updates.check", UNSTABLE),
+    # Dashboard caller (handlers/updates_fork.py): reads the fork's release metadata
+    # and this install's update lane; writes nothing.
+    ("GET", "/api/update/fork"): RouteAccess("updates.fork.check", UNSTABLE),
+    # Owner gate (handlers/updates_fork.py): downloads the pinned fork release's
+    # wheel and installs it into this managed venv.
+    ("POST", "/api/update/fork"): RouteAccess("updates.fork.apply", UNSTABLE),
+    # External-agent endpoint (chat_api/handoff.py), admitted only when the
+    # workflow-policy keystone opts in; creates a session and may start it.
+    ("POST", "/api/chat/handoff"): RouteAccess("chat.handoff.start", UNSTABLE),
+    # Owner-or-teammate dashboard caller (handlers/security.py): reads the
+    # loosening opt-ins; writes nothing. App tokens and internal callers keep
+    # their own controls.
+    ("GET", "/api/security/workflow-policy"): RouteAccess(
+        "security.workflow_policy.read", UNSTABLE
+    ),
+    # Owner gate; writes the workflow-policy keystone and audits every change.
+    ("PATCH", "/api/security/workflow-policy"): RouteAccess(
+        "security.workflow_policy.update", UNSTABLE
+    ),
     # Owner dashboard only (handlers/telemetry_onboarding_step.py): counts one
     # finished first-run step; reads two closed names and stores nothing.
     ("POST", "/api/telemetry/onboarding-step"): RouteAccess(
