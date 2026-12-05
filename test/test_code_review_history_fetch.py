@@ -4,6 +4,8 @@ Jobs in `code-review.yml` and `pr-hygiene.yml` check out at `fetch-depth: 2` (a 
 fetch outlasts the timeout on a slow runner) and run `.github/scripts/code-review-history.sh`.
 After it, every git read must match a full clone with no further fetch. The cases build an
 origin with `refs/pull/<n>/merge` refs, run the step's real `run:` body, then cut `origin`.
+The probe-only mode Security Scope Review consumes is exercised against the same
+local upstream/fork graph.
 """
 
 from __future__ import annotations
@@ -100,6 +102,9 @@ class _Origin:
     def __init__(self, tmp: Path) -> None:
         self.tmp = tmp
         self.path = tmp / "origin"
+        # Fixture suites without a separate upstream still keep the probe local:
+        # this absent file URL makes its best-effort fetch fail immediately.
+        self.upstream_url = (tmp / "no-upstream").as_uri()
         gitconfig = tmp / "gitconfig"
         gitconfig.write_text(git_global_config_text(), encoding="utf-8")
         self.env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
@@ -172,6 +177,28 @@ def _world(tmp: Path) -> tuple[_Origin, list[dict]]:
     fork_point = o.commit({"src/base_only.py": "b = 1\n"})
     cases: list[dict] = []
 
+    # The upstream remote is a real second repository, not this fork's origin:
+    # pointing the probe at the fork would mistake an ordinary behind-main PR
+    # for a sync. It shares the fork point and then advances independently.
+    upstream_path = tmp / "upstream"
+    o.git("clone", "-q", "--no-local", str(o.path), str(upstream_path), cwd=tmp)
+
+    def commit_upstream(files: dict[str, str]) -> str:
+        for rel, body in files.items():
+            (upstream_path / rel).parent.mkdir(parents=True, exist_ok=True)
+            (upstream_path / rel).write_text(body, encoding="utf-8")
+            o.git("add", rel, cwd=upstream_path)
+        o.git("commit", "-q", "-m", "upstream", cwd=upstream_path)
+        return o.git("rev-parse", "HEAD", cwd=upstream_path).strip()
+
+    upstream_tip = commit_upstream({"src/upstream_only.py": "u = 1\n"})
+    upstream_tip = commit_upstream({"docs/upstream.md": "u\n"})
+    o.upstream_url = upstream_path.as_uri()
+    o.upstream_tip = upstream_tip
+    # A sync head carries upstream's commits in the fork repository, as a real
+    # sync branch does; the fork base stays at the older shared point.
+    o.git("fetch", "-q", str(upstream_path), "main:refs/remotes/upstream/main")
+
     o.branch("normal", fork_point)
     normal = o.commit({"website/src/App.tsx": "// app\nel.innerHTML = html\n"})
     cases.append({"name": "normal", "base_tip": fork_point, "parent": fork_point, "head": normal})
@@ -196,6 +223,38 @@ def _world(tmp: Path) -> tuple[_Origin, list[dict]]:
     # The event can carry a base.sha older than the merge ref's first parent.
     cases.append(
         {"name": "stale-base-sha", "base_tip": fork_point, "parent": moved, "head": behind}
+    )
+
+    # A sync head merges the upstream tip and carries the fork's conflict
+    # resolution on top of it. Its base is the fork's older sync point.
+    o.branch("sync", fork_point)
+    o.git("merge", "-q", "--no-ff", "-m", "sync upstream", upstream_tip)
+    sync_head = o.commit({"src/fork_delta.py": "s = 1\n"})
+    cases.append(
+        {
+            "name": "sync",
+            "base_tip": fork_point,
+            "parent": fork_point,
+            "head": sync_head,
+            "upstream_sha": upstream_tip,
+        }
+    )
+
+    # An ordinary branch can be older than the base's latest sync. Its head's
+    # upstream merge-base then differs in the BACKWARD direction, which must not
+    # be mistaken for a sync that moves the fork's upstream reference forward.
+    o.branch("main-synced", fork_point)
+    o.git("merge", "-q", "--no-ff", "-m", "base already synced", upstream_tip)
+    synced_base = o.commit({"src/base_after_sync.py": "b = 2\n"})
+    o.branch("ordinary-behind-sync", fork_point)
+    behind_sync_head = o.commit({"docs/ordinary.md": "ordinary\n"})
+    cases.append(
+        {
+            "name": "ordinary-behind-sync",
+            "base_tip": synced_base,
+            "parent": synced_base,
+            "head": behind_sync_head,
+        }
     )
 
     # A fork head is reachable only through refs/pull/<n>/head.
@@ -256,12 +315,85 @@ def _diff_base(
         "BASE_TIP": case["base_tip"],
         "HEAD_SHA": case["head"],
         "GITHUB_OUTPUT": str(out),
+        # Keep the probe deterministic and off the network. The fixture's
+        # upstream repository shares the fork point and then advances on its own.
+        "CODE_REVIEW_UPSTREAM_URL": o.upstream_url,
     }
     res = _run(o, work, script or step["run"], env)
     sha = dict(
         line.split("=", 1) for line in out.read_text(encoding="utf-8").splitlines() if "=" in line
     ).get("sha", "")
     return work, res, sha
+
+
+def _probe_only(o: _Origin, case: dict) -> tuple[subprocess.CompletedProcess, dict[str, str], Path]:
+    """Run the mode Security Scope Review uses from a full-history base checkout."""
+    o.clones += 1
+    work = o.tmp / f"probe-only-{case['name']}-{o.clones}"
+    o.git("init", "-q", str(work), cwd=o.tmp)
+    o.git("remote", "add", "origin", o.path.as_uri(), cwd=work)
+    o.git(
+        "fetch",
+        "-q",
+        "--no-tags",
+        "--filter=blob:none",
+        "origin",
+        case["base_tip"],
+        cwd=work,
+    )
+    o.git("checkout", "-q", "--force", "--detach", case["base_tip"], cwd=work)
+    out = o.tmp / f"out-{work.name}"
+    out.write_text("", encoding="utf-8")
+    res = _run(
+        o,
+        work,
+        "bash .github/scripts/code-review-history.sh",
+        {
+            "BASE_TIP": case["base_tip"],
+            "HEAD_SHA": case["head"],
+            "GITHUB_OUTPUT": str(out),
+            "UPSTREAM_PROBE_ONLY": "1",
+            "CODE_REVIEW_UPSTREAM_URL": o.upstream_url,
+        },
+    )
+    outputs = dict(
+        line.split("=", 1) for line in out.read_text(encoding="utf-8").splitlines() if "=" in line
+    )
+    return res, outputs, work
+
+
+def test_probe_only_names_the_moved_upstream_sync_point_without_the_merge_base_preload(
+    world,
+) -> None:
+    o, cases, _ = world
+    sync = next(c for c in cases if c["name"] == "sync")
+    res, outputs, work = _probe_only(o, sync)
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert outputs == {"upstream_sha": sync["upstream_sha"]}
+    assert "Diff base:" not in res.stdout
+    # The depth-1 tree fetch must not leave Security Scope Review's full-history
+    # base checkout shallow; the sync endpoint is an ancestor of the head.
+    assert o.git("rev-parse", "--is-shallow-repository", cwd=work).strip() == "false"
+    assert (
+        o.git("merge-base", sync["upstream_sha"], sync["head"], cwd=work).strip()
+        == sync["upstream_sha"]
+    )
+
+
+def test_probe_only_stays_empty_on_an_ordinary_pull_request(world) -> None:
+    o, cases, _ = world
+    normal = next(c for c in cases if c["name"] == "normal")
+    res, outputs, _ = _probe_only(o, normal)
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert outputs == {"upstream_sha": ""}
+
+
+def test_probe_only_stays_empty_when_the_head_is_behind_the_base_sync(world) -> None:
+    o, cases, _ = world
+    behind = next(c for c in cases if c["name"] == "ordinary-behind-sync")
+    res, outputs, _ = _probe_only(o, behind)
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert outputs == {"upstream_sha": ""}
 
 
 #: Every git read the four jobs make after the diff-base step; MB is the merge-base.
