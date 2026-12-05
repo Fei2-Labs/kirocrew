@@ -401,6 +401,50 @@ conflict_policy:
       missing there, the fix is an upstream PR, not a fork edit.
 
 divergences:
+  - id: wheel-copy-check-sync-base
+    what: |
+      `.github/scripts/code-review-history.sh` emits `upstream_sha` when a fork
+      pull request moves the upstream sync point forward. PR Hygiene's adopted
+      wheel-copy check then uses that commit as the name-status diff base, the
+      first pin-table revision, and the drift/ships probe reference instead of
+      the fork merge-base or base tip. Ordinary pull requests leave the output
+      empty and keep the pre-existing references.
+    why: |
+      A sync pull request's fork merge-base reaches thousands of upstream-gated
+      commits. Judging that aggregate again makes the gate demand app-repo
+      evidence for upstream's own history, while the fork's ancient pre-sync
+      base tip is not an honest drift reference. The upstream sync point is the
+      only reference that isolates the fork-authored delta; on upstream itself
+      the two sync points never differ, so the probe is inert there.
+    pinned_by: "test/test_adopted_wheel_copy_check.py (sync-mode replacement, drift-reference and fail-closed tests; PR Hygiene wiring test)"
+    decided: 2026-12-05
+
+  - id: security-scope-review-sync-base
+    what: |
+      Security Scope Review's credential-less `diffbase` job stages
+      `.github/scripts/code-review-history.sh` from the base commit and runs its
+      `UPSTREAM_PROBE_ONLY=1` mode. A valid, locally readable `upstream_sha`
+      replaces the event base as the left side of the surface diff and the
+      model's authentic patch; an absent, old, failed, malformed or unreadable
+      probe answer stays empty, so the lane uses the pre-existing wider base.
+      The 1 MB cap is unchanged. Probe-only mode skips the script's merge-base
+      object preload, which would otherwise download the upstream-sized diff
+      this adaptation exists to avoid.
+      This fork branch predates upstream's credential-less Stage-0 `diff` job
+      and `review_diff.py`, so `diffbase` is a narrow transitional job that
+      measures only the base. When that upstream shape arrives in a sync, carry
+      this same `upstream_sha` range selection into its base-owned diff build
+      step instead of dropping it; upstream's `diff` job is the permanent home.
+    why: |
+      A sync pull request aggregates thousands of upstream-gated commits, which
+      produced a 205 MB patch and hit the lane's intentional 1 MB fail-closed
+      cap. Those commits were already reviewed upstream, so the unreviewed
+      surface is the fork's delta on the moved upstream sync point. Keeping the
+      wide base on ordinary pull requests and on every probe failure preserves
+      the conservative review posture; the probe is inert on upstream itself.
+    pinned_by: "test/test_ai_review_workflows_scope_isolation.py::TestTheSameRepoUpstreamSyncBase; test/test_code_review_history_fetch.py probe-only and sync-history tests; test/test_workflow_bounded_checkout.py full-history shape"
+    decided: 2026-12-05
+
   - id: client-native-resume-capability-gate
     what: |
       `AcpClient._initialize_session` attempts native resume only when the

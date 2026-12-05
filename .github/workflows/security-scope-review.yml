@@ -53,6 +53,96 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # ── Stage 0: the upstream sync base, measured where there is nothing to reach ──
+  # A fork sync pull request carries thousands of upstream commits the upstream
+  # lanes already reviewed. The shared history probe names the upstream sync
+  # point for exactly that case, but running its ordinary merge-base object
+  # preload would download the upstream-sized diff this lane is trying not to
+  # read. The probe therefore has a mode that emits only `upstream_sha`. This
+  # job holds `contents: read` and nothing else: no `id-token`, so no AWS assume
+  # is possible, and no write scope. The copy that runs is the BASE COMMIT'S
+  # blob, never the pull request's. A base too old to carry the mode, or any
+  # probe failure, leaves the output empty and `generate` reviews the ordinary,
+  # wider diff rather than skipping the review.
+  diffbase:
+    name: Security scope diff base (no credential)
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository
+      && github.actor != 'dependabot[bot]'
+    runs-on: ${{ github.repository == 'kirodotdev/KiroCrew' && 'kirocrew-linux-4-core' || 'ubuntu-latest' }}
+    permissions:
+      contents: read
+    continue-on-error: true
+    timeout-minutes: 20
+    outputs:
+      upstream_sha: ${{ steps.probe.outputs.upstream_sha }}
+    steps:
+      # The trusted BASE, as in `generate`: the head arrives as objects only and
+      # is never checked out, so no file the pull request commits lands here.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+
+      # The copy that runs is the BASE COMMIT'S blob, never the pull request's;
+      # the bootstrap and failure answers are both the standard wider base.
+      - name: Resolve the upstream sync base (base-owned probe)
+        id: probe
+        env:
+          BASE_TIP: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          UPSTREAM_PROBE_ONLY: "1"
+        run: |
+          set -uo pipefail
+          probe=.github/scripts/code-review-history.sh
+          use_standard_base() {
+            echo "upstream_sha=" >> "$GITHUB_OUTPUT"
+          }
+          if ! listed="$(git ls-tree --name-only "$BASE_TIP" -- "$probe")"; then
+            echo "::warning::Could not read the base commit's tree for $probe; using the standard diff base."
+            use_standard_base
+            exit 0
+          fi
+          if [ -z "$listed" ]; then
+            echo "$probe is absent on the base commit; using the standard diff base."
+            use_standard_base
+            exit 0
+          fi
+          staged_dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/scope-history.XXXXXX")"
+          staged="$staged_dir/code-review-history.sh"
+          if ! git show "$BASE_TIP:$probe" > "$staged" || [ ! -s "$staged" ]; then
+            echo "::warning::$probe is on the base commit but could not be read; using the standard diff base."
+            use_standard_base
+            exit 0
+          fi
+          # Bases predating the probe-only mode still carry the expensive
+          # preload form of this script. Feature-detect rather than run that
+          # form here: the bootstrap answer is the base this lane always used.
+          if ! grep -q 'UPSTREAM_PROBE_ONLY' "$staged"; then
+            echo "$probe on the base commit predates UPSTREAM_PROBE_ONLY; using the standard diff base."
+            use_standard_base
+            exit 0
+          fi
+          probe_output="$staged_dir/probe-output"
+          : > "$probe_output"
+          if ! GITHUB_OUTPUT="$probe_output" CODE_REVIEW_UPSTREAM_URL= bash "$staged"; then
+            echo "::warning::The base-owned upstream sync probe failed; using the standard diff base."
+            use_standard_base
+            exit 0
+          fi
+          upstream="$(sed -n 's/^upstream_sha=//p' "$probe_output" | tail -n 1)"
+          if [ -n "$upstream" ] && ! printf '%s\n' "$upstream" | grep -Eq '^[0-9a-f]{40}$'; then
+            echo "::warning::The base-owned upstream sync probe produced a malformed upstream_sha; using the standard diff base."
+            upstream=""
+          fi
+          if [ -n "$upstream" ] && ! git cat-file -e "$upstream^{commit}" 2>/dev/null; then
+            echo "::warning::The upstream sync point $upstream is not readable in this checkout; using the standard diff base."
+            upstream=""
+          fi
+          echo "upstream_sha=$upstream" >> "$GITHUB_OUTPUT"
+
   # ── Stage 1 of 4: the model's half ───────────────────────────────────────────
   # Proposes candidates and emits the review. Publishes no verdict and no comment:
   # both belong to the deterministic stages below.
@@ -64,7 +154,8 @@ jobs:
   # under review, which the reviewer holds `Write` over. That is an
   # attacker-writable program beside a live credential, so validation, the
   # credential-shape probe and the outbound scrub all happen in `validate`, which
-  # holds nothing worth reaching.
+  # holds nothing worth reaching. The upstream-sync probe is not an exception: it
+  # runs in `diffbase`, which has no `id-token` grant.
   generate:
     name: Security scope candidates (Opus 5.5)
     # NOT routed to the CodeBuild fleet. The write fence two steps below
@@ -82,16 +173,22 @@ jobs:
     # fleet, so this exclusion stands unchanged; the fork lane already runs
     # this identical fence on this same group.
     #
-    # Of the four jobs in either lane, only `generate` holds `id-token: write`,
-    # so only `generate` assumes the Bedrock role. `generate` and `publish` have
-    # no `paths:` filter, so every pull-request event that is not superseded
-    # draws at least two jobs from this definition's cap, which the review
+    # Of the jobs in either lane, only `generate` holds `id-token: write`, so
+    # only `generate` assumes the Bedrock role. `diffbase`, `generate` and
+    # `publish` have no `paths:` filter, so a same-repo pull-request event that
+    # is not superseded draws three jobs from this definition's cap (two for a
+    # fork or Dependabot PR, where `diffbase` is skipped), which the review
     # lanes also draw on.
     #
     # Targeted by LABEL, not `group:`: this workflow fires on `pull_request`,
     # so a contributor's own fork runs it in a repository no organization
     # group admits.
     runs-on: ${{ github.repository == 'kirodotdev/KiroCrew' && 'kirocrew-linux-4-core' || 'ubuntu-latest' }}
+    # `!cancelled()`, not the implicit `success()`: `diffbase` is skipped on a
+    # fork or Dependabot PR and may fail, and this job must still resolve the
+    # scope and the override in both cases, with the standard wide diff base.
+    needs: diffbase
+    if: ${{ !cancelled() }}
     # OIDC for Bedrock, and read-only on the PR: this stage proposes candidates and
     # posts nothing.
     permissions:
@@ -199,6 +296,7 @@ jobs:
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          UPSTREAM_SYNC_SHA: ${{ needs.diffbase.outputs.upstream_sha }}
           FORCED: ${{ contains(github.event.pull_request.labels.*.name, 'security-scope-review') }}
         run: |
           set -uo pipefail
@@ -259,11 +357,20 @@ jobs:
           # failure produced an empty `touched`, which the `else` writes as
           # `in_scope=false` -- "measured, nothing here" over a run that measured
           # nothing. Keep the status separate from the output, and say which it was.
+          #
+          # Ordinary pull requests diff exactly the pre-existing range. A sync
+          # pull request instead starts at the upstream sync point the base-owned
+          # probe named, so upstream's already-reviewed commits do not decide
+          # whether this lane arms.
+          diff_base="$BASE_SHA"
+          if [ -n "$UPSTREAM_SYNC_SHA" ]; then
+            diff_base="$UPSTREAM_SYNC_SHA"
+          fi
           rc=0
-          touched="$(git diff --name-only "$BASE_SHA...$HEAD_SHA" -- \
+          touched="$(git diff --name-only "$diff_base...$HEAD_SHA" -- \
             ${surface[@]+"${surface[@]}"} 2>&1)" || rc=$?
           if [ "$rc" -ne 0 ]; then
-            echo "::error::could not diff $BASE_SHA...$HEAD_SHA against the review surface, so whether this change touches it is unknown. Failing closed rather than answering \`false\`. git said: $touched"
+            echo "::error::could not diff $diff_base...$HEAD_SHA against the review surface, so whether this change touches it is unknown. Failing closed rather than answering \`false\`. git said: $touched"
             exit 1
           fi
           if [ -n "$touched" ]; then
@@ -433,6 +540,7 @@ jobs:
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          UPSTREAM_SYNC_SHA: ${{ needs.diffbase.outputs.upstream_sha }}
           PATCH: ${{ runner.temp }}/authentic.patch
         run: |
           set -uo pipefail
@@ -447,11 +555,19 @@ jobs:
             echo "::error::head SHA $HEAD_SHA not present after fetch; failing closed."
             exit 1
           fi
+          # Ordinary pull requests diff exactly the pre-existing range. A sync
+          # pull request starts at the upstream sync point instead, so the model
+          # reviews the fork's delta on upstream rather than upstream's own
+          # already-reviewed history. The 1 MB cap below is unchanged.
+          diff_base="$BASE_SHA"
+          if [ -n "$UPSTREAM_SYNC_SHA" ]; then
+            diff_base="$UPSTREAM_SYNC_SHA"
+          fi
           # Written under RUNNER_TEMP, never into the workspace: the reviewed tree
           # is checked out here, and a PR-planted symlink at a workspace path
           # would redirect this write.
           rm -f "$PATCH"
-          git diff --no-color "$BASE_SHA...$HEAD_SHA" > "$PATCH"
+          git diff --no-color "$diff_base...$HEAD_SHA" > "$PATCH"
           # The same 1 MB cap the fork lane fails closed on: a diff too large to
           # review must not read as a review that found nothing.
           if [ "$(wc -c < "$PATCH" 2>/dev/null || echo 0)" -gt 1000000 ]; then
