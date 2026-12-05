@@ -18,10 +18,19 @@ envelope ``[Worker report]``).
   wakes nobody.
 
 The same flush delivers a moved crewmate's one upgrade notice first
-(:mod:`kiro_crew.mate_upgrade_notice`), and the notice a thread owes once its
+(:mod:`kiro_crew.mate_upgrade_notice`), the notice a thread owes once its
 crewmate is set to another agent than the thread runs
-(:func:`offer_rebind_notice`). Per-gateway state lives on the dashboard state
-object, never in module globals.
+(:func:`offer_rebind_notice`), then what the user did with the crewmate's
+cards and commands (:func:`queue_user_action`,
+:mod:`kiro_crew.dashboard.mate_user_actions`) as one ``[User action]`` turn,
+then the reports, then the refs installed apps sent while the thread was busy
+(:func:`app_wakes`, written by :mod:`kiro_crew.dashboard.app_bot_wake`) as one
+turn with crew-log actor ``app``, so app wakes never hold a report back.
+After a person's Stop (:func:`hold_after_stop`) the flush starts nothing until
+the next turn starts in the thread (a person's message, a scheduled check-in, a
+cron or patrol turn, a queued entry; :func:`release_stop_hold`), and that turn's
+end delivers what was held.
+Per-gateway state lives on the dashboard state object, never in module globals.
 """
 
 from __future__ import annotations
@@ -212,6 +221,7 @@ def report_prompt(
     *,
     manual: bool | None = None,
     worker_spec: dict[str, Any] | None = None,
+    sign_ins: dict[str, tuple[list[str], str]] | None = None,
 ) -> str:
     """The hidden turn that hands crewmate *member* its workers' latest replies.
 
@@ -220,9 +230,12 @@ def report_prompt(
     when not given it is read here (a config read), and no crewmate named reads
     as off. The wake loop reads it off the event loop and passes it in, and with
     it *member*'s *worker_spec*, which picks the servers a report names as ones
-    its worker could not use (``mate_capability_catalog.unusable_line``).
+    its worker could not use (``mate_capability_catalog.unusable_line``), and
+    *sign_ins* (:func:`_sign_ins`): per worker key, the servers that wait for a
+    person to sign in and where that person does it, one line under that report
+    (``mate_capability_catalog.sign_in_line``).
     """
-    from kiro_crew.mate_capability_catalog import unusable_line
+    from kiro_crew.mate_capability_catalog import sign_in_line, unusable_line
 
     if manual is None:
         from kiro_crew import crewmate_dynamic_capabilities
@@ -256,6 +269,9 @@ def report_prompt(
         unusable = unusable_line(worker_spec or {}, report.get("unusable") or {})
         if unusable:
             lines.append(unusable)
+        names, where = (sign_ins or {}).get(report["key"], ([], ""))
+        if names:
+            lines.append(sign_in_line(names, where))
         lines.append("")
     lines.append(_GUIDANCE)
     return "\n".join(lines)
@@ -272,6 +288,73 @@ def _worker_spec(member: str) -> dict[str, Any]:
         return {}
 
 
+def _sign_in_told(state: Any) -> dict[str, set[str]]:
+    """Per Bot thread, the servers a wake already named as waiting for a sign-in.
+
+    A server is named once per thread, until a worker session of that Bot reports
+    it ready (:func:`_record_report`). Held in memory: a restart names it again.
+    """
+    told = getattr(state, "_mate_sign_in_told", None)
+    if not isinstance(told, dict):
+        told = {}
+        state._mate_sign_in_told = told
+    return told
+
+
+def _sign_ins(
+    state: Any, thread_key: str, reports: list[dict[str, Any]], worker_spec: dict[str, Any]
+) -> dict[str, list[str]]:
+    """Per worker key, the servers its report names as waiting for a sign-in, not yet told.
+
+    Only servers *worker_spec* mounts (``mate_capability_catalog.sign_in_servers``),
+    each once across *reports*: one sign-in serves every worker of the Bot, since a
+    remote server's sign-in is kept per url, not per session. Only a worker with a
+    chat on this gateway, the place the owner signs in: a scheduled run's report
+    (``note_cron_result``) has none and keeps the plain unusable line. No I/O.
+    """
+    from kiro_crew.mate_capability_catalog import sign_in_servers
+
+    told = _sign_in_told(state).get(thread_key, set())
+    seen: set[str] = set()
+    out: dict[str, list[str]] = {}
+    for report in reports:
+        if state.get_slot(report["key"]) is None:
+            continue
+        names = [
+            name
+            for name in sign_in_servers(worker_spec, report.get("unusable") or {})
+            if name not in told and name not in seen
+        ]
+        if names:
+            seen.update(names)
+            out[report["key"]] = names
+    return out
+
+
+def _sign_in_where(keys: list[str]) -> dict[str, str]:
+    """Per worker key, where its owner signs in: the worker chat's dashboard link. Blocking.
+
+    The link is built like the code channel board's (``board.links.link_builder``):
+    the configured dashboard origin, or the tunnel when ``slack.use_tunnel_url`` opts
+    in, and NEVER a click token, because the wake's reply is mirrored to a Slack
+    thread or Discord DM other people may read. It opens the chat only for someone
+    already signed in to the dashboard. With no configured origin the chat is named
+    by its session key instead.
+    """
+    from kiro_crew.slack.code_channels.board.links import link_builder
+
+    link = link_builder()
+    where: dict[str, str] = {}
+    for key in keys:
+        url = link(key)
+        where[key] = (
+            crewmate_prompts.fill("worker_report.sign_in_link", url=url)
+            if url
+            else crewmate_prompts.fill("worker_report.sign_in_key", key=key)
+        )
+    return where
+
+
 def _pending(state: Any) -> dict[str, dict[str, dict[str, Any]]]:
     pending = getattr(state, "_mate_wakes", None)
     if not isinstance(pending, dict):
@@ -286,6 +369,37 @@ def _tasks(state: Any) -> dict[str, asyncio.Task[Any]]:
         tasks = {}
         state._mate_wake_tasks = tasks
     return tasks
+
+
+def app_wakes(state: Any) -> dict[str, dict[str, list[str]]]:
+    """App wakes waiting on each thread: thread key -> app name -> refs, in arrival order."""
+    wakes = getattr(state, "_mate_app_wakes", None)
+    if not isinstance(wakes, dict):
+        wakes = {}
+        state._mate_app_wakes = wakes
+    return wakes
+
+
+def _take_app_refs(state: Any, key: str, taken: dict[str, list[str]]) -> None:
+    """Remove *taken*'s refs from *key*'s held wakes, keeping any that arrived since."""
+    held = app_wakes(state).get(key)
+    if not held:
+        return
+    for app, refs in taken.items():
+        left = [r for r in held.get(app, []) if r not in refs]
+        if left:
+            held[app] = left
+        else:
+            held.pop(app, None)
+    if not held:
+        app_wakes(state).pop(key, None)
+
+
+def _put_back_app_refs(state: Any, key: str, refs_by_app: dict[str, list[str]]) -> None:
+    """Hold *refs_by_app* on *key* again, ahead of any ref that arrived since."""
+    held = app_wakes(state).setdefault(key, {})
+    for app, refs in refs_by_app.items():
+        held[app] = refs + [r for r in held.get(app, []) if r not in refs]
 
 
 def _notices(state: Any) -> set[str]:
@@ -345,6 +459,51 @@ def offer_rebind_notice(state: Any, slot: Any, agent: str, recorded_agent: str) 
     schedule_flush(state, slot.key)
 
 
+def _user_actions(state: Any) -> dict[str, list[str]]:
+    """Each thread's queued ``[User action]`` lines (:mod:`mate_user_actions`), oldest first."""
+    queued = getattr(state, "_mate_user_actions", None)
+    if not isinstance(queued, dict):
+        queued = {}
+        state._mate_user_actions = queued
+    return queued
+
+
+def _user_action_drops(state: Any) -> dict[str, int]:
+    """How many of each thread's oldest ``[User action]`` lines the cap let go."""
+    drops = getattr(state, "_mate_user_action_drops", None)
+    if not isinstance(drops, dict):
+        drops = {}
+        state._mate_user_action_drops = drops
+    return drops
+
+
+def queue_user_action(state: Any, key: str, line: str, *, once: bool = False) -> bool:
+    """Queue *line* for crewmate thread *key* and schedule its delivery.
+
+    Delivered with every other line queued by then as one hidden turn once the
+    thread is idle (:func:`_flush`): a busy thread is never steered. At most
+    ``mate_user_actions.MAX_PENDING_LINES`` lines wait; the oldest is dropped, and
+    the count of dropped lines is said once in that turn.
+    With *once*, a line already waiting on that thread is not queued a second time.
+    """
+    from kiro_crew.dashboard.mate_user_actions import MAX_PENDING_LINES
+
+    slot = state.get_slot(key)
+    if slot is None or not is_crewmate_thread(slot) or not line:
+        return False
+    lines = _user_actions(state).setdefault(key, [])
+    if once and line in lines:
+        return True
+    lines.append(line)
+    over = len(lines) - MAX_PENDING_LINES
+    if over > 0:
+        del lines[:over]
+        drops = _user_action_drops(state)
+        drops[key] = drops.get(key, 0) + over
+    schedule_flush(state, key)
+    return True
+
+
 def _notice_checked(state: Any) -> set[str]:
     checked = getattr(state, "_mate_notice_checked", None)
     if not isinstance(checked, set):
@@ -363,7 +522,11 @@ async def offer_upgrade_notice(state: Any, slot: Any) -> bool:
     if not is_crewmate_thread(slot) or slot.key in _notice_checked(state):
         return False
     _notice_checked(state).add(slot.key)
-    from kiro_crew.mate_upgrade_notice import claim_kept_notice, claim_notice_prompt
+    from kiro_crew.mate_upgrade_notice import (
+        claim_kept_notice,
+        claim_notice_prompt,
+        claim_policy_notice,
+    )
 
     binding = await asyncio.to_thread(members_mod.read_dm_binding_for_slot, slot.key)
     slug = members_mod.slug_from_dm_slot_key(slot.key)
@@ -373,14 +536,38 @@ async def offer_upgrade_notice(state: Any, slot: Any) -> bool:
     if prompt:
         _notices(state).add(slot.key)
         _notice_prompts(state)[slot.key] = prompt
-    else:
-        # Not moved: a crewmate the migration left where it was says why, once.
+    # Owed when a start put back the restrictions an earlier upgrade dropped
+    # (``mate_policy_repair``); delivered after a moved notice still owed, which
+    # it corrects. Else a crewmate the migration left where it was says why, once.
+    kept, held = await asyncio.to_thread(claim_policy_notice, slug, slot.agent)
+    if held:
+        _notify_held(state, slot.agent)
+    if not kept and not prompt:
         kept = await asyncio.to_thread(claim_kept_notice, slug, slot.agent)
-        if not kept:
-            return False
+    if kept:
         _kept_notices(state)[slot.key] = kept
+    elif not prompt:
+        return False
     schedule_flush(state, slot.key)
     return True
+
+
+def _notify_held(state: Any, name: str) -> None:
+    """Put one bell note for Bot *name* whose limits now ask a person, and keep asking."""
+    from urllib.parse import quote
+
+    try:
+        state.notify(
+            "agent",
+            "A Bot now asks before some actions",
+            f"Some limits set for {name} could not be applied as written. It now asks "
+            "you before each action they cover, and it keeps asking. Approve or decline "
+            "each one when it asks.",
+            url=f"/members?member={quote(name, safe='')}",
+            i18n={"id": "bot_limits_held", "params": {"name": name}},
+        )
+    except Exception:  # noqa: BLE001 - the chat notice still carries it
+        logger.warning("held-limits bell note failed for %r", name, exc_info=True)
 
 
 async def offer_upgrade_notices(state: Any) -> None:
@@ -394,6 +581,39 @@ async def offer_upgrade_notices(state: Any) -> None:
             )
 
 
+def _stop_holds(state: Any) -> set[str]:
+    """Threads a person stopped from the dashboard, until the next turn starts in one."""
+    holds = getattr(state, "_mate_stop_holds", None)
+    if not isinstance(holds, set):
+        holds = set()
+        state._mate_stop_holds = holds
+    return holds
+
+
+def hold_after_stop(state: Any, slot: Any) -> None:
+    """A person pressed Stop on *slot*: a crewmate thread starts no wake turn for now."""
+    if is_crewmate_thread(slot):
+        _stop_holds(state).add(slot.key)
+
+
+def release_stop_hold(state: Any, key: str) -> None:
+    """A new turn starts in thread *key*: end its hold, schedule the delivery for that turn's end.
+
+    The flush waits on that turn whatever its depth, as on any busy thread
+    (:func:`_flush`); an upgrade or kept notice keeps its own rule, the next idle
+    turn end. A thread that held nothing starts no task.
+    """
+    holds = _stop_holds(state)
+    if key in holds:
+        holds.remove(key)
+        schedule_flush(state, key)
+
+
+def stop_held(state: Any, key: str) -> bool:
+    """Whether a person's Stop holds thread *key* (:func:`hold_after_stop`)."""
+    return key in _stop_holds(state)
+
+
 def _idle(slot: Any) -> bool:
     return not slot.running and not getattr(slot, "_queue", None)
 
@@ -405,10 +625,15 @@ async def _flush(state: Any, key: str) -> None:
     while True:
         slot = state.get_slot(key)
         reports = _pending(state).get(key)
+        apps = app_wakes(state).get(key)
+        actions = _user_actions(state).get(key)
         owed = (
-            key in _notices(state) or key in _kept_notices(state) or key in _rebind_notices(state)
+            key in _notices(state)
+            or key in _kept_notices(state)
+            or key in _rebind_notices(state)
+            or bool(apps)
         )
-        if not (reports or owed) or slot is None or not is_crewmate_thread(slot):
+        if not (reports or owed or actions) or slot is None or not is_crewmate_thread(slot):
             # Nothing to say, or the thread is gone: what is pending stays, and
             # the thread's next turn end schedules this again.
             return
@@ -416,6 +641,10 @@ async def _flush(state: Any, key: str) -> None:
             # A restart cuts the worker whose turn end brought us here; a wake
             # started now would be cut too and leave the crewmate's thread
             # reading as interrupted. Nothing is popped.
+            return
+        if stop_held(state, key):
+            # A person stopped this thread: all of it waits for the end of the
+            # next turn that starts in it.
             return
         if _idle(slot) and key in _notices(state):
             # The upgrade notice goes first, as its own turn; the loop then
@@ -434,6 +663,53 @@ async def _flush(state: Any, key: str) -> None:
         if _idle(slot) and key in _rebind_notices(state):
             dispatch_hidden_turn(state, slot, _rebind_notices(state).pop(key), human_seen=False)
             logger.info("rebind notice started on %s", key)
+            continue
+        if _idle(slot) and actions:
+            # What the user did with the crewmate's cards or commands: its own
+            # turn, before any worker report, so a report never reads as news
+            # the user's answer already made stale.
+            from kiro_crew.dashboard.mate_user_actions import prompt as user_action_prompt
+
+            _user_actions(state).pop(key, None)
+            not_listed = _user_action_drops(state).pop(key, 0)
+            dispatch_hidden_turn(
+                state, slot, user_action_prompt(actions, not_listed), human_seen=False
+            )
+            logger.info("user action note started on %s (%d line(s))", key, len(actions))
+            continue
+        if _idle(slot) and apps and not reports:
+            # Waiting reports go first (below), so a steady run of app wakes
+            # cannot hold a worker's report back.
+            from kiro_crew.dashboard.app_bot_wake import still_granted, wake_prompt
+
+            # A ref held while the Bot was busy goes only to an app that still holds
+            # `wake` and this Bot now: the grant files are read off the loop.
+            # The read runs on a copy: a wake that arrives meanwhile is added to the
+            # live entry, stays there, and is checked on the next pass.
+            slug = members_mod.slug_from_dm_slot_key(key) or ""
+            snapshot = {app: list(refs) for app, refs in apps.items()}
+            granted = await asyncio.to_thread(still_granted, slug, snapshot)
+            if (
+                state.get_slot(key) is not slot
+                or not is_crewmate_thread(slot)
+                or getattr(slot, "is_closing", False)
+                or stop_held(state, key)
+            ):
+                # The same fence as the report turn below: the thread was closed,
+                # replaced or stopped during the read, so nothing starts and the refs stay.
+                return
+            _take_app_refs(state, key, snapshot)
+            dropped = sorted(set(snapshot) - set(granted))
+            if dropped:
+                logger.info("app wake on %s dropped for %s: no longer granted", key, dropped)
+            if not granted:
+                continue
+            if not _idle(slot):
+                _put_back_app_refs(state, key, granted)
+                continue
+            apps = granted
+            dispatch_hidden_turn(state, slot, wake_prompt(apps), human_seen=False, actor="app")
+            logger.info("app wake started on %s (%s)", key, ", ".join(sorted(apps)))
             continue
         # The Dashboard line reads the page store: off the loop, before the idle check.
         slug = (members_mod.slug_from_dm_slot_key(key) or "") if reports else ""
@@ -456,18 +732,37 @@ async def _flush(state: Any, key: str) -> None:
         worker_spec = None
         if reports and any(r.get("unusable") for r in reports.values()):
             worker_spec = await asyncio.to_thread(_worker_spec, slot.agent)
+        # A server waiting for a sign-in gets where its owner signs in: the
+        # link reads the config, so it is built off the loop too.
+        sign_in_names = (
+            _sign_ins(state, key, list(reports.values()), worker_spec)
+            if reports and worker_spec
+            else {}
+        )
+        sign_in_where = (
+            await asyncio.to_thread(_sign_in_where, list(sign_in_names)) if sign_in_names else {}
+        )
+        if sign_in_names and (
+            not reports
+            or _sign_ins(state, key, list(reports.values()), worker_spec or {}) != sign_in_names
+        ):
+            # A worker's report changed during the read (it signed in, or a new
+            # one arrived): build the lines again from what is held now.
+            continue
         if (slug or gap or worker_spec is not None) and (
             state.get_slot(key) is not slot
             or not is_crewmate_thread(slot)
             or getattr(slot, "is_closing", False)
+            or stop_held(state, key)
         ):
-            # The thread was closed or replaced during the read: no wake on it, and
-            # what is pending stays for the thread's next turn end.
+            # The thread was closed, replaced or stopped during the read: no wake on
+            # it, and what is pending stays for the thread's next turn end.
             return
-        # A rebind notice is offered from inside the thread's own turn, so its
-        # flush waits for that turn to end; the other notices wait for a later
-        # turn end to schedule them again.
-        if not reports and key not in _rebind_notices(state):
+        # A rebind notice is offered from inside the thread's own turn, and the
+        # turn-end tail schedules app wakes before that turn has released the
+        # slot, so both wait for the turn to end; the other notices wait for a
+        # later turn end to schedule them again.
+        if not reports and not apps and not actions and key not in _rebind_notices(state):
             return
         if reports and _idle(slot):
             _pending(state).pop(key, None)
@@ -476,12 +771,21 @@ async def _flush(state: Any, key: str) -> None:
                 slot,
                 with_page(
                     report_prompt(
-                        list(reports.values()), slot.agent, manual=manual, worker_spec=worker_spec
+                        list(reports.values()),
+                        slot.agent,
+                        manual=manual,
+                        worker_spec=worker_spec,
+                        sign_ins={
+                            worker: (names, sign_in_where.get(worker, ""))
+                            for worker, names in sign_in_names.items()
+                        },
                     ),
                     page,
                 ),
                 human_seen=False,
             )
+            for names in sign_in_names.values():
+                _sign_in_told(state).setdefault(key, set()).update(names)
             logger.info("worker report woke %s (%d worker(s))", key, len(reports))
             return
         task = getattr(slot, "task", None)
@@ -548,6 +852,12 @@ def _record_report(
         "turns": (prior["turns"] + 1) if prior else 1,
         "unusable": session_unusable(mcp_report),
     }
+    # A server this worker's session reports ready is signed in: a later
+    # sign-in it waits for is news again.
+    ready = (mcp_report or {}).get("ready")
+    told = _sign_in_told(state).get(thread_key)
+    if told and isinstance(ready, list):
+        told.difference_update(name for name in ready if isinstance(name, str))
     schedule_flush(state, thread_key)
 
 
@@ -559,13 +869,22 @@ def _is_jobs_own_cron_key(job: Any, session_key: str) -> bool:
     )
 
 
-async def note_cron_result(state: Any, job: Any, session_key: str, reply_text: str) -> bool:
+async def note_cron_result(
+    state: Any,
+    job: Any,
+    session_key: str,
+    reply_text: str,
+    *,
+    mcp_report: dict[str, Any] | None = None,
+) -> bool:
     """Report a crewmate's scheduled turn to its thread, as one of its workers. Never raises.
 
     The caller decides the result CHANGED; this decides whose it is, from
     attested state only: *session_key* is *job*'s own ``cron:`` key, its capture
     names ``job.member_id``, and the turn ran on that crewmate's worker. Then it
-    takes the worker path. Returns whether a report was recorded.
+    takes the worker path, with *mcp_report* (the cron session's own MCP report
+    payload, :func:`provider_mcp_payload`) standing in for the worker slot's.
+    Returns whether a report was recorded.
     """
     try:
         member = getattr(job, "member_id", "") or ""
@@ -593,11 +912,27 @@ async def note_cron_result(state: Any, job: Any, session_key: str, reply_text: s
         if thread is None or not is_crewmate_thread(thread):
             return False
         title = crewmate_prompts.fill("worker_report.cron_title", name=getattr(job, "name", ""))
-        _record_report(state, thread.key, session_key, title, reply_text or "")
+        _record_report(state, thread.key, session_key, title, reply_text or "", mcp_report)
         return True
     except Exception:
         logger.warning("cron report for %s failed", session_key, exc_info=True)
         return False
+
+
+def provider_mcp_payload(provider: Any) -> dict[str, Any] | None:
+    """*provider*'s own session MCP report payload, or None. Never raises.
+
+    Read through the declared ``LLMProvider.mcp_session_report`` contract; a
+    provider that keeps no report, one whose read fails, and a payload that is
+    not a dict all read as no report.
+    """
+    try:
+        report = provider.mcp_session_report() if provider is not None else None
+        payload = report.payload() if report is not None else None
+    except Exception:  # noqa: BLE001 - a missing report is never worth a lost wake
+        logger.debug("Failed to read the session MCP report", exc_info=True)
+        return None
+    return payload if isinstance(payload, dict) else None
 
 
 def note_turn_end(
@@ -614,7 +949,10 @@ def note_turn_end(
     pending for it.
     """
     try:
-        quiet = quiet_end and not (reply_text or "").strip()
+        from kiro_crew.messaging.driver import strip_steering_markers
+
+        # A steer ack is protocol, so a quiet end that folded a steer is still quiet.
+        quiet = quiet_end and not strip_steering_markers(reply_text or "").strip()
         creator = reporting_creator(state, slot) if reply_text is not None and not quiet else None
         if creator is not None:
             _record_report(
@@ -628,6 +966,8 @@ def note_turn_end(
         elif is_crewmate_thread(slot):
             if (
                 _pending(state).get(slot.key)
+                or app_wakes(state).get(slot.key)
+                or _user_actions(state).get(slot.key)
                 or slot.key in _notices(state)
                 or slot.key in _kept_notices(state)
                 or slot.key in _rebind_notices(state)

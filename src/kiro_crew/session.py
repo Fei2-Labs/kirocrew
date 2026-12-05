@@ -60,7 +60,7 @@ from kiro_crew.acp_backends import selectable_backends  # noqa: F401
 from kiro_crew.agent import kiro_agents_dir_path
 from kiro_crew.agent_discovery import _read_agent_spec, spec_model
 from kiro_crew.agent_sdk.backend_identity import is_claude_backend_name
-from kiro_crew.agent_sdk.backends import model_registry_namespace
+from kiro_crew.agent_sdk.backends import model_registry_namespace  # noqa: F401
 from kiro_crew.agent_sdk.drivers.acp import resolve_pin_spelling_on
 from kiro_crew.agent_spec_format import iter_agent_spec_files
 from kiro_crew.cold_start_sizing import (
@@ -273,6 +273,19 @@ def _is_claude_backend(provider: Any) -> bool:
     return is_claude_backend_name(backend)
 
 
+def _provider_model_id_namespace(provider: Any) -> str:
+    """The model-id namespace of the harness *provider* drives.
+
+    Read as ``SessionCapabilities.model_id_namespace`` of the backend id the
+    provider's client carries, so a provider with no client, or a client naming
+    no backend, answers the native ``acp`` namespace.
+    """
+    from kiro_crew.agent_sdk.capabilities import capabilities_for
+
+    backend = getattr(getattr(provider, "client", provider), "backend", "") or ""
+    return capabilities_for(backend).model_id_namespace
+
+
 def _provider_label(provider: Any) -> str:
     """Backend identity key for *provider* — see ``providers.acp.provider_label``.
 
@@ -459,9 +472,7 @@ class SessionManager:
                 namespace,
                 advertised=advertised,
             ),
-            provider_model_namespace=lambda provider: model_registry_namespace(
-                getattr(getattr(provider, "client", provider), "backend", "") or ""
-            ),
+            provider_model_namespace=lambda provider: _provider_model_id_namespace(provider),
             resolve_pin_spelling=lambda model, advertised, provider: resolve_pin_spelling_on(
                 model,
                 advertised,
@@ -607,6 +618,7 @@ class SessionManager:
     get_pid = _claims.get_pid
     _reacquire_and_validate = _claims._reacquire_and_validate
     _evict_stale_session = _claims._evict_stale_session
+    recycle_if_sandbox_tightened = _claims.recycle_if_sandbox_tightened
     _get_session_agent = _claims._get_session_agent
     _parent_runtime_kwargs = _claims._parent_runtime_kwargs
     parent_work_scratch_dir = _claims.parent_work_scratch_dir
@@ -653,6 +665,7 @@ class SessionManager:
     is_busy = _claims.is_busy
     touch = _claims.touch
     enqueue = _claims.enqueue
+    has_queued = _claims.has_queued
     dequeue = _claims.dequeue
     cancel_queued = _claims.cancel_queued
     is_cancelled = _claims.is_cancelled
@@ -663,6 +676,7 @@ class SessionManager:
     get_approval_policy = _claims.get_approval_policy
     approval_revocation = _claims.approval_revocation
     get_agent = _claims.get_agent
+    starting_agent = _claims.starting_agent
     get_agent_selection = _claims.get_agent_selection
     set_approval_policy = _claims.set_approval_policy
     # -- Background, warm-pool and companion runtimes (session_parts.runtimes).
@@ -731,6 +745,7 @@ class SessionManager:
     first_turn_history_owed_pending = _turn_context.first_turn_history_owed_pending
     unlanded_marker_pending = _turn_context.unlanded_marker_pending
     consume_first_turn_history_owed = _turn_context.consume_first_turn_history_owed
+    note_session_head = _turn_context.note_session_head
     consume_replay_suppression = _turn_context.consume_replay_suppression
     _consume_persisted_replay_suppression = _turn_context._consume_persisted_replay_suppression
     suppress_replay_persistently = _turn_context.suppress_replay_persistently
@@ -751,6 +766,7 @@ class SessionManager:
     set_slack_paused = _links.set_slack_paused
     is_slack_paused = _links.is_slack_paused
     get_session_for_thread = _links.get_session_for_thread
+    slack_thread_owners = _links.slack_thread_owners
     channel_key_for_stem = _links.channel_key_for_stem
     set_mirror_link = _links.set_mirror_link
     get_mirror_link = _links.get_mirror_link
@@ -795,6 +811,7 @@ class SessionManager:
     teardown_scope = _teardown.teardown_scope
     tearing_down = _teardown.tearing_down
     set_child_teardown_handler = _teardown.set_child_teardown_handler
+    shared_session_keys_on_pid = _teardown.shared_session_keys_on_pid
     set_recycle_callback = _teardown.set_recycle_callback
     _fire_recycle_callback = _teardown._fire_recycle_callback
     remove = _teardown.remove
@@ -870,6 +887,7 @@ class SessionManager:
         self,
         cfg: KiroCrewConfig,
         provider_factory: ProviderFactory | None = None,
+        session_map: SessionMap | None = None,
     ):
         self._cfg = cfg
         # Baseline for adopt-on-change (see _sync_autocompact_pct). Captured here
@@ -884,27 +902,27 @@ class SessionManager:
         self._subagent_probe: "Callable[[str], bool | Awaitable[bool]] | None" = None
         # Installed by the dashboard once the Kiro prerequisite service exists
         # (its ``read_spawn_identity``); None means "no identity store to stamp
-        # from" -- CLI entry points and tests -- and every spawn stays unstamped,
-        # which is the pre-stamping status quo. When wired, each kiro-backed
+        # from" -- CLI entry points and tests -- and every spawn stays unstamped.
+        # When wired, each kiro-backed
         # provider records the account the store held as its process started,
         # so the turn gate can retire a child that provably spawned under a
         # different account than the live one even when no read ever observed
         # the interim (see ``flag_identity_stamp_mismatches``).
         self.spawn_identity_reader: "Callable[[], Awaitable[str]] | None" = None
         # Installed by the dashboard next to ``spawn_identity_reader``: the Kiro
-        # account check (``chat_runner._retire_sessions_on_identity_change``, as
-        # its unattended caller) that ``get_or_create``, ``open_task_session`` and
-        # ``try_acquire`` await before they hand out a session, so no acquire path
-        # can skip it.
+        # account check (``account_identity._retire_sessions_on_identity_change``
+        # in ``dashboard/chat_turn``, as its unattended caller) that
+        # ``get_or_create``, ``open_task_session`` and ``try_acquire`` await before
+        # they hand out a session, so no acquire path can skip it.
         # None means no identity store to check against -- CLI entry points and
-        # tests -- and acquires run unchecked, as they did before it existed.
+        # tests -- and acquires run unchecked.
         self.identity_check_before_acquire: "Callable[[], Awaitable[None]] | None" = None
         # Installed by the gateway once it owns this manager (set_injection_probe);
         # None means "no gateway, so no completion injection can be in flight".
         self._injection_probe: "Callable[[str], bool] | None" = None
         # Installed by the dashboard (set_idle_compaction_probe); None means no
         # chat can be shown idle, so no idle compaction runs.
-        self._idle_compaction_probe: "Callable[[str], str | None] | None" = None
+        self._idle_compaction_probe: "Callable[[str, float | None], str | None] | None" = None
         # Both cold-start widths are restart settings. Built on the gateway boot
         # path and the event loop, so "auto" is sized from the cached host
         # reading only (the floors until it exists); widen_cold_start_queues
@@ -922,7 +940,12 @@ class SessionManager:
         self._lifecycle_state = SessionLifecycleState()
         self._compaction_state = CompactionState()
         self._background_tasks: set[asyncio.Task] = set()  # type: ignore[type-arg]
-        self._session_map = SessionMap()
+        self._deferred_resets: dict[str, tuple[Any, asyncio.Task[Any]]] = {}
+        # A caller on the event loop builds the map in a worker thread and hands
+        # it in: its startup read retries a Windows sharing violation only off
+        # the loop (``read_bytes_with_retry``), and the map holds no asyncio
+        # primitives, so building it there is safe.
+        self._session_map = session_map if session_map is not None else SessionMap()
         # What each turn-permit holding owes at its release: whether its engine
         # noted that it landed, and the inline marks that release confirms or
         # revokes (``kiro_crew.parent_turns``).
@@ -953,9 +976,21 @@ class SessionManager:
         # surface that can reach the user (a dashboard notification, a Slack DM)
         # decides what to do with it. Args: (session_key, parked_secs).
         self.on_stuck_turn: Callable[[str, float], None] | None = None
+        # Fired by the idle sweep after it reset a session on the idle clock
+        # (not an orphan reap). The same kind of seam as ``on_stuck_turn``: the
+        # dashboard checks the chat for a message whose turn never took the
+        # session. Args: (session_key,).
+        self.on_idle_expired: Callable[[str], None] | None = None
         # Fired once per turn by the RSS tick for a session over the ceiling whose
         # memory is held by processes outside its runtime's tree. Args: (key, notice).
         self.on_leftover_memory: Callable[[str, str], None] | None = None
+        # Fired by the host memory guard (``session_memory_guard``) for the tree it
+        # stopped, or could not stop, at critical memory. Args: (key, notice,
+        # ledger summary or None when nothing was stopped).
+        self.on_memory_guard_stop: Callable[[str, str, str | None], None] | None = None
+        from kiro_crew.session_memory_guard import MemoryGuardState
+
+        self._memory_guard = MemoryGuardState()
         # Fired once when the RSS recycle stops recycling a session whose fresh
         # processes keep climbing straight back over the ceiling
         # (``session_rss_rebound``), so the chat can say which setting to raise.
@@ -971,7 +1006,6 @@ class SessionManager:
             self,
             CompactionDeps(
                 logger=logger,
-                is_claude_backend=lambda provider: _is_claude_backend(provider),
                 is_cc_managed=lambda provider: bool(
                     ClaudeCodeProvider is not None
                     and isinstance(provider, ClaudeCodeProvider)
@@ -1100,8 +1134,8 @@ class SessionManager:
 
         model = "auto"
         try:
-            # Use the SAME directory as the cache stamp and preserve the former
-            # native-order, first-match scan. The async caller hands this to a
+            # Use the SAME directory as the cache stamp and keep the native-order,
+            # first-match scan. The async caller hands this to a
             # thread (the walk and the reads are filesystem work), and a match
             # still stops all later spec reads rather than building a full map
             # on every cache miss / TTL expiry.
@@ -1122,6 +1156,7 @@ class SessionManager:
             if picked is not None:
                 model = spec_model(picked)
         except Exception:
+            # Any failure here leaves the "auto" default, cached like any other miss.
             pass
         cache[cache_key] = (model, dir_mtime, now)
         return model
@@ -1178,6 +1213,7 @@ class SessionManager:
             sid,
             provider=_provider_label(session.provider),
             cwd="" if session.cwd_retracted else session.provider.cwd,
+            kas_memory=getattr(session.provider, "kas_memory_mode", ""),
         )
         session.provider_switch_replay = False
         return True
@@ -1217,7 +1253,7 @@ class SessionManager:
         return True
 
 
-# The ``session_parts`` owners hold code that was this module's own. This module binds every
+# The ``session_parts`` owners hold ``SessionManager``'s code. This module binds every
 # name its own code reads and serves the other moved names from their owners; through
 # ``_facade_mirror`` a write of either reaches every owner binding the same object. No
 # owner imports this module. ``test/test_session_bindings.py`` pins the binding and reach.

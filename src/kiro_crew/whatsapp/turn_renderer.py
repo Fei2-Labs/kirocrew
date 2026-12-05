@@ -45,10 +45,13 @@ from kiro_crew.constants import (
     OPTIONS_RE_TRAILER,
     relocate_glued_tail_marker,
     split_trailing_protocol_suffix,
+    strip_control_comments,
 )
 from kiro_crew.messaging.approval import (
+    INPUT_HIDDEN,
     TIMEOUT_NOTICE,
     abandon_approval,
+    approval_input_lines,
     build_approval_prompt,
     open_approval,
 )
@@ -72,6 +75,7 @@ from kiro_crew.whatsapp.group_gate import SILENCE_SENTINEL
 from kiro_crew.whatsapp.renderer import (
     _redact_all,
     display_safe_text,
+    render_chunks,
     render_chunks_off_loop,
 )
 
@@ -114,6 +118,29 @@ def _is_silence(body: str) -> bool:
     visible, _ = strip_thinking_tags(body, strip_whitespace=True, hide_partial=True)
     bare = visible.strip().strip("`*_~. ")
     return not bare or bare == SILENCE_SENTINEL
+
+
+def _approval_prompt(title: str, purpose: str, identity: tuple[str, str], tool_input: str) -> str:
+    """The screened approval prompt, its input block kept only as the send delivers it.
+
+    The send converts and screens the whole prompt again (``render_chunks``), and a
+    rewrite there (a key the whole text shows, or a reduction) can reach the block,
+    which the approver reads as exactly what the tool gets. So the block stays only
+    when the one chunk WhatsApp receives carries it unchanged and holds no other
+    triple backtick, which WhatsApp would pair with a fence even mid-line (a title or
+    purpose can carry one); otherwise :data:`INPUT_HIDDEN` takes its place.
+    Blocking: run it off the loop.
+    """
+    block = approval_input_lines(tool_input)
+    prompt = display_safe_text(build_approval_prompt(title, purpose, identity, block))
+    if block.startswith("```"):
+        sent = render_chunks(prompt)
+        whole = len(sent) == 1 and f"\n{block}\n" in f"\n{sent[0]}\n"
+        if not whole or sent[0].count("```") != 2:
+            prompt = display_safe_text(
+                build_approval_prompt(title, purpose, identity, INPUT_HIDDEN)
+            )
+    return prompt
 
 
 class WhatsAppRenderer(Renderer):
@@ -256,7 +283,7 @@ class WhatsAppRenderer(Renderer):
         """
         if self._finalized:
             return
-        chunks = await self._rendered_chunks()
+        chunks = await self._rendered_chunks(live=True)
         if not chunks or self._sealed_count >= len(chunks):
             return
         # Every chunk before the last is final: the splitter is prefix-stable, so
@@ -315,7 +342,7 @@ class WhatsAppRenderer(Renderer):
         )
         await self._show(repaired if repaired is not None else tail)
 
-    async def _rendered_chunks(self) -> list[str]:
+    async def _rendered_chunks(self, *, live: bool = False) -> list[str]:
         """The turn's text as the chunks that would actually be delivered.
 
         The WHOLE body is converted and split, never just the unsealed remainder:
@@ -338,9 +365,13 @@ class WhatsAppRenderer(Renderer):
         Every later flush then returns at ``_render_live``'s guard and ``on_done``
         computes an empty pending slice: the fragment stays on screen and the rest
         of the reply is dropped. Discord and Telegram detach the same suffix at the
-        same point, for the first half of that reason.
+        same point, for the first half of that reason. A *live* frame also holds a
+        control-tag line still arriving (``<!-- keep-vis``), as Discord does.
         """
-        visible, _protocol_suffix = split_trailing_protocol_suffix(self.text())
+        text = self.text()
+        if live:
+            text = strip_control_comments(text, hide_partial=True)
+        visible, _protocol_suffix = split_trailing_protocol_suffix(text)
         body = await asyncio.to_thread(hide_local_refs, visible)
         if not body:
             return []
@@ -353,7 +384,9 @@ class WhatsAppRenderer(Renderer):
         return elapsed >= wa_client.EDIT_WINDOW_S
 
     async def _open_live(self, text: str) -> None:
-        message_id = await self._transport.send_message(self._chat, text)
+        # *text* is a chunk ``_rendered_chunks`` already converted, so it goes out
+        # as it is (``edit_text`` does the same).
+        message_id = await self._transport.send_rendered(self._chat, text)
         now = asyncio.get_running_loop().time()
         self._live_id = message_id
         self._live_sent_at = now
@@ -478,7 +511,7 @@ class WhatsAppRenderer(Renderer):
         and purpose are taken as a PAIR: a permission is not always preceded by its
         own titled tool call, so a remembered name can be the previous tool's, and
         pairing a supplied title with a remembered purpose would describe two
-        different tools in one prompt.
+        different tools in one prompt. ``tool_input`` is always the event's own.
 
         The prompt's own message id is KEPT, because the ball is now in the
         operator's court and this channel declares ``edit=True``: on a timeout the
@@ -499,14 +532,15 @@ class WhatsAppRenderer(Renderer):
             on_timeout=self._announce_approval_timeout,
         )
         try:
-            # Screened, not sent through ``_send``: the tool title and purpose are
-            # model-authored and reach the chat with no scan of their own, but this
+            # Screened, not sent through ``_send``: the tool title, purpose and input
+            # are model-authored and reach the chat with no scan of their own, but this
             # is a prompt rather than the reply, so it must not set ``delivered``
             # and start a group cooldown for an answer nobody has given yet.
-            self._prompt_id = await self._transport.send_message(
-                self._chat,
-                display_safe_text(build_approval_prompt(title, purpose)),
+            # Off-loop: the input's screen can read a whole large write.
+            prompt = await asyncio.to_thread(
+                _approval_prompt, title, purpose, self.prompt_mcp_identity, tool_input
             )
+            self._prompt_id = await self._transport.send_message(self._chat, prompt)
         except Exception:
             # The entry is opened before the send because the send is what can
             # fail. Leaving it behind would let the NEXT message the operator
@@ -569,8 +603,12 @@ class WhatsAppRenderer(Renderer):
         # The fallback is screened rather than raw: a body that yields no chunks
         # never passed through ``to_whatsapp_text``, so it never met the display
         # screen either, and this branch would put the one form of the reply that
-        # was scanned only as literal bytes into the chat.
-        chunks = await self._rendered_chunks() or [display_safe_text(body)]
+        # was scanned only as literal bytes into the chat. It is CONVERTED here as
+        # well, because ``_show`` sends a chunk as it is: a thinking-only body
+        # renders to nothing, so nothing of its scratchpad is posted.
+        chunks = await self._rendered_chunks() or await render_chunks_off_loop(
+            display_safe_text(body), self.capabilities.max_message_chars, stable=True
+        )
         # Not the count: a streaming send that raised advanced it without landing,
         # and this is the last pass, so starting at the count would drop that
         # chunk for good. Re-sending from the earliest unlanded one can repeat a
@@ -611,12 +649,10 @@ class WhatsAppRenderer(Renderer):
             # Nothing reached the chat at all: the whole reply still has to.
             await self._send(body)
         await self._deliver_uploads()
-        # Post-answer redaction notice, counted over the converted chunks that
-        # shipped (streamed prefix included — those are chunks[:start], already
-        # delivered by earlier flushes). Best-effort by the shared contract:
+        # Redaction notice, counted over the converted chunks that shipped
+        # (including chunks[:start], streamed by earlier flushes). Best-effort:
         # ``_send`` raises so the dispatcher can fail an undelivered TURN, but
-        # the answer is out by now, so the raise is contained here rather than
-        # allowed to convert a delivered turn into a failed one.
+        # the answer is out, so the raise is caught here.
         cred_count, url_count = count_redaction_tags("\n".join(chunks))
         if cred_count or url_count:
             try:

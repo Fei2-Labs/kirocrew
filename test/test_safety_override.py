@@ -88,6 +88,8 @@ class TestActivation:
             mock_sel.return_value = MagicMock()
             result = override.activate("slack")
         callback.assert_called_once_with("slack", result.ttl)
+        # The callback announces a grant, so one must really be live after it fires.
+        assert result.active is True and override.is_active()
 
     def test_activation_count_increments(self, override: SafetyOverride) -> None:
         with patch("kiro_crew.safety_override.sel") as mock_sel:
@@ -387,7 +389,7 @@ class TestStatus:
         assert status.remaining_secs > 0
         assert status.activated_at_iso is not None
         assert status.expires_at_iso is not None
-        # Verify ISO 8601 format
+        # ISO 8601 date-time strings put a "T" between the date and the time.
         assert "T" in status.activated_at_iso
         assert "T" in status.expires_at_iso
 
@@ -1216,7 +1218,7 @@ class TestGrantLifetimeCopy:
             mock_sel.return_value = MagicMock()
             so.activate_declared()
         text = describe_grant_lifetime()
-        assert "restart" in text
+        assert "until you stop" in text
         assert "remaining" not in text
         assert "-1" not in text
 
@@ -1228,7 +1230,7 @@ class TestGrantLifetimeCopy:
             mock_sel.return_value = MagicMock()
             so.activate("slack")
         text = describe_grant_lifetime()
-        assert "restart" in text
+        assert "until you stop" in text
         assert "min remaining" not in text
 
     def test_timed_grant_still_reports_minutes(self) -> None:
@@ -1245,8 +1247,8 @@ class TestGrantLifetimeCopy:
 
     def test_new_grant_description_matches_the_grant(self) -> None:
         _, describe_new_grant = self._helpers()
-        assert "restart" in describe_new_grant(0)
-        assert "restart" in describe_new_grant(-1)
+        assert "until you stop" in describe_new_grant(0)
+        assert "until you stop" in describe_new_grant(-1)
         assert describe_new_grant(3600) == "auto-expires in 1h"
 
     def test_no_slack_surface_renders_a_raw_remaining_figure(self) -> None:

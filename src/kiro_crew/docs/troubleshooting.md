@@ -27,9 +27,19 @@ This writes a zip to `~/.kiro/crew/diagnostics/` holding the gateway logs (the
 current run and up to four earlier ones, `gateway.log.prev` and `logs/gateway-boots/`) and
 crash reports, `versions.txt` and `manifest.json`. Every text file in it passes
 through the credential redaction first, and the command prints how many secrets it
-removed. Home-directory paths are shortened to `~`, and this machine's current
-host name is replaced with `<host>`. A name the machine had before, or another
-spelling of it, can remain, so look through the zip before you attach it.
+removed. Home-directory paths are shortened to `~` (on Windows also where they
+are written with the 8.3 short name, such as `JONATH~1`), your login name becomes
+`<user>` wherever it stands as a word of its own (so a login that is also an
+ordinary word, such as `dev`, or the product's own name, as the `kirocrew` user
+of the container image, is replaced as that word too), and this machine's
+current host name is replaced with `<host>`, including its escaped,
+percent-encoded and IDNA spellings. A login joined into a longer name by `-`, `_`
+or `.`, a login written escaped or percent-encoded, a profile folder named
+differently from the login, a name the machine had before, the domain after a
+short name, a name followed by `-`, `_` or a digit, or a less common spelling of
+the name can remain, so look through the zip before you attach it. Where your login
+still ends a longer name (`dev-<login>`), the command and the issue text say how
+many such occurrences remain and in which files.
 It then prints a GitHub new-issue link on the bug-report form; drag the
 zip into that issue. The link fills in the version and the release channel from
 the build's own release record. When the build cannot prove its channel, the
@@ -145,8 +155,19 @@ skipped. Do not put the key in the systemd unit or in
 `kirocrew service install` warns when it sees a key in your shell that the
 service will not inherit.
 
-Releases before 0.3.0 filtered `KIRO_API_KEY` out of the probe entirely, so no
-placement works on those; use `kiro-cli login` or upgrade.
+Kiro Agent's built-in engine (`agent.kas_bundle`, or the route taken when
+`kiro-cli` cannot run) ignores the key unless `agent.kas_api_key_sign_in` is on
+and no Kiro Crew sign-in is stored, and the Kiro account tab in Settings says so:
+turn it on with `kirocrew config set agent.kas_api_key_sign_in true` and restart
+the gateway. A stored Kiro Crew sign-in is used first, even an expired one. When
+that keeps the key out, the chat's sign-in error and `kirocrew doctor` say so: run
+`kirocrew kas logout`, then `kirocrew restart`, to sign in with the key. With the
+key as the sign-in, Sign out does not turn it off (it is not
+a stored sign-in): to stop using the key, set `agent.kas_api_key_sign_in` back to
+`false` and restart. The credit counter shows the balance of the key's account.
+If it says Kiro Crew is running on a `KIRO_API_KEY` and shows no balance, Kiro
+gave no reading for that key (a plan without API keys, or an admin switch that
+is off, for example); chats are not affected.
 
 ### A service-started gateway lacks AWS container credentials, region or the ssh-agent
 
@@ -185,12 +206,36 @@ A copied value does not follow later changes on the host:
 - Copy `SSH_AUTH_SOCK` only when the agent socket has a fixed path. Agent sessions
   find a socket at `/tmp/ssh-*/agent.*`, `/run/user/<uid>/ssh-agent.socket` or
   `/run/user/<uid>/keyring/ssh` themselves, so the warning does not name one
-  there. On macOS the warning
+  there. OpenSSH 10.1 and later put `ssh-agent`'s socket under `~/.ssh/agent/`
+  instead of `/tmp/ssh-*/`, where that search does not look. On macOS the warning
   does not name `SSH_AUTH_SOCK`, because sessions find launchd's agent socket
   themselves and its path changes at each boot.
 
 MCP servers that Kiro Crew's shared MCP gateway runs for every session do not
 receive `SSH_AUTH_SOCK` wherever it is set: it is removed from their environment.
+
+### ssh says `Permission denied (publickey)` in a Pi session
+
+Pi, and the other harnesses that depend on Kiro Crew's OS sandbox to hide your
+credential files, start with `~/.ssh` (all but `known_hosts`) and some of the
+data home's directories hidden, `~/.kiro/crew/run/` among them, because it holds
+the gateway's credential. Under `agent.sandbox="strict"` every agent sees
+`~/.ssh` that way. On Linux, a socket, or a symlink to one, placed inside one of
+those directories does not exist in the session, even though `SSH_AUTH_SOCK`
+still names it. ssh then finds no agent and reports
+`Permission denied (publickey)`, which looks like an expired key; in the
+session, `ssh-add -l` cannot connect to the agent.
+
+Point `SSH_AUTH_SOCK` at a socket outside those directories. On Linux that can
+be a systemd user agent's `/run/user/<uid>/ssh-agent.socket`, or one you start
+yourself, such as `ssh-agent -a /run/user/<uid>/my-agent.sock`. The socket
+`ssh-agent` creates by default depends on the OpenSSH version. Before 10.1 it is
+`/tmp/ssh-*/agent.*`, which works. From 10.1 it is under `~/.ssh/agent/`, which
+these harnesses hide, so start the agent on an explicit path as above or with
+`ssh-agent -T`, which puts the socket back in `/tmp`. A symlink works when it and
+the socket it points to are both outside the hidden directories. These
+harnesses, and every agent under `strict`, receive `SSH_AUTH_SOCK` only once you
+allow it in Settings → Security → SSH agent.
 
 ### Agent config missing or stale
 
@@ -256,8 +301,8 @@ features do not depend on the pod service manager.
 
 ### MCP tools not working
 
-Start at **Customize → Connections → MCP Servers**
-(`/capabilities?tab=mcp&view=mcp-servers`): it shows whether each server is on
+Start at **MCP Servers**
+(`/mcp`): it shows whether each server is on
 and answering, and it is where a server is added or turned on. Kiro Crew
 rebuilds `~/.kiro/agents/kirocrew.json` from your MCP sources on every gateway
 start, so do not add a server by editing that file. A server whose program is
@@ -266,7 +311,10 @@ not found on this computer is dropped at the rebuild; the gateway log names it
 where the gateway already searches, start a new chat: the next default-agent
 session start rebuilds the spec with the server. A program found only through the
 server's own `env.PATH`, or under a Node version installed after the gateway
-started, needs a gateway restart.
+started, needs a gateway restart. The agent's `diagnose_settings` check names a
+server dropped this way, so you can ask the agent why a server is missing. A
+server whose command is `npx`, `npm` or `node` needs Node.js: install Node.js
+22.12 or later, then restart the gateway.
 
 `kirocrew doctor` auto-appends missing `tools` entries for managed servers and
 rewrites the file. It may also repair `allowedTools` for always-on servers, but
@@ -278,8 +326,8 @@ command path is install-specific. If tools still fail:
    `kirocrew-cron` under `mcpServers`, plus `kirocrew-computer` only when
    Computer Use is enabled and supported; check for matching `@`-prefixed
    entries under `tools`
-2. Check that your own server is listed and on under **Customize →
-   Connections → MCP Servers**, which also lists the servers in
+2. Check that your own server is listed and on under **MCP Servers**,
+   which also lists the servers in
    `~/.kiro/settings/mcp.json`
 3. Re-run `kirocrew setup --agent-only`
 
@@ -296,6 +344,53 @@ the agent spec, the global MCP settings (`~/.kiro/settings/mcp.json`), or the
 project's MCP settings. Session-scoped tools such as skill search need that
 per-session copy, so the session is refused instead of silently losing them.
 Remove the restriction the way the message names, then start a new session.
+
+### A server's tools are not there yet on a chat's first message
+
+A new chat's first message is sent as soon as Kiro Crew's own MCP servers are
+ready. The first message after you re-open a saved chat is sent the same way.
+Neither message waits for the servers you added, so one that is slow to start
+may still be connecting while the agent works on that message. (The few servers
+Kiro Crew attaches to the session itself, a Connection's bridge for example, get
+a wait of at most 5 seconds.) On the Codex harness a new chat's first message
+waits for all of the chat's servers, yours included, for up to 30 seconds, and so
+does the first message after you re-open a saved chat: Codex offers a message
+only the tools of the servers that are ready when it starts.
+
+The agent is told which of the chat's servers it cannot use and why: still
+starting, failed to start, waiting for a sign-in, switched off, or left out by
+your organization's MCP registry. It is told on every message while a server is
+still starting, with each such server by name (up to 256 of them), and once when
+a server settles in one of the other states. When your request needs a server
+that is still starting, the agent says so in a sentence, waits for that server
+with the `mcp_server_wait` tool (up to 90 seconds in one call), then uses its
+tool and finishes the request in the same reply. If the server is still not
+ready after that, the agent says so and you can ask again a moment later. (On
+the Codex harness a server that finishes starting during a message is offered
+from your next message, not in that reply.) For a
+server in any other state it does not wait: it tells you what is true of the
+server and does what it can without it. For one that failed to start, it tells
+you that **Test** on that server's row of the **MCP Servers** page shows its error
+if the page lists the server (one only a custom agent declares has no row there),
+and that in a dashboard chat the chat menu's **MCP servers** list shows the error
+from this chat's session. The error itself is never passed to the agent.
+
+A first message that cannot carry that note still waits for your servers, for at
+most 5 seconds, as every first message did before: `kirocrew chat` in a
+terminal, a Side Chat question, a reply thread under a Bot's message, a slash
+command sent as a chat's first message, and an agent with more than 256 servers
+of its own. A server that will not start (switched off, or left out by your
+organization's registry) is never waited for.
+
+A server that failed to start usually stays failed for that chat. (One that
+failed over a missing or refused credential may be tried again.) If the
+**MCP Servers** page lists it, check its row and its command there. Then start a
+new chat.
+
+A sub-agent and an unattended run (a schedule, a webhook) still wait briefly for
+the agent's servers before their first prompt, because such a run may have only
+one turn. On an agent harness that reports no server states, the agent is told
+nothing about them.
 
 ### MCP tools missing on an enterprise (work) account
 
@@ -321,7 +416,7 @@ needs: `docs/guides/enterprise-mcp-governance.md`.
 ### A server from your organization's MCP registry shows "Not verified"
 
 A server you installed from your organization's MCP registry (through Kiro IDE or
-the Kiro CLI) shows **Not verified** under Connections → MCP Servers, with no
+the Kiro CLI) shows **Not verified** on the **MCP Servers** page, with no
 command. That is expected. The Kiro CLI wrote it into `~/.kiro/settings/mcp.json`
 as a pointer, `{"type": "registry"}`, and loads the real server from the registry
 when a session starts. Kiro Crew cannot read the registry, so the dashboard does
@@ -334,7 +429,7 @@ tools. Sessions on the Claude or KAS backends do not load registry servers.
 ### A remote MCP server shows "Not verified"
 
 Remote MCP servers that authenticate with OAuth — Atlassian, for example — can
-show **Not verified** under Connections → MCP Servers while working perfectly in
+show **Not verified** on the **MCP Servers** page while working perfectly in
 chat. Nothing is wrong with the server. The badge describes what the dashboard
 can see, not what the server can do.
 
@@ -353,6 +448,30 @@ To find out which one you have:
 
 A server that is genuinely broken reads **Error** with the reason next to it, not
 **Not verified**.
+
+### Atlassian says "Access denied: Your organization admin"
+
+These messages come from Atlassian, not Kiro Crew: the organization's admin has
+limited Atlassian's MCP server and this install is not allowed yet. The wording
+below is quoted from Atlassian's docs; the fixes are made in Atlassian
+Administration under **Connectors → Atlassian MCP server**.
+
+- **"Access denied: Your organization admin must authorize access from
+  [redirect URI] to cloudId: [cloudId]."** The redirect address this install
+  signs in with is not on the organization's Domains list. The admin adds it
+  with **Add domain**. The Atlassian card shows the address under the warning
+  triangle beside **Connect**.
+- **"Access denied: Your organization admin has not authorized the [permission
+  name] permission."** The Read, Write or Search permission that call needs is
+  blocked for that app. The admin allows it on the **Permissions** tab; Atlassian
+  says the change applies at once, with no reconnect.
+
+The full list to hand the admin, including the IP allowlist and what the sign-in
+asks for, is the
+[Atlassian organization admin checklist](connections.md#atlassian-organization-admin-checklist).
+When the card instead says Atlassian refused the sign-in because it was either
+declined or not allowed by the organization's admin, start with the same
+checklist: Atlassian's `access_denied` answer means either.
 
 ### Dashboard not loading
 
@@ -426,7 +545,7 @@ start. If it keeps failing:
   verifies whatever is downloaded
 - To run a different model entirely, set `memory.embed_model_path` (see below).
   The default model is then never downloaded at all
-- Retry from the dashboard Overview → Memory card, or do nothing: it retries on
+- Retry from the Memory card on **Settings → Overview**, or do nothing: it retries on
   the next gateway start
 - Coming from an install that used Ollama for embeddings? The download is
   usually skipped: Kiro Crew finds the identical model in the local Ollama blob
@@ -508,6 +627,29 @@ About 700 MB of RSS is expected while the embedding model is loaded. One copy is
 shared by vector memory and the Knowledge Library. The model loads lazily on
 first use and stays resident afterwards.
 
+### A chat with many MCP servers uses several GB
+
+Each local MCP server is a process of its own, so a chat with many of them is
+large from its first reply: measured on Windows, about 0.6 GB plus 0.11 GB for
+each local server, which is 7 GB with 57 servers and 10.6 GB with 93. Linux and
+macOS count memory differently, so the same chat reads a different size there.
+
+The memory watchdog (`session.watchdog_rss_max_mb`, default 4096) recycles an
+idle chat that grows past the limit. It takes a chat's size at its second
+reading of the chat's process, about five minutes after the first. A chat that
+is above the limit then is that large by design: it is left running, with no
+notice in the chat, and recycled only once it passes twice that size. Such a
+chat can therefore hold twice its starting size before it is recycled (14 GB
+and 21 GB in the two examples). The gateway log has one `RSS footprint` WARNING
+for each chat left running this way.
+
+Once the watchdog has recycled a chat, it judges that chat by the limit alone
+for the next 24 hours: if the fresh process is over the limit again it is
+recycled again, and after three recycles in a row the watchdog stops, leaves
+the chat running, and says so in the chat with the name of the setting.
+
+To use less memory, turn off the local MCP servers the chat does not need.
+
 ### `~/.kiro/crew/scratch/` is using a lot of disk
 
 Every agent process gets a directory under `~/.kiro/crew/scratch/` for its
@@ -522,6 +664,10 @@ still uses it as its temp directory, as its working directory or through an open
 file, and the gateway log names it and that process in a WARNING line on every
 hourly sweep that keeps it:
 `agent-scratch: keeping '<name>': its owners are dead, but live pid <pid> still uses it`.
+A Codex runtime's private database directory goes sooner: when Kiro Crew stops
+that runtime and finds none of its processes left, it deletes the directory at
+once with the same checks, and leaves anything it cannot delete to the hourly
+sweep.
 
 A directory that holds a git repository (a clone, a workspace of checkouts, a
 bare repository) is never deleted this way, because nothing outside the agent
@@ -541,7 +687,8 @@ directory named the way Kiro Crew names one: eight hex characters, such as
 with at least one letter (`runtime-0123abcd`). A folder you made or cloned
 there under any other name is left alone (a dated name such as
 `backup-20261105` is not a Kiro Crew name), as is any folder with no `.owner`
-file under `KIROCREW_SCRATCH_ROOT`, which can hold folders of your own.
+file under `KIROCREW_SCRATCH_ROOT` (Windows only, below), which can hold folders
+of your own.
 On Linux such a directory is also kept while a running process still uses it,
 as above; macOS and Windows have no such check, so a process that uses one
 without writing to it for a week finds it moved.
@@ -551,12 +698,17 @@ directory loses its `node_modules`, `__pycache__`, `.pytest_cache`,
 `.mypy_cache`, `.ruff_cache`, `.tox` and `.nox` directories, its Python
 virtual environments (any directory holding a `pyvenv.cfg` file and no git
 repository) and its pytest temp directories (`pytest-of-*` at its top), on
-every hourly sweep, so edits under `node_modules` are not kept and a
+every hourly sweep. It also loses native build output: SwiftPM `.build`
+beside a `Package.swift`, Gradle `.gradle` and `build` beside a
+`build.gradle(.kts)` or `settings.gradle(.kts)`, Cargo `target` beside a
+`Cargo.toml`, and Xcode DerivedData (a folder named `DerivedData`, or directly inside one,
+holding only `info.plist` and Xcode's own folders, at least one `Build`, `Index.noindex`, `Logs` or `SourcePackages` folder). So edits under
+`node_modules` are not kept and a
 dependency installed inside `.quarantine` is removed again. Nothing inside a
 `.git` directory is touched. A repository that sits only inside one of those, such as
 the throwaway ones a test suite creates, does not count, so a directory whose
-only repositories are there is deleted at once. Run `npm ci` or recreate the
-venv after restoring one. To keep the work, move the
+only repositories are there is deleted at once. Run `npm ci`, recreate the
+venv or rebuild after restoring one. To keep the work, move the
 directory out of `.quarantine` before that date (copying files out of it does
 not delay the delete), or commit and push it from there; to restore it for its
 session, move it back beside the others under its original name.
@@ -601,7 +753,9 @@ and macOS, where scratch stays at the default `~/.kiro/crew/scratch`. Note
 for child processes, and setting it yourself does nothing.
 
 Setting `KIROCREW_HOME` to a data drive relocates the whole data home,
-scratch included, if you want everything off `C:` rather than scratch alone.
+scratch included, if you want it off `C:` rather than scratch alone. Some
+folders stay under `~/.kiro` on `C:` whatever it is set to (see
+[Folders beside the data home](../../../docs/guides/install.md#folders-beside-the-data-home)).
 
 ### Subagent completion event seems cut off
 
@@ -691,15 +845,16 @@ nothing.
 
 ### Kiro Crew files belong to another account
 
-`kirocrew doctor`, the gateway log, Settings and the New Bot dialog say that some
-files in your data home (`~/.kiro/crew` unless you set `KIROCREW_HOME`) belong to
-another account, usually `root`, so Kiro Crew can't read them. When the notice
-says the files "can't be used by this account" instead, they are already yours
-but their permissions keep you out: skip to step 6.
+`kirocrew doctor`, the gateway log, a refused `kirocrew gateway` start, Settings
+and the New Bot dialog say that some files in your data home (`~/.kiro/crew`
+unless you set `KIROCREW_HOME`) belong to another account, usually `root`, so
+Kiro Crew can't read them. When the notice says the files "can't be used by this
+account" instead, they are already yours but their permissions keep you out:
+skip to step 6.
 
 This almost always means Kiro Crew was started as root once, for example with
 `sudo kirocrew ...`. `sudo` keeps your `HOME`, so that run wrote root-owned files
-into your own data home. Kiro Crew now refuses such a run, but it does not change
+into your own data home. Kiro Crew refuses such a run, but it does not change
 the owner of files back by itself: doing that as root inside a folder an agent can
 write is not safe to automate.
 

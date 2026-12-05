@@ -45,6 +45,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
+from kiro_crew import redaction_seams
 from kiro_crew.constants import (
     MARKER_CLOSERS,
     OPTIONS_RE_TRAILER,
@@ -55,9 +56,9 @@ from kiro_crew.constants import (
 from kiro_crew.messaging.display_safety import redact_for_display
 from kiro_crew.messaging.tables import render_tables, render_tables_with_metadata
 from kiro_crew.messaging.transport import TransportCapabilities
+from kiro_crew.option_marker_scan import crosses_line, option_labels
 from kiro_crew.security import (
     CREDENTIAL_REDACTION_TAGS,
-    EXFILTRATION_REDACTION_TAG_PREFIX,
     redact_credentials,
     redact_exfiltration_urls,
 )
@@ -67,13 +68,24 @@ TEXT_CHUNK = "text_chunk"
 THINKING = "thinking"
 TOOL_CALL = "tool_call"
 TOOL_RESULT = "tool_result"  # a tool call reached a terminal outcome (see tool_status)
+TOOL_TITLE = "tool_title"  # a call already announced has its real title now
 PROMPT_CHOICE = "prompt_choice"
 COMPACTION = "compaction"
 DONE = "done"
 STEER_CONSUMED = "steer_consumed"  # kiro-cli folded a mid-turn steer at a boundary
 
 OUTPUT_KINDS = frozenset(
-    {TEXT_CHUNK, THINKING, TOOL_CALL, TOOL_RESULT, PROMPT_CHOICE, COMPACTION, DONE, STEER_CONSUMED}
+    {
+        TEXT_CHUNK,
+        THINKING,
+        TOOL_CALL,
+        TOOL_RESULT,
+        TOOL_TITLE,
+        PROMPT_CHOICE,
+        COMPACTION,
+        DONE,
+        STEER_CONSUMED,
+    }
 )
 
 
@@ -88,7 +100,8 @@ class OutputEvent:
     # tool_call announces it, prompt_choice asks permission for it. Carrying them
     # on the prompt is what lets a renderer name the tool the request is actually
     # about instead of the last one it happened to see.
-    title: str = ""  # tool_call / prompt_choice (display title: derived, or "Running: X")
+    # tool_call / tool_title / prompt_choice (display title: derived, or "Running: X")
+    title: str = ""
     # tool_call: the tool's PROGRAMMATIC identity (`_meta.kiro.toolName`), kept
     # apart from ``title`` because the title is display copy — derived from the
     # arguments, localisable, and free to change — while a renderer's behaviour
@@ -135,8 +148,8 @@ class OutputEvent:
     # tool_call: the text before this call is not complete yet -- its last run
     # is still held and arrives later as a ``continues_segment`` chunk.
     text_held: bool = False
-    # tool_call: the whole (redacted) command when ``title`` is its raw
-    # fallback cut to one line, ``""`` when ``title`` is a derived action.
+    # tool_call / tool_title: the whole (redacted) command when ``title`` is its
+    # raw fallback cut to one line, ``""`` when ``title`` is a derived action.
     raw_title: str = ""
 
     def to_dict(self) -> dict[str, Any]:
@@ -174,6 +187,7 @@ def chunk_text(text: str, max_chars: int) -> list[str]:
     return [text[i : i + max_chars] for i in range(0, len(text), max_chars)]
 
 
+@redaction_seams.in_seam(redaction_seams.CHANNELS)
 def chunk_for_transport(
     text: str,
     capabilities: TransportCapabilities,
@@ -384,6 +398,36 @@ def trusted_mcp_identity(event: object) -> tuple[str, str]:
     return server, tool if isinstance(tool, str) else ""
 
 
+#: Bound on each name an approval prompt's MCP identity line shows, taken BEFORE the
+#: channel's escaping: a kept name runs to 512 characters and escaping can grow it
+#: fourfold, so two unbounded names could pass the 3000 characters Slack allows one
+#: text.
+MCP_IDENTITY_NAME_MAX = 200
+
+
+def mcp_identity_line(server: str, tool: str, fmt: Callable[[str], str] = str) -> str:
+    """The line naming the MCP server and tool an approval prompt asks about, or ``""``.
+
+    *server* and *tool* are :attr:`Renderer.prompt_mcp_identity`, the trusted
+    ``_meta.kiro`` pair, not the title: ``email_send`` on a prompt does not say which
+    server sends the mail, and the model chooses the title. ``""`` when no server is
+    named, so a built-in or unproven call's prompt is unchanged. Each name is
+    stripped, scrubbed like every other string a prompt posts, and cut to
+    :data:`MCP_IDENTITY_NAME_MAX`; only THEN does *fmt* apply the channel's own
+    escaping and styling, so the cut can never split an escape. A blank tool reads
+    ``unnamed tool``. The Slack, Teams, Webex, WhatsApp and Telegram prompts draw
+    their identity line here.
+    """
+    if not server.strip():
+        return ""
+    shown: list[str] = []
+    for name in (server.strip(), tool.strip() or "unnamed tool"):
+        name, _ = redact_exfiltration_urls(name)
+        name, _ = redact_credentials(name)
+        shown.append(fmt(name[:MCP_IDENTITY_NAME_MAX]))
+    return f"MCP tool: {shown[0]} / {shown[1]}"
+
+
 def new_approval_nonce() -> str:
     """A per-prompt token that makes a STALE widget's press unusable.
 
@@ -435,12 +479,22 @@ def _default_redactor(text: str) -> str:
     dependencies -- the same module ``messaging.driver`` imports directly for its
     own stream redaction -- so this adds no import-time cost and nothing that
     could touch an event loop.
+
+    Text the credential plan leaves as written is returned after that one plan:
+    the URL pass replaces only values the same plan reads inside a URL, so on such
+    text it is a no-op and the pair returns the text unchanged. Every display
+    reading of a clean message is such text, so a message costs one plan per
+    reading rather than two. Any other text goes through the pair.
     """
-    out, _ = redact_exfiltration_urls(text or "")
+    text = text or ""
+    if redact_credentials(text)[0] == text:
+        return text
+    out, _ = redact_exfiltration_urls(text)
     out, _ = redact_credentials(out)
     return out
 
 
+@redaction_seams.in_seam(redaction_seams.CHANNELS)
 def display_safe(text: str) -> str:
     """Redact *text* against what the platform will SHOW, then defang mentions.
 
@@ -469,6 +523,13 @@ def display_safe(text: str) -> str:
     text = strip_control_comments(text or "")
     safe, _ = redact_for_display(text, _default_redactor)
     return safe.replace("@", "@\u200b").replace("<!", "<\u200b!")
+
+
+#: The host-written label that opens the echo of a message a person typed in
+#: the dashboard, on Slack (bold) and every other linked channel (plain). It
+#: says where the message came from, so a remote reader does not take it for
+#: the agent's own output next to the "Thinking…" placeholder.
+MIRROR_ECHO_LABEL = "Sent from Kiro Crew:"
 
 
 def credential_redaction_notice(count: int) -> str:
@@ -509,81 +570,45 @@ def credential_redaction_notice(count: int) -> str:
     )
 
 
-def redaction_notice(cred_count: int, url_count: int) -> str:
-    """The notice a channel sends after delivering text EITHER redactor rewrote.
+def redaction_notice(cred_count: int, url_count: int = 0) -> str:
+    """The notice a channel sends after delivering text the redactors rewrote.
 
-    Every channel delivery surface runs two body rewriters over the text it
-    ships -- ``security.redact_exfiltration_urls`` then
-    ``security.redact_credentials`` -- so the placeholder a reader sees can come
-    from either. ``cred_count`` is the number of ``CREDENTIAL_REDACTION_TAGS``
-    placeholders in the delivered text; ``url_count`` is the number of
-    ``EXFILTRATION_REDACTION_TAG_PREFIX`` placeholders (that tag interpolates the
-    redacted domain, so callers count it by prefix, never by equality). Like
-    :func:`credential_redaction_notice`, this carries NO secret bytes and no
-    redacted URL: only the counts are used, so the domain the tag names never
-    reaches the sentence.
+    Every channel delivery surface runs ``security.redact_exfiltration_urls`` then
+    ``security.redact_credentials`` over the text it ships. Both mask credential
+    VALUES only (inside a URL or not) and neither replaces a URL whole, so every
+    placeholder a reader sees is a credential tag. ``cred_count`` is the number of
+    ``CREDENTIAL_REDACTION_TAGS`` placeholders in the delivered text, and the
+    sentence is :func:`credential_redaction_notice`'s.
 
-    Worded BY KIND because the remedies differ: a credential needs the secret
-    re-entered where the command runs; a rewritten URL needs the original link
-    re-checked from a trusted source. Telling a reader whose URL was rewritten to
-    "supply the secret yourself" names a remedy that cannot help them, which is
-    the gap this closes. The credential-only sentence is delegated to
-    :func:`credential_redaction_notice` unchanged, so a surface that adopts this
-    builder ships byte-identical wording for the case it already covered.
+    ``url_count`` is the second count :func:`count_redaction_tags` returns, which
+    is always 0; it stays in the signature for the surfaces that pass both counts
+    through, and a non-zero one is a caller bug.
 
     Same delivery contract as the credential notice: plain text, no markup, no
     emoji, one string for every channel, sent as its own message BELOW the
-    answer. At least one count must be non-zero -- the caller gates on that, and
-    a zero/zero call is a caller bug rather than a silent empty message.
+    answer. The credential count must be non-zero -- the caller gates on that,
+    and a zero call is a caller bug rather than a silent empty message.
     """
-    if cred_count < 0 or url_count < 0 or not (cred_count or url_count):
-        raise ValueError("redaction_notice needs at least one placeholder to describe")
-    if not url_count:
-        return credential_redaction_notice(cred_count)
-    subjects: list[str] = []
-    if cred_count:
-        subjects.append("a credential" if cred_count == 1 else f"{cred_count} credentials")
-    subjects.append("a suspicious URL" if url_count == 1 else f"{url_count} suspicious URLs")
-    subject = " and ".join(subjects)
-    subject = subject[0].upper() + subject[1:]
-    verb = "was" if (cred_count + url_count) == 1 else "were"
-    if cred_count:
-        remedy = (
-            "supply the secret yourself on the machine where you run it, and "
-            "re-check any redacted URL against a trusted source."
-        )
-    else:
-        remedy = "re-check the original URL against a trusted source before using it."
-    return (
-        f"Security notice: {subject} in the message above {verb} replaced with a "
-        f"redaction placeholder. Any command or link shown will not work if you "
-        f"paste it as-is; {remedy}"
-    )
+    if cred_count < 1 or url_count:
+        raise ValueError("redaction_notice needs at least one credential placeholder to describe")
+    return credential_redaction_notice(cred_count)
 
 
 def count_redaction_tags(text: str) -> tuple[int, int]:
-    """Count both redaction placeholder kinds in delivered text.
+    """Count the redaction placeholders in delivered text.
 
-    Returns ``(cred_count, url_count)`` — the two arguments
-    :func:`redaction_notice` takes, in its order. Every delivery surface that
-    posts a notice needs the same two tallies over the text that actually
-    shipped, and each kind counts differently: a credential tag is a CLOSED set
-    of constant strings (``CREDENTIAL_REDACTION_TAGS``), matched exactly and
-    summed so an encoded-credential-only answer is not missed, while the URL
-    tag interpolates the redacted domain and so has no constant form — it is
-    counted by ``EXFILTRATION_REDACTION_TAG_PREFIX`` prefix, never by equality.
+    Returns ``(cred_count, url_count)`` -- the two arguments
+    :func:`redaction_notice` takes, in its order. A credential tag is a CLOSED
+    set of constant strings (``CREDENTIAL_REDACTION_TAGS``), matched exactly and
+    summed so an encoded-credential-only answer is not missed. ``url_count`` is
+    always 0: no redactor replaces a URL whole, and a credential inside a URL is
+    counted as a credential.
 
-    One shared counter exists so a surface cannot adopt half the tally: a
-    site that counts credentials but forgets the URL prefix (or vice versa)
-    posts a notice worded for the wrong remedy, which is the gap the two-kind
-    notice closes. Count from the DELIVERED text rather than a redactor's
-    warnings list: chunked surfaces redact on the way out, so re-redacting the
-    assembled answer reports nothing while the placeholders are plainly
-    visible in what shipped.
+    Count from the DELIVERED text rather than a redactor's warnings list:
+    chunked surfaces redact on the way out, so re-redacting the assembled answer
+    reports nothing while the placeholders are plainly visible in what shipped.
     """
-    cred_count = sum(text.count(tag) for tag in CREDENTIAL_REDACTION_TAGS)
-    url_count = text.count(EXFILTRATION_REDACTION_TAG_PREFIX)
-    return cred_count, url_count
+    return sum(text.count(tag) for tag in CREDENTIAL_REDACTION_TAGS), 0
 
 
 def repaired_after_a_sent_tail(
@@ -776,7 +801,7 @@ def split_options_trailer(text: str, *, hide_partial: bool = False) -> tuple[str
     text = relocate_glued_tail_marker(text)
     match = OPTIONS_RE_TRAILER.search(text)
     if match:
-        choices = [c.strip() for c in match.group("labels").split("|") if c.strip()]
+        choices = option_labels(match.group("labels"))
         return text[: match.start()].rstrip(), choices
     if hide_partial:
         idx = text.rfind("[OPTIONS")
@@ -807,15 +832,14 @@ def split_options_trailer(text: str, *, hide_partial: bool = False) -> tuple[str
             # nothing. It costs plenty: the trim point is wherever the quoted
             # token sits, everything after it to buffer end goes with it, and
             # when no ``]`` ever arrives the sealed frame re-trims too, so the
-            # transient-frame consolation above does not apply. Locating a
-            # marker by substring without asking whether it READS as one is
-            # the bug fixed at the directive seam; this is the same
-            # rule at the trailer seam. Only the tail-most occurrence can be
+            # transient-frame consolation above does not apply. The directive
+            # seam follows the same rule: a marker counts only if it READS as
+            # one, not by substring. Only the tail-most occurrence can be
             # mid-flight -- a stream appends, so text after an opener means
             # that opener was never in flight -- which is why one viability
             # check here beats walking earlier occurrences.
             tail = text[idx + len("[OPTIONS") :]
-            if not tail or tail.startswith(":"):
+            if not tail or (tail.startswith(":") and not crosses_line(tail)):
                 # A LINE-LEADING Markdown wrapper run abutting the fragment is
                 # part of the marker-to-be (``**[OPTIONS: A``): cutting at the
                 # ``[`` alone publishes a stray ``**`` on this frame. Widen the
@@ -1058,6 +1082,19 @@ class Renderer(ABC):
         """
         return None
 
+    async def on_tool_title(self, tool_call_id: str, title: str, raw_title: str = "") -> None:
+        """Rename the card of a call already announced by ``on_tool_call``.
+
+        A backend whose capabilities say ``refines_tool_call_titles`` names a call
+        before its input has streamed ("Read", "Terminal") and sends its real
+        title later; the driver sends that title here when it differs from the
+        one it last sent for the call. ``raw_title`` is as on ``TOOL_CALL``.
+        The default is a no-op, so a renderer that shows no per-call title keeps
+        the first one; one that does renames that call's card in place and opens
+        no new one.
+        """
+        return None
+
     @abstractmethod
     async def on_prompt_choice(
         self,
@@ -1122,6 +1159,8 @@ class Renderer(ABC):
             )
         elif event.kind == TOOL_RESULT:
             await self.on_tool_result(event.tool_call_id, event.tool_status)
+        elif event.kind == TOOL_TITLE:
+            await self.on_tool_title(event.tool_call_id, event.title, event.raw_title)
         elif event.kind == PROMPT_CHOICE:
             self.prompt_mcp_identity = (event.mcp_server, event.tool_name)
             try:

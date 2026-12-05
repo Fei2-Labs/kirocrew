@@ -5,13 +5,13 @@ Crew desktop app — the class of server you reach over `https://`, whose tools
 you unlock by signing in through a browser, as opposed to a **local stdio**
 server you launch with a `command`. The worked example is Miro's remote MCP
 ([`https://mcp.miro.com/`](https://mcp.miro.com/)), the flow that motivated this
-guide. Miro is now also a curated **Connections** provider, so the built-in card
+guide. Miro is also a curated **Connections** provider, so the built-in card
 or MCP-table **Sign in** action is the shortest path; the manual flow below
-remains useful for a custom Miro entry and applies to any OAuth-backed remote
+is for a custom Miro entry and applies to any OAuth-backed remote
 server (Linear, Notion, Atlassian, a self-hosted OIDC-fronted service, …).
 
 The short version is five moves, and every one of them has a trap that reads
-like a dead end. **Customize → Connections → MCP Servers** covers moves 1 and 2
+like a dead end. **MCP Servers** covers moves 1 and 2
 for you: it writes the server into a scope file the gateway reads, and the
 rebuild copies it into the agent file with its `@ref`. The by-hand steps below
 are for working in the files directly. An agent helping a user points them at
@@ -42,6 +42,11 @@ precedence (highest wins for a same-named server; different names are additive):
 | 1 (highest) | `mcpServers` in the agent JSON (`~/.kiro/agents/kirocrew.json`) | Kiro Crew gateway (`agent.rebuild_agent_config`) |
 | 2 | workspace `.kiro/settings/mcp.json` | you |
 | 3 (lowest) | global `~/.kiro/settings/mcp.json` | you |
+
+A server in the workspace `.kiro/settings/mcp.json` starts only after you allow
+it in that folder: the chat holds it back and shows an **Allow** card first
+(see [../architecture/mcp.md](../architecture/mcp.md), "A folder's own MCP
+servers wait for the person").
 
 At render time the gateway **merges the Kiro global into the agent file**, so
 the agent file is the superset kiro-cli actually loads — see
@@ -131,25 +136,25 @@ exactly the gap `includeMcpJson: false` opens.
 Together those read like a broken install: the dashboard says the server is
 configured, and chat behaves as though it does not exist. It is neither broken
 nor a typo — it is `includeMcpJson: false` doing exactly what it is pinned to
-do. The fix is to add the server under **Customize → Connections → MCP
-Servers**, or, by hand, the previous section: put the server in the **agent
+do. The fix is to add the server under **MCP Servers**, or, by hand, the previous section: put the server in the **agent
 file** (`kirocrew.json`) and add the `@miro` ref to `tools`.
 Once the agent can see the entry, the next session start runs OAuth for it.
 
 ## Authenticate it
 
 With the server configured and granted, **start a session** — that is the whole
-trigger. kiro-cli connects to the server, is met with a `401`, and runs OAuth
-itself
+trigger. The harness (kiro-cli, or the KAS engine on the default KAS backend)
+connects to the server, is met with a `401`, and runs OAuth itself
 ([../architecture/design-notes/mcp-oauth-ownership.md](../architecture/design-notes/mcp-oauth-ownership.md),
-"Path A"). There is no command to type: kiro-cli owns the OAuth chain end to
+"Path A"). There is no command to type: the harness owns the OAuth chain end to
 end, and Kiro Crew's only view of it is the one-directional `_kiro.dev/*`
 notifications.
 
 **The authorization URL is never printed into the transcript as text**, so a
 session that comes up with no visible mention of the server is not a silent
 failure. kiro-cli hands the URL to Kiro Crew over the ACP notification
-`_kiro.dev/mcp/oauth_request`
+`_kiro.dev/mcp/oauth_request` (KAS sends `_kiro/openExternalUrl`, which Kiro
+Crew maps to the same request)
 ([../reference/kiro-cli/acp.md](../reference/kiro-cli/acp.md), "MCP server
 events"), and Kiro Crew renders it as an **inline banner** in chat — a lock
 icon, `miro requires authentication.`, and an **Authorize** link that opens the
@@ -213,7 +218,10 @@ dashboard.
 A server whose own `oauth` block names a `clientSecret` cannot sign in on the
 Kiro Agent harness: Kiro Crew never sends a client secret to it. Its row reads
 **Sign-in unavailable** and says so. A new chat on Kiro Agent says the same in a
-notice that stays at the top of the chat.
+notice that stays at the top of the chat. A server at the url of a vendor that has
+not admitted Kiro yet (Figma, Canva, Dropbox and Square, which the Connections page
+hides) reads **Sign-in unavailable** on Kiro Agent too, with a line naming the
+vendor, unless its `oauth` block names a `clientId` of your own.
 
 ## Complete the browser flow and select a team/tenant
 
@@ -394,7 +402,7 @@ you should not hand-write them into a custom entry either: a secret written
 there sits in plaintext in a file the agent can read, with nothing owning its
 lifecycle. The supported path for a confidential pre-registered client is a
 **Connections registry provider** with `auth.mode: "preregistered"` — the
-operator enters the client under **Settings → OAuth Apps**, the secret goes to
+operator enters the client under **Settings → Connections**, the secret goes to
 the encrypted vault, and Kiro Crew writes all three fields into the emitted
 spec itself (see
 [../system-specs/modules/connections.md](../system-specs/modules/connections.md),

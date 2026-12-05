@@ -20,6 +20,7 @@ from kiro_crew.agent_sdk.backends import (
     ACP_BACKEND_GOOSE,
     ACP_BACKEND_KAS,
     ACP_BACKEND_KIRO,
+    ACP_BACKEND_MIMOCODE,
     ACP_BACKEND_OPENCODE,
     ACP_BACKEND_PI,
 )
@@ -33,7 +34,7 @@ from kiro_crew.agent_sdk.backends import (
 # AcpRuntime path) confirm the consumed projection against the saved intent
 # (``agent_capabilities_consumed.consumed_spec_matches``) after session creation.
 # Each requires a live dedicated runtime before reporting a saved template.
-# Claude's consumed projection is captured live on claude-agent-acp 0.94.0
+# Claude's consumed projection is captured live on claude-agent-acp 0.107.0
 # (``test/fixtures/acp_frames/claude/saved-spec-projection-live.jsonl``): the
 # server the mirror projected out of a saved spec ran in the session. Codex's is
 # captured live on codex-acp 2.3.0, the lane's pin
@@ -107,7 +108,7 @@ ACP_BACKENDS_MEMBER_CAPABILITIES = frozenset(
 # ``permissions.deny`` rule in the settings Crew governs (``session_mcp_deny_rules``,
 # spelled the way Claude Code names the tool, ``claude_mcp_names``), and a session
 # whose settings Crew does not govern gets no MCP array at all, so the limit never
-# rides on an ungoverned surface. Captured live on claude-agent-acp 0.94.0:
+# rides on an ungoverned surface. Captured live on claude-agent-acp 0.107.0:
 # ``test/fixtures/acp_frames/claude/member-tool-limits-live.jsonl`` (the authored
 # seed) and ``member-tool-limits-inline-live.jsonl`` (the rules carried inline beside
 # a project-owned file). Each switched-off tool, a dotted server and tool name
@@ -125,9 +126,9 @@ ACP_BACKENDS_MEMBER_TOOL_LIMITS = frozenset({ACP_BACKEND_KIRO, ACP_BACKEND_KAS, 
 # (``ACP_BACKENDS_MATE_WORKER_MCP_TOOL_LIMITS`` and
 # ``ACP_BACKENDS_MATE_WORKER_NATIVE_TOOL_LIMITS`` below), so a worker whose crewmate
 # file excludes any other native entry or a wildcard is refused there before spawn
-# (``capability_tool_limits_unsupported``). codex carries the worker kit but not
-# this: its worker capture proves no limit held, so a limited worker is refused
-# there the same way.
+# (``capability_tool_limits_unsupported``). codex and pi carry the worker kit but
+# not this: codex's worker capture proves no limit held, and pi has no per-tool
+# deny channel, so a limited worker is refused on either the same way.
 # KAS is captured live on KAS 0.66.58 (kiro-cli 2.33.1):
 # ``test/fixtures/acp_frames/kas/worker-kit-live.jsonl``. A crewmate file's
 # ``excludedTools [shell]``, carried in the worker's customAgents entry, withheld
@@ -146,7 +147,7 @@ ACP_BACKENDS_MATE_WORKER_TOOL_LIMITS = frozenset({ACP_BACKEND_KAS})
 # derived from the worker's own per-session spec, keyed by the session
 # (``session_mcp_crewmate.crewmate_worker_deny_rules``), in the settings Crew
 # governs; a session whose settings Crew does not govern gets no MCP array at all.
-# claude is captured live on claude-agent-acp 0.94.0:
+# claude is captured live on claude-agent-acp 0.107.0:
 # ``test/fixtures/acp_frames/claude/worker-tool-limits-live.jsonl``. A worker whose
 # crewmate file switched off one tool by ``disabledTools``, excluded one by
 # ``@server/tool`` and excluded a third server whole by ``@server``: none of those
@@ -164,8 +165,8 @@ ACP_BACKENDS_MATE_WORKER_MCP_TOOL_LIMITS = ACP_BACKENDS_MATE_WORKER_TOOL_LIMITS 
 # as an allow-list: the worker's session gets only the built-ins of the native
 # tools it keeps as its ``tools`` option, so a built-in the table does not list is
 # withheld too. Any other native entry (``use_aws``, a bare ``@builtin``, a glob)
-# is still refused before spawn. claude is captured live on claude-agent-acp 0.94.0
-# with Claude Code 2.1.319:
+# is still refused before spawn. claude is captured live on claude-agent-acp 0.107.0
+# with Claude Code 2.1.323:
 # ``test/fixtures/acp_frames/claude/worker-native-tool-limits-live.jsonl``. A worker
 # excluding ``shell`` and ``fs_write`` was offered no command-running or
 # file-writing built-in while ``Read`` and ``Grep`` ran, its deferred MCP tool
@@ -182,8 +183,10 @@ ACP_BACKENDS_MATE_WORKER_NATIVE_TOOL_LIMITS = ACP_BACKENDS_MATE_WORKER_TOOL_LIMI
 # (``mate_worker.worker_session_spec``), never one read off disk by name. KAS takes
 # it over the wire (``_meta.kiro.customAgents``); claude and codex build their
 # ``session/new`` MCP array from ``session_mcp_projection``, which reads it by the
-# session key (each mirror hands the key down). deepseek builds its array the same
-# way but has no live capture of it, so it is not here yet. kiro-cli is a member
+# session key (each mirror hands the key down). pi has no mirror: Crew's own
+# resolver reads the same projection by the key and hands the worker's servers to
+# pi's gate extension (``AcpClient._mirrorless_member_mounts``). deepseek builds its
+# array the same way but has no live capture of it, so it is not here yet. kiro-cli is a member
 # chat backend but is not here: it reads
 # ``--agent`` off disk at spawn from ``~/.kiro/agents/``, where the worker spec is not,
 # and has no per-session channel. A worker allocated anywhere else is refused before
@@ -192,7 +195,7 @@ ACP_BACKENDS_MATE_WORKER_NATIVE_TOOL_LIMITS = ACP_BACKENDS_MATE_WORKER_TOOL_LIMI
 # ``test/fixtures/acp_frames/kas/worker-kit-live.jsonl``. A worker base with
 # tools ``read`` and ``shell``, merged with a crewmate file that adds a prompt and
 # excludes ``shell``, ran with only the ``read`` tools and followed the added prompt.
-# claude is captured live on claude-agent-acp 0.94.0:
+# claude is captured live on claude-agent-acp 0.107.0:
 # ``test/fixtures/acp_frames/claude/saved-spec-projection-live.jsonl``. The server a
 # spec declares, projected into the ``session/new`` array, ran in the session; the
 # worker's spec reaches claude through that same array.
@@ -201,19 +204,32 @@ ACP_BACKENDS_MATE_WORKER_NATIVE_TOOL_LIMITS = ACP_BACKENDS_MATE_WORKER_TOOL_LIMI
 # built by ``codex_projection`` with the worker's session key, carried the server its
 # crewmate's file adds (the bare base carries none), and the worker called it and
 # answered as the crewmate's prompt, carried in its context block, told it to.
+# pi is captured live on pi-acp 0.0.34 spawning pi 1.4.0:
+# ``test/fixtures/acp_frames/pi/worker-kit-live.jsonl``. A worker session's
+# per-session MCP handoff, composed by ``AcpClient(acp_backend="pi")`` for the
+# worker's session key, carried the server its crewmate's file adds (the same
+# resolve with no key carries none), and the worker called it through the gate and
+# answered as the crewmate's prompt, carried in its context block, told it to.
 # strands is NOT here, for the reason it is outside ``ACP_BACKENDS_MEMBER_CAPABILITIES``:
 # the worker's ``kirocrew-core`` would run inside the sandbox with the gateway
 # credential hidden by the enforced mask, so its control plane would be refused. A
 # worker allocated on strands is refused before spawn (``capability_harness_unsupported``).
-ACP_BACKENDS_MATE_WORKER_KIT = frozenset({ACP_BACKEND_KAS, ACP_BACKEND_CLAUDE, ACP_BACKEND_CODEX})
+ACP_BACKENDS_MATE_WORKER_KIT = frozenset(
+    {ACP_BACKEND_KAS, ACP_BACKEND_CLAUDE, ACP_BACKEND_CODEX, ACP_BACKEND_PI}
+)
 
 # Backends of the set above whose worker gets its prompt only from the
 # ``[AGENT SYSTEM PROMPT]`` context block: their mirrors project no spec prompt
 # (``Concern.PROMPT`` is ``WITHHELD``), so the block carries the worker's own
 # principles and its crewmate's prompt (``context_assembly.agent_spec
-# ._crewmate_worker_prompt``). claude and codex are both here. KAS is not: its wire
-# spec already carries both, so its block stays the base.
-ACP_BACKENDS_MATE_WORKER_PROMPT_IN_CONTEXT = frozenset({ACP_BACKEND_CLAUDE, ACP_BACKEND_CODEX})
+# ._crewmate_worker_prompt``). claude and codex are both here, and so is pi, which
+# has no mirror and reads no Crew spec prompt at all
+# (``test/fixtures/acp_frames/pi/worker-kit-live.jsonl``: the crewmate's sentence
+# reached the model in the block). KAS is not: its wire spec already carries both,
+# so its block stays the base.
+ACP_BACKENDS_MATE_WORKER_PROMPT_IN_CONTEXT = frozenset(
+    {ACP_BACKEND_CLAUDE, ACP_BACKEND_CODEX, ACP_BACKEND_PI}
+)
 
 # Backends that can mount a DIFFERENT MCP tool set on one session than the
 # on-disk agent template declares — the capability crew-member dispatch rides
@@ -304,9 +320,10 @@ ACP_BACKENDS_MATE_WORKER_PROMPT_IN_CONTEXT = frozenset({ACP_BACKEND_CLAUDE, ACP_
 # Switching that server off WHOLE (``disabled``) is a stronger rule and carries no
 # backend condition, because the form has no per-call spelling for any harness to
 # refuse by (``acp.session_mcp.session_mcp_disabled_servers``). It binds on BOTH paths
-# that compose a session's array -- ``AcpClient``'s, which opencode and claude take,
-# and ``AcpRuntime``'s create and resume paths, which codex and KAS take -- so the
-# operator's switch-off reaches a member session whichever one runs.
+# that compose a session's array -- ``AcpClient``'s, which claude, opencode, mimocode,
+# goose, deepseek and pi take, and ``AcpRuntime``'s create and resume paths, which
+# codex and KAS take -- so the operator's switch-off reaches a member session
+# whichever one runs.
 #
 # goose is a member, and it holds the same two things opencode does:
 #
@@ -364,8 +381,8 @@ ACP_BACKENDS_MATE_WORKER_PROMPT_IN_CONTEXT = frozenset({ACP_BACKEND_CLAUDE, ACP_
 #     the harness's own command registry is READ BACK before the first prompt, so a
 #     session that cannot establish it is REFUSED rather than run.
 #
-# Like deepseek it has no mirror, so a narrowed dashboard tool withholds the whole
-# mount and the thread runs as plain chat. And a same-named server in pi's own
+# pi has no mirror, so a narrowed dashboard tool withholds the whole mount and the
+# thread runs as plain chat. And a same-named server in pi's own
 # ``mcp.json`` outranks the registration, so the gate extension refuses that name's
 # tools rather than let another command answer for session control.
 # deepseek is a member, and it holds the same two things goose does:
@@ -407,9 +424,9 @@ ACP_BACKENDS_MATE_WORKER_PROMPT_IN_CONTEXT = frozenset({ACP_BACKEND_CLAUDE, ACP_
 #
 # WHERE the mount happens differs by backend, and opencode's is the client's.
 # ``AcpClient._append_member_dispatch_server`` serves the backends whose array the
-# CLIENT composes -- claude's, opencode's, goose's, deepseek's and pi's -- while codex and
-# KAS are served by
-# ``AcpRuntime``: their arrays come from ``AcpRuntime._mirrored_session_mcp`` and
+# CLIENT composes -- claude's, opencode's, mimocode's, goose's, deepseek's and pi's --
+# while codex and KAS are served by
+# ``AcpRuntime``: codex's array comes from ``AcpRuntime._mirrored_session_mcp`` and
 # ``create_session`` / ``load_session`` append the entry themselves, on a non-empty
 # ``member_session_key``. That key is where membership is read
 # (``providers/acp_runtime_start.py`` ``_member_session_key``), which is why adding a backend here
@@ -432,12 +449,18 @@ ACP_BACKENDS_MATE_WORKER_PROMPT_IN_CONTEXT = frozenset({ACP_BACKEND_CLAUDE, ACP_
 # With the member entry on ``session/new`` and the ``member_dispatch=True`` projection, the
 # model called ``@kirocrew-dashboard/session_status`` with no permission request, and the
 # server answered it (``identity_unattested``, as the probe key names no live session).
+#
+# mimocode is a member on the client path's precondition, held for this harness: its
+# array is the one its mirror composes in ``AcpClient`` (a stdio element was mounted
+# and called on 0.1.15), its routing is enforced, and a narrowed server is narrowed
+# by a deny rule in the seed rather than withheld whole (``PerToolDeny.SETTINGS_FILE``).
 ACP_BACKENDS_MEMBER_DISPATCH = frozenset(
     {
         ACP_BACKEND_CLAUDE,
         ACP_BACKEND_KAS,
         ACP_BACKEND_CODEX,
         ACP_BACKEND_OPENCODE,
+        ACP_BACKEND_MIMOCODE,
         ACP_BACKEND_GOOSE,
         ACP_BACKEND_DEEPSEEK,
         ACP_BACKEND_PI,
@@ -510,12 +533,17 @@ ACP_BACKENDS_MEMBER_DISPATCH = frozenset(
 # that key on ``ACP_BACKENDS_MEMBER_DISPATCH``. So this set decides whether a
 # member session that EXISTS gets a panel; whether one exists at all is that
 # gate's decision, and a backend must clear both.
+#
+# mimocode is a member on the two preconditions above, held for THIS harness as for
+# deepseek: its array is one this core composes (its mirror, in ``AcpClient``), and
+# its routing (``Routing.VERIFIED_SEEDED_SETTINGS``) is enforced.
 ACP_BACKENDS_MEMBER_PANEL = frozenset(
     {
         ACP_BACKEND_CLAUDE,
         ACP_BACKEND_KAS,
         ACP_BACKEND_CODEX,
         ACP_BACKEND_OPENCODE,
+        ACP_BACKEND_MIMOCODE,
         ACP_BACKEND_GOOSE,
         ACP_BACKEND_DEEPSEEK,
         ACP_BACKEND_PI,
@@ -534,7 +562,7 @@ def crewmate_inherited_backend(main_backend: str) -> tuple[str, bool]:
     which ``mate_worker.worker_kit_backend_refusal`` enforces). A backend outside any
     of them cannot carry one, so the Crew bot runs on KAS instead, with the second
     value ``True`` so the caller logs and shows why (harness-parity H3). The
-    worker-kit check is what keeps an inherited pi or deepseek from refusing
+    worker-kit check is what keeps an inherited deepseek from refusing
     every worker the Crew bot opens. Kiro CLI reads as KAS, as a
     stored ``member_acp_backend`` of ``kiro`` does: KAS is the Kiro backend that
     carries the dispatch tools. That is a remap, not a fallback.

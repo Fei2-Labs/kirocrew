@@ -16,6 +16,7 @@ import asyncio
 import inspect
 import json
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -23,6 +24,7 @@ import pytest
 
 from kiro_crew.acp import session_handle as sh
 from kiro_crew.acp.harness import KasHarness, KiroHarness, harness_for
+from kiro_crew.acp.harness.codex import CodexHarness
 from kiro_crew.acp.harness.kas_cloud import KasCloudSandboxHarness
 from kiro_crew.acp.runtime import AcpRuntime, AcpRuntimeError
 from kiro_crew.acp.types import ACP_BACKEND_CODEX, ACP_BACKEND_KAS, ACP_BACKEND_KIRO
@@ -214,6 +216,34 @@ class TestCloudSessionWire:
         assert _requests(stub, "session/set_mode") == []
 
     @pytest.mark.asyncio
+    async def test_a_member_session_records_no_global_steering_as_native(
+        self, stub, crew_agent, tmp_path, monkeypatch
+    ):
+        """The sandbox never reads this machine's steering, so the snapshot keeps its body."""
+        home = tmp_path / "host-home"
+        steering = home / ".kiro" / "steering"
+        steering.mkdir(parents=True)
+        (steering / "shared.md").write_text(
+            "---\ninclusion: always\n---\nGLOBAL_ALWAYS_BODY", encoding="utf-8"
+        )
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+        runtime = AcpRuntime(
+            work_dir=tmp_path / "ws",
+            agent="kirocrew",
+            sandbox_mode="off",
+            acp_backend=ACP_BACKEND_KAS,
+            member_context=True,
+        )
+        runtime.set_cloud_sandbox(("acme/web",))
+        try:
+            await runtime.spawn()
+            handle = await runtime.create_session(cwd=tmp_path / "ws", agent="kirocrew")
+        finally:
+            await runtime.kill()
+        assert str(steering / "shared.md") not in handle.native_context_documents
+
+    @pytest.mark.asyncio
     async def test_no_repositories_opens_an_empty_workspace(self, stub, crew_agent, tmp_path):
         runtime = _runtime(tmp_path, repos=())
         try:
@@ -276,19 +306,25 @@ def test_the_cloud_sandbox_is_a_harness_the_runtime_installs():
 
 
 @pytest.mark.parametrize("backend", _SERVED_BACKENDS)
-@pytest.mark.parametrize("method", ["session/new", "session/load"])
+@pytest.mark.parametrize("method", ["session/new", "session/load", "session/resume"])
 def test_every_served_host_sends_the_request_it_was_built(backend, method):
     """A request with no customAgents batch goes out as built on every served host (H13).
 
-    The one exception the seam allows is KAS naming the batch's first agent as
+    The exceptions the seam allows are KAS naming the batch's first agent as
     ``_meta.kiro.modeId`` on ``session/new`` (test_kas_mode_binding.py), which
-    these params do not carry.
+    these params do not carry, and codex asking its adapter to wait for the
+    array's MCP startup on ``session/new`` and on the ``session/resume`` it
+    restores with (test_acp_codex_harness.py).
     """
     params = {"cwd": "/workspace/ws", "mcpServers": [{"name": "kirocrew-core"}]}
     out, agent = harness_for(backend).session_request(
         method, params, "kirocrew", agent_capabilities={}
     )
-    assert out is params
+    if backend == ACP_BACKEND_CODEX and method in ("session/new", "session/resume"):
+        wait = {"mcpStartupAwaitTimeoutMs": CodexHarness.MCP_STARTUP_AWAIT_MS}
+        assert out == {**params, "_meta": wait}
+    else:
+        assert out is params
     assert agent == "kirocrew"
 
 
@@ -464,6 +500,14 @@ async def test_a_cloud_choice_is_unreachable_with_the_developer_flag_off(tmp_pat
     assert checked == []
 
 
+def _context(governance):
+    """A stand-in platform context: the governance ceiling, and the default sandbox
+    policy the agent launch tail asks for session masks."""
+    from kiro_crew.platform.defaults import DefaultSandboxPolicy
+
+    return SimpleNamespace(governance=governance, sandbox=DefaultSandboxPolicy())
+
+
 def _ceiling(**controls):
     from kiro_crew.platform.governance import parse_policy
 
@@ -473,7 +517,7 @@ def _ceiling(**controls):
 def _governed(monkeypatch, ceiling, profile=None):
     from kiro_crew.platform import context, governance_profiles
 
-    monkeypatch.setattr(context, "current_context", lambda: SimpleNamespace(governance=ceiling))
+    monkeypatch.setattr(context, "current_context", lambda: _context(ceiling))
     monkeypatch.setattr(governance_profiles, "resolve_active_scope", lambda _key, **_kw: profile)
 
 
@@ -505,7 +549,7 @@ async def test_cloud_provider_enforces_the_execution_agents_profile(
     )
     monkeypatch.setattr(gp, "_PROFILES_DIR", profiles)
     monkeypatch.setattr(gp, "_STORE", gp.ProfileStore())
-    monkeypatch.setattr(context, "current_context", lambda: SimpleNamespace(governance=None))
+    monkeypatch.setattr(context, "current_context", lambda: _context(None))
     key = "dashboard:agent-bound-cloud"
     choices = sl.SessionEnvironmentChoices(tmp_path / "coder" / "session-choices.json")
     choices.set(key, "cloud", sl.KIRO_CLOUD_PROVIDER_ID)
@@ -544,7 +588,7 @@ def _boardroom_profile(tmp_path, monkeypatch):
     monkeypatch.setattr(gp, "_PROFILES_DIR", profiles)
     monkeypatch.setattr(gp, "_STORE", gp.ProfileStore())
     allow = _ceiling(capabilities={"kiro_cloud_sessions": {"enabled": True}})
-    monkeypatch.setattr(context, "current_context", lambda: SimpleNamespace(governance=allow))
+    monkeypatch.setattr(context, "current_context", lambda: _context(allow))
     # A transcript an agent rewrote to claim no app is never read for this.
     monkeypatch.setattr(
         execution_context, "read_session_execution", lambda *_a, **_kw: SimpleNamespace(app="")
@@ -596,7 +640,7 @@ def test_an_unreadable_profile_file_refuses_a_cloud_start(tmp_path, monkeypatch,
     monkeypatch.setattr(gp, "_STORE", gp.ProfileStore())
     # Even a policy that allows cloud sessions does not override the unknown profile.
     allow = _ceiling(capabilities={"kiro_cloud_sessions": {"enabled": True}})
-    monkeypatch.setattr(context, "current_context", lambda: SimpleNamespace(governance=allow))
+    monkeypatch.setattr(context, "current_context", lambda: _context(allow))
     refusal = sl.kiro_cloud_governance_refusal("dashboard:unreadable-profile")
     if unreadable:
         assert refusal is not None and "restricted.json" in refusal
@@ -1586,9 +1630,8 @@ async def test_cloud_teardown_never_deletes_the_sandbox(stub, crew_agent, tmp_pa
 
 @pytest.mark.asyncio
 @pytest.mark.skipif(sys.platform == "win32", reason="the stub launcher is a POSIX shell script")
-@pytest.mark.parametrize("failure", ["permission_routing", "snapshot"])
 async def test_cloud_reload_cleanup_never_deletes_the_loaded_session(
-    stub, crew_agent, tmp_path, monkeypatch, failure
+    stub, crew_agent, tmp_path, monkeypatch
 ):
     runtime = _runtime(tmp_path)
     try:
@@ -1597,10 +1640,7 @@ async def test_cloud_reload_cleanup_never_deletes_the_loaded_session(
         async def refuse(*_a, **_k):
             raise RuntimeError("local setup failed")
 
-        if failure == "permission_routing":
-            monkeypatch.setattr(sh.AcpSessionHandle, "apply_session_permission_routing", refuse)
-        else:
-            monkeypatch.setattr(runtime, "_snapshot_descendants", refuse)
+        monkeypatch.setattr(sh.AcpSessionHandle, "apply_session_permission_routing", refuse)
         with pytest.raises(RuntimeError, match="local setup failed"):
             await _held_load(runtime, "old-cloud", cwd=tmp_path / "ws")
         assert "old-cloud" not in runtime._session_queues
@@ -1612,7 +1652,7 @@ async def test_cloud_reload_cleanup_never_deletes_the_loaded_session(
 
 @pytest.mark.asyncio
 @pytest.mark.skipif(sys.platform == "win32", reason="the stub launcher is a POSIX shell script")
-@pytest.mark.parametrize("failure", ["permission_routing", "snapshot"])
+@pytest.mark.parametrize("failure", ["permission_routing", "drain_init"])
 async def test_a_refused_cloud_start_deletes_the_sandbox_it_minted(
     stub, crew_agent, tmp_path, monkeypatch, failure
 ):
@@ -1627,7 +1667,7 @@ async def test_a_refused_cloud_start_deletes_the_sandbox_it_minted(
         if failure == "permission_routing":
             monkeypatch.setattr(sh.AcpSessionHandle, "apply_session_permission_routing", refuse)
         else:
-            monkeypatch.setattr(runtime, "_snapshot_descendants", refuse)
+            monkeypatch.setattr(sh.AcpSessionHandle, "drain_init", refuse)
         with pytest.raises(RuntimeError, match="local setup failed"):
             await runtime.create_session(cwd=tmp_path / "ws")
         assert runtime._unclaimed_new_sessions == set()
@@ -1715,11 +1755,14 @@ async def test_replayed_cloud_permission_reaches_the_normal_approval_path(
         reached = asyncio.Event()
         release = asyncio.Event()
 
-        async def snapshot():
+        drain_init = sh.AcpSessionHandle.drain_init
+
+        async def held_drain(handle_self, **kwargs):
             reached.set()
             await asyncio.wait_for(release.wait(), 30)
+            return await drain_init(handle_self, **kwargs)
 
-        monkeypatch.setattr(runtime, "_snapshot_descendants", snapshot)
+        monkeypatch.setattr(sh.AcpSessionHandle, "drain_init", held_drain)
         load = asyncio.create_task(_held_load(runtime, "old-cloud", cwd=tmp_path / "ws"))
         try:
             await asyncio.wait_for(reached.wait(), 30)

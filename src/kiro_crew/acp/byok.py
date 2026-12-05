@@ -32,6 +32,7 @@ from pathlib import Path
 from typing import MutableMapping
 
 from kiro_crew import platform_compat
+from kiro_crew.atomic_write import replace_with_retry
 
 logger = logging.getLogger(__name__)
 
@@ -66,7 +67,7 @@ class ByokError(ValueError):
 
 def is_valid_key_name(name: str) -> bool:
     """True when *name* is a usable environment variable name."""
-    return bool(_ENV_NAME_RE.match(name))
+    return bool(_ENV_NAME_RE.fullmatch(name))
 
 
 def byok_path() -> Path:
@@ -129,10 +130,12 @@ def save_byok_keys(keys: MutableMapping[str, str]) -> None:
     """Atomically write *keys* to the owner-only store.
 
     Validates every name and value before touching disk (so a bad entry cannot
-    leave a half-written file), writes via a temp file + ``os.replace`` so a
-    concurrent reader never sees a partial JSON, and locks the result to the
-    owner. An empty mapping is written as an empty store rather than deleting the
-    file, keeping the owner-only mode invariant on the path.
+    leave a half-written file), writes via a temp file renamed over the path
+    through :func:`kiro_crew.atomic_write.replace_with_retry` -- so a concurrent
+    reader never sees a partial JSON, and a scanner's hold on either path does
+    not lose the write on Windows -- and locks the result to the owner. An empty
+    mapping is written as an empty store rather than deleting the file, keeping
+    the owner-only mode invariant on the path.
     """
     validated: dict[str, str] = {}
     for name, value in keys.items():
@@ -155,7 +158,7 @@ def save_byok_keys(keys: MutableMapping[str, str]) -> None:
             platform_compat.restrict_to_owner(tmp)
         except OSError:
             logger.warning("could not restrict BYOK store permissions", exc_info=True)
-        os.replace(tmp, path)
+        replace_with_retry(tmp, path)
     finally:
         try:
             tmp.unlink()

@@ -39,8 +39,9 @@ my-dashboard/
 
 Every app needs an `app.json`. See [Manifest Reference](manifest-reference.md) for all fields.
 
-The scaffold writes no `permissions` block. Add the one below: the sample page
-calls `api.get('/api/status')` and listens for `notification` events, and the
+The scaffold writes no `permissions` block (`--cron` writes only `"cron": true`).
+Add the one below: the page in the next section calls `api.get('/api/status')`
+and listens for `notification` events, and the
 SDK rejects a path or event the manifest does not declare.
 
 ```json
@@ -91,9 +92,9 @@ curl --fail -o ui/src/kirocrew-app-sdk.d.ts http://localhost:5476/vendor/kirocre
 ```
 
 Use your dashboard's address if it is not the default, and fetch the file again
-after you upgrade Kiro Crew. It names some libraries the host uses: keep
-`skipLibCheck: true` in your `tsconfig.json`, as the Vite template does, or
-install their types.
+after you upgrade Kiro Crew. It names some libraries the host uses: set
+`skipLibCheck: true` in the `tsconfig.json` you type-check with (the scaffold
+writes none), or install their types.
 
 ```tsx
 import { useAppApi, useAppEvents } from '@kirocrew/app-sdk'
@@ -205,19 +206,22 @@ Available in `@kirocrew/app-sdk`:
 | `useAppApi()` | Permission-scoped JSON-response HTTP client (`request`, GET/POST/PUT/PATCH/DELETE); request options and errors: [API reference](api-reference.md#app-sdk-hooks-dashboard-ui) |
 | `useAppEvents(event, cb)` | Subscribe to real-time WebSocket events |
 | `useTheme()` | Reactive theme (mode, accent, colorTheme) |
-| `useAppInfo()` | App metadata (name, version, permissions, `active`, `update`) |
+| `useAppInfo()` | App metadata (name, version, permissions, `active`, `update`, `session`) |
 | `useNavigate()` | Navigate to Kiro Crew routes |
 | `useNotify()` | Show toast notifications |
 | `useNavBadge()` | Update sidebar badge count |
 | `useAppNotifications()` | This app's own bell notifications (`items`, `unread`, `status`) and `ack(ts)` / `ackAll()` to clear them; declare `/api/notifications/own` in `permissions.api`; needs `APP_SDK_LEVEL >= 4` |
-| `useChatLauncher()` | Open a new chat or target `slotKey`; set `autoSend: false` for an unsent draft |
+| `useChatLauncher()` | `openChat`: open a new chat or target `slotKey`; set `autoSend: false` for an unsent draft. `createChat`: create or reopen the person's chat your manifest's `permissions.chatLaunch` declares, without declaring `/api/chat/slots`, and resolve to its key; seam level 10, so feature-detect `createChat` ([API reference](api-reference.md#app-sdk-hooks-dashboard-ui)) |
 
 `useAppInfo().active` tells your app whether its host surface is the one the user is
-looking at. A routed `ui.pages` page is always the visible surface, so it reads `true`.
+looking at. A routed `ui.pages` page reads `true` while it is on screen, and `false`
+while the dashboard keeps it running after the person left (`useKeepAlive`).
 A `contributes.panelTabs` side-panel tab is different: it stays MOUNTED while hidden —
 behind another tab, with the panel closed, or while another chat is active — so that
 switching back does not discard your component's state. Poll on an interval, hold a
 global hotkey, or run an animation loop and it keeps costing while nobody can see it.
+While `active` is `false`, `useNavigate` and `useChatLauncher().openChat` do nothing,
+so a hidden tab or page cannot move the dashboard the person is using.
 
 ```tsx
 const { active } = useAppInfo()
@@ -226,6 +230,19 @@ useEffect(() => {
   const id = setInterval(refresh, 5000)
   return () => clearInterval(id)
 }, [active])
+```
+
+`useAppInfo().session` names the chat a side-panel tab is mounted in. A tab is
+mounted per chat, so read `session.sessionKey` to show the data that belongs to
+that chat. It is the same key your `useAppApi()` requests already carry as
+`X-Session-Key`, and the same `sessionKey` a `contributes.sessionControls` control
+receives. A routed `ui.pages` page is not session-scoped, so there the field is
+absent.
+
+```tsx
+const { session } = useAppInfo()
+if (!session) return <p>Open this from a chat's side panel.</p>
+return <StreamFor sessionKey={session.sessionKey} />
 ```
 
 Treat `undefined` as `true`: the field is optional, so an app running on a host that
@@ -357,6 +374,16 @@ use the toggle methods instead. Foreign and missing job IDs are refused.
 `await ctx.cron.run_job_async(job_id)` runs an owned job now, paused or not,
 without touching its schedule. It returns `False` when a run of that job is
 already in flight, and has no sync form.
+
+To decide what to pause or resume, read your jobs fresh with
+`await ctx.cron.list_jobs_async(include_disabled=True)` (App Kit seam level 27): it
+re-reads the cron store under its lock, so a pause the owner just made from the CLI or
+the dashboard is seen, which `list_jobs()`'s in-memory snapshot can miss for one timer
+poll, and it lists only your app's own jobs. Then call
+`ctx.cron.raise_if_store_unreadable()` before you conclude there is nothing to change:
+an unreadable `crons.json` loads as an empty list, and this raises the backend SDK's
+`CronStoreUnreadable` (a `ValueError`) for it, so report that instead of a no-op. A host
+below level 27 has neither method; test with `getattr`.
 
 The `add_job*` methods accept `approval_mode`, `timeout_secs` and `timeout` at
 create time. Pass `approval_mode="auto"` for an unattended agent job: the

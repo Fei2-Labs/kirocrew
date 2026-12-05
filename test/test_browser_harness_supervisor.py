@@ -13,6 +13,7 @@ import sys
 import tempfile
 import types
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -52,7 +53,7 @@ def test_the_hidden_leaves_are_spelled_the_same_in_every_fence() -> None:
 def test_the_supervisor_allowlist_matches_the_worker_allowlist() -> None:
     worker = {name: accepted for name, (_fn, accepted) in helper_worker._ALLOWLIST.items()}
     assert dict(supervisor.HELPERS) == worker
-    for forbidden in ("http_get", "browser_js", "browser_cdp", "run", "upload_file", "fill_input"):
+    for forbidden in ("browser_js", "browser_cdp", "run", "upload_file"):
         assert forbidden not in supervisor.HELPERS
 
 
@@ -83,7 +84,7 @@ async def test_call_refuses_an_unlisted_helper_or_argument_before_connecting(
 ) -> None:
     sup = HarnessSupervisor(tmp_path, config_reader=lambda: {})
     with pytest.raises(supervisor.HelperError):
-        await sup.call("http_get", url="https://example.invalid")
+        await sup.call("upload_file", path="/etc/hosts")
     with pytest.raises(supervisor.HelperError):
         await sup.call("goto", url="https://example.invalid", referrer="x")
     with pytest.raises(supervisor.HarnessNotInstalled):
@@ -445,11 +446,12 @@ def _fake_helpers() -> types.ModuleType:
     mod.goto_url = lambda url: {"frameId": "f", "url": url}  # type: ignore[attr-defined]
     mod.page_info = lambda: {"url": "about:blank"}  # type: ignore[attr-defined]
 
-    def boom(**_kw):
+    def boom(*_a, **_kw):
         raise RuntimeError("Session with given id not found")
 
     mod.click_at_xy = boom  # type: ignore[attr-defined]
-    mod.http_get = lambda url: "never"  # type: ignore[attr-defined]
+    mod.cdp = boom  # type: ignore[attr-defined]
+    mod.upload_file = lambda path: "never"  # type: ignore[attr-defined]
     return mod
 
 
@@ -458,7 +460,9 @@ def test_the_worker_runs_only_allowlisted_helpers_with_allowlisted_arguments() -
     ok = helper_worker._handle(helpers, {"id": 1, "helper": "goto", "kwargs": {"url": "https://a"}})
     assert ok == {"id": 1, "ok": True, "result": {"frameId": "f", "url": "https://a"}}
     assert helper_worker._handle(helpers, {"id": 2, "ping": True})["result"] == {"pong": True}
-    denied = helper_worker._handle(helpers, {"id": 3, "helper": "http_get", "kwargs": {"url": "x"}})
+    denied = helper_worker._handle(
+        helpers, {"id": 3, "helper": "upload_file", "kwargs": {"path": "x"}}
+    )
     assert denied["ok"] is False and "not allowed" in denied["error"]
     extra = helper_worker._handle(
         helpers, {"id": 4, "helper": "goto", "kwargs": {"url": "x", "evil": 1}}
@@ -504,6 +508,7 @@ class _WorkerOnlySupervisor(HarnessSupervisor):
             worker=None,
             browser=None,
         )
+        self._handle = self.handle  # the live handle, as the real ensure() returns
         self.workers_started = 0
 
     async def ensure(self) -> supervisor.HarnessHandle:
@@ -533,6 +538,36 @@ async def test_a_timed_out_helper_never_answers_the_next_call(tmp_path: Path) ->
         assert sup.workers_started == 2
     finally:
         await supervisor._stop_process(sup.handle.worker)
+
+
+@pytest.mark.asyncio
+async def test_a_call_pinned_to_a_replaced_relay_is_refused_before_the_worker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # An isolated op pins its helpers to the relay it bound on: a restart that gave
+    # ``ensure()`` a new relay refuses the call without reaching the worker. The
+    # worker is a stub: the check under test sits before any child is started.
+    sup = _WorkerOnlySupervisor(tmp_path)
+    requests: list[str] = []
+
+    async def start_worker(handle: supervisor.HarnessHandle) -> Any:
+        sup.workers_started += 1
+        return SimpleNamespace(returncode=None)
+
+    async def worker_request(worker: Any, request: dict[str, Any], timeout: float) -> Any:
+        requests.append(request["helper"])
+        return {"ok": True, "result": request["helper"]}
+
+    monkeypatch.setattr(sup, "_start_worker", start_worker)
+    monkeypatch.setattr(supervisor, "_worker_request", worker_request)
+    bound = sup.handle.relay
+    assert await sup.call("page_info", relay=bound) == "page_info"
+    sup.handle.relay = supervisor.CdpRelay()
+    with pytest.raises(supervisor.BrowserRestarted):
+        await sup.call("page_info", relay=bound)
+    assert requests == ["page_info"] and sup.workers_started == 1
+    assert await sup.call("page_info") == "page_info"  # unpinned (shared) still runs
+    assert requests == ["page_info", "page_info"]
 
 
 @pytest.mark.asyncio
@@ -781,6 +816,9 @@ async def test_a_daemon_started_before_the_worker_failed_is_stopped(
         on_upstream_closed: Any = None
         closed = False
 
+        def session_context_ids(self) -> list[str]:
+            return []
+
         async def start(self, upstream: Any) -> str:
             return "http://127.0.0.1:1/s"
 
@@ -856,6 +894,9 @@ async def test_a_chromium_missing_a_library_fails_the_start_naming_it(
         on_upstream_closed: Any = None
         closed = False
 
+        def session_context_ids(self) -> list[str]:
+            return []
+
         async def start(self, upstream: Any) -> str:
             self.upstream = upstream
             return "http://127.0.0.1:1/s"
@@ -891,10 +932,13 @@ def test_a_key_chromium_wrapped_across_lines_withholds_its_stderr(short_home: Pa
     """A secret split over two stderr lines matches no pattern line by line, so the
     whole tail is withheld rather than published in two halves."""
     from kiro_crew.acp.stderr_tail import STDERR_WITHHELD
+    from kiro_crew.testing.synthetic_credentials import SAMPLE_AWS_SECRET
 
-    key = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+    key = SAMPLE_AWS_SECRET
     sup = HarnessSupervisor(short_home, base_env={}, config_reader=lambda: {})
-    sup._chromium_stderr = bytearray(f"auth key={key[:18]}\n{key[18:]} rejected\n".encode())
+    sup._chromium_stderr = bytearray(
+        f"aws_secret_access_key={key[:18]}\n{key[18:]} rejected\n".encode()
+    )
     detail = sup._chromium_exit_detail(1)
     assert detail == f"Kiro's Chromium exited with code 1: {STDERR_WITHHELD}"
     sup._chromium_stderr = bytearray(b"one\ntwo\nthree\nfour\n")
@@ -1034,3 +1078,292 @@ def test_a_headless_shell_build_is_chosen_headless_even_with_a_display(tmp_path,
     sup_auto = HarnessSupervisor(tmp_path, config_reader=lambda: {"choice": "auto"})
     user = sup_auto._choose(state(chromium.BUILD_HEADLESS_SHELL))
     assert user is not None and user.kind == "user_chrome" and user.headless is False
+
+
+# ── "Automatic" falls back to Kiro's Chromium when Chrome cannot connect ──
+
+
+def _auto_fallback_sup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, choice: str, chromium_exe: Path | None
+) -> tuple[HarnessSupervisor, list[str], dict[str, str | None]]:
+    """A supervisor on a display host with Chrome found; records which browser each start used."""
+    discover = supervisor.discover
+    chromium = supervisor.install.chromium
+    profile = tmp_path / "chrome-profile"
+    profile.mkdir()
+    facts = discover.HostFacts(chrome=tmp_path / "chrome", chrome_profile=profile)
+    monkeypatch.setattr(discover, "probe_host", lambda *a, **kw: facts)
+    monkeypatch.setattr(
+        supervisor.install,
+        "install_state",
+        lambda home: supervisor.install.InstallState(
+            prefix=home,
+            installed=True,
+            version=HARNESS_VERSION,
+            python=Path(sys.executable),
+            chromium=chromium.ChromiumState(
+                chromium.CHROMIUM_VERSION,
+                "linux64",
+                chromium_exe is not None,
+                chromium_exe,
+                chromium.BUILD_FULL,
+            ),
+        ),
+    )
+    sup = HarnessSupervisor(tmp_path / "h", config_reader=lambda: {"choice": choice})
+    monkeypatch.setattr(sup, "runtime_dir", lambda: tmp_path / "h" / "run")
+    chrome_url: dict[str, str | None] = {"url": None}
+
+    async def devtools(_profile: Path) -> str | None:
+        return chrome_url["url"]
+
+    monkeypatch.setattr(supervisor, "_devtools_ws_url", devtools)
+    used: list[str] = []
+
+    async def launch(choice_: Any, state: Any) -> Any:
+        used.append(f"kiro_chromium headless={choice_.headless}")
+        raise supervisor.BrowserUnavailable("stop after the launch was chosen")
+
+    real_user_url = sup._user_browser_ws_url
+
+    async def user_url(choice_: Any) -> str:
+        used.append(choice_.kind)
+        await real_user_url(choice_)
+        raise supervisor.BrowserUnavailable("stop after the connect was chosen")
+
+    real_launch = sup._launch_chromium
+    if chromium_exe is not None:
+        monkeypatch.setattr(sup, "_launch_chromium", launch)
+    else:
+
+        async def launch_missing(choice_: Any, state: Any) -> Any:
+            used.append(f"kiro_chromium headless={choice_.headless}")
+            return await real_launch(choice_, state)
+
+        monkeypatch.setattr(sup, "_launch_chromium", launch_missing)
+    monkeypatch.setattr(sup, "_user_browser_ws_url", user_url)
+    return sup, used, chrome_url
+
+
+@pytest.mark.asyncio
+async def test_automatic_uses_kiro_chromium_when_chrome_remote_debugging_is_off(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    exe = tmp_path / "kiro-chrome"
+    sup, used, chrome_url = _auto_fallback_sup(
+        tmp_path, monkeypatch, choice="auto", chromium_exe=exe
+    )
+    assert sup.status()["browser"]["kind"] == "user_chrome"
+    with pytest.raises(supervisor.BrowserUnavailable, match="launch was chosen"):
+        await sup.ensure()
+    assert used == ["kiro_chromium headless=False"]
+    assert sup.status()["browser"] == {"kind": "kiro_chromium", "headless": False}
+    # Remote debugging turned on: the next start goes back to the person's Chrome.
+    chrome_url["url"] = "ws://127.0.0.1:1/devtools/browser/x"
+    with pytest.raises(supervisor.BrowserUnavailable, match="connect was chosen"):
+        await sup.ensure()
+    assert used[-1] == "user_chrome"
+    assert sup.status()["browser"]["kind"] == "user_chrome"
+
+
+@pytest.mark.asyncio
+async def test_automatic_fallback_without_a_downloaded_chromium_offers_the_install(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Status names Kiro's Chromium as missing, which is what puts Install on the card."""
+    sup, used, _ = _auto_fallback_sup(tmp_path, monkeypatch, choice="auto", chromium_exe=None)
+    with pytest.raises(supervisor.BrowserUnavailable, match="switched to its own Chromium"):
+        await sup.ensure()
+    status = sup.status()
+    assert status["browser"]["kind"] == "kiro_chromium"
+    assert status["chromium"]["present"] is False
+    assert "Install" in status["detail"]
+
+
+@pytest.mark.asyncio
+async def test_a_hand_picked_chrome_still_fails_with_the_reason(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sup, used, _ = _auto_fallback_sup(
+        tmp_path, monkeypatch, choice="user_chrome", chromium_exe=tmp_path / "kiro-chrome"
+    )
+    with pytest.raises(supervisor.BrowserUnavailable, match="Chrome is not accepting"):
+        await sup.ensure()
+    assert used == ["user_chrome"]
+    assert sup.status()["browser"]["kind"] == "user_chrome"
+
+
+# ── "Automatic" on Windows tries Edge before Kiro's Chromium ──
+
+
+def _win_auto_sup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    edge: bool,
+    live: set[str],
+    choice: str = "auto",
+    chromium_present: bool = True,
+    key: str = "win32",
+    chrome: bool = True,
+) -> tuple[HarnessSupervisor, list[str], set[str]]:
+    """A display host with Chrome and Edge, each unless turned off.
+
+    *live* names the browsers with a live port. *key* is the platform the discovery
+    sees. Returns the supervisor, the browsers each start used, and *live* itself so a
+    test can turn a browser's debugging on later.
+    """
+    discover = supervisor.discover
+    chromium = supervisor.install.chromium
+    profiles = {"user_chrome": tmp_path / "chrome-profile", "edge": tmp_path / "edge-profile"}
+    for profile in profiles.values():
+        profile.mkdir()
+    facts = discover.HostFacts(
+        chrome=tmp_path / "chrome.exe" if chrome else None,
+        chrome_profile=profiles["user_chrome"] if chrome else None,
+        edge=tmp_path / "msedge.exe" if edge else None,
+        edge_profile=profiles["edge"] if edge else None,
+    )
+    monkeypatch.setattr(discover, "probe_host", lambda *a, **kw: facts)
+    real_key = discover.platform_key
+    monkeypatch.setattr(
+        discover, "platform_key", lambda system=None: key if system is None else real_key(system)
+    )
+    exe = tmp_path / "kiro-chrome" if chromium_present else None
+    monkeypatch.setattr(
+        supervisor.install,
+        "install_state",
+        lambda home: supervisor.install.InstallState(
+            prefix=home,
+            installed=True,
+            version=HARNESS_VERSION,
+            python=Path(sys.executable),
+            chromium=chromium.ChromiumState(
+                chromium.CHROMIUM_VERSION, "win64", exe is not None, exe, chromium.BUILD_FULL
+            ),
+        ),
+    )
+    sup = HarnessSupervisor(tmp_path / "h", config_reader=lambda: {"choice": choice})
+    monkeypatch.setattr(sup, "runtime_dir", lambda: tmp_path / "h" / "run")
+
+    async def devtools(profile: Path) -> str | None:
+        kind = next(k for k, p in profiles.items() if p == profile)
+        return f"ws://127.0.0.1:1/devtools/browser/{kind}" if kind in live else None
+
+    monkeypatch.setattr(supervisor, "_devtools_ws_url", devtools)
+    used: list[str] = []
+    real_launch = sup._launch_chromium
+    real_user_url = sup._user_browser_ws_url
+
+    async def launch(choice_: Any, state: Any) -> Any:
+        used.append(f"kiro_chromium headless={choice_.headless}")
+        if state.chromium.executable is None:
+            return await real_launch(choice_, state)
+        raise supervisor.BrowserUnavailable("stop after the launch was chosen")
+
+    async def user_url(choice_: Any) -> str:
+        used.append(choice_.kind)
+        await real_user_url(choice_)
+        raise supervisor.BrowserUnavailable("stop after the connect was chosen")
+
+    monkeypatch.setattr(sup, "_launch_chromium", launch)
+    monkeypatch.setattr(sup, "_user_browser_ws_url", user_url)
+    return sup, used, live
+
+
+@pytest.mark.asyncio
+async def test_automatic_on_windows_uses_edge_when_chrome_remote_debugging_is_off(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sup, used, live = _win_auto_sup(tmp_path, monkeypatch, edge=True, live={"edge"})
+    assert sup.status()["browser"]["kind"] == "user_chrome"
+    with pytest.raises(supervisor.BrowserUnavailable, match="connect was chosen"):
+        await sup.ensure()
+    assert used == ["edge"]
+    # No browser is held after the stub stops the start: status re-picks, and must
+    # name the browser the start used, not Chrome and not Kiro's Chromium.
+    assert sup.status()["browser"] == {"kind": "edge", "headless": False}
+    # Chrome's remote debugging turned on: the next start goes back to Chrome.
+    live.add("user_chrome")
+    with pytest.raises(supervisor.BrowserUnavailable, match="connect was chosen"):
+        await sup.ensure()
+    assert used[-1] == "user_chrome"
+    assert sup.status()["browser"]["kind"] == "user_chrome"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("edge", "chrome"),
+    [(True, True), (False, True), (True, False)],
+    ids=["edge-off", "no-edge", "edge-only-off"],
+)
+async def test_automatic_on_windows_uses_kiro_chromium_when_edge_cannot_connect_either(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, edge: bool, chrome: bool
+) -> None:
+    sup, used, _ = _win_auto_sup(tmp_path, monkeypatch, edge=edge, live=set(), chrome=chrome)
+    with pytest.raises(supervisor.BrowserUnavailable, match="launch was chosen"):
+        await sup.ensure()
+    assert used == ["kiro_chromium headless=False"]
+    assert sup.status()["browser"] == {"kind": "kiro_chromium", "headless": False}
+
+
+@pytest.mark.asyncio
+async def test_automatic_on_windows_with_edge_off_still_offers_the_chromium_install(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sup, used, _ = _win_auto_sup(
+        tmp_path, monkeypatch, edge=True, live=set(), chromium_present=False
+    )
+    with pytest.raises(supervisor.BrowserUnavailable, match="switched to its own Chromium"):
+        await sup.ensure()
+    assert used == ["kiro_chromium headless=False"]
+    status = sup.status()
+    assert status["browser"]["kind"] == "kiro_chromium"
+    assert status["chromium"]["present"] is False
+    assert "Install" in status["detail"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("choice", "live", "expected", "stop"),
+    [
+        ("user_chrome", {"edge"}, "user_chrome", "Chrome is not accepting"),
+        ("auto", {"user_chrome", "edge"}, "user_chrome", "connect was chosen"),
+    ],
+    ids=["hand-picked-chrome-fails", "chrome-live-wins"],
+)
+async def test_windows_chrome_rows_are_unchanged(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    choice: str,
+    live: set[str],
+    expected: str,
+    stop: str,
+) -> None:
+    sup, used, _ = _win_auto_sup(tmp_path, monkeypatch, edge=True, live=live, choice=choice)
+    with pytest.raises(supervisor.BrowserUnavailable, match=stop):
+        await sup.ensure()
+    assert used == [expected]
+    assert sup.status()["browser"]["kind"] == expected
+
+
+@pytest.mark.asyncio
+async def test_windows_edge_only_still_picks_edge(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sup, used, _ = _win_auto_sup(tmp_path, monkeypatch, edge=True, live={"edge"}, chrome=False)
+    with pytest.raises(supervisor.BrowserUnavailable, match="connect was chosen"):
+        await sup.ensure()
+    assert used == ["edge"]
+    assert sup.status()["browser"]["kind"] == "edge"
+
+
+@pytest.mark.asyncio
+async def test_automatic_off_windows_never_tries_edge(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sup, used, _ = _win_auto_sup(tmp_path, monkeypatch, edge=True, live={"edge"}, key="linux")
+    with pytest.raises(supervisor.BrowserUnavailable, match="launch was chosen"):
+        await sup.ensure()
+    assert used == ["kiro_chromium headless=False"]
+    assert sup.status()["browser"]["kind"] == "kiro_chromium"

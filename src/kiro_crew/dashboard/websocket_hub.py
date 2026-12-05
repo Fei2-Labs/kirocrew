@@ -9,12 +9,13 @@ import time
 from collections.abc import Callable, Collection, Mapping
 from typing import Any, Protocol
 
-from aiohttp import web
+from aiohttp import WSCloseCode, web
 
+from kiro_crew.dashboard import redaction_audience
 from kiro_crew.dashboard import ws_chunk_scope as chunk_scope
 from kiro_crew.dashboard import ws_snapshot_hold as snapshot_hold
-from kiro_crew.dashboard.kiro_relay.caller import RELAY_TEAMMATE_WS_FLAG
 from kiro_crew.dashboard.turn_heartbeat import TurnHeartbeat
+from kiro_crew.dashboard.ws_close_log import CLOSE_SIDE_KEY, close_from_server
 from kiro_crew.write_buffer_level import level_is_progress_signal
 
 #: Capability a dashboard tab declares in the ``caps`` query parameter of
@@ -322,6 +323,17 @@ class WebSocketHub:
         self._serving_loop_provider()
         if self._drop_if_stalled(ws):
             return
+        # A socket that is not the owner's gets the frame redacted in full while the
+        # owner's redaction is off. Asked whatever the setting reads: a stream that began
+        # while it was off stays on that socket's stream redactor after it is turned on,
+        # so its context holds. The owner's setting governs only what the owner reads.
+        owners = getattr(self._owner, "_owner_ws_clients", None) or ()
+        shown = redaction_audience.for_socket(
+            ws, msg, owner=redaction_audience.socket_reads_as_owner(ws, owners)
+        )
+        if shown is None:
+            return
+        msg = shown
         # A socket still waiting for its connect snapshot gets this frame right after it,
         # or is dropped when holding it would pass the ceiling.
         if snapshot_hold.held(ws, msg, self._hold_ceiling):
@@ -385,6 +397,7 @@ class WebSocketHub:
         """
         remove = self._owner_method("_remove_ws", self._remove_ws)
         remove(ws)
+        ws[CLOSE_SIDE_KEY] = "server"
         transport = getattr(getattr(ws, "_req", None), "transport", None)
         abort = getattr(transport, "abort", None)
         if callable(abort):
@@ -433,27 +446,33 @@ class WebSocketHub:
                 if isinstance(slug, str) and slug:
                     pending.add(slug)
                 return False
-        if ws.get(RELAY_TEAMMATE_WS_FLAG, False):
-            # A relayed teammate is a dashboard user with no app surface: the
-            # remote limits refuse every app route, so the app frames the
-            # dashboard-user grant below would hand it are withheld first.
+        if msg_type == "notification":
+            # A note on an owner-only channel names the machine owner's own
+            # accounts (the Team Crews their sign-in can open): only a socket that
+            # reads as the machine owner gets it. A teammate's socket is an owner
+            # socket too, so membership alone is not enough.
+            from kiro_crew.dashboard.redaction_audience import socket_reads_as_owner
             from kiro_crew.dashboard.ws_event_scope import (
-                app_origin_frame,
-                audit_teammate_withheld,
+                audit_owner_only_withheld,
+                owner_only_note,
             )
 
-            if app_origin_frame(msg_type, data):
-                audit_teammate_withheld(msg_type)
+            if owner_only_note(data) and not socket_reads_as_owner(
+                ws, getattr(self._owner, "_owner_ws_clients", None) or set()
+            ):
+                audit_owner_only_withheld(msg_type)
                 return False
         if ws.get("_is_dashboard_user", False):
             # The per-member event log is the owner's view of the crew, the
             # boundary the ``/api/members`` reads apply. A non-owner dashboard
             # session (a Telegram, Teams or Webex allowlist link) is a dashboard
             # user too, so the owner set decides: ``register_ws`` fills it from
-            # ``is_owner_dashboard_request``.
+            # ``is_owner_dashboard_request``. The gateway log's live fan-out
+            # rechecks every send here, so ``log`` takes the same boundary as
+            # ``GET /api/logs`` and the ``subscribe_logs`` replay in ``ws.py``.
             from kiro_crew.dashboard.ws_event_scope import MEMBER_LOG_EVENTS
 
-            if msg_type in MEMBER_LOG_EVENTS and ws not in (
+            if (msg_type in MEMBER_LOG_EVENTS or msg_type == "log") and ws not in (
                 getattr(self._owner, "_owner_ws_clients", None) or set()
             ):
                 try:
@@ -712,8 +731,8 @@ class WebSocketHub:
 
         Returns how many sockets it was handed to. Only dashboard-user sockets
         are ever flagged (see ``api_ws``), so no scope gate applies here: the
-        frame carries fields of the dashboard-user slot projection, which those
-        sockets already receive in full.
+        frame carries slot fields that read the same in every audience's
+        projection, which those sockets already receive in full.
         """
         dead: list[web.WebSocketResponse] = []
         sent = 0
@@ -806,6 +825,14 @@ class WebSocketHub:
         loop = asyncio.get_running_loop()
         started = loop.time()
         send: asyncio.Future[None]
+        owners = getattr(self._owner, "_owner_ws_clients", None) or ()
+        if isinstance(msg, str) and not redaction_audience.socket_reads_as_owner(ws, owners):
+            # A Shared Crew teammate's owner socket: every owner frame, read redacted
+            # while the owner's switch is off, as the hub's other sends read it.
+            shown = redaction_audience.for_socket(ws, msg, owner=False)
+            if shown is None:
+                return
+            msg = shown
         release = snapshot_hold.held_send(ws, msg, self._hold_ceiling)
         if release is not None:
             try:
@@ -1376,8 +1403,10 @@ class WebSocketHub:
             self._owner._flush_task = None
         for ws in list(self._owner._ws_clients):
             try:
-                await ws.close()
+                if not ws.closed:
+                    await close_from_server(ws, WSCloseCode.OK, b"")
             except Exception:
+                # A socket that fails to close is still dropped with the rest below.
                 pass
         self._owner._ws_clients.clear()
         self._owner._owner_ws_clients.clear()

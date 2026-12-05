@@ -271,9 +271,10 @@ def crew_blocks(sources: Any, blocks: Any, omitted: int) -> tuple[list[list[Any]
                 continue
             name = _as_str(source.get("kind"))
             chars = max(0, _as_int(source.get("chars")))
-            if name and _keyable(name) and name in index:
+            keyed = bool(name) and _keyable(name)
+            if keyed and name in index:
                 out[index[name]][1] = min(out[index[name]][1] + chars, MAX_COUNT)
-            elif name and _keyable(name) and len(out) < BLOCKS_PER_TURN:
+            elif keyed and len(out) < BLOCKS_PER_TURN:
                 index[name] = len(out)
                 out.append([name, min(chars, MAX_COUNT)])
             else:
@@ -865,6 +866,22 @@ def context_turn(ctx: dict[str, Any], ordinal: int) -> dict[str, Any] | None:
     for row in list(ctx["trend"])[TREND_TURNS - rows :] if rows else []:
         if int(row[_ORD]) == ordinal:
             return turn_detail(_row_render(row), PHASE_PER_TURN)
+    return None
+
+
+def context_turn_number(ctx: dict[str, Any], ordinal: int) -> int | None:
+    """The turn number the composer stamped on the kept turn with *ordinal*, or None
+    when no turn holds it or that turn ran on an earlier unit: a slot that starts its
+    conversation over counts its turn numbers from the start again."""
+    if ordinal <= 0:
+        return None
+    rows = int(ctx["trend_rows"])
+    for row in [ctx["start"], *(list(ctx["trend"])[TREND_TURNS - rows :] if rows else [])]:
+        if int(row[_ORD]) == ordinal:
+            return int(row[_TURN]) if int(row[_UNIT]) == int(ctx["unit"]) else None
+    newest = int(ctx["turn_ord"]) or int(ctx["turns"])
+    if ctx["turns"] and ordinal == newest and int(ctx["turn_unit"]) == int(ctx["unit"]):
+        return int(ctx["turn_no"])
     return None
 
 

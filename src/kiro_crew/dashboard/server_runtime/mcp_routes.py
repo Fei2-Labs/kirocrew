@@ -19,6 +19,7 @@ if TYPE_CHECKING:
         api_artifact_delete,
         api_artifact_delete_comment,
         api_artifact_detail,
+        api_artifact_docx,
         api_artifact_edit_comment,
         api_artifact_events,
         api_artifact_folder_create,
@@ -142,11 +143,14 @@ def _deferred_instances(handler_name: str) -> Callable:
 
 def _register_mcp_routes(app: web.Application) -> None:
     """Register API routes used by MCP tools (spawn, lessons, crons, etc.)."""
-    # Both entrypoints register this table, so both start reading the Ultra Mode
+    # Both entrypoints register this table, so both start reading the conductor mode
     # pause file off-loop at startup; the hook returns at once.
-    from kiro_crew import crew_pause
+    from kiro_crew import crew_pause, mcp_listing_gateway
 
     app.on_startup.append(crew_pause.startup_preload)
+    # The same shape: the listing relay's code stamp is read off-loop at startup, and
+    # until it is in, a server that asks builds its own list.
+    app.on_startup.append(mcp_listing_gateway.startup_stamp)
     app.router.add_post("/api/spawn", handlers.api_spawn)
     app.router.add_post("/api/spawn/lost", handlers.api_spawn_lost)
     app.router.add_post("/api/spawn/mark-collected", handlers.api_spawn_mark_collected)
@@ -171,15 +175,41 @@ def _register_mcp_routes(app: web.Application) -> None:
     app.router.add_post("/api/spawn/{agent_id}/continue", handlers.api_spawn_continue)
     app.router.add_post("/api/spawn/{agent_id}/steer", handlers.api_spawn_steer)
     app.router.add_post("/api/spawn/{agent_id}/release", handlers.api_spawn_release)
+    # The conversation tools' question before a transcript read; a session a Slack
+    # shared user drives is refused it (dashboard/shared_turn.py). MCP-only.
+    from kiro_crew.dashboard.shared_turn import HISTORY_ACCESS_PATH, api_history_access
+
+    app.router.add_post(HISTORY_ACCESS_PATH, api_history_access)
     app.router.add_get("/api/lessons", handlers.api_lessons)
     app.router.add_post("/api/lessons", handlers.api_lessons_create)
     app.router.add_delete("/api/lessons", handlers.api_lessons_delete)
     app.router.add_patch("/api/lessons", handlers.api_lessons_update)
+    # MCP resource subscriptions (rfc-mcp-resource-subscriptions §4.9.3): feature-
+    # flagged, so the handlers module loads on first request, never at boot.
+    app.router.add_get(
+        "/api/resource-subscriptions",
+        _deferred("resource_subscriptions", "api_resource_subscriptions_list"),
+    )
+    app.router.add_post(
+        "/api/resource-subscriptions",
+        _deferred("resource_subscriptions", "api_resource_subscribe"),
+    )
+    app.router.add_post(
+        "/api/resource-subscriptions/remove",
+        _deferred("resource_subscriptions", "api_resource_unsubscribe"),
+    )
+    app.router.add_post(
+        "/api/resource-subscriptions/operator",
+        _deferred("resource_subscriptions", "api_resource_subscriptions_operator"),
+    )
     app.router.add_get("/api/session-ledger", handlers.api_session_ledger_get)
     app.router.add_post("/api/session-ledger/record", handlers.api_session_ledger_record)
     app.router.add_get("/api/work-ledger", _deferred_work_ledger("api_work_ledger_get"))
     app.router.add_post("/api/work-ledger/record", _deferred_work_ledger("api_work_ledger_record"))
     app.router.add_get("/api/work-ledger/brief", _deferred_work_ledger("api_work_brief"))
+    app.router.add_get(
+        "/api/work-ledger/accept-eval", _deferred_work_ledger("api_work_ledger_accept_eval")
+    )
     app.router.add_post("/api/work-ledger/report", _deferred_work_ledger("api_work_report"))
     app.router.add_post(
         "/api/work-ledger/rebuild", _deferred_work_ledger("api_work_ledger_rebuild")
@@ -202,6 +232,9 @@ def _register_mcp_routes(app: web.Application) -> None:
     _connection_proxy = _deferred("connection_proxy", "api_connection_proxy")
     app.router.add_post("/api/connection-proxy", _connection_proxy)
     app.router.add_delete("/api/connection-proxy", _connection_proxy)
+    # The ``aws_access`` tool's gateway leg: strict internal, the caller's attested
+    # session only. It answers only against an approval the permission gate recorded.
+    app.router.add_post("/api/aws-access", _deferred("aws_access", "api_aws_access"))
     # The Crew page's masked read of a conductor's work ledger (RFC Phase 4).
     # Deliberately NOT in ``_STRICT_INTERNAL_API_PATHS``: a browser is its only
     # caller, so it stays on cookie auth — the same split the agent-panel surface
@@ -335,6 +368,12 @@ def _register_mcp_routes(app: web.Application) -> None:
         ("POST", "/api/members/{slug}/self-changes/{change_id}/undo", "api_member_self_undo"),
     ):
         app.router.add_route(_method, _path, _deferred("member_self", _name))
+    # A bot's own facts, experiences and lessons (``memory_list``), MCP-only under the
+    # same strict prefix; its deletes and edits are a card through ``propose``.
+    app.router.add_post(
+        "/api/member/self/memory/list",
+        _deferred("member_memory_self", "api_member_self_memory_list"),
+    )
     # The crewmate's capability catalog (``find_capabilities``), MCP-only under
     # the same strict prefix.
     app.router.add_post(
@@ -373,6 +412,8 @@ def _register_mcp_routes(app: web.Application) -> None:
         ("POST", "/api/member/self/notes", "api_member_self_notes"),
     ):
         app.router.add_route(_method, _path, _deferred("member_goals", _name))
+    # The Goals tab's Usage section, under the goals GET's own gate.
+    app.router.add_get("/api/members/{slug}/usage", _deferred("member_usage", "api_member_usage"))
     # Spelled with ``add_put``: the ``crewmate.goal``, ``crewmate.key_results``
     # and ``crewmate.check_ins`` cards apply and undo through these routes, and
     # the card hook's route list is pinned against them.
@@ -403,6 +444,16 @@ def _register_mcp_routes(app: web.Application) -> None:
         "/api/members/{slug}/dashboard/page-offer",
         _deferred("member_page_offer", "api_member_page_offer"),
     )
+    # A ``crewmate.import`` card's dashboard step adopts a shipped page on the new Bot,
+    # and its Undo takes back that same version; card steps only, owner only.
+    app.router.add_post(
+        "/api/members/{slug}/dashboard/template",
+        _deferred("member_import_dashboard", "api_member_import_dashboard"),
+    )
+    app.router.add_delete(
+        "/api/members/{slug}/dashboard/template",
+        _deferred("member_import_dashboard", "api_member_import_dashboard_undo"),
+    )
     # Change cards. Same split as the guide: the agent half is MCP-only under the
     # strict "/api/cards/agent" prefix, the browser half is owner-only cookie auth.
     # The paths are duplicated from ``change_cards.register_change_card_routes``,
@@ -422,6 +473,9 @@ def _register_mcp_routes(app: web.Application) -> None:
         ("GET", "/api/members/import/{sha256}/files", "api_members_import_files"),
     ):
         app.router.add_route(_method, _path, _deferred("change_cards", _name))
+    from kiro_crew.dashboard import full_chat_waits
+
+    app.on_startup.append(full_chat_waits.startup_warm)
     # ``request_server`` (kirocrew-core): any template session asks for an MCP
     # server; MCP-only under the same strict "/api/cards/agent" prefix.
     for _method, _path, _name in (
@@ -466,7 +520,7 @@ def _register_mcp_routes(app: web.Application) -> None:
         "/api/chat/slots/{slot}/crew-workers/{worker}/recap",
         _deferred("crew_worker_recap", "api_crew_worker_recap"),
     )
-    # Ultra Mode "Pause all" / "Resume all": the Stop and Continue mechanisms over
+    # Conductor mode "Pause all" / "Resume all": the Stop and Continue mechanisms over
     # the root's whole crew, under the same owner-only, no-app gate.
     app.router.add_post(
         "/api/chat/slots/{slot}/crew-workers/pause", _deferred("crew_pause", "api_crew_pause")
@@ -474,11 +528,18 @@ def _register_mcp_routes(app: web.Application) -> None:
     app.router.add_post(
         "/api/chat/slots/{slot}/crew-workers/resume", _deferred("crew_pause", "api_crew_resume")
     )
+    # What became of a Run in terminal: tells the owning crewmate thread, under the
+    # same owner-only, no-app gate as the side-panel routes above.
+    app.router.add_post(
+        "/api/chat/slots/{slot}/terminal-run",
+        _deferred("mate_terminal_run", "api_slot_terminal_run"),
+    )
     app.router.add_get("/api/crons", handlers.api_crons)
     app.router.add_post("/api/crons", handlers.api_crons_create)
     app.router.add_delete("/api/crons", handlers.api_cron_batch_delete)
     app.router.add_get("/api/crons/history", handlers.api_cron_history_all)
     app.router.add_post("/api/crons/tools", handlers.api_cron_tools)
+    app.router.add_get("/api/crons/{job_id}", handlers.api_cron_get)
     app.router.add_delete("/api/crons/{job_id}", handlers.api_cron_delete)
     app.router.add_patch("/api/crons/{job_id}", handlers.api_cron_update)
     # Operator-only vault-secret grants. The "/api/crons" prefix above makes
@@ -512,8 +573,8 @@ def _register_mcp_routes(app: web.Application) -> None:
     # prefix covers it.
     app.router.add_post("/api/notifications/agent/dismiss", handlers.api_notification_agent_dismiss)
     # Session control. Registered here so the headless --slack-only server
-    # serves the same MCP surface as the dashboard; all three are on
-    # _STRICT_INTERNAL_API_PATHS, which test_session_control_routes_are_strict
+    # serves the same MCP surface as the dashboard; every one is on
+    # _STRICT_INTERNAL_API_PATHS, which test_session_control_routes_are_strict_internal
     # pins by deriving the route set from the router rather than a hand-copied list.
     app.router.add_post(
         "/api/session-control/create", _deferred("session_control", "api_session_control_create")
@@ -608,6 +669,24 @@ def _register_mcp_routes(app: web.Application) -> None:
     app.router.add_get("/api/crew-sessions/search", _deferred_instances("api_crew_sessions_search"))
     app.router.add_get("/api/crew-sessions/list", _deferred_instances("api_crew_sessions_list"))
     app.router.add_get("/api/crew-sessions/read", _deferred_instances("api_crew_sessions_read"))
+    app.router.add_post(
+        "/api/session-control/queue", _deferred("session_control", "api_session_control_queue")
+    )
+    # crew_list: the remote-dispatch crew roster (handlers/remote_crew_list.py).
+    app.router.add_get(
+        "/api/session-control/crews",
+        _deferred("remote_crew_list", "api_session_control_crews"),
+    )
+    # worker_capabilities: the before-dispatch worker lookup
+    # (handlers/worker_capabilities.py).
+    app.router.add_get(
+        "/api/session-control/worker-capabilities",
+        _deferred("worker_capabilities", "api_session_control_worker_capabilities"),
+    )
+    app.router.add_post(
+        "/api/session-control/run-queued",
+        _deferred("session_control", "api_session_control_run_queued"),
+    )
     # Settings -> Browser on Browser Harness (handlers/browser_harness_status.py):
     # the engine's install state and connection, the install job, a bounded
     # connect test and a disconnect. Owner cookie/token only; every one of them
@@ -634,6 +713,11 @@ def _register_mcp_routes(app: web.Application) -> None:
     # to the declaring app's own route. Same trust class as ``/api/browser/op``.
     app.router.add_post(
         "/api/app-tools/call", _deferred("app_agent_tools", "api_app_agent_tool_call")
+    )
+    # The approved third-party tools that server lists: the approvals are in a store
+    # the session sandbox masks. Same trust class as the call.
+    app.router.add_get(
+        "/api/app-tools/list", _deferred("app_agent_tools", "api_app_agent_tool_list")
     )
     # The parked ``browser`` tool's hand-back poll while the person holds the browser.
     app.router.add_post("/api/browser/handback", handlers.api_browser_handback)
@@ -756,6 +840,7 @@ def _register_mcp_routes(app: web.Application) -> None:
         api_workflow_run_update_definition,
         api_workflow_run_update_preview,
         api_workflow_runs,
+        api_workflow_step_transcript,
     )
 
     app.router.add_post("/api/workflows/author", api_workflow_author)
@@ -775,6 +860,9 @@ def _register_mcp_routes(app: web.Application) -> None:
     )
     app.router.add_get("/api/workflows/runs", api_workflow_runs)
     app.router.add_get("/api/workflows/runs/{run_id}", api_workflow_run_get)
+    app.router.add_get(
+        "/api/workflows/runs/{run_id}/agents/{agent_id}/transcript", api_workflow_step_transcript
+    )
     app.router.add_post("/api/workflows/runs/{run_id}/promote", api_workflow_run_promote)
     app.router.add_get(
         "/api/workflows/runs/{run_id}/update-definition", api_workflow_run_update_preview
@@ -808,6 +896,7 @@ def _register_mcp_routes(app: web.Application) -> None:
     app.router.add_get("/api/artifacts/publish-providers", api_artifact_publish_providers)
     app.router.add_get("/api/artifacts/{slug}", api_artifact_detail)
     app.router.add_get("/api/artifacts/{slug}/asset", api_artifact_asset)
+    app.router.add_get("/api/artifacts/{slug}/docx", api_artifact_docx)
     app.router.add_patch("/api/artifacts/{slug}", api_artifact_update)
     app.router.add_delete("/api/artifacts/{slug}", api_artifact_delete)
     app.router.add_post("/api/artifacts/{slug}/settle", api_artifact_settle_blank)

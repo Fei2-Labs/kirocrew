@@ -17,12 +17,14 @@
 import { installSessionExpiryHandler } from './sessionExpirySignal'
 import { ApiError, friendlyErrText, statusErrText, toApiError, AcceptedBodyUnreadable, isPermissionRefusal } from './apiError'
 import { refreshOnce, __resetRefreshOnceForTests } from './refreshOnce'
+import { retryEdgeThrottle } from './edgeThrottleRetry'
 import {
   STALE_OWNER_SESSION_CODE,
   installStaleOwnerHandler,
   noteStaleOwnerResponse,
 } from './staleOwnerSignal'
 import { edgeChallengeMessage, noteEdgeAuthChallenge } from './edgeAuthChallenge'
+import { flattenCrewApiError } from './crewApiError'
 import { AUTH_BANNER_BUTTON_CSS, AUTH_BANNER_CSS } from './authBannerStyles'
 import { isCameraPermissionDenied, qrScanSupported, scanQrCode } from './qrScan'
 import { beginArtifactWrite, endArtifactWrite } from '../lib/artifactWrites'
@@ -31,7 +33,13 @@ import { installApiTransport } from './apiTransport'
 import { isDeadlineError, queryClient, invalidateAcrossQueryClients } from './queryClient'
 import { recordError, recordTransportRejection, attachReport, parseErrorCode, requestPath } from '../utils/errorReport'
 import { i18nT } from '../i18n/t'
+import { createElement } from 'react'
+import { flushSync } from 'react-dom'
+import { createRoot } from 'react-dom/client'
+import { X } from 'lucide-react'
+import { signInCommand, signInSentence } from './signInCommand'
 import type { ClientTransport } from './client/transport'
+import { gatedRead } from './readGate'
 import { createSystemEndpoints } from './client/system'
 import { createTelemetryEndpoints } from './client/telemetry'
 import { createChatEndpoints } from './client/chat'
@@ -82,13 +90,12 @@ export type {
 import { createBrowserHarnessEndpoints } from './client/browserHarness'
 import { createDecisionsEndpoints } from './client/decisions'
 import { createMessagingEndpoints } from './client/messaging'
-import { createAutoResearchEndpoints } from './client/autoResearch'
 import { createBrowserLiveEndpoints } from './client/browserLive'
 import { createSharedCrewEndpoints } from './client/sharedCrew'
 import type { DecisionsConsentData } from './client/decisions'
 
 export type { TunnelStatus } from './client/system'
-export type { WakaTimeStatsEntry, WakaTimeStats } from './client/telemetry'
+export type { WakaTimeStatsEntry, WakaTimeStats, WakaTimeOauthStatus } from './client/telemetry'
 export type {
   UsageSeriesDimension,
   UsageSeriesLayer,
@@ -101,8 +108,11 @@ export type {
   KiroPrerequisiteStatus,
   KasBundleStatus,
   KasLoginStatus,
+  KasLoginSourceAccount,
+  KasLoginSources,
   KasLoginDeviceSession,
   KasLoginPollResult,
+  KasLoginProfile,
   KasLoginLoopbackSession,
   AgentImportCategory,
   AgentImportSource,
@@ -122,6 +132,10 @@ export type {
   ConfigPendingData,
   ConfigPendingLeaf,
   CredentialRedactionState,
+  McpBodyFieldRow,
+  McpBodyFieldsData,
+  SafetySwitchKey,
+  SafetySwitchesState,
   DeniedCommandsData,
   GovernanceScopeDetail,
   GovernanceScope,
@@ -130,13 +144,21 @@ export type {
   WorkflowPolicyData,
   PostureItem,
   PostureControl,
+  SandboxPosture,
   SecurityPostureData,
   TrustedAppsData,
   TrustedAppsRevokeResult,
   TrustedRegistryRow,
   TrustedRegistriesData,
   ManagedSecret,
+  SecretItemBody,
+  SecretItemFields,
+  SecretItemType,
+  SecretListItem,
+  SecretLoginPublicFields,
   SecretsListResponse,
+  SecretUsagePlace,
+  SecretsUsageResponse,
 } from './client/security'
 export type {
   RemoteControlState,
@@ -146,6 +168,7 @@ export type {
   TailnetMobileMutation,
   MobileConnectMethodsData,
   TailnetMobileConfigure,
+  TailnetMobileOverride,
   TailnetMobileQr,
 } from './client/remoteAccess'
 export type {
@@ -161,6 +184,7 @@ export type {
   InstanceView,
   AddInstanceBody,
   RelayCrewEntry,
+  RelayViewerAccount,
 } from './client/instances'
 export { filenameFromDisposition } from './client/instances'
 export type {
@@ -173,27 +197,34 @@ export type {
   CloudLaunchSignin,
   KiroLoginTarget,
   CloudIdentity,
+  CloudInstanceType,
   LaunchJob,
   LaunchTaskSighting,
   LaunchTaskReport,
 } from './client/cloud'
-export type { MemoryCarveQuery, MemoryCarveResult } from './client/memory'
+export type { MemoryCarveQuery, MemoryCarveResult, RecurringFailure } from './client/memory'
 export { SEARCH_MIN_CHARS } from './client/sessions'
-export type { ArchiveEntry } from './client/sessions'
+export type { ArchiveEntry, MessageSearchHit, MessageSearchParams, MessageSearchResponse, MessageSearchResult } from './client/sessions'
+export type { ChatHistoryAroundResponse, ChatHistoryCountsResponse, ChatHistoryHit, ChatHistoryKind, ChatHistorySearchParams, ChatHistorySearchResponse } from './client/chat'
 export type {
   McpShareReason,
   McpShareRecommendation,
   McpMeasureProgress,
   McpGatewayFootprint,
+  McpCwdUse,
   McpManagedServer,
 } from './client/mcp'
 export type {
   CrewmateExportChoices,
   CrewmateExportPreview,
   MemberRosterRow,
+  MemberHeldLimit,
   MemberActivityEntry,
   MemberGoals,
   MemberGoal,
+  MemberUsage,
+  MemberUsageAnswer,
+  UsagePeriod,
   GoalKeyResult,
   GoalSchedules,
   GoalReport,
@@ -248,6 +279,10 @@ export type {
   ComputerUsePermissions,
   ComputerUseConfigData,
   ComputerUseConfigSave,
+  ComputerUseSetupAction,
+  ComputerUseSetupDoc,
+  ComputerUseSetupState,
+  ComputerUseSetupStep,
 } from './client/browserAndComputerUse'
 export type {
   DecisionsConsentData,
@@ -258,6 +293,8 @@ export type {
 export type {
   SlackConfigData,
   SlackConfigSave,
+  SlackSharedAccessData,
+  SlackSharedUser,
   SlackCapability,
   SlackCodeSwitchKey,
   SlackCodeChannelDefaults,
@@ -455,12 +492,16 @@ export function __resetAuthRecoveryStateForTests(): void {
  * still denied; resolving an owner denial needs both. A gateway that predates
  * either field leaves it false, which keeps the prompt up rather than dismissing
  * one it cannot vouch for.
+ *
+ * `code` is the refusal body's machine-readable code on a non-2xx, `''` when the
+ * body is not JSON or carries none.
  */
 type PasteExchange = {
   reached: boolean
   ok: boolean
   tokenAccepted: boolean
   ownerOk: boolean
+  code?: string
 }
 
 const EXCHANGE_UNREACHABLE: PasteExchange = {
@@ -475,7 +516,11 @@ async function exchangePastedToken(token: string): Promise<PasteExchange> {
     const r = await fetch('/api/auth/me?token=' + encodeURIComponent(token), {
       credentials: 'include',
     })
-    if (!r.ok) return { reached: true, ok: false, tokenAccepted: false, ownerOk: false }
+    if (!r.ok) {
+      const body = (await r.json().catch(() => null)) as { code?: unknown } | null
+      const code = typeof body?.code === 'string' ? body.code : ''
+      return { reached: true, ok: false, tokenAccepted: false, ownerOk: false, code }
+    }
     try {
       const body = (await r.json()) as
         | { token_accepted?: unknown; owner_ok?: unknown }
@@ -499,17 +544,18 @@ async function exchangePastedToken(token: string): Promise<PasteExchange> {
 /**
  * Render *sentence* into *el* with the command wrapped in a <code> element.
  *
- * The command comes from `api.client.reauth_command`, so the value split on is
- * the SAME value a translator sees, and no untranslated literal sits in this
- * module. Falls back to the plain sentence when the command is absent from it,
- * because a translation that moved or dropped it must still be readable --
- * losing the chip is a styling regression, whereas rendering nothing would be a
- * blank banner. `ApiClient.coverage.test.tsx` pins the relationship across every
- * catalog, so a translation that breaks it reddens CI rather than silently
- * costing the chip.
+ * The command is `signInCommand()`: the catalog's `api.client.reauth_command`,
+ * the SAME value a translator sees, or the one a container gateway sends, which
+ * `signInSentence` put in the sentence in its place. No untranslated literal
+ * sits in this module. Falls back to the plain sentence when the command is
+ * absent from it, because a translation that moved or dropped it must still be
+ * readable -- losing the chip is a styling regression, whereas rendering
+ * nothing would be a blank banner. `ApiClient.coverage.test.tsx` pins the
+ * relationship across every catalog, so a translation that breaks it reddens
+ * CI rather than silently costing the chip.
  */
 function setInstructionWithCommandChip(el: HTMLElement, sentence: string): void {
-  const command = i18nT('api.client.reauth_command')
+  const command = signInCommand()
   const at = command ? sentence.indexOf(command) : -1
   if (at < 0) {
     el.textContent = sentence
@@ -580,7 +626,7 @@ function showSessionExpiredBanner(lead?: string): void {
     // Drop the previous attempt's refusal now, so the next one is visibly a
     // new answer rather than text that was already on screen.
     failure.textContent = ''
-    exchange = exchangePastedToken(t).then(({ reached, ok, tokenAccepted, ownerOk }) => {
+    exchange = exchangePastedToken(t).then(({ reached, ok, tokenAccepted, ownerOk, code }) => {
       input.disabled = false
       if (!reached) {
         // The request never got an answer, so nothing judged the token. Saying
@@ -591,7 +637,13 @@ function showSessionExpiredBanner(lead?: string): void {
         return
       }
       if (!ok) {
-        failure.textContent = i18nT('api.client.token_not_accepted')
+        // A link this gateway cannot verify may belong to another Kiro Crew this
+        // address reaches, which minting another link here cannot fix.
+        failure.textContent = signInSentence(
+          code === 'invalid_signature'
+            ? i18nT('api.client.sign_in_url_not_verified_here')
+            : i18nT('api.client.token_not_accepted'),
+        )
         input.focus()
         return
       }
@@ -610,7 +662,7 @@ function showSessionExpiredBanner(lead?: string): void {
       // the banner stays up and says the token was not accepted, which is the
       // accurate reading of a 200 that proves neither.
       if (_staleOwnerBanner && !(tokenAccepted && ownerOk)) {
-        failure.textContent = i18nT('api.client.token_not_accepted')
+        failure.textContent = signInSentence(i18nT('api.client.token_not_accepted'))
         input.focus()
         return
       }
@@ -682,7 +734,7 @@ function showSessionExpiredBanner(lead?: string): void {
   const instruction = document.createElement('div')
   setInstructionWithCommandChip(
     instruction,
-    i18nT('api.client.run_kirocrew_token_then_paste_sign_in_url'),
+    signInSentence(i18nT('api.client.run_kirocrew_token_then_paste_sign_in_url')),
   )
   el.append(b, instruction, input, failure)
   // On a phone the desktop "Connect your phone" QR carries this same sign-in URL,
@@ -714,7 +766,7 @@ function showSessionExpiredBanner(lead?: string): void {
           // The decoded string is never logged: in the intended use it IS the token.
           const settled = submitToken(raw.trim())
           if (!settled) {
-            failure.textContent = i18nT('api.client.token_not_accepted')
+            failure.textContent = signInSentence(i18nT('api.client.token_not_accepted'))
             return
           }
           scan.disabled = true
@@ -732,7 +784,9 @@ function showSessionExpiredBanner(lead?: string): void {
     input.after(scan)
   })
   const dismiss = document.createElement('button')
-  dismiss.textContent = '✕'
+  dismiss.setAttribute('aria-label', i18nT('app.dismiss'))
+  // flushSync so the icon is in the DOM when this returns, like the rest of the banner.
+  flushSync(() => createRoot(dismiss).render(createElement(X, { className: 'lucide-inline' })))
   dismiss.style.cssText =
     'margin-left:12px;background:none;border:none;color:#fca5a5;cursor:pointer;font-size:18px;vertical-align:middle;'
   dismiss.addEventListener('click', () => {
@@ -743,7 +797,8 @@ function showSessionExpiredBanner(lead?: string): void {
   })
   el.append(dismiss)
   document.body.prepend(el)
-  requestAnimationFrame(() => input.focus())
+  // A banner a 2xx or the dismiss removed before this frame takes no focus.
+  requestAnimationFrame(() => { if (input.isConnected) input.focus() })
 }
 
 /**
@@ -784,8 +839,16 @@ function showEdgeChallengeBanner(): void {
   document.body.prepend(el)
 }
 
+/**
+ * The gateway's own "sign in again" answer: 403 on `/api/*`, 401 on the Crew API
+ * (`/v1/crew/*`), both carrying `X-Auth-Required`.
+ */
+function isAuthRequiredResponse(r: Response): boolean {
+  return (r.status === 403 || r.status === 401) && r.headers.get('X-Auth-Required') === 'true'
+}
+
 export function checkSessionExpired(r: Response): Response {
-  if (r.status === 403 && r.headers.get('X-Auth-Required') === 'true' && !_sessionExpiredShown) {
+  if (isAuthRequiredResponse(r) && !_sessionExpiredShown) {
     // When this dashboard is running embedded in the Instances pane stack
     // (an <iframe> inside the hub), don't show the paste-token banner here —
     // the user can't easily fetch the remote token from inside the pane, and
@@ -910,13 +973,13 @@ export const isAuthExpiredError = (e: unknown): boolean =>
  * `e.message`. `utils/errorReport` then lets a shared error banner recover that
  * context from the message alone — see AskAgentButton / ErrorNotice.
  */
-const apiFailure = (r: Response, errText: string, benign?: BenignDenial): ApiError => {
+const apiFailure = (r: Response, errText: string, benign?: Benign): ApiError => {
   // An auth denial's own reason text ("invalid signature") describes HMAC
   // verification, not anything the user can act on, and every card that renders
   // it hides the fact that one re-auth clears all of them at once. Substitute
   // the recovery instruction for display; the raw reason still travels in
   // `body` and in the error report's `detail` for diagnostics.
-  const authRequired = r.status === 403 && r.headers.get('X-Auth-Required') === 'true'
+  const authRequired = isAuthRequiredResponse(r)
   // The stale-owner signal is matched on status AND the backend's code — a
   // generic 401 (or any 403) keeps its current handling untouched. Detection
   // lives HERE rather than in checkSessionExpired because the code travels in
@@ -937,9 +1000,9 @@ const apiFailure = (r: Response, errText: string, benign?: BenignDenial): ApiErr
   // says where to go, so only a top-level document raises the notice.
   if (edgeOutcome === 'challenged') showEdgeChallengeBanner()
   const message = staleOwnerSession
-    ? i18nT('api.client.stale_owner_session_sign_in_again')
+    ? signInSentence(i18nT('api.client.stale_owner_session_sign_in_again'))
     : authRequired
-      ? i18nT('api.client.session_expired_sign_in_again')
+      ? signInSentence(i18nT('api.client.session_expired_sign_in_again'))
       : edgeChallengeMessage(edgeOutcome)
         || friendlyErrText(r.status, errText)
         || statusErrText(r.status, errText)
@@ -961,8 +1024,7 @@ const apiFailure = (r: Response, errText: string, benign?: BenignDenial): ApiErr
   // ours, so it cannot match `benign`, but the term is kept explicit because each of
   // the three needs a person and none may ever be opted out by a call site.
   const expectedBenign = !!benign
-    && r.status === benign.status
-    && code === benign.code
+    && (Array.isArray(benign) ? benign : [benign]).some(b => r.status === b.status && code === b.code)
     && !authRequired
     && !staleOwnerSession
     && !edgeAuthExpired
@@ -1129,6 +1191,8 @@ export interface SlotEnvironment {
  * emits for exactly that case, so both must match before anything is opted out.
  */
 type BenignDenial = { readonly status: number; readonly code: string }
+/** One benign denial, or the few one endpoint answers routinely (the relay viewer's list). */
+type Benign = BenignDenial | readonly BenignDenial[]
 
 /**
  * The one parser body behind `j`, `jNullable` and `jInstancesDisabled`.
@@ -1137,7 +1201,7 @@ type BenignDenial = { readonly status: number; readonly code: string }
  * share this rather than holding copies that drift as the auth-recovery steps
  * above change.
  */
-const parseJson = async (r: Response, benign?: BenignDenial, nullOn204 = false) => {
+const parseJson = async (r: Response, benign?: Benign, nullOn204 = false) => {
   checkSessionExpired(r)
   if (r.ok) removeAuthBanner()
   // Before the !r.ok branch, because 204 IS ok: the banner clear above still runs,
@@ -1150,7 +1214,7 @@ const parseJson = async (r: Response, benign?: BenignDenial, nullOn204 = false) 
     // rejection, which the acceptance-receipt wires have to treat as
     // indeterminate and would show as "delivery unconfirmed" instead of an
     // error. The app-sdk's `jsonFetch` keeps the same guard.
-    const errText = await r.text().catch(() => r.statusText)
+    const errText = flattenCrewApiError(await r.text().catch(() => r.statusText))
     throw apiFailure(r, errText, benign)
   }
   return r.json()
@@ -1285,13 +1349,24 @@ const APPS_RELAY_TEAMMATE: BenignDenial = { status: 403, code: 'relay_apps_teamm
 const jApps = (r: Response) => parseJson(r, APPS_RELAY_TEAMMATE)
 
 /**
- * The eighth: `GET /api/relay-viewer/crews` answering 404 `RELAY_VIEWER_OFF` while
- * `tunnel.relay_viewer_enabled` is off, which is every install by default. The desktop
- * app's relay Crew list reads it on every load and hides itself on that answer, so
- * journaling it would file one error report per load. Any other failure journals.
+ * The eighth: the relay viewer's routine answers. Every dashboard reads
+ * `GET /api/relay-viewer/crews` on load and every 15 minutes after a refusal, and
+ * hides its list on each of these, so journaling them would file one error report
+ * per read for a person whose dashboard works: 404 `RELAY_VIEWER_OFF` in a build that
+ * keeps the viewer off, a signed-out sign-in, an organization with remote access off,
+ * an account with no relay access, and a session that is not the owner. A server or network failure, a throttle and
+ * `NOT_SET_UP` (a dev setting that is wrong) still journal.
  */
-const RELAY_VIEWER_OFF: BenignDenial = { status: 404, code: 'RELAY_VIEWER_OFF' }
-const jRelayViewer = (r: Response) => parseJson(r, RELAY_VIEWER_OFF)
+const RELAY_VIEWER_ROUTINE: readonly BenignDenial[] = [
+  { status: 404, code: 'RELAY_VIEWER_OFF' },
+  { status: 409, code: 'SIGNED_OUT' },
+  { status: 403, code: 'REMOTE_ACCESS_DISABLED' },
+  { status: 403, code: 'CREW_ACCESS_NOT_GRANTED' },
+  { status: 403, code: 'ACCESS_DENIED' },
+  // A dashboard session that is not the owner: the list hides itself there.
+  { status: 403, code: 'owner_only' },
+]
+const jRelayViewer = (r: Response) => parseJson(r, RELAY_VIEWER_ROUTINE)
 
 /**
  * The ninth: `GET /api/security/config-pending` answering `owner_only` to a caller that is
@@ -1301,6 +1376,34 @@ const jRelayViewer = (r: Response) => parseJson(r, RELAY_VIEWER_OFF)
  */
 const CONFIG_PENDING_NOT_OWNER: BenignDenial = { status: 403, code: 'owner_only' }
 const jConfigPending = (r: Response) => parseJson(r, CONFIG_PENDING_NOT_OWNER)
+
+/**
+ * The tenth: the Kiro sign-in reads (`GET /api/kas-login` and `/api/kas-login/sources`)
+ * answering `owner_only` to a caller that is not the dashboard owner. The app-level sign-in
+ * notice reads the status on every page of a KAS gateway, and for a guest that refusal means
+ * "no sign-in to report", so journaling it would file one error report per read. The sign-in
+ * actions keep `j`: a refusal there is a real failure.
+ */
+const KAS_LOGIN_READ_NOT_OWNER: BenignDenial = { status: 403, code: 'owner_only' }
+const jKasLoginRead = (r: Response) => parseJson(r, KAS_LOGIN_READ_NOT_OWNER)
+
+/**
+ * The eleventh: the crew proxy answering `proxy_peer_not_connected` to the sidebar's
+ * folder poll (`GET /api/instances/{id}/proxy/api/chat/folders`). The poll runs every
+ * minute while the hub still calls the crew connected, so a crew whose host just went
+ * down answers it this way until the hub's status catches up. The hook keeps the
+ * `ApiError` and shows the failure in that crew's own group, so journaling it filed a
+ * dashboard-wide error report on whatever route was open, for a crew the person can
+ * see is offline. Named for the route, not the denial: only the folder poll
+ * (`crewPeerFolders`) uses it, and `crewPeerGet`, which backs the reads a person starts
+ * (opening a crew chat window), keeps `j`. Only this one code is opted
+ * out, because it is the one the poll is known to get while the hub still calls the
+ * crew connected. The proxy's other refusals still journal from the poll:
+ * `proxy_no_credential` and `proxy_unauthorized` need a person, and
+ * `proxy_peer_unreachable` is a crew the hub believes it can reach failing to answer.
+ */
+const CREW_PEER_FOLDERS_NOT_CONNECTED: BenignDenial = { status: 503, code: 'proxy_peer_not_connected' }
+const jCrewPeerFolders = (r: Response) => parseJson(r, CREW_PEER_FOLDERS_NOT_CONNECTED)
 
 /** Add transport failures that have no HTTP Response to the same journal as apiFailure.
  *
@@ -1422,7 +1525,7 @@ async function keepIfRefused(input: string, r: Response, generation: number): Pr
   if (r.status !== 403 || typeof r.clone !== 'function') return r
   if (r.headers?.get?.('X-Auth-Required') === 'true') return r
   const kept = r.clone()
-  const body = await kept.clone().text().catch(() => '')
+  const body = flattenCrewApiError(await kept.clone().text().catch(() => ''))
   if (generation === callerGeneration && isPermissionRefusal({ status: 403, body })) {
     refusedReads.set(input, { response: kept, at: Date.now() })
   }
@@ -1450,7 +1553,8 @@ async function keepIfRefused(input: string, r: Response, generation: number): Pr
  * (the composer upload's XMLHttpRequest), so it is journaled the same way.
  */
 function jfetch(input: string, init?: RequestInit, send: (input: string, init?: RequestInit) => Promise<Response> = fetch): Promise<Response> {
-  const isRead = (init?.method ?? 'GET').toUpperCase() === 'GET'
+  const method = (init?.method ?? 'GET').toUpperCase()
+  const isRead = method === 'GET'
   const refused = isRead ? refusedReads.get(input) : undefined
   if (refused && Date.now() - refused.at < REFUSAL_KEEP_MS) return Promise.resolve(refused.response.clone())
   if (refused) refusedReads.delete(input)
@@ -1460,13 +1564,19 @@ function jfetch(input: string, init?: RequestInit, send: (input: string, init?: 
   // keeping the shapes identical means this wrapper is observable only on the
   // rejection path it exists for).
   const generation = callerGeneration
-  const request = init === undefined ? send(input) : send(input, init)
+  const start = () => (init === undefined ? send(input) : send(input, init))
+  // A read takes its turn among the reads that are out, so they cannot hold every
+  // connection the browser has to the gateway; a write goes straight out, and a
+  // retryable one is re-sent if the tunnel edge throttled it (reads retry in the QueryClient).
+  const request = isRead
+    ? gatedRead(input, init?.signal, start)
+    : retryEdgeThrottle(start, { method, url: input, body: init?.body, signal: init?.signal })
   return request.then((r) => (isRead ? keepIfRefused(input, r, generation) : r)).catch((error: unknown) => {
     if (!isDeliberateAbort(error)) {
       const report = recordTransportRejection({
         message: error instanceof Error ? error.message : String(error),
         endpoint: requestPath(input),
-        method: (init?.method ?? 'GET').toUpperCase(),
+        method,
         code: isDeadlineError(error) ? 'timeout' : 'network',
       })
       if (report && typeof error === 'object' && error !== null) attachReport(error as object, report)
@@ -1547,7 +1657,17 @@ const patch = (url: string, body: object, sessionKey?: string, signal?: AbortSig
 // API module on the SAME session-key-authenticated helpers as core methods
 // (inheriting X-Session-Key + auth-recovery + ApiError), instead of forking this
 // file or writing methods on raw fetch. See api/apiTransport.ts.
-installApiTransport({ get, getWithSignal: (url, signal) => get(url, undefined, signal), post, put, del, patch, j, jNullable })
+installApiTransport({
+  get,
+  getWithSignal: (url, signal) => get(url, undefined, signal),
+  post,
+  put,
+  del,
+  patch,
+  j,
+  jNullable,
+  request: (input, init) => jfetch(input, init),
+})
 
 // The Kiro credit-usage wire payload and the view model normalized from it stay
 // defined here, side by side: `KiroAccountModal` and `api/kiroUsage.ts` read
@@ -1562,11 +1682,15 @@ export interface KiroBonusCreditGrantPayload {
 export interface KiroUsagePayload {
   available?: boolean
   /**
-   * Why usage is unavailable when `available` is false (`signin_required`, or
+   * Why usage is unavailable when `available` is false (`signin_required`,
    * `account_unproven` when the account is named but its reading could not be
-   * tied to it); absent when the gateway simply holds no reading.
+   * tied to it, `api_key` when the sessions run on a `KIRO_API_KEY` whose balance
+   * cannot be read, or `plan_without_limit` when the account's plan reports no
+   * credit limit); absent when the gateway simply holds no reading.
    */
   reason?: string
+  /** With `reason: signin_required`: the API refused a credential it was shown. */
+  credential_rejected?: boolean
   credits_used?: number
   credits_covered?: number
   credits_overage?: number
@@ -1634,6 +1758,8 @@ const transport: ClientTransport = {
   jApps,
   jRelayViewer,
   jConfigPending,
+  jKasLoginRead,
+  jCrewPeerFolders,
   sessionKeyHeader: _sk,
   checkSessionExpired,
   removeAuthBanner,
@@ -1681,7 +1807,6 @@ const browserAndComputerUse = createBrowserAndComputerUseEndpoints(transport)
 const browserHarness = createBrowserHarnessEndpoints(transport)
 const decisions = createDecisionsEndpoints(transport)
 const messaging = createMessagingEndpoints(transport)
-const autoResearch = createAutoResearchEndpoints(transport)
 const browserLive = createBrowserLiveEndpoints(transport)
 const sharedCrew = createSharedCrewEndpoints(transport)
 
@@ -1861,10 +1986,9 @@ export const api = {
         : { enabled }).then(j) as Promise<DecisionsConsentData>,
   ...decisions.scopesAndFeedback,
   ...messaging.channelConfigs,
-  ...autoResearch.drafts,
   ...apps.sessionStatus,
-  ...autoResearch.campaigns,
   ...apps.fileMenu,
+  ...apps.sessionCreate,
   ...artifacts.publishing,
   ...featureDiscovery.tips,
   ...browserLive.browserLive,

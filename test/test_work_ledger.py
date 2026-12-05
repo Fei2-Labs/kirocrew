@@ -54,9 +54,11 @@ def test_worker_statuses_are_exactly_four_and_separate_blocked_from_question():
     assert set(worker_statuses(False)) == {"progress", "done", "blocked", "question"}
 
 
-def test_event_kinds_are_exactly_nine():
-    # ``retire`` and ``destroy`` are the hub's own remote-dispatch writes (wave 8).
+def test_event_kinds_are_exactly_ten():
+    # ``retire`` and ``destroy`` are the hub's own remote-dispatch writes (wave 8);
+    # ``ask`` is the conductor's record of what an item needs from the person.
     assert wl.EVENT_KINDS == {
+        "ask",
         "create",
         "bind",
         "report",
@@ -336,6 +338,28 @@ def test_items_are_derived_from_the_directory_and_sorted_oldest_first():
     assert wl.list_work_items("never-existed") == []
 
 
+def test_items_are_listed_oldest_first_by_instant_across_an_offset_change(monkeypatch):
+    # A DST fall-back night in US Pacific: 01:50 PDT is 08:50Z, and the later
+    # 01:10 PST is 09:10Z. As strings, "01:10" sorts before "01:50".
+    now = ["2026-11-01T01:50:00-07:00"]
+    monkeypatch.setattr(wl, "_now_iso", lambda: now[0])
+    first = _new_item(title="one")
+    now[0] = "2026-11-01T01:10:00-08:00"
+    second = _new_item(title="two")
+    listed = [item.item_id for item in wl.list_work_items(CONDUCTOR)]
+    assert listed == [first, second]
+
+
+def test_items_use_the_shared_stamp_parser_for_naive_calendar_end(monkeypatch):
+    now = ["2026-11-01T01:50:00-07:00"]
+    monkeypatch.setattr(wl, "_now_iso", lambda: now[0])
+    first = _new_item(title="one")
+    now[0] = "9999-12-31T23:59:59"
+    last = _new_item(title="last")
+    listed = [item.item_id for item in wl.list_work_items(CONDUCTOR)]
+    assert listed == [first, last]
+
+
 def test_bind_writes_the_binding_and_refuses_a_second_one():
     item_id = _new_item()
     wl.apply_conductor_action(CONDUCTOR, "bind", item_id=item_id, worker_session_key=WORKER)
@@ -512,6 +536,18 @@ def test_close_accepted_needs_a_pass_verdict(verdicts):
     assert closed is not None and closed.state == "rejected"
 
 
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")])
+def test_create_refuses_an_acceptance_that_is_not_strict_json(bad):
+    """A NaN/Infinity in the acceptance would serialise to a bare `NaN`/`Infinity`
+    token that the Crew board's strict JSON.parse rejects, so it is refused at the
+    store, never minted."""
+    wl.ensure_conductor(CONDUCTOR, goal="g")
+    with pytest.raises(wl.WorkLedgerError) as caught:
+        wl.apply_conductor_action(CONDUCTOR, "create", title="t", acceptance={"x": bad})
+    assert (caught.value.code, caught.value.field) == (wl.CODE_INVALID_VALUE, "acceptance")
+    assert wl.list_work_items(CONDUCTOR) == []
+
+
 def test_an_unknown_item_and_an_unknown_action_are_named_distinctly():
     wl.ensure_conductor(CONDUCTOR)
     with pytest.raises(wl.WorkLedgerError) as unknown:
@@ -565,6 +601,7 @@ def test_apply_worker_report_has_no_conductor_field_parameter():
         "pr",
         "reason",
         "wake_at",
+        "discussion",
     }
     assert not names & {"verdict", "state", "acceptance", "decision", "fails", "round_number"}
 
@@ -805,6 +842,12 @@ def test_the_concreteness_rules_are_exactly_accept_evals_error_only_guards():
         {"kind": "edition_check", "check": "name", "ref": "-ID-1"},
         {"kind": "edition_check", "check": "name", "ref": "ID-1\n"},
         {"kind": "edition_check", "check": "name", "ref": 7},
+        {"kind": "git_commit", "repo": "rel/repo", "branch": "feat/x", "base": "a" * 40},
+        {"kind": "git_commit", "branch": "feat/x", "base": "a" * 40},
+        {"kind": "git_commit", "repo": "/r", "branch": "a..b", "base": "a" * 40},
+        {"kind": "git_commit", "repo": "/r", "branch": "-x", "base": "a" * 40},
+        {"kind": "git_commit", "repo": "/r", "branch": "feat/x", "base": "TBD"},
+        {"kind": "git_commit", "repo": "/r", "branch": "feat/x"},
     ]
     batch = {"items": [{"id": f"it_{n:08d}", "accept": spec} for n, spec in enumerate(specs)]}
     proc = subprocess.run(
@@ -1533,6 +1576,11 @@ _PERMITTED_STORE_IMPORTERS = frozenset(
         "dashboard/handlers/work_ledger.py",
         "dashboard/handlers/work_ledger_caller.py",
         "dashboard/handlers/work_ledger_conductor.py",
+        # The host memory guard's ``question`` report (rfc-host-memory-guard.md
+        # §4.4). The gateway is the writer and no request reaches it: the worker
+        # is the session whose tree the guard stopped, and its item comes from that
+        # worker's own binding, read here.
+        "dashboard/memory_guard_report.py",
         "dashboard/handlers/work_ledger_handback.py",
         "dashboard/handlers/work_ledger_read.py",
         "dashboard/handlers/work_ledger_recording.py",
@@ -1562,6 +1610,12 @@ _PERMITTED_STORE_IMPORTERS = frozenset(
         # supplied. It is also not model-reachable: no MCP tool routes to it,
         # because the deletion it performs is irreversible.
         "ledger_sweep.py",
+        # ``resource_status``'s per-worker rows (rfc-host-memory-guard.md §5.3). The
+        # caller is the session ``member_request_scope`` ATTESTED on the agent route,
+        # the board read is that session's own (``ledger_key`` of the attested key,
+        # never a supplied one), a worker is listed only when its binding names that
+        # board, and the reply carries item ids, sizes and flags, no session key.
+        "dashboard/handlers/session_memory_scope.py",
         # Remote dispatch's peer mailbox (rfc-conductor-remote-dispatch §2, §3),
         # behind the ``work_ledger.remote_dispatch`` Feature Preview. The same
         # principal argument as the Crew page below: its only callers are the
@@ -1624,6 +1678,12 @@ _PERMITTED_STORE_IMPORTERS = frozenset(
         # it reads nothing but that worker's own binding and item, it writes nothing,
         # and it runs only while ``telemetry.traces_enabled`` is on.
         "tracing/crew.py",
+        # The conductor mode round trace (tracing RFC §5.5). It reads the header of a
+        # board whose key the route or the slot already resolved, and lists that
+        # board's items to know which are open when a round begins and ends. The
+        # same argument as ``tracing/crew.py``: it resolves no supplied identity,
+        # writes nothing to the store, and runs only while tracing is on.
+        "tracing/work.py",
         # The hub half of remote dispatch (rfc-conductor-remote-dispatch wave 4). A
         # remote worker reports into its OWN crew's store, so the hub files those
         # reports on the conductor's read: it reads the conductor's own board (the
@@ -1631,11 +1691,27 @@ _PERMITTED_STORE_IMPORTERS = frozenset(
         # ``apply_remote_report``, on an item already bound to that crew. It takes
         # no supplied identity; ``create_bound`` binds the caller's own item.
         "dashboard/handlers/remote_ingest.py",
-        # Its background puller (rfc-conductor-remote-dispatch open question 1). It
-        # takes no identity and writes nothing itself: it lists the boards holding an
-        # open crew-bound item (``boards_with_open_remote``) and hands each to
-        # ``remote_ingest.ingest_board``, which files exactly as on a read.
+        # ``remote_ingest``'s owner of the report filing, split out of it with no logic
+        # change: it reads the bound item and writes it only through
+        # ``apply_remote_report``, exactly as ``remote_ingest.py`` did before the split.
+        "dashboard/handlers/remote_ingest_report.py",
+        # Its peer-report selection: which peer reports a pull files, from the peer
+        # event ids the crew log holds. It reads the conductor's board's work fold
+        # and the store's caps and id shape, takes no identity and writes nothing.
+        "dashboard/handlers/remote_ingest_peer.py",
+        # Its patrol-tick pull (rfc-conductor-remote-dispatch open question 1). It
+        # takes no identity and writes nothing itself: it asks whether the patrol's
+        # own board holds an open crew-bound item (``board_has_open_remote``) and
+        # hands it to ``remote_ingest.ingest_board``, which files exactly as on a read.
         "dashboard/handlers/remote_puller.py",
+        # Its batch pull: the same per-item read for every item one crew holds, in
+        # one call. It reads the conductor's own board's fold and remote records to
+        # build the cursor, takes no identity and writes nothing itself.
+        "dashboard/handlers/remote_batch_pull.py",
+        # The peer's batch read for one hub conductor, the owner-gated sibling of
+        # ``remote_work_item.py``: it reads that conductor's ``hub:`` mailbox board
+        # only, and writes nothing.
+        "dashboard/handlers/remote_work_items_pull.py",
         # ``conductor_wake.py`` was listed here while it resolved a worker slot to its
         # conductor's binding for the close and turn-end triggers. Both triggers are
         # gone and the one that remains is a crew-log bus subscription whose event
@@ -1698,3 +1774,124 @@ def test_only_the_phase_2_seams_import_the_module():
         f"allowlisted module(s) no longer import the store: {sorted(stale)}. Either a "
         "seam moved (fix the entry) or it is gone (delete it)."
     )
+
+
+# ── the ask record ─────────────────────────────────────────────────────────
+
+
+def test_ask_records_options_and_pick_and_decide_clears_it():
+    item_id = _new_item()
+    wl.apply_ask_record(
+        CONDUCTOR,
+        item_id,
+        what="Merge PR #12?",
+        why="Only you can approve a merge.",
+        options=[{"label": "Merge it", "outcome": "ships today"}, {"label": "Hold"}],
+        pick="Merge it",
+        pick_why="all checks pass",
+    )
+    item = wl.read_work_item(CONDUCTOR, item_id)
+    assert item is not None and item.ask is not None
+    assert item.ask["options"] == [
+        {"label": "Merge it", "outcome": "ships today"},
+        {"label": "Hold", "outcome": ""},
+    ]
+    assert (item.ask["pick"], item.ask["pick_why"]) == ("Merge it", "all checks pass")
+    assert item.ask["written_at"]
+    assert wl.WorkItem.from_dict(item.to_dict()).ask == item.ask
+    # The event is ``ask``, never ``decision``: recording why a question waits is
+    # not its answer.
+    assert [e.kind for e in wl.read_events(CONDUCTOR, item_id)] == ["create", "ask"]
+    wl.apply_conductor_action(CONDUCTOR, "decide", item_id=item_id, decision="merge")
+    cleared = wl.read_work_item(CONDUCTOR, item_id)
+    assert cleared is not None and cleared.ask is None
+    assert "ask" not in cleared.to_dict()
+
+
+def test_close_clears_the_ask_record():
+    item_id = _new_item()
+    wl.apply_ask_record(CONDUCTOR, item_id, what="Pick a name")
+    wl.apply_conductor_action(CONDUCTOR, "close", item_id=item_id, state="abandoned")
+    closed = wl.read_work_item(CONDUCTOR, item_id)
+    assert closed is not None and closed.ask is None
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"what": ""},
+        {"what": "x", "options": [{"label": "A"}], "pick": "B"},
+        {"what": "x", "options": [{"label": "A"}, {"label": "A"}]},
+        {"what": "x", "options": [{"outcome": "no label"}]},
+        {"what": "x", "pick_why": "no pick"},
+        {"what": "x", "options": [{"label": str(i)} for i in range(7)]},
+    ],
+)
+def test_ask_refuses_a_malformed_record(fields):
+    item_id = _new_item()
+    with pytest.raises(wl.WorkLedgerError):
+        wl.apply_ask_record(CONDUCTOR, item_id, **fields)
+    item = wl.read_work_item(CONDUCTOR, item_id)
+    assert item is not None and item.ask is None
+
+
+def test_coerce_ask_drops_a_pick_that_is_not_a_label():
+    from kiro_crew.work_vocab import coerce_ask
+
+    raw = {
+        "what": "w",
+        "written_at": "t",
+        "options": [{"label": "A"}],
+        "pick": "Z",
+        "pick_why": "y",
+    }
+    assert coerce_ask(raw)["pick"] == ""
+    assert coerce_ask(raw)["pick_why"] == ""
+    assert coerce_ask({"what": "w"}) is None
+    assert coerce_ask("text") is None
+
+
+@pytest.mark.parametrize("ask_first", [True, False])
+def test_an_ask_and_a_report_in_one_second_are_ordered_by_the_event_log(monkeypatch, ask_first):
+    """Stamps tie inside one second; the ledger's own event order decides whether the
+    ask record explains the question waiting now."""
+    from kiro_crew.dashboard.handlers import work_ledger_board as board
+
+    same_second = wl._now_iso()
+    # Through the facade, which forwards the patch to every owner that binds it.
+    monkeypatch.setattr(wl, "_now_iso", lambda: same_second)
+    item_id = _new_item()
+
+    def ask():
+        wl.apply_ask_record(CONDUCTOR, item_id, what="Merge it?")
+
+    def report():
+        wl.apply_worker_report(
+            CONDUCTOR, item_id, status="question", summary="new ask", reason="needs_human"
+        )
+
+    for write in (ask, report) if ask_first else (report, ask):
+        write()
+    item = wl.read_work_item(CONDUCTOR, item_id)
+    assert item is not None and item.ask["written_at"] == item.last_report_at
+    events = [event.to_dict() for event in wl.read_events(CONDUCTOR, item_id)]
+    # Ask then report: the report is a newer question. Report then ask: the ask explains it.
+    assert board.ask_is_current(events) is (not ask_first)
+
+
+def test_a_repeated_ask_in_one_second_after_a_report_stays_current(monkeypatch):
+    """Two same-`what` asks in one second stay two events, so the second one still
+    follows the report between them and explains the question waiting now."""
+    from kiro_crew.dashboard.handlers import work_ledger_board as board
+
+    same_second = wl._now_iso()
+    monkeypatch.setattr(wl, "_now_iso", lambda: same_second)
+    item_id = _new_item()
+    wl.apply_ask_record(CONDUCTOR, item_id, what="Merge it?")
+    wl.apply_worker_report(
+        CONDUCTOR, item_id, status="question", summary="new ask", reason="needs_human"
+    )
+    wl.apply_ask_record(CONDUCTOR, item_id, what="Merge it?")
+    events = [event.to_dict() for event in wl.read_events(CONDUCTOR, item_id)]
+    assert [event["kind"] for event in events].count("ask") == 2
+    assert board.ask_is_current(events) is True

@@ -10,6 +10,7 @@ Endpoints
 - ``GET    /api/artifacts/{slug}/versions``    list version numbers
 - ``GET    /api/artifacts/{slug}/versions/{n}``  read a specific version
 - ``GET    /api/artifacts/{slug}/events``      lifecycle event log
+- ``GET    /api/artifacts/{slug}/docx``        markdown or text as a Word file
 
 Authorization
 ~~~~~~~~~~~~~
@@ -148,6 +149,7 @@ if TYPE_CHECKING:  # every owner-defined name this module forwards, for type che
         _content_cache_key,
         _content_cache_lock,
         _context_snippet,
+        _docx_error,
         _load_content,
         _scan_artifacts,
         _snippet_cache,
@@ -155,6 +157,7 @@ if TYPE_CHECKING:  # every owner-defined name this module forwards, for type che
         _strip_content,
         api_artifact_asset,
         api_artifact_detail,
+        api_artifact_docx,
         api_artifact_events,
         api_artifact_version_detail,
         api_artifact_versions,
@@ -255,6 +258,7 @@ if TYPE_CHECKING:  # names this module re-exported from other modules
     from kiro_crew.artifact_source import classify_source  # noqa: F401
     from kiro_crew.artifact_store.dashboard_package import DASHBOARD_KIND  # noqa: F401
     from kiro_crew.artifacts import EXPECT_ABSENT  # noqa: F401
+    from kiro_crew.artifacts import MAX_AUTO_WIDGET_ARTIFACTS  # noqa: F401
     from kiro_crew.artifacts import MAX_CONTENT_BYTES  # noqa: F401
     from kiro_crew.artifacts import USER_SELECTABLE_KINDS  # noqa: F401
     from kiro_crew.artifacts import ArtifactAlreadyExistsError  # noqa: F401
@@ -283,6 +287,7 @@ if TYPE_CHECKING:  # names this module re-exported from other modules
     from kiro_crew.dashboard.handlers._shared import bounded_json_error_code  # noqa: F401
     from kiro_crew.dashboard.handlers._shared import read_bounded_json  # noqa: F401
     from kiro_crew.dashboard.handlers._shared import require_owner_dashboard_request  # noqa: F401
+    from kiro_crew.dashboard.handlers._shared import string_field_error  # noqa: F401
     from kiro_crew.dashboard.state import _normalize_slot_key  # noqa: F401
     from kiro_crew.executors import discovery_executor  # noqa: F401
     from kiro_crew.executors import subprocess_executor  # noqa: F401

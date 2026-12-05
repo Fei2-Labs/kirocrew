@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import subprocess
 import sys
 from functools import partial
@@ -24,12 +25,12 @@ from kiro_crew import platform_compat
 from kiro_crew.dashboard.handlers._shared import (
     read_bounded_json,
     require_owner_dashboard_request,
+    require_owner_for_dashboard_caller,
     string_field_error,
 )
 from kiro_crew.dashboard.handlers.files import _PathProbeBusy, _probe_busy_response, _run_path_probe
 from kiro_crew.dashboard.handlers.knowledge_access import (
     _audited_write,
-    _require_knowledge_owner,
     _sel_log,
     _store,
     _task_registry,
@@ -53,6 +54,7 @@ from kiro_crew.knowledge.folder_watcher import (
     walk_filters,
 )
 from kiro_crew.knowledge.ingestion import _redact
+from kiro_crew.knowledge.kiroignore import MAX_RULES
 from kiro_crew.knowledge.readers import FileReader
 from kiro_crew.knowledge.spend import source_spend
 from kiro_crew.knowledge.store import AUTO_REGISTRATION_RETIRED_PROP
@@ -69,6 +71,22 @@ logger = logging.getLogger("kiro_crew.dashboard.handlers.knowledge")
 
 # Max length for a user-editable source display name (rename endpoint).
 _MAX_SOURCE_NAME_LEN = 200
+
+# Ceilings on a folder source's ``ignore_patterns`` at write time. Every scan
+# matches every pattern against every file, so an unbounded list costs each
+# sweep. The count matches ``.kiroignore``'s rule cap. A stored list over
+# either cap still loads; only new writes are refused.
+_MAX_IGNORE_PATTERNS = MAX_RULES
+_MAX_IGNORE_PATTERN_LEN = 1024
+
+
+def _ignore_patterns_limit_error(patterns: list[str]) -> str | None:
+    """The limit a list of ignore patterns breaks, else None."""
+    if len(patterns) > _MAX_IGNORE_PATTERNS:
+        return f"ignore_patterns can hold at most {_MAX_IGNORE_PATTERNS} patterns"
+    if any(len(p) > _MAX_IGNORE_PATTERN_LEN for p in patterns):
+        return f"each ignore pattern must be {_MAX_IGNORE_PATTERN_LEN} characters or fewer"
+    return None
 
 
 def _create_source_audited(store, source_type: str, **kwargs) -> tuple[str, bool]:
@@ -119,6 +137,25 @@ def _source_exists_response(source_type: str, source_id: str) -> web.Response:
             "it and add it again."
         )
     return web.json_response({"error": error, "id": source_id, "code": "source_exists"}, status=409)
+
+
+def _folder_spellings(plain: str, sep: str, altsep: str | None) -> list[str]:
+    """Spellings that name the folder ``plain`` (``str(Path(uri))``) lexically.
+
+    ``<dir>``, ``<dir><sep>`` and ``<dir><sep>.``, once with each separator the
+    platform accepts, so on Windows ``C:/x/`` matches a later ``C:\\x``. Shortcut:
+    a path mixing both separators in its body is not matched; it would need a
+    normalized-uri column to cover every mix. A bare Windows drive (``C:``) is a
+    drive-relative path, so it gets no separator: ``C:\\`` is the drive root.
+    """
+    if sep == "\\" and plain.endswith(":") and PureWindowsPath(plain).drive == plain:
+        return [plain]
+    out: list[str] = []
+    for s in (sep, altsep):
+        if s:
+            base = plain.replace(sep, s)
+            out += [base, base + s, base + s + "."]
+    return list(dict.fromkeys(out))
 
 
 def _set_file_state(store, source_id: str, file_path: str, status: str) -> None:
@@ -233,7 +270,7 @@ async def list_sources(request: web.Request) -> web.Response:
     sweep after sweep at idle, so without them here the only place the ongoing
     cost surfaces is a credit balance after the fact.
     """
-    owner_denied = await _require_knowledge_owner(request, "knowledge.sources.read")
+    owner_denied = await require_owner_for_dashboard_caller(request, "knowledge.sources.read")
     if owner_denied is not None:
         return owner_denied
     store = _store(request)
@@ -331,7 +368,7 @@ async def pick_folder(request: web.Request) -> web.Response:
     Offered only on a local macOS dashboard (see _folder_picker_available). The
     returned path is not trusted -- it is fed back into the folder path field and
     re-validated by add_source like any typed path."""
-    owner_denied = await _require_knowledge_owner(request, "knowledge.source.pick_folder")
+    owner_denied = await require_owner_for_dashboard_caller(request, "knowledge.source.pick_folder")
     if owner_denied is not None:
         return owner_denied
     if not _folder_picker_available(request):
@@ -436,6 +473,11 @@ def _add_source_shape_error(body: dict) -> str | None:
         nested = properties.get("namespace")
         if nested is not None and not isinstance(nested, str):
             return "namespace must be a string"
+        patterns = properties.get("ignore_patterns")
+        if patterns is not None:
+            if not isinstance(patterns, list) or not all(isinstance(p, str) for p in patterns):
+                return "ignore_patterns must be a list of strings"
+            return _ignore_patterns_limit_error(patterns)
     return None
 
 
@@ -641,7 +683,7 @@ async def _insert_bedrock_source(  # type: ignore[no-untyped-def]
 
 async def add_source(request: web.Request) -> web.Response:
     """POST /api/knowledge/sources -- add a remote source."""
-    owner_denied = await _require_knowledge_owner(request, "knowledge.source.add")
+    owner_denied = await require_owner_for_dashboard_caller(request, "knowledge.source.add")
     if owner_denied is not None:
         return owner_denied
     store = _store(request)
@@ -667,7 +709,7 @@ async def add_source(request: web.Request) -> web.Response:
         # Owner action, like the consent grant it rides: validation below
         # probes the KB with the owner's AWS credentials and the insert
         # registers a KB the gateway then queries on the owner's account.
-        # ``_require_knowledge_owner`` above gates dashboard users only; an
+        # ``require_owner_for_dashboard_caller`` above gates dashboard users only; an
         # app token and an internal-secret caller pass it, which is fine for
         # a local folder but would let them expose an unapproved KB against
         # the owner's grant. This gate refuses every caller but the owner.
@@ -806,6 +848,36 @@ async def add_source(request: web.Request) -> web.Response:
     if existing:
         return _source_exists_response(source_type, existing["id"])
 
+    # A folder typed with a trailing separator or a "." segment names the same
+    # directory as its plain spelling, but the check above matches spellings
+    # exactly. When a row already holds one of those spellings, answer with that
+    # row instead of adding a second one that would ingest the folder again.
+    # The new row keeps the spelling it was given, as before. Lexical only: ".."
+    # is never collapsed, since that can change which directory a symlinked
+    # path names.
+    if source_type in ("local_folder", "obsidian_vault") and probe is not None and probe.is_dir:
+        for spelling in _folder_spellings(str(Path(uri)), os.sep, os.altsep):
+            if spelling == uri:
+                continue
+            same = await asyncio.to_thread(store.get_source_by_uri, spelling)
+            if same:
+                logger.warning(
+                    "Folder source %s is already registered as %s; not adding it again",
+                    uri,
+                    spelling,
+                )
+                # The row's id under "id" too, the key every caller reads: an
+                # app that registers a folder (Notes does) confirms the id it gets
+                # back, as it does for a 409, and the Knowledge tab's add form
+                # names the row it holds under that id.
+                return web.json_response(
+                    {
+                        "id": same["id"],
+                        "status": "exists",
+                        "warning": f"This folder is already a source ({spelling}).",
+                    }
+                )
+
     # The name every insert below stores, resolved once the uri is final; a
     # blank name falls back to the uri. Only a bedrock_kb name is cut, and it
     # is cut rather than refused: the search reads those rows through
@@ -814,15 +886,28 @@ async def add_source(request: web.Request) -> web.Response:
     # source "Bedrock KB <kb id>" instead. Cutting it here keeps the stored name
     # the one every result names. Every other type stores the name as sent:
     # its readers (the Markdown panel's file basename, the Knowledge tab's
-    # typed name or folder path, md-notebook's vault name) can send longer
-    # names, and a cut or a refusal would change what they get back. The
-    # bedrock_kb name is redacted whole before the cut: a credential clipped
-    # at the cap leaves a fragment no redactor recognizes later.
+    # typed name or folder path, an app's own label such as a Notes vault's
+    # name) can send longer names, and a cut or a refusal would change what
+    # they get back. The bedrock_kb name is redacted whole before the cut: a
+    # credential clipped at the cap leaves a fragment no redactor recognizes
+    # later.
     stored_name = name or uri
     if source_type == "bedrock_kb":
         from kiro_crew.platform import redact_via_context
 
         stored_name = redact_via_context(stored_name)[:bedrock_name_cap]
+    # JSON allows escaped lone surrogates; UTF-8, which SQLite binds the name
+    # as, does not. Every path below that answers 2xx inserts it.
+    try:
+        stored_name.encode("utf-8")
+    except UnicodeEncodeError:
+        return web.json_response(
+            {
+                "error": "name contains characters that cannot be encoded",
+                "code": "text_not_encodable",
+            },
+            status=400,
+        )
 
     # Folder sources: discovery walk + pending_confirmation (no auto-scan)
     if source_type in ("local_folder", "obsidian_vault"):
@@ -923,7 +1008,7 @@ async def add_source(request: web.Request) -> web.Response:
 
 async def delete_source(request: web.Request) -> web.Response:
     """DELETE /api/knowledge/sources/{id} -- remove a source and its items."""
-    owner_denied = await _require_knowledge_owner(request, "knowledge.source.delete")
+    owner_denied = await require_owner_for_dashboard_caller(request, "knowledge.source.delete")
     if owner_denied is not None:
         return owner_denied
     store = _store(request)
@@ -1003,7 +1088,7 @@ async def rename_source(request: web.Request) -> web.Response:
     identity) stays immutable. Every field sent is checked before anything is
     written.
     """
-    owner_denied = await _require_knowledge_owner(request, "knowledge.source.rename")
+    owner_denied = await require_owner_for_dashboard_caller(request, "knowledge.source.rename")
     if owner_denied is not None:
         return owner_denied
     store = _store(request)
@@ -1027,6 +1112,18 @@ async def rename_source(request: web.Request) -> web.Response:
             return web.json_response(
                 {"error": f"name must be {_MAX_SOURCE_NAME_LEN} characters or fewer"}, status=400
             )
+        # JSON allows escaped lone surrogates; UTF-8, which SQLite binds the
+        # name as, does not.
+        try:
+            name.encode("utf-8")
+        except UnicodeEncodeError:
+            return web.json_response(
+                {
+                    "error": "name contains characters that cannot be encoded",
+                    "code": "text_not_encodable",
+                },
+                status=400,
+            )
     if patterns is not None:
         if row["source_type"] not in ("local_folder", "obsidian_vault"):
             return web.json_response(
@@ -1043,6 +1140,11 @@ async def rename_source(request: web.Request) -> web.Response:
                     "code": "ignore_patterns_invalid",
                 },
                 status=400,
+            )
+        limit_error = _ignore_patterns_limit_error(patterns)
+        if limit_error is not None:
+            return web.json_response(
+                {"error": limit_error, "code": "ignore_patterns_too_large"}, status=400
             )
         patterns = [p.strip() for p in patterns if p.strip()]
     result: dict = {"ok": True}
@@ -1144,7 +1246,7 @@ def _pause_source_row(store, source_id: str) -> bool:
 
 async def confirm_source(request: web.Request) -> web.Response:
     """POST /api/knowledge/sources/{id}/confirm -- confirm and start scanning."""
-    owner_denied = await _require_knowledge_owner(request, "knowledge.source.confirm")
+    owner_denied = await require_owner_for_dashboard_caller(request, "knowledge.source.confirm")
     if owner_denied is not None:
         return owner_denied
     store = _store(request)
@@ -1178,7 +1280,7 @@ async def confirm_source(request: web.Request) -> web.Response:
 
 async def pause_source(request: web.Request) -> web.Response:
     """POST /api/knowledge/sources/{id}/pause -- pause active scan."""
-    owner_denied = await _require_knowledge_owner(request, "knowledge.source.pause")
+    owner_denied = await require_owner_for_dashboard_caller(request, "knowledge.source.pause")
     if owner_denied is not None:
         return owner_denied
     store = _store(request)
@@ -1190,7 +1292,7 @@ async def pause_source(request: web.Request) -> web.Response:
 
 async def resume_source(request: web.Request) -> web.Response:
     """POST /api/knowledge/sources/{id}/resume -- resume paused scan."""
-    owner_denied = await _require_knowledge_owner(request, "knowledge.source.resume")
+    owner_denied = await require_owner_for_dashboard_caller(request, "knowledge.source.resume")
     if owner_denied is not None:
         return owner_denied
     store = _store(request)
@@ -1235,7 +1337,7 @@ def _folder_file_rows(store, source_id: str) -> list:
 
 async def list_source_files(request: web.Request) -> web.Response:
     """GET /api/knowledge/sources/{id}/files -- list files with scan status."""
-    owner_denied = await _require_knowledge_owner(request, "knowledge.source.files.read")
+    owner_denied = await require_owner_for_dashboard_caller(request, "knowledge.source.files.read")
     if owner_denied is not None:
         return owner_denied
     store = _store(request)
@@ -1264,7 +1366,7 @@ async def list_source_files(request: web.Request) -> web.Response:
 
 async def retry_file(request: web.Request) -> web.Response:
     """POST /api/knowledge/sources/{id}/files/retry -- reset file to pending."""
-    owner_denied = await _require_knowledge_owner(request, "knowledge.source.file_retry")
+    owner_denied = await require_owner_for_dashboard_caller(request, "knowledge.source.file_retry")
     if owner_denied is not None:
         return owner_denied
     store = _store(request)
@@ -1299,7 +1401,7 @@ async def retry_file(request: web.Request) -> web.Response:
 
 async def skip_file(request: web.Request) -> web.Response:
     """POST /api/knowledge/sources/{id}/files/skip -- mark file as skipped."""
-    owner_denied = await _require_knowledge_owner(request, "knowledge.source.file_skip")
+    owner_denied = await require_owner_for_dashboard_caller(request, "knowledge.source.file_skip")
     if owner_denied is not None:
         return owner_denied
     store = _store(request)
@@ -1341,7 +1443,7 @@ async def _url_allowed_hosts_or_none() -> list[str] | None:
 
 async def get_config(request: web.Request) -> web.Response:
     """GET /api/knowledge/config -- returns supported formats and status."""
-    owner_denied = await _require_knowledge_owner(request, "knowledge.config.read")
+    owner_denied = await require_owner_for_dashboard_caller(request, "knowledge.config.read")
     if owner_denied is not None:
         return owner_denied
     pipeline = request.app.get("knowledge_pipeline")

@@ -191,7 +191,11 @@ async def _summarize_one(state: DashboardState, key: str, *, owner_app: str = ""
         return ""
     try:
         text = await run_bg_oneliner(
-            state.sessions, prompt, model=_SUMMARIZE_MODEL, timeout=_SUMMARIZE_TIMEOUT_SECS
+            state.sessions,
+            prompt,
+            model=_SUMMARIZE_MODEL,
+            timeout=_SUMMARIZE_TIMEOUT_SECS,
+            sel_source="session_summary",
         )
     except Exception:
         logger.debug("Session summary generation failed for %s", key, exc_info=True)
@@ -263,7 +267,7 @@ async def api_sessions_summarize(request: web.Request) -> web.Response:
     try:
         body = await request.json()
     except Exception:
-        return web.json_response({"error": "invalid JSON body"}, status=400)
+        return web.json_response({"error": "invalid JSON body", "code": "invalid_json"}, status=400)
     keys = body.get("keys") if isinstance(body, dict) else None
     if not isinstance(keys, list):
         return web.json_response({"error": "keys must be a list"}, status=400)

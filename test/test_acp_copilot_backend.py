@@ -29,13 +29,15 @@ from kiro_crew import acp_backends
 from kiro_crew.acp.client import AcpClient, AcpToolGateUnroutable
 from kiro_crew.acp.harness import copilot as copilot_mod
 from kiro_crew.acp.transport_errors import AcpError
-from kiro_crew.acp.types import JsonRpcMessage
+from kiro_crew.acp.types import RECORDED_ALWAYS_ONLY, JsonRpcMessage
 from kiro_crew.agent_sdk import tool_gate as gate
 from kiro_crew.agent_sdk.backends import (
     ACP_BACKEND_COPILOT,
     ACP_BACKEND_FORBIDDEN_MODES,
+    ACP_BACKEND_PREFERRED_PERMISSION_CONFIG,
     ACP_BACKEND_PROMPT_COMMAND_ALLOWLIST,
-    COPILOT_VERIFIED_VERSION,
+    permission_config_for,
+    permission_value_for,
     prompt_command_issue,
     session_config_drift_issue,
 )
@@ -160,8 +162,11 @@ def test_the_allowlist_never_admits_a_permission_command() -> None:
     }
 
 
-@pytest.mark.parametrize("backend", sorted(acp_backends.ACP_BACKENDS_KNOWN - {COPILOT}))
-def test_a_backend_without_a_row_is_never_refused(backend: str) -> None:
+@pytest.mark.parametrize(
+    "backend",
+    sorted(acp_backends.ACP_BACKENDS_KNOWN - set(ACP_BACKEND_PROMPT_COMMAND_ALLOWLIST)),
+)
+def test_a_backend_without_a_prompt_allowlist_row_is_never_refused(backend: str) -> None:
     assert prompt_command_issue(backend, ["/yolo"]) == ""
 
 
@@ -250,6 +255,25 @@ def test_every_forbidden_mode_backend_is_session_config_routed() -> None:
     """The tripwire reads the routing table's option, so a row elsewhere would be inert."""
     for backend in ACP_BACKEND_FORBIDDEN_MODES:
         assert gate.routing_for(backend) is gate.Routing.SESSION_CONFIG
+
+
+def test_every_value_crew_writes_reads_back_as_no_drift() -> None:
+    """The read-back after Crew's own write must accept whatever that write chose."""
+    for backend in ACP_BACKEND_FORBIDDEN_MODES:
+        option_id, _ = permission_config_for(backend)
+        _, preferred = ACP_BACKEND_PREFERRED_PERMISSION_CONFIG.get(backend, ("", ""))
+        offered = [{"id": option_id, "options": [{"value": preferred}]}]
+        for advertised in ([], offered):
+            written = permission_value_for(backend, advertised)
+            update = {
+                "sessionUpdate": "config_option_update",
+                "configOptions": [{"id": option_id, "currentValue": written}],
+            }
+            assert session_config_drift_issue(backend, update) == "", (
+                f"{backend}: Crew writes {option_id}={written!r} and its own drift check calls "
+                "that drift; accept the required value or the same-option preferred value, "
+                "and keep a forbidden mode drifting"
+            )
 
 
 def _tripwire_client(backend: str = COPILOT) -> tuple[AcpClient, list]:
@@ -496,6 +520,9 @@ def test_a_symlinked_ancestor_is_checked_on_both_chains(tmp_path) -> None:
 
 @pytest.mark.skipif(sys.platform == "win32" or os.geteuid() == 0, reason="POSIX modes")
 def test_an_ancestor_crew_cannot_list_is_not_a_finding(tmp_path) -> None:
+    # ``tmp_path`` is its own repo, so the Copilot config walk stops there, not in the
+    # host's home, where a real ``.mcp.json`` would refuse the spawn.
+    (tmp_path / ".git").mkdir()
     locked = tmp_path / "locked"
     work = locked / "sub" / "work"
     work.mkdir(parents=True)
@@ -552,20 +579,22 @@ async def test_a_config_write_failure_is_worded_for_the_person(tmp_path, monkeyp
     from kiro_crew.acp.harness.base import SpawnContext
 
     monkeypatch.setattr(copilot_mod, "config_dir", lambda: tmp_path / "home")
+    # ``tmp_path`` is its own repo, so the Copilot config walk stops there, not in the
+    # host's home, where a real ``.mcp.json`` would refuse the spawn.
+    (tmp_path / ".git").mkdir()
     client = AcpClient(work_dir=tmp_path, acp_backend=COPILOT)
 
     async def _resolve(_backend):
         return ("copilot", ["copilot", "--acp"], "copilot", "copilot")
 
-    async def _prepare() -> None:
-        return None
-
     def _full(_document):
         raise OSError("No space left on device")
 
     monkeypatch.setattr(launch_mod, "resolve_self_served_launch", _resolve)
+    # A host whose sandbox floor passes: the floor runs before the launch file write.
+    monkeypatch.setattr(launch_mod, "_run_preflight_bounded", AsyncMock(return_value=()))
     monkeypatch.setattr(copilot_mod, "write_copilot_mcp_config", _full)
-    client._prepare_session_mcp = _prepare  # type: ignore[method-assign]
+    client._prepare_session_mcp = AsyncMock()  # type: ignore[method-assign]
     client._session_mcp_servers = lambda: [_stdio("crew", sys.executable, T="t")]  # type: ignore
     ctx = SpawnContext.__new__(SpawnContext)
     object.__setattr__(ctx, "session", client)
@@ -736,33 +765,31 @@ async def test_the_launch_config_goes_when_initialize_answers_or_fails(tmp_path)
 
 
 @pytest.mark.asyncio
-async def test_a_refused_spawn_removes_the_config_it_wrote(tmp_path, monkeypatch) -> None:
+async def test_a_refused_spawn_removes_a_config_left_by_an_earlier_spawn(
+    tmp_path, monkeypatch
+) -> None:
     from kiro_crew.acp import launch as launch_mod
     from kiro_crew.acp.harness.base import SpawnContext
 
     monkeypatch.setattr(copilot_mod, "config_dir", lambda: tmp_path)
     client = AcpClient(work_dir=tmp_path, acp_backend=COPILOT)
-
-    async def _resolve(_backend):
-        return ("copilot", ["copilot", "--acp"], "copilot", "copilot")
-
-    async def _prepare() -> None:
-        return None
+    # The floor refuses before this spawn writes anything, so the file at stake is
+    # one an earlier spawn of the session left; it carries a session credential.
+    stale = tmp_path / "copilot-mcp-stale.json"
+    stale.write_text("{}")
+    client._copilot_mcp_config_path = str(stale)
 
     async def _refuse(*_a, **_k):
         raise AcpToolGateUnroutable("no sandbox")
 
-    monkeypatch.setattr(launch_mod, "resolve_self_served_launch", _resolve)
     monkeypatch.setattr(launch_mod, "_run_preflight_bounded", _refuse)
-    client._prepare_session_mcp = _prepare  # type: ignore[method-assign]
-    client._session_mcp_servers = lambda: [_stdio("crew", sys.executable, T="t")]  # type: ignore
     ctx = SpawnContext.__new__(SpawnContext)
     object.__setattr__(ctx, "session", client)
     object.__setattr__(ctx, "sandbox_mode", "auto")
 
     with pytest.raises(AcpToolGateUnroutable):
         await copilot_mod.CopilotLaunch().resolve_spawn(ctx)
-    assert list((tmp_path / "auth-store-staging").glob("copilot-mcp-*.json")) == []
+    assert not stale.exists()
     assert client._copilot_mcp_config_path == ""
 
 
@@ -844,6 +871,9 @@ async def test_the_spawn_hands_the_config_back_to_this_child_alone(tmp_path, mon
     from kiro_crew.acp.harness.base import SpawnContext
 
     monkeypatch.setattr(copilot_mod, "config_dir", lambda: tmp_path / "home")
+    # ``tmp_path`` is its own repo, so the Copilot config walk stops there, not in the
+    # host's home, where a real ``.mcp.json`` would refuse the spawn.
+    (tmp_path / ".git").mkdir()
     client = AcpClient(work_dir=tmp_path, acp_backend=COPILOT)
 
     async def _resolve(_backend):
@@ -1113,7 +1143,7 @@ def test_a_cached_content_block_path_stays_a_target(tmp_path) -> None:
     [
         ({"always": True}, {"once": "allow_once", "always": "allow_always"}),
         ({"option_id": "allow_always"}, {"once": "allow_once", "always": "allow_always"}),
-        ({}, {"once": "allow_always", "always": "allow_always"}),
+        ({}, {"once": "allow_always", "always": "allow_always", RECORDED_ALWAYS_ONLY: "1"}),
     ],
 )
 @pytest.mark.asyncio
@@ -1411,24 +1441,38 @@ def test_an_oversized_git_file_is_not_a_pointer(tmp_path) -> None:
     assert copilot_mod._is_git_root(str(work)) is False
 
 
-@pytest.mark.parametrize("version", ["1.0.200", "1.0.99", "", COPILOT_VERIFIED_VERSION])
-def test_every_copilot_release_starts_at_the_handshake(tmp_path, version) -> None:
-    """This fork serves any Copilot CLI release (``.fork-sync.yml``: copilot-any-release)."""
+@pytest.mark.parametrize("version", ["1.0.200", "1.0.99", ""])
+def test_an_unverified_copilot_release_is_refused_at_the_handshake(tmp_path, version) -> None:
+    """The list-based guards fail open on another release, so the session is refused."""
+    from kiro_crew.acp import client_copilot as cp
+
     client = AcpClient(work_dir=tmp_path, acp_backend=COPILOT)
     client._agent_version = version
     client._agent_version_read = True
+    with pytest.raises(cp.AcpToolGateUnroutable) as raised:
+        client._refuse_unverified_copilot_version()
+    assert raised.value.transient is False and raised.value.user_worded is True
+    message = str(raised.value)
+    assert f"npm i -g @github/copilot@{cp.COPILOT_VERIFIED_VERSION}" in message
+    # UX: two sentences a chat reader can act on -- what happened, then the fix --
+    # and none of the guard internals (those belong to the refusal's docstring).
+    assert message.count(". ") == 1 and message.endswith(
+        f"start a new chat: npm i -g @github/copilot@{cp.COPILOT_VERIFIED_VERSION}"
+    )
+    assert "refused" in message.split(". ")[0]
+    for jargon in ("project-config", "allowlist", "environment variables"):
+        assert jargon not in message
+    if version:
+        assert f"Copilot CLI {version} " in message
+
+
+def test_the_verified_copilot_release_starts(tmp_path) -> None:
+    from kiro_crew.acp import client_copilot as cp
+
+    client = AcpClient(work_dir=tmp_path, acp_backend=COPILOT)
+    client._agent_version = cp.COPILOT_VERIFIED_VERSION
+    client._agent_version_read = True
     client._refuse_unverified_copilot_version()
-
-
-@pytest.mark.parametrize("version", ["1.0.200", "1.0.99"])
-def test_the_self_served_probe_reports_no_wrong_copilot_version(monkeypatch, version) -> None:
-    from kiro_crew.acp import client as client_mod
-    from kiro_crew.acp.harness import copilot as harness_copilot
-    from kiro_crew.agent_sdk.drivers.acp import self_served_wrong_version
-
-    monkeypatch.setattr(client_mod, "_resolve_self_served_bin", lambda _b: ("/bin/copilot", ""))
-    monkeypatch.setattr(harness_copilot, "copilot_installed_version", lambda _bin: version)
-    assert self_served_wrong_version(COPILOT) == ""
 
 
 def test_the_version_refusal_is_copilots_alone(tmp_path) -> None:
@@ -1541,10 +1585,12 @@ def test_the_sign_in_remedy_gives_only_actions() -> None:
 
 def test_the_install_hint_pins_the_verified_release() -> None:
     """A new install lands on the release the defences were measured on."""
-    from kiro_crew.agent_sdk.backends import ACP_BACKEND_LAUNCH
+    from kiro_crew.acp import client_copilot as cp
+    from kiro_crew.agent_sdk.backends import ACP_BACKEND_LAUNCH, COPILOT_VERIFIED_VERSION
 
     record = ACP_BACKEND_LAUNCH[COPILOT]
     assert record.install_command == f"npm i -g @github/copilot@{COPILOT_VERIFIED_VERSION}"
+    assert cp.COPILOT_VERIFIED_VERSION is COPILOT_VERIFIED_VERSION
 
 
 def test_an_edit_seed_is_not_retained_past_its_event(tmp_path) -> None:
@@ -1605,13 +1651,15 @@ def test_the_version_refusal_runs_at_the_handshake() -> None:
 
 
 def test_the_verified_version_is_the_recorded_handshake() -> None:
+    from kiro_crew.acp import client_copilot as cp
+
     reported = {
         f["result"]["agentInfo"]["version"]
         for name in ("mcp-stdio-mount-live.jsonl",)
         for f in _frames(name)
         if isinstance(f.get("result"), dict) and "agentInfo" in f["result"]
     }
-    assert reported == {COPILOT_VERIFIED_VERSION}
+    assert reported == {cp.COPILOT_VERIFIED_VERSION}
 
 
 @pytest.mark.asyncio
@@ -1663,8 +1711,10 @@ def test_the_seed_restore_keeps_whatever_was_cached(tmp_path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_an_unverified_release_is_served_on_the_first_spawn(tmp_path) -> None:
-    """Another release comes up on its first process, with nothing killed or respawned."""
+async def test_an_unverified_release_is_refused_once_without_a_respawn(tmp_path) -> None:
+    """A fresh process reports the same version, so the refusal must not be retried."""
+    from kiro_crew.acp import client_copilot as cp
+
     client = AcpClient(work_dir=tmp_path, acp_backend=COPILOT)
     spawns = {"n": 0}
 
@@ -1689,9 +1739,10 @@ async def test_an_unverified_release_is_served_on_the_first_spawn(tmp_path) -> N
     client._snapshot_process_tree = AsyncMock()
     client._kill_process = AsyncMock()
     client._reset_state = _reset
-    await client.ensure_ready()
+    with pytest.raises(cp.AcpToolGateUnroutable):
+        await client.ensure_ready()
     assert spawns["n"] == 1
-    assert client._kill_process.await_count == 0
+    assert client._kill_process.await_count == 1
 
 
 @pytest.mark.asyncio

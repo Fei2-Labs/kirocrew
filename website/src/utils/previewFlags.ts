@@ -18,7 +18,7 @@
  * and sends each toggle to the server through the writer it registers with
  * {@link setPreviewFlagPersister}.
  * A flag has no server behavior of its own unless its own note says so
- * ({@link PREVIEW_MATE_SESSIONS} is the one that does).
+ * (for example {@link PREVIEW_CONNECTED_COMPUTERS}).
  *
  * Retiring a flag is the goal, not an afterthought: when the surface is
  * polished, delete its `previewFlag` from the registry entry and its card from
@@ -58,6 +58,22 @@ export interface PreviewFlagChange {
 
 /** Developer-only Session Environments configuration. Reveals settings, not runtime availability. */
 export const PREVIEW_SESSION_ENVIRONMENTS = `${PREVIEW_FLAG_PREFIX}session-environments`
+
+/**
+ * Connected computers: a chat's files and commands run on the user's own
+ * computer while the agent stays on the gateway.
+ *
+ * Unlike most flags here this one has SERVER behavior: each gateway reads its
+ * own copy, and while it is off the backend refuses enrollment, the connector
+ * socket, the chat's environment choice and every start on a computer, and
+ * turning it off ends the live connections (`kiro_crew.connected_computers`).
+ * Hiding the UI is the smaller half. Default OFF.
+ */
+export const PREVIEW_CONNECTED_COMPUTERS = `${PREVIEW_FLAG_PREFIX}connected-computers`
+
+/** App tools in a Bot's chat (`bot_chat_app_tools`): lets a ticked Bot use an
+ *  app's servers in its own chat. Gateway-side toggle; per-app tick on the app page. */
+export const PREVIEW_BOT_CHAT_APP_TOOLS = `${PREVIEW_FLAG_PREFIX}bot-chat-app-tools`
 
 /** Inbound webhooks (`/webhooks`): functional, not yet polished enough to ship. */
 export const PREVIEW_WEBHOOKS = `${PREVIEW_FLAG_PREFIX}webhooks`
@@ -128,21 +144,6 @@ export const PREVIEW_REMOTE_CREW_CHAT = `${PREVIEW_FLAG_PREFIX}remote-crew-chat`
 export const PREVIEW_INSTANCE_SESSIONS = `${PREVIEW_FLAG_PREFIX}instance-sessions`
 
 /**
- * The composable-layout dev harness (`/layout-harness`).
- *
- * Held because it is a MECHANISM being built beside the Members page, not a
- * shippable surface: it mounts the layout renderer + scope over a hand-authored
- * seed so the "panes connect by placement" mechanism can be verified in
- * isolation, and it changes nothing a user sees. Gating the INGRESS only —
- * turning it off hides the route; it orphans nothing (the harness holds no saved
- * state). Its own flag so it releases (or is retired) independently.
- *
- * The key string is `layout-harness`, matching the flag the layout feature
- * itself reads, so the toggle here and the feature's own gate agree on one key.
- */
-export const PREVIEW_LAYOUT_HARNESS = `${PREVIEW_FLAG_PREFIX}layout-harness`
-
-/**
  * A sidebar folder drawn around the session that conducts it: that card pinned
  * first inside the folder, with an accent bar down its left edge and a
  * `conductor` tag beside its agent name.
@@ -168,39 +169,6 @@ export const PREVIEW_LAYOUT_HARNESS = `${PREVIEW_FLAG_PREFIX}layout-harness`
 export const PREVIEW_FOLDER_CONDUCTOR = `${PREVIEW_FLAG_PREFIX}folder-conductor`
 
 /**
- * Crew Mode: the composer switch that runs a chat on a conductor, and every
- * dashboard mark that goes with it (the welcome, the Crew panel tab, the crew
- * card in the Sessions list, the Crew Mode filter, the crew member breadcrumb).
- *
- * Read it through `crewModeEnabled()` in `lib/crewMode.ts` (or `useCrewMode`
- * for a re-render), never as a bare flag: that one read is what every Crew Mode
- * surface consults.
- *
- * Default OFF, and OFF is the dashboard as it was before Crew Mode's UI: no
- * switch, no conductor hidden from the agent picker, and every session -- a crew
- * member included -- listed and alerting as an ordinary chat. The backend is
- * unchanged either way; without the UI nothing turns Crew Mode on. A chat that
- * is already in Crew Mode stays an ordinary chat on its conductor agent while
- * the flag is off, and its crew members are ordinary rows of the list.
- */
-export const PREVIEW_CREW_MODE = `${PREVIEW_FLAG_PREFIX}crew-mode`
-
-/**
- * A crewmate's sessions leave the person's own lists: every session a mate
- * thread dispatched (its `mate_root` stamp), at any depth, is left out of the
- * sidebar, Recents, the grid and unread counts, and shows on the mate's
- * Sessions tab instead. The mate's own chat stays; History and search still find
- * every session (step 6 of
- * docs/request-for-change/rfc-crewmate-workers-under-the-crewmate.md).
- *
- * Read it through `mateSessionsHidden()` in `lib/crewMode.ts`. Unlike the other
- * flags here it also has a server half: a person's `GET /api/chat/slots` leaves
- * the same rows out (`crew_mode.list_view`). Default OFF, and OFF is every list
- * as before, a mate's sessions included.
- */
-export const PREVIEW_MATE_SESSIONS = `${PREVIEW_FLAG_PREFIX}mate-sessions`
-
-/**
  * Explore: the top-bar "Explore N/7" pill and its phone twins (the bar ring and
  * the overflow-menu row), the Explore sheet, the milestone notice, the Try today
  * card on a new chat, and the Display > Explore switch.
@@ -216,8 +184,9 @@ export const PREVIEW_MATE_SESSIONS = `${PREVIEW_FLAG_PREFIX}mate-sessions`
 export const PREVIEW_EXPLORE = `${PREVIEW_FLAG_PREFIX}explore`
 
 /**
- * Crew-owned GitHub sign-in: the gateway signs in to GitHub itself and serves it
- * to KAS chats (`connections/crew_oauth.py`). Server-only: the gateway reads
+ * Crew-owned MCP sign-in: the gateway signs in to MCP servers (GitHub, Asana,
+ * Google, DCR cards, owner-added servers) itself and serves them to chats on a
+ * bridged harness, never kiro-cli (`connections/crew_oauth.py`). Server-only: the gateway reads
  * `dashboard.feature_previews.crew_oauth` per call, so nothing in the dashboard
  * reads this key. Default OFF.
  */
@@ -264,6 +233,72 @@ export const PREVIEW_DASHBOARD_STALE_WAKE = `${PREVIEW_FLAG_PREFIX}dashboard-sta
 export const PREVIEW_CHAT_RUNTIME_SHARING = `${PREVIEW_FLAG_PREFIX}chat-runtime-sharing`
 
 /**
+ * KAS sub-agents: a KAS dashboard chat on the default agent runs the sub-agents
+ * that report back in the same reply inside the KAS engine instead of starting
+ * Kiro Crew's own. Server-only: the gateway reads
+ * `dashboard.feature_previews.kas_subagents` at each session start
+ * (`acp/kas_engine_subagents.kas_subagents_preview_on`), so nothing in the
+ * dashboard reads this key. Default OFF, and OFF is Kiro Crew's own sub-agents
+ * as before; a change applies to chats started after it.
+ */
+export const PREVIEW_KAS_SUBAGENTS = `${PREVIEW_FLAG_PREFIX}kas-subagents`
+
+/**
+ * Worker grill: a conductor may offer to let two or three workers grill a costly
+ * choice before it picks a path, answer a pick with a `[GRILL: {...}]` card line,
+ * and dispatch one moderator worker that runs the fast talk
+ * (`worker_grill_preview.py`, the goal-conductor skill's
+ * `references/worker-grill.md`). Server-only: the gateway reads
+ * `dashboard.feature_previews.worker_grill` per turn, so nothing in the
+ * dashboard reads this key. Default OFF, and OFF is a conductor that offers no
+ * discussion unasked.
+ */
+export const PREVIEW_WORKER_GRILL = `${PREVIEW_FLAG_PREFIX}worker-grill`
+
+/**
+ * App browser SDK (rfc-app-sdk-browser.md): the `permissions.browser` verbs an app may use on
+ * the browser tabs of its own slots, and the backend's `ctx.browser`. Has SERVER
+ * behavior: off, the gateway builds no `ctx.browser` and an approved verb has no
+ * effect (`apps/browser_sdk.py`). The app page reads it only to say so. Default OFF.
+ */
+export const PREVIEW_APP_BROWSER_SDK = `${PREVIEW_FLAG_PREFIX}app-browser-sdk`
+
+/**
+ * Phone widgets: Bots may write home-screen widgets for the Kiro Mobile app.
+ * Has SERVER behavior: off, agents are not told about widgets and
+ * `dashboard_save` refuses them with `widgets_preview_off`
+ * (`kiro_crew/widgets_preview.py`). Nothing in the dashboard reads this key.
+ * Default OFF.
+ */
+export const PREVIEW_WIDGETS = `${PREVIEW_FLAG_PREFIX}widgets`
+
+/**
+ * Visual refresh: a restyle of the dashboard that lands on `main` in pieces.
+ * Default OFF, and OFF is the dashboard as it is on `main`. Nothing reads it
+ * yet; shipping the refresh to everyone (retiring the flag) is its own decision.
+ */
+export const PREVIEW_VISUAL_REFRESH = `${PREVIEW_FLAG_PREFIX}visual-refresh`
+
+/**
+ * Company sign-in: an edition may give an IAM Identity Center start URL its own
+ * sign-in profile. Has SERVER behavior: off, the gateway asks the edition for no
+ * profile (`kiro_crew/auth/login/endpoints.py`), and the sign-in form shows no
+ * company warning. Default OFF, and OFF is `main`.
+ */
+export const PREVIEW_CREW_CLIENT = `${PREVIEW_FLAG_PREFIX}crew-client`
+
+/**
+ * Worker status under the reply: one line under a conductor's latest finished
+ * reply saying how many of its workers need the person, have stalled, run or
+ * wait; a click opens the side panel on Workers (`CrewReplyStatus`). For a
+ * reader who cannot see the sidebar's conductor row: sidebar closed, a phone,
+ * split view. Dashboard-only: it reads the worker list the sidebar row already
+ * reads, so it adds no route and no poll. Default OFF, and OFF is the
+ * transcript as it is on `main`.
+ */
+export const PREVIEW_CREW_REPLY_STATUS = `${PREVIEW_FLAG_PREFIX}crew-reply-status`
+
+/**
  * Every live preview-flag key, the ones the gateway keeps. Each one's name (see
  * {@link previewFlagName}) is a writable `dashboard.feature_previews.<name>` path
  * in the gateway config; `test_feature_previews_config.py` pins this list equal
@@ -272,14 +307,13 @@ export const PREVIEW_CHAT_RUNTIME_SHARING = `${PREVIEW_FLAG_PREFIX}chat-runtime-
  * {@link PREVIEW_INSTANCE_SESSIONS} is left out: the gateway never keeps it.
  */
 export const PREVIEW_FLAGS: readonly string[] = [
+  PREVIEW_BOT_CHAT_APP_TOOLS,
+  PREVIEW_CONNECTED_COMPUTERS,
   PREVIEW_WEBHOOKS,
   PREVIEW_ARTIFACT_DEPLOY,
   PREVIEW_REMOTE_CREW_CHAT,
-  PREVIEW_LAYOUT_HARNESS,
   PREVIEW_FOLDER_CONDUCTOR,
   PREVIEW_SESSION_ENVIRONMENTS,
-  PREVIEW_CREW_MODE,
-  PREVIEW_MATE_SESSIONS,
   PREVIEW_EXPLORE,
   PREVIEW_CREW_OAUTH,
   PREVIEW_DASHBOARD_STALE_FIELDS,
@@ -288,6 +322,13 @@ export const PREVIEW_FLAGS: readonly string[] = [
   PREVIEW_BRIDGE_APPROVALS,
   PREVIEW_CHAT_RUNTIME_SHARING,
   PREVIEW_ACP_BACKENDS,
+  PREVIEW_KAS_SUBAGENTS,
+  PREVIEW_WORKER_GRILL,
+  PREVIEW_APP_BROWSER_SDK,
+  PREVIEW_VISUAL_REFRESH,
+  PREVIEW_WIDGETS,
+  PREVIEW_CREW_CLIENT,
+  PREVIEW_CREW_REPLY_STATUS,
 ]
 
 /**

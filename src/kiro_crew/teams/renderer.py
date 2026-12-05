@@ -55,6 +55,7 @@ from kiro_crew.messaging.renderer import (
     _default_redactor,
     apply_options_cap,
     count_redaction_tags,
+    mcp_identity_line,
     new_approval_nonce,
     redaction_notice,
     split_options_trailer,
@@ -142,6 +143,15 @@ def _persisted_upload_root(session_key: str) -> str:
 
     root = SessionMap().get_cwd(session_key)
     return root if root and os.path.isabs(root) else ""
+
+
+def _identity_code_span(name: str) -> str:
+    """One MCP identity name in backticks, as the card writes the tool title.
+
+    A backtick in the name is swapped for the look-alike ``ˋ`` (U+02CB) and its
+    whitespace collapsed, so the name cannot end its span or the line early.
+    """
+    return "`" + " ".join(name.split()).replace("`", "\u02cb") + "`"
 
 
 def _display_safe(text: str) -> str:
@@ -354,7 +364,12 @@ class TeamsRenderer(Renderer):
         purpose = await asyncio.to_thread(_display_safe, purpose) if purpose else ""
         nonce = new_approval_nonce()
         self._decider.arm(rid, nonce)
-        card = approval_card(title=title, purpose=purpose, request_id=rid, nonce=nonce)
+        # The trusted server and tool, in backticks like the title. Not model text,
+        # so no display-form scan.
+        identity = mcp_identity_line(*self.prompt_mcp_identity, fmt=_identity_code_span)
+        card = approval_card(
+            title=title, purpose=purpose, request_id=rid, nonce=nonce, identity=identity
+        )
         activity_id = await self._post_card(card)
         if not activity_id and not self._card_posted:
             # The card never reached the conversation, so nobody can click it. Refuse
@@ -439,13 +454,11 @@ class TeamsRenderer(Renderer):
         # redaction came from one would otherwise announce none.
         cred_count, url_count = count_redaction_tags("\n".join(chunks))
         if cred_count or url_count:
-            # The answer above carries a redaction placeholder, so a follow-up
-            # notice tells the reader the text was rewritten. Counted over the
-            # DELIVERED body (a failed chunk raises out of the loop above, so
-            # reaching here means the text shipped), and best-effort by the
-            # shared contract: the answer is already out, so a failed notice
-            # send is logged, never raised. Posted before the options card so
-            # the card stays adjacent to the choices it asks about.
+            # The answer holds a redaction placeholder, so tell the reader the
+            # text was rewritten. Counted over the DELIVERED body (a failed chunk
+            # raises above, so the text shipped). Best-effort: the answer is
+            # out, so a failed send is logged, never raised. Sent before the
+            # options card so the card stays next to its choices.
             try:
                 await self._client.send_message(
                     self._conversation_id,
@@ -801,7 +814,7 @@ class TeamsRenderer(Renderer):
         # ``_IMAGE_MARKER`` is the cheapest sound pre-check: extraction only ever
         # acts on ``![…](…)``, so a reply without the marker needs neither the root
         # lookup nor the scan. Wrong only in the safe direction.
-        if body and self.capabilities.files_outbound and _IMAGE_MARKER in body:
+        if self.capabilities.files_outbound and _IMAGE_MARKER in body:
             body, files = await self._extract_uploads(body)
         safe, redacted = await asyncio.to_thread(redact_for_display, body, _default_redactor)
         safe_choices: list[str] = []

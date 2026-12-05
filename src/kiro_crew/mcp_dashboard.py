@@ -45,10 +45,10 @@ read the agent does not already have (``list_sessions`` in ``kirocrew-core`` is
 always available and already returns every session's title and key), they cannot
 delete a conversation or a folder that holds anything, and the worst outcome is
 a sidebar the user has to tidy. Contrast the keystone leaves in ``security.py``
-(``computer_use.json``, ``browser-mode-enabled``, the Ops Mission Control mode):
-each grants reach OUTSIDE Kiro Crew — desktop input synthesis, the operator's
-logged-in browser, writes against production incident tooling — or is the
-security floor itself, and each is therefore stored where the agent cannot write.
+(``computer_use.json``, the Ops Mission Control mode): each grants reach OUTSIDE
+Kiro Crew — desktop input synthesis, writes against production incident tooling —
+or is the security floor itself, and each is therefore stored where the agent
+cannot write.
 
 The rule that follows, and the reason the tool set is ratcheted in
 ``test_mcp_dashboard_registration.py``: a capability whose blast radius DOES
@@ -85,7 +85,7 @@ from typing import Any
 from kiro_crew.mcp_instructions import SESSION_CONTROL as _INSTRUCTIONS
 from kiro_crew.mcp_shared import run_mcp_stdio_loop
 from kiro_crew.mcp_tools.table import Tool, ToolContext, ToolTable
-from kiro_crew.validation import MCP_DASHBOARD_SCHEMAS
+from kiro_crew.validation_parts.server_registries import MCP_DASHBOARD_SCHEMAS
 
 logger = logging.getLogger(__name__)
 
@@ -105,7 +105,11 @@ def _folder_tools() -> tuple[Tool, ...]:
                 "natural alphabetical, created = newest first); the header line names "
                 "the active mode. In custom mode the sequence you read here is the "
                 "one the person sees, which is what makes it safe to pick a "
-                "``before``/``after`` anchor for chat_folder_move. In name or created "
+                "``before``/``after`` anchor for chat_folder_move. One exception this "
+                "listing cannot see: the person may turn on a browser-only sidebar view "
+                "that draws folders holding unread chats above that order; an anchor "
+                "still sets the stored position, and the view moves only while a "
+                "folder has unread chats. In name or created "
                 "mode the listing says so and warns that an anchor sets the stored "
                 "position without changing the displayed order. Returns per "
                 "folder: id, human path, project directory, default "
@@ -759,6 +763,7 @@ from kiro_crew.mcp_dashboard_session_runs import (  # noqa: E402, F401
     _WORK_RECORD_ROUTE,
     GENERATE_TITLE_TIMEOUT_SECS,
     SESSION_STATUS_READ_TIMEOUT_SECS,
+    _activity_suffix,
     _closed_at_display,
     _create_refusal_remedy,
     _create_session,
@@ -769,6 +774,7 @@ from kiro_crew.mcp_dashboard_session_runs import (  # noqa: E402, F401
     _first_message_line,
     _pending_approval_phrase,
     _RefusalCodes,
+    _render_session_queue,
     _render_session_summary,
     _resolve_folder_for_new_session,
     _run_session_adopt,
@@ -781,12 +787,14 @@ from kiro_crew.mcp_dashboard_session_runs import (  # noqa: E402, F401
     _run_session_generate_title,
     _run_session_handoff,
     _run_session_history_list,
+    _run_session_queue,
     _run_session_read_message,
     _run_session_release,
     _run_session_reload,
     _run_session_rename,
     _run_session_retry,
     _run_session_revive,
+    _run_session_run_queued,
     _run_session_send,
     _run_session_set_color,
     _run_session_set_model,
@@ -795,10 +803,12 @@ from kiro_crew.mcp_dashboard_session_runs import (  # noqa: E402, F401
     _run_session_stop,
     _run_session_summary,
     _run_work_dispatch,
+    _status_activity_suffix,
     _summary_time,
     _worker_capabilities_line,
 )
 from kiro_crew.mcp_dashboard_session_tools import (  # noqa: E402, F401
+    _TRIGGER_SKILLS_PROPERTY,
     _session_tools,
 )
 from kiro_crew.mcp_dashboard_tag_runs import (  # noqa: E402, F401
@@ -854,16 +864,19 @@ def _list_tools() -> list[dict[str, Any]]:
 
     Reaching this process at all means an agent spec referenced this server, so
     the assignment already happened; there is nothing left to gate here. The one
-    conditional parts are the ``crew`` argument on the five session tools, which is
-    advertised only while ``work_ledger.remote_dispatch`` is on, and ``backend`` on
+    conditional parts are the ``crew`` argument on the five session tools and the
+    ``crew_list`` tool, advertised only while ``work_ledger.remote_dispatch`` is
+    on, and ``backend`` on
     ``session_create`` / ``work_dispatch``, only while the ``session_harness``
     feature preview is on.
     """
+    from kiro_crew.mcp_crew_list import with_crew_list
     from kiro_crew.mcp_session_crew import with_crew_schema
     from kiro_crew.remote_dispatch import remote_dispatch_enabled
     from kiro_crew.session_harness_preview import session_harness_enabled, with_backend_schema
 
-    tools = with_crew_schema(TABLE.list(), remote_dispatch_enabled())
+    crew = remote_dispatch_enabled()
+    tools = with_crew_list(with_crew_schema(TABLE.list(), crew), crew)
     return with_backend_schema(tools, session_harness_enabled())
 
 
@@ -924,6 +937,12 @@ ADVERTISE_CALLER_IDENTITY = True
 
 def run_mcp_server() -> None:
     """Run the MCP stdio server — reads JSON-RPC from stdin, writes to stdout."""
+    # An enforced harness hands this server a one-time pickup in place of the secret
+    # it withholds (``agent_ipc_client``); redeem it before the first request, as
+    # ``kirocrew-core`` does, since listing the tools already reads the tool policy.
+    from kiro_crew.agent_ipc_client import redeem_server_pickup
+
+    redeem_server_pickup()
     run_mcp_stdio_loop(
         SERVER_NAME,
         SERVER_VERSION,
@@ -967,12 +986,21 @@ if TYPE_CHECKING:  # the project names this module imported that only its owners
         _folder_owner_app,
         _subtree_holds_foreign_folder,
     )
+    from kiro_crew.mcp_crew_list import crew_list_tool  # noqa: F401
+    from kiro_crew.mcp_session_once import (  # noqa: F401
+        _post_once,
+        lost_reply_error,
+        possible_double,
+    )
     from kiro_crew.mcp_tools.dashboard_client import DashboardClient, DashboardError  # noqa: F401
+    from kiro_crew.mcp_worker_capabilities import worker_capabilities_tool  # noqa: F401
     from kiro_crew.platform import redact_via_context as redact  # noqa: F401
     from kiro_crew.sel import sel  # noqa: F401
-    from kiro_crew.validation import (  # noqa: F401
+    from kiro_crew.validation_parts.input_bounds import (  # noqa: F401
         BROADCAST_RESPONSE_MARGIN_SECS,
         BROADCAST_TARGET_ALLOWANCE_SECS,
         MAX_BROADCAST_TARGETS,
+        MAX_TRIGGER_SKILL_KEY_LEN,
+        MAX_TRIGGER_SKILLS,
         SLACK_THREAD_TS_RE,
     )

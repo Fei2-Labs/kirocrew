@@ -20,7 +20,7 @@ import logging
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from kiro_crew.atomic_write import atomic_write
+from kiro_crew.atomic_write import atomic_write, replace_with_retry
 from kiro_crew.config import paths as _paths
 from kiro_crew.config.loader_locations import _resolve_workspace_root
 from kiro_crew.execution_context import capture_session_execution, execution_from_record
@@ -217,6 +217,8 @@ def _serialize_runs(self: TaskRunner) -> str:
                     "spec_content": run.spec_content,
                     "auto_approve": run.auto_approve,
                     "agent": run.agent,
+                    "include_memory": run.include_memory,
+                    "memory_default": run.memory_default,
                     "workflow_run_id": run.workflow_run_id,
                     "workflow_id": run.workflow_id,
                     "workflow_slug": run.workflow_slug,
@@ -379,16 +381,29 @@ def _load_runs(self: TaskRunner) -> None:
         # surface the corruption loudly and preserve the bad file as a
         # sidecar for recovery instead of returning an empty registry.
         bak = path.with_suffix(path.suffix + ".corrupt")
+        try:
+            replace_with_retry(path, bak)
+        except OSError:
+            # The rename lost to another handle on the file (Windows sharing
+            # violation). Without the fence the first snapshot would write the
+            # empty registry over the only copy of the corrupt bytes.
+            self._snapshot_recovery_incomplete = True
+            logger.error(
+                "Runs registry %s is corrupt (%s) and could not be moved to %s; "
+                "starting with an empty registry, the file is left in place and "
+                "writes require a restart",
+                path,
+                exc,
+                bak,
+                exc_info=True,
+            )
+            return
         logger.error(
-            "Runs registry %s is corrupt (%s); preserved as %s, starting " "with an empty registry",
+            "Runs registry %s is corrupt (%s); preserved as %s, starting with an empty registry",
             path,
             exc,
             bak,
         )
-        try:
-            path.replace(bak)
-        except OSError:
-            logger.warning("Failed to preserve corrupt runs registry", exc_info=True)
         return
     try:
         from kiro_crew.workflow_memory import read_task_snapshot
@@ -494,6 +509,9 @@ def _load_runs(self: TaskRunner) -> None:
                 tasks=tasks,
                 auto_approve=item.get("auto_approve", False),
                 agent=item.get("agent", ""),
+                # A run persisted before the flag existed keeps memory.
+                include_memory=item.get("include_memory") is not False,
+                memory_default=item.get("memory_default") is True,
                 workflow_run_id=item.get("workflow_run_id", ""),
                 workflow_id=item.get("workflow_id", ""),
                 workflow_slug=item.get("workflow_slug", ""),

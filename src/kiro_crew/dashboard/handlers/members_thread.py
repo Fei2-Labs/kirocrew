@@ -29,6 +29,7 @@ from kiro_crew.dashboard.handlers.members_access import (
     _deny_app_caller,
     _member_names_for_slug,
     _sel,
+    _teammate_admitted,
 )
 from kiro_crew.dashboard.slot_approval_seed import seed_slot_approval
 from kiro_crew.dashboard.state import DashboardState, request_slot_origin
@@ -110,6 +111,73 @@ async def _bind_member_workspace(
     state.push_slots_update()
 
 
+async def retire_stale_member_slot(state: DashboardState | None, cfg, store: str) -> bool:
+    """Close the deleted Bot's DM slot still live on the thread key of the kept *store*.
+
+    A Bot that adopts a kept memory store derives the same thread key as the
+    deleted Bot that left it (same slug, same store), so a slot still live under
+    that key is the deleted Bot's: pinned to its name and holding the approval
+    grants seeded from its record, even when the new Bot reuses the name. The
+    create closes it before anything is published, the way the tab close does:
+    the conversation is saved to history as closed, and the next open rehydrates
+    it pinned to the new Bot and seeded from the new record.
+
+    Every approval grant on that thread's session is cleared first, whether or
+    not the DM is still open: a slot whose turns run on it (a workflow fallback
+    linked to the session) outlives the DM and would otherwise auto-approve tools
+    for the new Bot.
+
+    Only an ownerless kept store's slot is touched; for any other store the adopt
+    refuses on its own. Returns ``False`` when the grants could not be cleared or
+    the slot could not be closed, so the create is refused rather than handing
+    the new Bot those grants.
+    """
+    from kiro_crew.member_memory_adopt import ownerless_defect
+
+    record = cfg.memory_stores.get(store)
+    if state is None or record is None or ownerless_defect(cfg, store) is not None:
+        return True
+    try:
+        key = members_mod.member_slot_key(record.owner_member_id, store)
+    except (MemberSlugError, ValueError):
+        return True
+    from kiro_crew.dashboard.chat_handlers import _end_trust_scopes, close_slot
+    from kiro_crew.dashboard.chat_utils_slots import session_key_for
+
+    session_key = session_key_for(key)
+    try:
+        sharing = [s for s in state._slots.values() if effective_session_key(s) == session_key]
+        await _end_trust_scopes(sharing, lambda label: label)
+        # Flags and the session policy in one pass with no await, as the Normal
+        # choice does, over the slots on the session now, after the awaits.
+        for s in [s for s in state._slots.values() if effective_session_key(s) == session_key]:
+            s._trust = False
+            s._trust_reads = False
+            s._trust_scope = ""
+        state.sessions.set_approval_policy(session_key, "")
+    except Exception:
+        logger.warning(
+            "could not clear the approval grants on kept store %r; the adopt is refused",
+            store,
+            exc_info=True,
+        )
+        return False
+    slot = state.get_slot(key)
+    if slot is None or slot.mode != members_mod.DM_SLOT_MODE:
+        return True
+    try:
+        await close_slot(state, slot, key)
+    except Exception:
+        logger.warning(
+            "could not close the live thread %r on kept store %r; the adopt is refused",
+            slot.agent,
+            store,
+            exc_info=True,
+        )
+        return False
+    return True
+
+
 async def _guard_and_pin_private_store(
     state: "DashboardState",
     slug_owners: list[str],
@@ -168,9 +236,12 @@ async def api_member_thread(request: web.Request) -> web.Response:
     # identity but a non-owner subject (the `!dashboard` Slack case), which
     # would otherwise bind a session slot to a crew member. Kept below the app
     # denial so app callers keep the 404 they get on every other member route.
-    owner_denied = await require_owner_dashboard_request(request, "members.thread")
-    if owner_denied is not None:
-        return owner_denied
+    # A team Crew teammate opens a person-created Bot's chat as they open a session.
+    admitted = await _teammate_admitted(request, "members.thread", slug=request.match_info["slug"])
+    if not admitted:
+        owner_denied = await require_owner_dashboard_request(request, "members.thread")
+        if owner_denied is not None:
+            return owner_denied
     state: DashboardState | None = request.app.get("state")
     if state is None:
         return web.json_response(
@@ -395,21 +466,12 @@ async def api_member_thread(request: web.Request) -> web.Response:
 
     # The thread is named after its crewmate, as a final title no background
     # path rewrites (see chat_title.name_member_thread). The first crewmate with no
-    # display name reads "Mate", as it does in the sidebar.
-    from kiro_crew.agent_files import ASSISTANT_DEFAULT_DISPLAY_NAME, is_assistant_member
+    # display name reads "Bot", as it does in the sidebar.
+    from kiro_crew.agent_files import member_label
     from kiro_crew.dashboard.chat_title import name_member_thread
 
     named_crew = cfg.agents[member_name]
-    name_member_thread(
-        state,
-        slot,
-        getattr(named_crew, "display_name", "")
-        or (
-            ASSISTANT_DEFAULT_DISPLAY_NAME
-            if is_assistant_member(member_name, named_crew)
-            else member_name
-        ),
-    )
+    name_member_thread(state, slot, member_label(member_name, named_crew))
 
     if not minted:
         # Live (restart-restored) and rehydrated threads alike: the fresh mint

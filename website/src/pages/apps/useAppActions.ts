@@ -4,7 +4,8 @@
  * DiscoverPage and LibraryPage act on the same apps through the same
  * endpoints, so the pieces that define *how* an action behaves — detail
  * navigation, the trust-consent target, the single enable path, and the
- * query-error banner state — live here. Two inline copies of this plumbing
+ * page notice (the query-error banner, or one the page we came from handed
+ * over as `appNotice` router state) — live here. Two inline copies of this plumbing
  * is the drift shape that produced the AppsPage/AppDetailPage
  * author-precedence bug; one shared hook cannot contradict itself.
  *
@@ -13,14 +14,16 @@
  */
 
 import { useEffect, useState } from 'react'
-import { useNavigate } from 'react-router-dom'
+import { useLocation, useNavigate } from 'react-router-dom'
 import { api } from '../../api/client'
 import { i18nT } from '../../i18n/t'
 import { recordEvent } from '../../rum'
 import { isSessionApprovalConsentRequiredError, useTrustGate } from '../../components/appstore/TrustAppModal'
 import type { TrustAppTarget } from '../../components/appstore/TrustAppModal'
+import { desktopRequestOf } from '../../components/appstore/desktopRequest'
 import { consentTierFor } from '../../components/appstore/registryTier'
-import { backendRefusedNotice } from '../../components/appstore/backendRefused'
+import { appActionNotice } from '../../components/appstore/backendRefused'
+import { trustGrants } from '../../components/appstore/trustGrants'
 import type { AppsData } from './useAppsData'
 
 type AppActionsInput = Pick<
@@ -34,7 +37,21 @@ export function useAppActions({
   registriesUnknown,
 }: AppActionsInput) {
   const navigate = useNavigate()
+  const location = useLocation()
   const [error, setError] = useState('')
+  // Notices handed over by the page we left: an uninstall's warnings
+  // (`appNotice`, shown here) and a Bot-chat stop that did not finish (`botStop`,
+  // which LibraryPage reads on its first render). Read on every navigation so a
+  // page that is already open shows them too. Router state, so no URL can forge
+  // them. Both are taken out of the history entry in one replace, other fields
+  // kept, so a reload or Back does not show either again.
+  useEffect(() => {
+    const state = location.state
+    if (!state || typeof state !== 'object' || !('appNotice' in state || 'botStop' in state)) return
+    const { appNotice, botStop: _botStop, ...kept } = state as Record<string, unknown>
+    if (typeof appNotice === 'string' && appNotice !== '') setError(appNotice)
+    navigate(location.pathname + location.search, { replace: true, state: Object.keys(kept).length ? kept : null })
+  }, [location.state, navigate, location.pathname, location.search])
   const [dismissedQueryError, setDismissedQueryError] = useState(false)
 
   // A NEW query failure re-arms the banner after an earlier dismissal.
@@ -66,10 +83,8 @@ export function useAppActions({
       trustRepository: installed.trustRepository,
       origin: installed.origin,
       _registry: row?._registry,
-      sessionApproval: installed.manifest.permissions?.sessionApproval === true,
-      memberThreads: installed.manifest.permissions?.memberThreads === true,
-      workerAutoApprove: installed.manifest.permissions?.workerAutoApprove === true,
-      reachableByUserSessions: installed.manifest.permissions?.reachableByUserSessions,
+      ...trustGrants(installed.manifest.permissions),
+      desktop: desktopRequestOf(installed.manifest),
     }
     if (row) return {
       name: row.name,
@@ -77,10 +92,8 @@ export function useAppActions({
       trustRepository: row.trustRepository,
       origin: row.origin,
       _registry: row._registry,
-      sessionApproval: row.manifest?.permissions?.sessionApproval === true,
-      memberThreads: row.manifest?.permissions?.memberThreads === true,
-      workerAutoApprove: row.manifest?.permissions?.workerAutoApprove === true,
-      reachableByUserSessions: row.manifest?.permissions?.reachableByUserSessions,
+      ...trustGrants(row.manifest?.permissions),
+      desktop: desktopRequestOf(row.manifest),
     }
     return { name }
   }
@@ -99,8 +112,8 @@ export function useAppActions({
     }
     recordEvent('app_enable', { app: name })
     announceAppsChanged()
-    // Enabled, but the host refused its backend: say so in the page's notice.
-    const refused = backendRefusedNotice(apps.find(a => a.name === name)?.displayName || name, result)
+    // Enabled, but the host refused its backend or a hook failed: say so.
+    const refused = appActionNotice(apps.find(a => a.name === name)?.displayName || name, result, 'enable')
     if (refused) setError(refused)
   }
 

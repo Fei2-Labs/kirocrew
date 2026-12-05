@@ -33,6 +33,7 @@ if TYPE_CHECKING:
         QueuedReadUnavailable,
         QueuedRun,
         QueuedRunListing,
+        _record_isolation_denial,
         _redact,
         _run_belongs_to_caller,
         _sel,
@@ -154,6 +155,115 @@ def _queued_run_payload(queued: QueuedRun) -> dict[str, object]:
     return data
 
 
+def _app_token_caller(request: web.Request) -> str:
+    """The app an app-token request acts for, else ``""``.
+
+    ``""`` for the dashboard owner (an empty claim) and for an internal caller,
+    whose reach is its own session's (:func:`_spawn_scope_refusal`). An app token
+    is neither: it is not the owner, and it presents no session of its own.
+    """
+    if request.get("internal_auth") is True:
+        return ""
+    app = request.get("app")
+    return app if isinstance(app, str) else ""
+
+
+def _app_token_parent_refusal(
+    request: web.Request, parent_session: str, operation: str
+) -> web.Response | None:
+    """The answer for an app token naming a parent session that is not its own.
+
+    A run reports into its parent session and takes that session's trust, so an
+    app token names only a session the app owns, resolved in that key's namespace
+    (``token_auth_callers.app_owner_of_session_key``). No parent at all is allowed,
+    as the App Kit SDK starts its runs. The body is the one an internal caller
+    gets for a session it cannot vouch for.
+    """
+    app = _app_token_caller(request)
+    if not app or not parent_session:
+        return None
+    from kiro_crew.dashboard.token_auth_callers import app_owner_of_session_key
+
+    state = request.app["state"]
+    owner = app_owner_of_session_key(
+        getattr(state, "_slots", None),
+        parent_session,
+        getattr(getattr(state, "crons", None), "_jobs", None),
+        getattr(getattr(state, "subagents", None), "_agents", None),
+    )
+    if owner == app:
+        return None
+    _record_isolation_denial(
+        app, operation, "parent_session", "the parent session is not the app's"
+    )
+    return web.json_response(
+        {
+            "error": "The execution identity is unavailable; Global memory was not used.",
+            "code": "member_identity_unavailable",
+        },
+        status=409,
+    )
+
+
+def _app_token_batch_refusal(
+    request: web.Request,
+    parent_session: str,
+    *,
+    batch_id: str = "",
+    ids: list[Any] | None = None,
+    allow_new_batch: bool = False,
+    operation: str = "spawn.batch",
+) -> web.Response | None:
+    """An app joins or reconciles only a wave the gate admitted under its app and parent.
+
+    A batch is judged by the owner the gate recorded when it counted each of
+    the wave's submissions (``_batch_owner``), not by the members the registry
+    still holds: a queued member has no run yet, and a refused or evicted one
+    never will. The owner's batch, another app's, one whose members disagree,
+    and one the gate never counted are refused; a batch nobody has used yet is
+    the app's to start when the caller may start one (``allow_new_batch``).
+    """
+    app = _app_token_caller(request)
+    if not app:
+        return None
+    mgr = request.app["state"].subagents
+    runs: list[Any]
+    if batch_id and mgr is not None:
+        owners = getattr(mgr, "_batch_owner", None)
+        owner = owners.get(batch_id) if isinstance(owners, dict) else None
+        if owner == (app, parent_session):
+            return None
+        if (
+            allow_new_batch
+            and owner is None
+            and batch_id not in mgr._batch_submitted
+            and not any(run.batch_id == batch_id for run in mgr.all_agents)
+        ):
+            return None
+        runs = []
+    else:
+        runs = [
+            mgr.get(aid) if mgr is not None and isinstance(aid, str) else None
+            for aid in (ids or [])
+        ]
+    if runs and all(
+        getattr(run, "app", None) == app
+        and getattr(run, "parent_session_key", None) == parent_session
+        for run in runs
+    ):
+        return None
+    _record_isolation_denial(
+        app, operation, "batch_members", "the batch members are not verifiably the app's"
+    )
+    return web.json_response(
+        {
+            "error": "The execution identity is unavailable; Global memory was not used.",
+            "code": "member_identity_unavailable",
+        },
+        status=409,
+    )
+
+
 async def _spawn_scope_refusal(
     request: web.Request, *, claimed_session: str | None = None
 ) -> web.Response | None:
@@ -163,19 +273,27 @@ async def _spawn_scope_refusal(
     check, whatever memory store its identity resolved to and whether it resolved
     one at all: a verified Global-memory session is still only the owner of its
     own runs, and a caller that presented no ``X-Session-Key`` owns no run a
-    session started. Only the dashboard owner (cookie auth, no ``internal_auth``)
-    is admitted without it, because that surface IS the owner. Refusals answer
-    404 ``task_scope_denied`` so a run id is never confirmed to a caller that may
-    not see it; the identity-less refusal says why, since a wrong run id and a
-    missing identity are indistinguishable from the caller's side otherwise.
+    session started. Only the dashboard owner (cookie auth, no ``internal_auth``,
+    no app claim) is admitted without it, because that surface IS the owner. An
+    app token is not the owner: it reaches only a run recorded under its own app
+    (the run's ``app``, as the listing bounds it), whatever session started it.
+    Refusals answer 404 ``task_scope_denied`` so a run id is never confirmed to a
+    caller that may not see it; the identity-less refusal says why, since a wrong
+    run id and a missing identity are indistinguishable from the caller's side
+    otherwise.
     """
     scope, refusal = await internal_memory_scope(
         request, "spawn.access", claimed_session=claimed_session
     )
     if refusal is not None:
         return refusal
-    if request.get("internal_auth") is not True:
-        return None  # the dashboard owner's own surface
+    app_token = _app_token_caller(request)
+    if request.get("internal_auth") is not True and not app_token:
+        # The dashboard surface is the owner's, or a teammate's: another dashboard
+        # session holds the same empty app claim and is refused here.
+        from kiro_crew.dashboard.handlers._shared import require_owner_for_dashboard_caller
+
+        return await require_owner_for_dashboard_caller(request, "spawn.access")
     caller = request.headers.get("X-Session-Key", "")
     state = request.app["state"]
     run_id = request.match_info["agent_id"]
@@ -189,20 +307,27 @@ async def _spawn_scope_refusal(
         except QueuedReadUnavailable:
             return _queue_unreadable()
     parent: object
+    # The app the run is recorded under; ``None`` when nothing records one.
+    run_app: object = None
     # One order, stated once: the live run, then a spawn the gate is still
     # holding, then the persisted record, then a harness-native card.
     if info is not None:
         parent = info.parent_session_key
+        run_app = getattr(info, "app", "")
     elif queued is not None:
         # A spawn the gate is still holding has no run folder yet; its row's
         # session key is the originating session, the field the live branch
         # reads from ``info``.
         parent = queued.parent_session_key
+        run_app = queued.app
     elif (record := await asyncio.to_thread(read_state, run_id)) is not None:
         # The persisted record spells the field ``parent_session``
         # (``subagent_persistence.write_state``). A record that lacks it is an
         # unknown owner, not a parentless run: ``None`` stays ``None``.
         parent = record.get("parent_session")
+        from kiro_crew.subagent_persistence import _record_app
+
+        run_app = _record_app(record)
     else:
         # A harness-native child has no managed run and no persisted record; its
         # ownership is the dashboard slot that tracks its card. Anything else
@@ -212,6 +337,13 @@ async def _spawn_scope_refusal(
         # caller's identity is that slot's session key, ``dashboard:<slot>``.
         slot = card.get("slot") if isinstance(card, dict) else None
         parent = f"dashboard:{slot}" if isinstance(slot, str) and slot else None
+    if app_token:
+        if isinstance(run_app, str) and run_app == app_token:
+            return None
+        _record_isolation_denial(
+            app_token, "spawn.access", f"run={run_id}", "the run was not started by this app"
+        )
+        return web.json_response({"error": "not found", "code": "task_scope_denied"}, status=404)
     if _run_belongs_to_caller(caller, run_id, parent):
         return None
     _sel().log_api_access(
@@ -383,13 +515,18 @@ async def api_spawn_lost(request: web.Request) -> web.Response:
     close the wave early. The stuck-wave sweep safely handles truly lost
     transport submissions after its grace period.
     """
+    from kiro_crew.dashboard.handlers._shared import require_owner_for_dashboard_caller
+
+    owner_denied = await require_owner_for_dashboard_caller(request, "spawn.lost")
+    if owner_denied is not None:
+        return owner_denied
     state: DashboardState = request.app["state"]
     if not state.subagents:
         return web.json_response({"error": "subagents not available"}, status=503)
     try:
         body = await request.json()
     except Exception:
-        return web.json_response({"error": "invalid JSON"}, status=400)
+        return web.json_response({"error": "invalid JSON", "code": "invalid_json"}, status=400)
     not_object = body_not_object_error(body)
     if not_object is not None:
         return not_object
@@ -405,6 +542,10 @@ async def api_spawn_lost(request: web.Request) -> web.Response:
     _, refusal = await internal_memory_scope(
         request, "spawn.batch", claimed_session=spawn_parent_claim(request, parent_session)
     )
+    if refusal is None:
+        refusal = _app_token_parent_refusal(request, parent_session, "spawn.batch")
+    if refusal is None:
+        refusal = _app_token_batch_refusal(request, parent_session, batch_id=batch_id)
     if refusal is not None:
         return refusal
     from kiro_crew.dashboard.card_send import card_turn_seen
@@ -436,6 +577,11 @@ async def api_spawn_mark_collected(request: web.Request) -> web.Response:
     on a tab that shows the parent (``_settle_inline``, through
     :func:`_settle_collected_on_slot`).
     """
+    from kiro_crew.dashboard.handlers._shared import require_owner_for_dashboard_caller
+
+    owner_denied = await require_owner_for_dashboard_caller(request, "spawn.mark_collected")
+    if owner_denied is not None:
+        return owner_denied
     state: DashboardState = request.app["state"]
     try:
         body = await request.json()
@@ -453,6 +599,10 @@ async def api_spawn_mark_collected(request: web.Request) -> web.Response:
     _, refusal = await internal_memory_scope(
         request, "spawn.batch", claimed_session=spawn_parent_claim(request, parent_session)
     )
+    if refusal is None:
+        refusal = _app_token_parent_refusal(request, parent_session, "spawn.batch")
+    if refusal is None:
+        refusal = _app_token_batch_refusal(request, parent_session, ids=ids)
     if refusal is not None:
         return refusal
     # Only a mark sent after its reply frame was written changes anything: a
@@ -482,15 +632,22 @@ def _settle_collected_on_slot(slot: Any, ids: set[str], subagents: Any = None) -
     other queued completion still plays as a turn: a duplicate at worst, never a
     loss.
     """
+    from kiro_crew.dashboard import stop_report_hold
+
     wanted = set(ids)
     owed: list[Any] = []
-    for item in list(slot._queue):
+    # A completion a person's Stop set aside (``stop_report_hold``) counts as queued.
+    held = list(getattr(slot, "_held_reports", None) or [])
+    for item in list(slot._queue) + held:
         meta = item.get("meta") if isinstance(item.get("meta"), dict) else {}
         card = meta.get(SUBAGENT_COMPLETION_META_KEY) if meta else None
         aid = card.get("agentId") if isinstance(card, dict) and card.get("kind") == "single" else ""
         if item.get("kind") != SUBAGENT_COMPLETION_KIND or aid not in wanted:
             continue
-        if slot.queue_remove_by_id(str(item.get("id") or "")) is None:
+        queue_id = str(item.get("id") or "")
+        if slot.queue_remove_by_id(queue_id) is None and not (
+            item in held and stop_report_hold.remove(slot, queue_id)
+        ):
             continue
         wanted.discard(aid)
         try:
@@ -599,6 +756,31 @@ async def api_spawn_retry(request: web.Request) -> web.Response:
                 return _queued_not_started()
         except QueuedReadUnavailable:
             return _queue_unreadable()
+        # The pump can register the run while that lookup awaited; the
+        # registry then answers, not the folder.
+        old = state.subagents.get(agent_id)
+    if not old:
+        try:
+            recorded = await asyncio.to_thread(read_state, agent_id)
+        except (OSError, ValueError):
+            recorded = None
+        if recorded is not None:
+            # Its record left memory (a gateway restart, or past the failed-run
+            # bound). The folder holds only the redacted task and not the run's
+            # approval mode, so a retry from it would run a different
+            # experiment: refused, not replayed.
+            logger.info("Retry of %s refused: run record not in memory", agent_id)
+            return web.json_response(
+                {
+                    "error": (
+                        f"run {agent_id} has no record in memory, so it cannot be "
+                        "retried as it ran; use spawn_continue on it, or spawn its "
+                        "task again"
+                    ),
+                    "code": "retry_unavailable",
+                },
+                status=409,
+            )
         return web.json_response({"error": "not found"}, status=404)
     if not old.done:
         return web.json_response({"error": "agent is still running"}, status=409)
@@ -663,12 +845,17 @@ async def _retry_failed_run(
                     {"error": f"memory_unavailable: {exc}", "code": "memory_unavailable"},
                     status=400,
                 )
-        # Same validated warm as the primary spawn handler. old.cwd was validated
+        # An isolated run (``spawn_run`` ``isolate``) is retried isolated, from the
+        # cwd it was admitted with, never inside the failed run's worktree.
+        isolate = str(getattr(old, "isolate", "") or "")
+        worktree = getattr(old, "worktree", None)
+        retry_cwd = worktree.source_cwd if isolate and worktree is not None else old.cwd
+        # Same validated warm as the primary spawn handler. That cwd was validated
         # at the ORIGINAL spawn, but the allowlist may have changed since (and a
         # gateway restart leaves the cache cold), so it is re-checked against the
         # current config before any discovery read.
         if old.agent:
-            await warm_project_agents_for_spawn(state, old.cwd or "")
+            await warm_project_agents_for_spawn(state, retry_cwd or "")
         from kiro_crew.shared_crew.admission_gate import Admission
         from kiro_crew.shared_crew.admission_link import link_spawn
 
@@ -682,7 +869,8 @@ async def _retry_failed_run(
             parent_session_key=old.parent_session_key,
             agent=old.agent,
             max_turns=old.max_turns,
-            cwd=old.cwd,
+            cwd=retry_cwd,
+            **({"isolate": isolate} if isolate else {}),
             model=old.model or None,
             # Like model and the context groups: a retry must run at the SAME
             # effort as the run it replaces, or it is a different experiment.
@@ -696,6 +884,7 @@ async def _retry_failed_run(
             # otherwise the retried agent is a different experiment.
             delegation=dict(old.delegation),
             include_memory=old.include_memory,
+            **({"memory_shadow": True} if getattr(old, "memory_shadow", False) else {}),
             include_lessons=old.include_lessons,
             include_project=old.include_project,
             # Same scope the original ran under. Omitting it makes a retry widen to
@@ -871,12 +1060,38 @@ async def api_spawn_delete(request: web.Request) -> web.Response:
     """
     state: DashboardState = request.app["state"]
     agent_id = request.match_info["agent_id"]
-    # Handle native kiro-cli subagents (native:* IDs not in SubagentManager)
+    # Harness-native subagents (native:* IDs not in SubagentManager)
     if agent_id.startswith("native:") and hasattr(state, "_native_cards"):
         card_info = getattr(state, "_native_cards", {}).get(agent_id)
         if card_info:
-            # Can't actually kill the kiro-cli internal sub-agent, but we can
-            # close the Activity card so it stops showing "Starting..."
+            from kiro_crew.dashboard.native_child_stop import harness_stops_native_child
+
+            # A harness that can stop this one child is asked to, and the card
+            # closes on the end the harness then reports, drawn as stopped.
+            stopping = await harness_stops_native_child(state, card_info)
+            # User-initiated cancellation is an auditable action (parity with
+            # the managed path, which audits inside SubagentManager.cancel()).
+            try:
+                _sel().log_tool_invocation(
+                    session_key=card_info["slot"],
+                    source="subagent",
+                    tool_name="cancel_native_subagent",
+                    outcome="cancelled_by_user",
+                    metadata={
+                        "card_id": agent_id,
+                        **({"harness_cancel": True} if stopping else {}),
+                    },
+                )
+            except Exception:
+                logger.debug("SEL audit failed for native cancel %s", agent_id, exc_info=True)
+            if stopping:
+                return web.json_response({"ok": True, "cancelled": True, "stopping": True})
+            if agent_id not in state._native_cards:
+                # The child ended while the harness was being asked: its own end
+                # closed the card, and a second close would redraw it as stopped.
+                return web.json_response({"ok": True, "cancelled": True})
+            # Otherwise the child runs on inside its parent's process, out of reach,
+            # so only the Activity card is closed: it stops showing "Starting...".
             state._native_cards.pop(agent_id, None)
             # Persist the stop on the slot-owned tracker record so WS replay
             # (native_subagent_snapshots) reconstructs this card as STOPPED for
@@ -898,18 +1113,6 @@ async def api_spawn_delete(request: web.Request) -> web.Response:
                     _rec["result"] = "(cancelled)"
             except Exception:
                 logger.debug("native cancel: tracker update failed for %s", agent_id, exc_info=True)
-            # User-initiated cancellation is an auditable action (parity with
-            # the managed path, which audits inside SubagentManager.cancel()).
-            try:
-                _sel().log_tool_invocation(
-                    session_key=card_info["slot"],
-                    source="subagent",
-                    tool_name="cancel_native_subagent",
-                    outcome="cancelled_by_user",
-                    metadata={"card_id": agent_id},
-                )
-            except Exception:
-                logger.debug("SEL audit failed for native cancel %s", agent_id, exc_info=True)
             state.broadcast_ws(
                 "subagent_done",
                 {
@@ -924,7 +1127,42 @@ async def api_spawn_delete(request: web.Request) -> web.Response:
                 },
             )
             return web.json_response({"ok": True, "cancelled": True})
-        return web.json_response({"error": "not found"}, status=404)
+        # Every completion path unregisters a card from ``_native_cards``, but
+        # its slot still holds the record reconnect replay draws it from.
+        # Dismissing marks that record, so a finished card stays cleared instead
+        # of answering 404 and coming back on the next reconnect. As in the
+        # persisted-run dismissal below, only a dashboard session passes: an app
+        # token's claim names its app, and an internal caller's claim is absent
+        # or names its app.
+        request_app = request.get("app", "")
+        if "app" not in request or request_app:
+            _sel().log_api_access(
+                caller=request_app or "unknown",
+                operation="spawn.dismiss",
+                outcome="denied",
+                source="app_isolation",
+                resources="dashboard-only dismissal of a native subagent card",
+                error="app tokens cannot dismiss native subagent cards",
+            )
+            return app_token_refusal(
+                "dismiss a finished native subagent card",
+                "Dismiss the card from the dashboard instead.",
+            )
+        if not state.dismiss_native_subagent(agent_id):
+            return web.json_response({"error": "not found"}, status=404)
+        # The card is already cleared, so an audit failure must not turn the
+        # answer into an error the panel would report as a failed dismissal.
+        try:
+            _sel().log_api_access(
+                caller="dashboard",
+                operation="spawn.dismiss",
+                outcome="allowed",
+                source="subagent",
+                resources=f"native card {agent_id}",
+            )
+        except Exception:
+            logger.debug("SEL audit failed for native dismissal %s", agent_id, exc_info=True)
+        return web.json_response({"ok": True, "cancelled": False, "dismissed": True})
     manager = state.subagents
     info = manager.get(agent_id) if manager is not None else None
     if manager is not None and info is None:
@@ -1028,6 +1266,11 @@ async def api_spawn_delete(request: web.Request) -> web.Response:
 
 async def api_spawn_stop_all(request: web.Request) -> web.Response:
     """POST /api/spawn/stop-all — stop one chat's running and queued subagents."""
+    from kiro_crew.dashboard.handlers._shared import require_owner_for_dashboard_caller
+
+    owner_denied = await require_owner_for_dashboard_caller(request, "spawn.stop_all")
+    if owner_denied is not None:
+        return owner_denied
     state: DashboardState = request.app["state"]
     request_app = request.get("app", "")
     if "app" not in request or request_app:
@@ -1065,7 +1308,54 @@ async def api_spawn_stop_all(request: web.Request) -> web.Response:
     )
     if refusal is not None:
         return refusal
-    running, queued = await state.subagents.cancel_for_parent(effective_session_key(slot))
-    return web.json_response(
-        {"ok": True, "stopped": running + queued, "running": running, "queued": queued}
+    # Counted before the first await: the manager's stop below answers only once the
+    # runs it stopped have reported to the parent, which a running turn holds back,
+    # and by then the engine's sub-agents may have ended and their cards closed.
+    engine = _open_engine_subagents(slot)
+    # Both stops start together, the manager's first, so its queue is emptied
+    # before anything else runs and the turn's stop does not wait on its reports.
+    stops: list[Any] = [state.subagents.cancel_for_parent(effective_session_key(slot))]
+    if engine:
+        # The KAS engine has no request that stops its sub-agents while the turn
+        # goes on, so the turn's own stop is the one that reaches them; it ends
+        # the parent's answer too. A second press never escalates to a kill.
+        # circular import: chat_handlers loads most of the dashboard.
+        from kiro_crew.dashboard.chat_handlers import stop_slot_turn
+
+        stops.append(stop_slot_turn(state, slot, escalate=False))
+    running, queued = (await asyncio.gather(*stops))[0]
+    answer: dict[str, Any] = {
+        "ok": True,
+        "stopped": running + queued,
+        "running": running,
+        "queued": queued,
+    }
+    if engine:
+        answer["engine"] = engine
+    return web.json_response(answer)
+
+
+def _open_engine_subagents(slot: Any) -> int:
+    """How many engine-run sub-agents the slot's running KAS turn holds open.
+
+    They are the turn's open ``native:`` cards (``chat_turn/native_cards``) on a
+    KAS client that the engine path marked ``engine``
+    (``dashboard.engine_subagent_cards``), the mark the page's chip counts for its
+    "Stop all and the answer" label; a background card carried from an earlier turn
+    is not this turn's. Any other native card on KAS (a custom agent's own
+    sub-agent, a chat registered with the preview off) is not counted, so Stop all
+    leaves that chat's turn running.
+    """
+    from kiro_crew.agent_sdk.backends import ACP_BACKEND_KAS
+
+    client = getattr(slot, "_acp_client", None)
+    on_kas = getattr(client, "backend", "") == ACP_BACKEND_KAS
+    tracker = getattr(slot, "_native_subagent_tracker", None) or {}
+    return sum(
+        1
+        for record in (tracker.values() if on_kas and getattr(slot, "running", False) else ())
+        if isinstance(record, dict)
+        and record.get("engine") is True
+        and not record.get("done")
+        and not record.get("background")
     )

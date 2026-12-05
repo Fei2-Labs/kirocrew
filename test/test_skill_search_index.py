@@ -15,6 +15,7 @@ root's parent, which the fixtures own.
 
 from __future__ import annotations
 
+import math
 import os
 import threading
 from contextlib import closing
@@ -23,6 +24,7 @@ from pathlib import Path
 import pytest
 
 from kiro_crew import skill_search_index as skill_search_index_module
+from kiro_crew.skill_runtime import search as search_module
 from kiro_crew.skill_search_index import (
     SKILL_SEARCH_INDEX_FILENAME,
     SkillSearchIndex,
@@ -60,6 +62,21 @@ def small_ceiling(monkeypatch):
     """
     monkeypatch.setattr(skill_search_index_module, "_MAX_INDEXED_BODY_BYTES", 2_000)
     return 2_000
+
+
+@pytest.fixture(autouse=True)
+def _no_wall_clock_budget_on_body_work(_floor_monkeypatch):
+    """A search here indexes and reads every body it needs, however loaded the host is.
+
+    The shipped budget is wall-clock seconds, so on a busy worker the same five reads
+    can outrun it and a test sees a partial answer. The tests that ARE about the
+    budget pass ``budget_seconds`` to ``sync`` themselves, which this leaves alone.
+    """
+    _floor_monkeypatch.setattr(
+        search_module,
+        "_BODY_WORK_BUDGET_SECS",
+        math.inf,  # flake-ok: removes the wall-clock budget rather than setting a short one
+    )
 
 
 class TestBodyIndex:
@@ -860,3 +877,47 @@ class TestConcurrentSearchesKeepTheirOwnAnswer:
         report = loader.search_skills_report("zirconium")
         assert sorted(row["key"] for row in report.matches) == ["s0", "s1", "s2"]
         assert report.incomplete is False
+
+
+class TestUnchangedMetadataIsNotReread:
+    """``metadata_snapshot`` runs on every ``list_skills`` call, so every chat turn.
+
+    Reading the whole table each time costs one GIL-releasing ``sqlite3`` step per
+    indexed skill; an unchanged table must cost none.
+    """
+
+    def test_an_unchanged_listing_reads_no_metadata_rows(self, tmp_path, opened):
+        root = tmp_path / "skills"
+        for n in range(3):
+            _skill(root, f"s{n}", body="procedure")
+        loader = _loader(tmp_path, opened=opened)
+        # The first listing stores the metadata it parsed; the second reads it back.
+        assert len(loader.list_skills()) == 3
+        assert len(loader.list_skills()) == 3
+        db = loader._search_index._db()
+        statements: list[str] = []
+        db.set_trace_callback(statements.append)
+        try:
+            assert len(loader.list_skills()) == 3
+        finally:
+            db.set_trace_callback(None)
+        assert not [s for s in statements if "FROM skill_metadata" in s], statements
+
+    def test_every_writer_is_seen_and_results_stay_private(self, tmp_path, opened):
+        import sqlite3
+
+        index_path = tmp_path / "index.sqlite3"
+        index = opened(SkillSearchIndex(index_path))
+        assert index.store_metadata([("a", "fp1", {"name": "one"})])
+        first = index.metadata_snapshot()
+        assert first == {"a": ("fp1", {"name": "one"})}
+        first["a"][1]["name"] = "mutated by a caller"
+        assert index.metadata_snapshot()["a"][1] == {"name": "one"}
+        # This connection's own write.
+        assert index.store_metadata([("b", "fp2", {"name": "two"})])
+        assert set(index.metadata_snapshot()) == {"a", "b"}
+        # Another connection's write, as another process's would be.
+        with closing(sqlite3.connect(index_path)) as other:
+            with other:
+                other.execute("DELETE FROM skill_metadata WHERE path = 'a'")
+        assert set(index.metadata_snapshot()) == {"b"}

@@ -177,6 +177,9 @@ self.addEventListener('push', e => {
         badge: '/icon-192.png',
       }
       if (renotify) options.renotify = true
+      // A note its producer marked no_sound arrives with `silent`: its banner
+      // shows without a sound.
+      if (n.silent === true) options.silent = true
       return self.registration.showNotification(n.title, options)
     })
   )
@@ -224,6 +227,9 @@ self.addEventListener('fetch', e => {
   if (url.searchParams.has('token')) return
   // Core API
   if (url.pathname.startsWith('/api')) return
+  // The Crew API and the OpenAI-compatible API: data routes like /api, which the
+  // gateway never answers with the shell.
+  if (url.pathname.startsWith('/v1/')) return
   // Single-use sandboxed documents for artifact/widget iframes. Two reasons this
   // must never reach the handler below: the URL carries a one-shot credential the
   // gateway spends on first GET, so any SW-mediated re-fetch resolves to a 404
@@ -314,6 +320,13 @@ self.addEventListener('fetch', e => {
         e.waitUntil(caches.open(CACHE).then(c => Promise.all([
           c.put('/', copy.clone()), c.put('/index.html', copy),
         ])).catch(() => {}))
+      }
+      // The Kiro relay answers a navigation to a Crew whose host is gone with an
+      // error body (JSON) and its typed reason header. Rendered as is, the window
+      // shows that body with no way back; the cached shell boots the SPA, whose
+      // offline view retries until the host returns.
+      if (e.request.mode === 'navigate' && !resp.ok && resp.headers && resp.headers.get('x-kiro-relay-error')) {
+        return caches.match('/index.html').then(r => r || resp)
       }
       return resp
     }).catch(() => {

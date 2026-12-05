@@ -23,6 +23,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from dev_fleet_app_helpers import _checkout
 
 from kiro_crew import platform_compat
 from kiro_crew.apps.builtins.dev_fleet import (
@@ -224,8 +225,9 @@ async def test_run_cmd_timeout_kills_tree_and_reports(monkeypatch, tmp_path):
     # a killed child blocked writing into a full pipe would hang the caller
     # forever. With timeout=0 the site's own communicate() is
     # cancelled before it ever runs, so the single recorded call IS the reap.
-    # The missing cleanup file was tolerated.
-    assert (proc.kills, proc.communicates, proc.waits) == (1, 1, 0)
+    # The missing cleanup file was tolerated. The group kill worked, so no
+    # pid-scoped kill() follows it (that would race asyncio's reap).
+    assert (proc.kills, proc.communicates, proc.waits) == (0, 1, 0)
 
 
 @pytest.mark.asyncio
@@ -327,7 +329,8 @@ async def test_start_run_stream_error_reaps_live_child(monkeypatch):
     assert rec["exit_code"] == -1
     assert rec["output"] == ["[error] line too long"]
     assert killed == [proc.pid]
-    assert proc.kills == 1
+    # The group kill worked, so no pid-scoped kill() follows it.
+    assert proc.kills == 0
 
 
 @pytest.mark.asyncio
@@ -759,12 +762,9 @@ async def test_live_worktree_path_none_without_systemd(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_live_worktree_path_falls_back_to_execstart(monkeypatch):
+async def test_live_worktree_path_falls_back_to_execstart(monkeypatch, tmp_path):
     """An older unit with no WorkingDirectory is read off ExecStart's path=."""
-    # A fabricated, space-free path: the regex the product uses truncates at the
-    # first space, so a tmp_path containing one would make this assert the wrong
-    # thing on some runners.
-    checkout = Path("/opt/kirocrew-checkouts/co")
+    checkout = _checkout(tmp_path / "co")
     exe = checkout / ".venv" / "bin" / "kirocrew"
     monkeypatch.setattr(live.live_target, "read_target", lambda: None)
     monkeypatch.setattr(live.sys, "platform", "linux")
@@ -782,12 +782,13 @@ async def test_live_worktree_path_falls_back_to_execstart(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_live_worktree_path_prefers_working_directory(monkeypatch, tmp_path):
+    checkout = _checkout(tmp_path / "co")
     monkeypatch.setattr(live.live_target, "read_target", lambda: None)
     monkeypatch.setattr(live.sys, "platform", "linux")
     monkeypatch.setattr(live.shutil, "which", lambda name: "/bin/systemctl")
-    seen = _run_cmd_queue(monkeypatch, [(0, f"{tmp_path}\n", "")])
+    seen = _run_cmd_queue(monkeypatch, [(0, f"{checkout}\n", "")])
 
-    assert await live._live_worktree_path(fresh=True) == str(tmp_path.resolve())
+    assert await live._live_worktree_path(fresh=True) == str(checkout.resolve())
     # The ExecStart fallback is not consulted when WorkingDirectory answers.
     assert len(seen) == 1
 
@@ -845,7 +846,7 @@ def test_dropin_path_honours_xdg_config_home(monkeypatch, tmp_path):
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
     got = live._dropin_path()
     assert got.name == "make-live.conf"
-    assert got.parent.name == f"{live._LIVE_GATEWAY_UNIT}.d"
+    assert got.parent.name == f"{live._live_gateway_unit()}.d"
     assert got.is_relative_to(tmp_path / "xdg")
 
 
@@ -855,7 +856,7 @@ def test_dropin_path_falls_back_to_home_config(monkeypatch, tmp_path):
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("USERPROFILE", str(home))
     assert live._dropin_path() == (
-        home / ".config" / "systemd" / "user" / f"{live._LIVE_GATEWAY_UNIT}.d" / "make-live.conf"
+        home / ".config" / "systemd" / "user" / f"{live._live_gateway_unit()}.d" / "make-live.conf"
     )
 
 
@@ -888,7 +889,7 @@ async def test_restart_gateway_refuses_when_cutover_committed(monkeypatch):
     out = await live._restart_gateway()
 
     assert out["ok"] is False
-    assert "Make Live cutover is in progress" in out["error"]
+    assert "cutover is in progress" in out["error"]
 
 
 @pytest.mark.asyncio
@@ -901,7 +902,7 @@ async def test_restart_gateway_refuses_while_make_live_lock_held(monkeypatch):
         out = await live._restart_gateway()
 
     assert out["ok"] is False
-    assert "Make Live cutover is in progress" in out["error"]
+    assert "cutover is in progress" in out["error"]
 
 
 @pytest.mark.asyncio
@@ -1079,7 +1080,7 @@ async def test_worktree_remove_handler_rejects_unparseable_body(monkeypatch):
     resp = await http_api.api_dev_fleet_worktree_remove(_body_request(b"[1, 2]"))
 
     assert resp.status == 400
-    assert json.loads(resp.text) == {"error": "body must be an object"}
+    assert json.loads(resp.text) == {"error": "body must be an object", "code": "body_not_object"}
 
 
 @pytest.mark.asyncio
@@ -1088,7 +1089,7 @@ async def test_pod_name_action_rejects_unparseable_body(monkeypatch):
     resp = await http_api._pod_name_action(_body_request(b"nope"), action)
 
     assert resp.status == 400
-    assert json.loads(resp.text) == {"error": "invalid JSON body"}
+    assert json.loads(resp.text) == {"error": "invalid JSON body", "code": "invalid_json"}
     action.assert_not_awaited()
 
 
@@ -1450,6 +1451,39 @@ async def test_fetch_pr_head_oid_reused_head_with_open_pr_refuses(monkeypatch):
     )
     _run_cmd_queue(monkeypatch, [(0, payload, "")])
     assert await fleet_state._fetch_pr_head_oid("reused/branch", repo="o/r") is None
+
+
+@pytest.mark.asyncio
+async def test_fetch_pr_head_oid_closed_gate_returns_closed_head(monkeypatch):
+    """state="CLOSED" resolves the CLOSED PR's head, and the
+    default stays MERGED-only for the removal paths."""
+    payload = json.dumps([{"state": "CLOSED", "headRefOid": "c" * 40}])
+    _run_cmd_queue(monkeypatch, [(0, payload, ""), (0, payload, "")])
+    assert await fleet_state._fetch_pr_head_oid("feat/x", repo="o/r", state="CLOSED") == "c" * 40
+    assert await fleet_state._fetch_pr_head_oid("feat/x", repo="o/r") is None
+
+
+@pytest.mark.asyncio
+async def test_fetch_pr_head_oid_closed_gate_keeps_refusals(monkeypatch):
+    """The CLOSED gate keeps every refusal the MERGED one has: an OPEN PR on a
+    reused head, a saturated batch, a MERGED-only head, and an OPEN *state*."""
+    closed = {"state": "CLOSED", "headRefOid": "c" * 40}
+    open_pr = {"state": "OPEN", "headRefOid": "n" * 40}
+    saturated = [closed] * (fleet_state._PR_HEAD_LOOKUP_LIMIT + 1)
+    merged_only = [{"state": "MERGED", "headRefOid": "m" * 40}]
+    seen = _run_cmd_queue(
+        monkeypatch,
+        [
+            (0, json.dumps([open_pr, closed]), ""),
+            (0, json.dumps(saturated), ""),
+            (0, json.dumps(merged_only), ""),
+        ],
+    )
+    for _ in range(3):
+        assert await fleet_state._fetch_pr_head_oid("feat/x", repo="o/r", state="CLOSED") is None
+    # A non-terminal state is refused before gh is ever asked.
+    assert await fleet_state._fetch_pr_head_oid("feat/x", repo="o/r", state="OPEN") is None
+    assert len(seen) == 3
 
 
 @pytest.mark.asyncio

@@ -130,10 +130,13 @@ const openMore = () => {
   return screen.findAllByRole('menuitem')
 }
 
+// Where KIRO_HOME puts the agents folder: the copy must name it, not ~/.kiro/agents.
+const AGENTS_FOLDER = '/srv/kiro-home/agents'
+
 beforeEach(() => {
   Object.values(mockApi).forEach(m => m.mockReset())
   mockDispatch.mockReset(); mockNavigate.mockReset(); mockCreateSlot.mockClear()
-  mockApi.agentTemplates.mockResolvedValue({ templates: [MINE, PKG, RUNTIME, COPY] })
+  mockApi.agentTemplates.mockResolvedValue({ templates: [MINE, PKG, RUNTIME, COPY], agents_folder: AGENTS_FOLDER })
   mockApi.agentDetail.mockImplementation(async (name: string) => ({
     name, description: name === 'reviewer' ? 'Careful reviewer' : 'shipped', model: 'claude-x',
     prompt: `prompt of ${name}`, tools: ['fs_read', '@docs/search'], allowedTools: ['@docs/search'],
@@ -195,15 +198,17 @@ describe('AgentTemplatesTab roster', () => {
     // The read-only banner carries the reason once and the remedy beside it;
     // the header subtitle only says "Read-only".
     expect(screen.getAllByText(/Installed by a package/)).toHaveLength(1)
-    expect(screen.getByText((_, el) => el?.tagName === 'DIV' && el.textContent === 'Read-only · ~/.kiro/agents/Pkg-atlas.json')).toBeInTheDocument()
+    expect(screen.getByText((_, el) => el?.tagName === 'DIV' && el.textContent === 'Read-only · /srv/kiro-home/agents/Pkg-atlas.json')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: /Duplicate to edit/ })).toBeInTheDocument()
     // The banner leads with a bold two-word reason so the four read-only
     // states can be told apart at a glance.
     expect(screen.getByText('From a package').tagName).toBe('STRONG')
     // Read-only tags are inert, so the Tools caption must not tell the reader
-    // to click one; it says read-only, like Resources.
+    // to click one; it says read-only, like Resources. Both captions render
+    // from atlas's own detail read, which lands after the call waited on
+    // above, so wait for the captions themselves before reading the pane.
+    await waitFor(() => expect(screen.getAllByText('read-only here').length).toBeGreaterThanOrEqual(2))
     expect(screen.queryByText(/Click a tool’s tag/)).toBeNull()
-    expect(screen.getAllByText('read-only here').length).toBeGreaterThanOrEqual(2)
     // A read-only prompt is a visibly locked block, not a disabled textbox
     // that looks like a normal editor.
     await waitFor(() => expect(screen.queryByRole('textbox', { name: 'Prompt' })).toBeNull())
@@ -274,6 +279,18 @@ describe('AgentTemplatesTab roster', () => {
     } finally {
       await act(async () => { await i18next.changeLanguage('en') })
     }
+  })
+
+  it('finds an agent by the name of an MCP server its spec lists', async () => {
+    mockApi.agentTemplates.mockResolvedValue({
+      templates: [MINE, row({ name: 'weather-helper', filename: 'weather-helper.json', description: 'helps with forecasts', mcp_servers: ['weather-tools'] })],
+    })
+    renderTab()
+    await screen.findByRole('option', { name: /^weather-helper/ })
+    fireEvent.change(screen.getByPlaceholderText(/filter/i), { target: { value: 'Weather-Tools' } })
+    await waitFor(() => expect(screen.queryByRole('option', { name: /^reviewer/ })).toBeNull())
+    expect(screen.getByRole('option', { name: /^weather-helper/ })).toBeInTheDocument()
+    expect(screen.queryByText(/No custom agents match/)).toBeNull()
   })
 
   it('says plainly when no mate runs a template', async () => {
@@ -465,6 +482,19 @@ describe('AgentTemplatesTab detail robustness', () => {
     expect(rows.map(r => r.textContent)).toEqual(['docsstdio', 'broken', 'remotehttps://mcp.example.test'])
   })
 
+  it("says MCP Servers page servers reach a custom agent only through Kiro's global mcp.json", async () => {
+    const KIROCREW = row({ name: 'kirocrew', filename: 'kirocrew.json', source: 'kirocrew', kirocrew_owned: true, read_only: 'runtime' })
+    mockApi.agentTemplates.mockResolvedValue({ templates: [MINE, KIROCREW] })
+    renderTab()
+    // Chained: roster -> auto-select -> detail -> draft seed, then the hint renders.
+    await waitFor(() => expect(mockApi.agentDetail).toHaveBeenCalledWith('reviewer'), EDITOR_CHAIN)
+    await screen.findByText(/reach this agent only through Kiro's global mcp\.json, if the agent loads it/, undefined, EDITOR_CHAIN)
+    expect(screen.queryByText(/manage servers under MCP Servers/)).toBeNull()
+    fireEvent.click(option('kirocrew'))
+    await screen.findByText(/manage servers under MCP Servers/, undefined, EDITOR_CHAIN)
+    expect(screen.queryByText(/only through Kiro's global mcp\.json/)).toBeNull()
+  })
+
   it('says why a read-only template has no prompt instead of showing an empty editor', async () => {
     mockApi.agentDetail.mockImplementation(async (name: string) => ({
       name, prompt: '', tools: [], allowedTools: [], resources: [], skills: [],
@@ -493,7 +523,7 @@ describe('AgentTemplatesTab actions', () => {
     await waitFor(() => expect(mockApi.agentDetail).toHaveBeenCalledWith('reviewer'))
     fireEvent.click(screen.getByRole('button', { name: /Chat with this custom agent/ }))
     await waitFor(() => expect(mockNavigate).toHaveBeenCalledWith('/chat'))
-    expect(mockCreateSlot).toHaveBeenCalledWith({ agent: 'reviewer', agent_kind: 'template' })
+    expect(mockCreateSlot).toHaveBeenCalledWith({ agent: 'reviewer', agent_kind: 'template', startModeDefault: true })
   })
 
   it('keeps Chat enabled while dirty and asks first, instead of a disabled button', async () => {
@@ -510,7 +540,7 @@ describe('AgentTemplatesTab actions', () => {
     expect(mockCreateSlot).not.toHaveBeenCalled()
     confirmSpy.mockReturnValue(true)
     fireEvent.click(chat)
-    await waitFor(() => expect(mockCreateSlot).toHaveBeenCalledWith({ agent: 'reviewer', agent_kind: 'template' }))
+    await waitFor(() => expect(mockCreateSlot).toHaveBeenCalledWith({ agent: 'reviewer', agent_kind: 'template', startModeDefault: true }))
   })
 
   it('shows the reference list when the server refuses a delete as referenced', async () => {
@@ -534,6 +564,31 @@ describe('AgentTemplatesTab actions', () => {
     expect(within(dialog).getByText('pr-bot')).toBeInTheDocument()
     // The roster is untouched: the row is still listed.
     expect(option('reviewer')).toBeInTheDocument()
+  })
+
+  it('names the agents folder the server reports in the delete confirm and the New dialog', async () => {
+    mockApi.agentTemplates.mockResolvedValue({ templates: [FREE, PKG, RUNTIME, COPY], agents_folder: AGENTS_FOLDER })
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false)
+    confirm.mockClear()
+    renderTab()
+    await waitFor(() => expect(mockApi.agentDetail).toHaveBeenCalledWith('reviewer'))
+    const items = await openMore()
+    fireEvent.click(items.find(i => i.textContent === 'Delete')!)
+    expect(confirm).toHaveBeenCalledWith(expect.stringContaining('only its file is removed from “/srv/kiro-home/agents”;'))
+    fireEvent.click(screen.getByRole('button', { name: /New custom agent/ }))
+    const dialog = await screen.findByRole('dialog', { name: 'New custom agent' })
+    expect(dialog).toHaveTextContent('Saved to /srv/kiro-home/agents/<name>.json and offered in the chat picker right away.')
+    expect(confirm.mock.calls.flat().join(' ')).not.toContain('~/.kiro/agents')
+    expect(document.body).not.toHaveTextContent('~/.kiro/agents')
+  })
+
+  it('leaves the New dialog intro out when the roster read failed, as it names no folder', async () => {
+    mockApi.agentTemplates.mockRejectedValue(new StubApiError(503, 'unavailable', { code: 'templates_unavailable' }))
+    renderTab()
+    fireEvent.click(await screen.findByRole('button', { name: /New custom agent/ }))
+    const dialog = await screen.findByRole('dialog', { name: 'New custom agent' })
+    expect(within(dialog).getByRole('textbox', { name: 'Name' })).toBeInTheDocument()
+    expect(dialog).not.toHaveTextContent('Saved to')
   })
 
   it('names a reserved template id in the create dialog when the server refuses it', async () => {
@@ -728,6 +783,84 @@ describe('AgentTemplatesTab actions', () => {
     renderTab()
     await screen.findByRole('button', { name: 'Add tool' }, EDITOR_CHAIN)
     expect(screen.queryByRole('button', { name: /Allow background agents/ })).toBeNull()
+  })
+
+  it.each([false, true])('offers every tool without auto-approval when session_lists_tools is %s', async (session_lists_tools) => {
+    mockApi.agentDetail.mockImplementation(async (name: string) => ({
+      name, description: '', model: '', prompt: '', tools: [], allowedTools: [],
+      resources: [], mcpServers: {}, skills: [], session_lists_tools,
+    }))
+    renderTab()
+    const add = await screen.findByTestId('tpl-allow-every-tool', {}, EDITOR_CHAIN)
+    expect(add).toHaveTextContent(/^Allow every tool$/)
+    const noToolsHint = "This agent lists no tools, so it can't run commands or work with files."
+    const addedToolsHint = 'This agent file lists no tools of its own. Its sessions still get tools from added MCP servers.'
+    expect(screen.getByText(session_lists_tools ? addedToolsHint : noToolsHint)).toBeInTheDocument()
+    expect(screen.queryByText(session_lists_tools ? noToolsHint : addedToolsHint)).toBeNull()
+    fireEvent.click(add)
+    const toggle = screen.getByRole('button', { name: '*: not auto-approved', pressed: false })
+    expect(toggle).toHaveTextContent('not auto-approved')
+    expect(toggle).toHaveAttribute('title', 'not auto-approved')
+    expect(screen.queryByTestId('tpl-allow-every-tool')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'Save custom agent' }))
+    await waitFor(() => expect(mockApi.agentPatch).toHaveBeenCalledWith('reviewer', {
+      tools: ['*'],
+      allowedTools: [],
+    }), EDITOR_CHAIN)
+  })
+
+  it.each([
+    ['a named tool', ['execute_bash'], '*: not auto-approved', 'not auto-approved'],
+    ['every tool', ['*'], '*: auto-approve ✓', 'Auto-approved — click to ask first'],
+  ])('preserves existing auto-approval for %s when allowing every tool', async (_name, allowedTools, stateLabel, title) => {
+    mockApi.agentDetail.mockImplementation(async (name: string) => ({
+      name, description: '', model: '', prompt: '', tools: [], allowedTools,
+      resources: [], mcpServers: {}, skills: [],
+    }))
+    renderTab()
+    const add = await screen.findByTestId('tpl-allow-every-tool', {}, EDITOR_CHAIN)
+    expect(add).toHaveTextContent(/^Allow every tool$/)
+    fireEvent.click(add)
+    const toggle = screen.getByRole('button', { name: /^\*:/ })
+    expect(toggle).toHaveAccessibleName(stateLabel)
+    expect(toggle).toHaveAttribute('title', title)
+    expect(toggle).toHaveAttribute('aria-pressed', String(allowedTools.includes('*')))
+    fireEvent.click(screen.getByRole('button', { name: 'Save custom agent' }))
+    await waitFor(() => expect(mockApi.agentPatch).toHaveBeenCalledWith('reviewer', {
+      tools: ['*'],
+      allowedTools,
+    }), EDITOR_CHAIN)
+  })
+
+  // The hint follows the backend's `spec_lists_tools`: `"*"` as the whole value
+  // lists every tool, and a list lists tools only with a non-empty name in it.
+  it.each([
+    ['the whole-value "*"', '*', false],
+    ['a list holding only an empty name', [''], true],
+    ['a malformed value', { fs_read: true }, true],
+  ])('reads %s the way the chat notice does', async (_name, tools, hinted) => {
+    mockApi.agentDetail.mockImplementation(async (name: string) => ({
+      name, description: '', model: '', prompt: '', tools, allowedTools: [],
+      resources: [], mcpServers: {}, skills: [],
+    }))
+    renderTab()
+    await screen.findByRole('button', { name: 'Add tool' }, EDITOR_CHAIN)
+    expect(screen.queryByTestId('tpl-allow-every-tool') !== null).toBe(hinted)
+  })
+
+  it('keeps a whole-value "*" through an edit to the tool list', async () => {
+    mockApi.agentDetail.mockImplementation(async (name: string) => ({
+      name, description: '', model: '', prompt: '', tools: '*', allowedTools: [],
+      resources: [], mcpServers: {}, skills: [],
+    }))
+    renderTab()
+    expect(await screen.findByRole('button', { name: '*: not auto-approved' }, EDITOR_CHAIN)).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: /Allow background agents/ }))
+    fireEvent.click(screen.getByRole('button', { name: 'Save custom agent' }))
+    await waitFor(() => expect(mockApi.agentPatch).toHaveBeenCalledWith('reviewer', {
+      tools: ['*', ...SPAWN_FAMILY],
+      allowedTools: [],
+    }), EDITOR_CHAIN)
   })
 
   it('reports a spawn grant the server cannot declare in the save bar', async () => {

@@ -116,7 +116,7 @@ def assemble(fx: dict[str, Any], member: str) -> dict[str, str]:
     ctx.KiroCrewConfig.load = staticmethod(lambda *a, **k: cfg)  # type: ignore[method-assign]
     import kiro_crew.member_mate_tools as mmt
 
-    mmt.binding_has_mate_tools = lambda _b: tools  # type: ignore[assignment]
+    mmt.binding_has_mate_tools = lambda _b, _member="": tools  # type: ignore[assignment]
     # Whether the crewmate's chat mounts the work ledger: off unless the fixture says
     # so, as on a conductor spec that does not mount ``kirocrew-work``.
     ledger = fx.get("has_ledger_tools", False)
@@ -130,7 +130,7 @@ def assemble(fx: dict[str, Any], member: str) -> dict[str, str]:
     out = {
         "conductor": cm.build_member_section(member),
         "operating_mode": cm.operating_mode_block(member, ledger=ledger),
-        "worker": mate_worker.MATE_WORKER_PROMPT,
+        "worker": mate_worker.mate_worker_prompt(),
         "heartbeat": goal_reminder.heartbeat_prompt(
             rec,
             has_session_tools=fx.get("has_session_tools", True),

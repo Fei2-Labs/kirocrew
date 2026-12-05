@@ -36,6 +36,7 @@ from pathlib import Path
 from types import ModuleType
 
 import pytest
+from redaction_structured_cases import github_classic
 
 import kiro_crew.autonudge as autonudge
 from kiro_crew.autonudge import AutoNudgeService, NudgeLoop, _AutoNudgeMaintenanceView
@@ -164,10 +165,10 @@ _BASE_REACHED_IMPORTS = frozenset(
 #: twelve hex digits of the SHA-256 of ``_signature_text`` -- every parameter, ``self``/``cls``
 #: included, with its kind, default and annotation, and the return annotation.
 _BASE_SERVICE_MEMBERS: dict[str, tuple[str, str]] = {
-    "__init__": ("method", "38ac57f125dd"),
+    "__init__": ("method", "67b999495d71"),
     "_acquire_mutation_lock": ("method+async", "34bd8c98b4d6"),
     "_add_locked": ("method+async", "71d798975d9e"),
-    "_add_monitor_locked": ("method+async", "243682becc96"),
+    "_add_monitor_locked": ("method+async", "b4507b9f02c8"),
     "_add_unserialized": ("method+async", "71d798975d9e"),
     "_admit_mutation": ("method", "f52a8c13366d"),
     "_append_judge_labels": ("method", "05f9e694d3d7"),
@@ -175,7 +176,7 @@ _BASE_SERVICE_MEMBERS: dict[str, tuple[str, str]] = {
     "_apply_monitor_user_stop": ("method", "0d02c6c3b88e"),
     "_apply_staged_monitor": ("method", "1eecbc416bc8"),
     "_arm_and_announce_deadline": ("method", "fa9fb3019298"),
-    "_arm_from_deadline": ("method", "fa9fb3019298"),
+    "_arm_from_deadline": ("method", "5302b33936a0"),
     "_arm_timer": ("method", "e290ef84f151"),
     "_begin_maintenance_quiesce": ("method", "f7956b1e6531"),
     "_cancel_timer": ("method", "bbb2f1624984"),
@@ -229,7 +230,7 @@ _BASE_SERVICE_MEMBERS: dict[str, tuple[str, str]] = {
     "_serialized_loops": ("method", "297c6249aa5f"),
     "_set_monitor_deadline": ("method", "a9f111186976"),
     "_settle_delivered_terminal": ("method+async", "fa9fb3019298"),
-    "_settle_fire_cycle": ("method+async", "1146844abf1f"),
+    "_settle_fire_cycle": ("method+async", "c04d230bcaeb"),
     "_sidecar_transaction": ("method", "140eaa502228"),
     "_start_persistence": ("method", "3582b2532748"),
     "_stop_monitor_admitted": ("method+async", "5cc2e2081504"),
@@ -237,10 +238,11 @@ _BASE_SERVICE_MEMBERS: dict[str, tuple[str, str]] = {
     "_terminal_still_holds": ("method+async", "938b69872e36"),
     "_extend_for_open_ledger": ("method+async", "1d8c864f30a4"),
     "_holds_for_person_wait": ("method+async", "3a33d55b099b"),
+    "_pull_remote_reports": ("method+async", "fa9fb3019298"),
     "_timer": ("method+async", "e290ef84f151"),
     "_unpublish": ("method", "35d06f40fb45"),
     "_update_locked": ("method+async", "426a50e84b7e"),
-    "_update_monitor_admitted": ("method+async", "2ab8db5d1e90"),
+    "_update_monitor_admitted": ("method+async", "36817a5b72b8"),
     "_update_unserialized": ("method+async", "426a50e84b7e"),
     "_waits_for_terminal_completion": ("method", "3a33d55b099b"),
     "_withdraw_judge_suppression": ("method", "fa9fb3019298"),
@@ -259,8 +261,8 @@ _BASE_SERVICE_MEMBERS: dict[str, tuple[str, str]] = {
     "_write_quarantine_sidecar_locked": ("method", "35d06f40fb45"),
     "_write_state": ("method", "b02c548f23ec"),
     "add": ("method+async", "85b1ff9d88ec"),
-    "add_monitor": ("method+async", "2593800210c1"),
-    "apply_monitor_probe": ("method+async", "7e318e77ec64"),
+    "add_monitor": ("method+async", "cce6b5b1161a"),
+    "apply_monitor_probe": ("method+async", "50806bdda985"),
     "clear_terminal_monitor": ("method+async", "82db71923663"),
     "commit_monitor_replacement": ("method", "f7956b1e6531"),
     "deactivate_and_wait": ("method+async", "61dc2e194fa8"),
@@ -308,7 +310,7 @@ _BASE_SERVICE_MEMBERS: dict[str, tuple[str, str]] = {
     "stop_monitor_if_budget_exhausted": ("method+async", "7ab50d99dd32"),
     "subscribe": ("method", "7a1b8e1c52f1"),
     "update": ("method+async", "db9765212236"),
-    "update_monitor": ("method+async", "15a27e52eef4"),
+    "update_monitor": ("method+async", "9901ed7bb7ff"),
 }
 
 #: The same, for the maintenance view.
@@ -364,8 +366,9 @@ _BASE_NUDGELOOP_FIELDS: list[tuple[str, str | None]] = [
 
 
 _FIXED_NOW = 1_790_000_000.0
-#: AWS's documented example key: credential-shaped, so the loader holds its row aside.
-_HELD_ID = "AKIAIOSFODNN7EXAMPLE"
+#: A GitHub token with a valid checksum: credential-shaped, so the loader holds its
+#: row aside. (An AWS key ID is an identifier to the redactor and stays visible.)
+_HELD_ID = github_classic(seed=181)
 
 #: ``autonudge.json`` as the golden scenario writes it, each ``monitor`` object folded
 #: to ``<MONITOR>``: those bytes belong to ``monitoring.models.monitor_state_to_dict``,
@@ -538,12 +541,12 @@ _GOLDEN_SIDECAR = """\
   "version": 1,
   "quarantined": [
     {
-      "id": "AKIAIOSFODNN7EXAMPLE",
+      "id": "<HELD_ID>",
       "slot_key": "chat-3-300",
       "message": "held aside"
     }
   ]
-}"""
+}""".replace("<HELD_ID>", _HELD_ID)
 
 _MONITOR_OBJECT = re.compile(r'(?ms)^      "monitor": \{\n.*?^      \},\n')
 
@@ -840,7 +843,13 @@ class TestModuleSeamsReachTheCodeThatReadsThem:
         monkeypatch.setattr(autonudge, "replace_with_retry", _replace)
         monkeypatch.setattr(autonudge, "fsync_dir", _fsync)
         svc._save()
-        assert calls == [("replace", "autonudge.json"), ("fsync_dir", tmp_path.name)]
+        # The row digest record lands first, so the store never commits an unrecorded row.
+        assert calls == [
+            ("replace", "autonudge-row-digests.json"),
+            ("fsync_dir", ".vault"),
+            ("replace", "autonudge.json"),
+            ("fsync_dir", tmp_path.name),
+        ]
 
     @pytest.mark.asyncio
     async def test_the_judge_scrub(self, tmp_path, monkeypatch) -> None:
@@ -1171,6 +1180,7 @@ _BINDINGS = {
     "_run_timer_callback": "firing",
     "_extend_for_open_ledger": "firing",
     "_holds_for_person_wait": "firing",
+    "_pull_remote_reports": "firing",
     "_run_fire_cycle": "firing",
     "_settle_fire_cycle": "firing",
     "_finish_fire_cycle": "firing",
@@ -1231,7 +1241,9 @@ _BOUND_AS = {"_serialize_loop": "LoopStore.serialize_loop"}
 
 #: The owner modules, in the order each may import the ones before it.
 _OWNER_ORDER = (
+    "boot_pacer",
     "model",
+    "memory_hold",
     "subject",
     "store",
     "maintenance",

@@ -20,7 +20,8 @@ from kiro_crew.agent_switch_command import LiveDefaultAgent
 from kiro_crew.config import live
 from kiro_crew.config.loader import config_local_path, config_path, read_merged_config_files
 from kiro_crew.config.sections import _normalize_threshold_pair
-from kiro_crew.history import mint_row_mid
+from kiro_crew.embeddings_shared import warm_embedder_for_person_soon
+from kiro_crew.history import _redact_at_write_boundary, mint_row_mid
 from kiro_crew.messaging.approval import (
     TextReplyApprovalDecider,
     deliver_verdict,
@@ -49,6 +50,7 @@ from kiro_crew.messaging.dispatch import (
 from kiro_crew.messaging.driver import APPROVAL_INTERACTIVE
 from kiro_crew.messaging.inbound_spool import InboundRoute
 from kiro_crew.messaging.link import build_dm_session_key, seed_generation
+from kiro_crew.messaging.queue_drain import owner_token
 from kiro_crew.messaging.renderer import display_safe
 from kiro_crew.messaging.transport import InboundMessage
 from kiro_crew.session_lifecycle import (
@@ -82,6 +84,8 @@ from kiro_crew.whatsapp.transport import WHATSAPP_CAPABILITIES, WhatsAppTranspor
 from kiro_crew.whatsapp.turn_renderer import WhatsAppRenderer
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from kiro_crew.config.loader import KiroCrewConfig
     from kiro_crew.whatsapp.client import WhatsAppClient
 
@@ -182,6 +186,8 @@ class WhatsAppDispatcher:
             route=inbound_route,
         ):
             return
+        if group:  # a group message has no route, so admission did not start the model load
+            warm_embedder_for_person_soon()
 
         # Recheck governance only after this accepted callback is census-visible;
         # otherwise the off-loop policy read opens an uncounted restart window.
@@ -240,7 +246,9 @@ class WhatsAppDispatcher:
         )
         if pending_for(session_key, inbound.conversation_id) is None:
             return ""
-        return deliver_verdict(session_key, verdict, inbound.conversation_id)
+        return deliver_verdict(
+            session_key, verdict, inbound.conversation_id, sessions=self.sessions
+        )
 
     async def _handle_command(self, inbound: InboundMessage, command: str) -> None:
         """Run one command. Reply strings come from the command table's module,
@@ -336,6 +344,17 @@ class WhatsAppDispatcher:
                 session_key, scope, lambda: self._say(scope, STOP_DECLINED_COMPACTING_TEXT)
             )
             return
+        # A message still waiting for fair admission holds no session, so
+        # ``stop_turn`` cannot reach it; it ends here, unstarted. The operator's
+        # Stop addresses the conversation, so it reaches both of a group's
+        # buckets, under the conversation's token every wait here carries.
+        # Imported here: the gate module loads the admission service.
+        from kiro_crew.shared_crew.turn_gate import cancel_waiting_channel_turns
+
+        owner = owner_token("whatsapp", (scope,))
+        await cancel_waiting_channel_turns(self._session_key(scope, is_operator=True), owner)
+        if is_group_jid(scope):
+            await cancel_waiting_channel_turns(self._session_key(scope, is_operator=False), owner)
         stopped = kind in ("soft", "hard")
         await self._say(scope, STOPPED_TEXT if stopped else STOP_NOTHING_RUNNING_TEXT)
 
@@ -502,11 +521,15 @@ class WhatsAppDispatcher:
         user_text = inbound.text
         if unprompted:
             user_text = build_silence_contract(verdict.rules) + "\n\n" + user_text
+        images = transport.pending_images.get(id(inbound), ())
         await self._react(inbound, REACTION_WORKING, session_key=session_key)
         await drive_turn(
             ChannelTurn(
                 start_priority=person_priority(inbound.person_origin),
                 channel_type="whatsapp",
+                # The conversation's token, whoever sent it: only the operator
+                # reaches ``/stop``, and their Stop addresses the conversation.
+                owner=owner_token("whatsapp", (scope,)),
                 session_key=session_key,
                 conversation_id=f"whatsapp:{scope}",
                 # Durable inbound spool: DMs ONLY. The replay is a
@@ -551,7 +574,9 @@ class WhatsAppDispatcher:
                 # group is visible to the group anyway.
                 minimal_context=group or not is_operator,
                 persist=(
-                    None if unprompted else lambda u, r, n: self._persist_turn(session_key, u, r, n)
+                    None
+                    if unprompted
+                    else lambda u, r, n: self._persist_turn(session_key, u, r, n, images)
                 ),
                 # The channel's ONLY reach into context accounting: this is what
                 # calls check_context_usage, which is in turn the sole trigger
@@ -683,12 +708,17 @@ class WhatsAppDispatcher:
         # waiting on. They still get the busy receipt below; they just cannot
         # change what is running.
         may_steer_session = self.transport is not None and self.transport.is_operator(inbound)
+        # A steer returns before the turn reads it, and the transport deletes this
+        # message's media as soon as this call returns: text naming one of those
+        # files gets the resend receipt instead. A voice transcript names none.
+        names_media = any(path in inbound.text for path in inbound.attachments)
         provider = self.sessions.get_provider(session_key)
         steer = getattr(provider, "steer", None)
         has_active = getattr(provider, "has_active_turn", None)
         live = has_active is None or bool(has_active())
         ok = bool(
             may_steer_session
+            and not names_media
             and live
             and getattr(provider, "supports_steer", False)
             and steer is not None
@@ -766,16 +796,31 @@ class WhatsAppDispatcher:
                 await self._say(scope, CONTEXT_LONG_TEXT)
 
     def _persist_turn(
-        self, session_key: str, user_text: str, reply_text: str, is_new: bool
+        self,
+        session_key: str,
+        user_text: str,
+        reply_text: str,
+        is_new: bool,
+        images: Sequence[str] = (),
     ) -> None:
-        """Record the turn to conversation_log (dashboard visibility + restart)."""
+        """Record the turn to conversation_log (dashboard visibility + restart).
+
+        *images* are the pictures the transport downloaded for the message: the log
+        keeps a copy with the session, because ``receive`` deletes their temp files
+        once the turn ends.
+        """
         if self.conv_log is None:
             return
-        self.conv_log.append(session_key, "user", user_text, mid=mint_row_mid())
+        self.conv_log.append(
+            session_key, "user", user_text, mid=mint_row_mid(), ingested_images=images
+        )
         if reply_text:
             self.conv_log.append(session_key, "assistant", reply_text, mid=mint_row_mid())
         if is_new:
-            title = (user_text or "").strip().replace("\n", " ")[:40] or "WhatsApp"
+            title = (
+                _redact_at_write_boundary("user", user_text or "").strip().replace("\n", " ")[:40]
+            )
+            title = title or "WhatsApp"
             self.conv_log.set_title(session_key, title)
 
     async def _say(self, chat_jid: str, text: str) -> bool:

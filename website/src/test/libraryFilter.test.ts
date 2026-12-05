@@ -6,6 +6,7 @@ import { describe, it, expect } from 'vitest'
 import { keepInLibrary, libraryView } from '../pages/apps/useAppsData'
 import type { LibrarySlot } from '../pages/apps/useAppsData'
 import type { InstalledApp } from '../components/appstore/types'
+import { wheelCopyDrift } from './shippedWheelCopies'
 
 /**
  * Library tab filter -- the page's own `keepInLibrary` predicate, imported.
@@ -19,14 +20,14 @@ import type { InstalledApp } from '../components/appstore/types'
 type LibraryEntry = Pick<InstalledApp, 'origin' | 'enabled' | 'manifest'> & { name: string }
 
 const overlayApp = (enabled: boolean): LibraryEntry => ({
-  name: 'command-bar',
+  name: 'launcher',
   enabled,
   origin: 'builtin',
-  manifest: { ui: { overlays: [{ id: 'command-bar', replaces: 'quick-search' }] } },
+  manifest: { ui: { overlays: [{ id: 'launcher', replaces: 'quick-search' }] } },
 } as LibraryEntry)
 
 const plainBuiltin = (enabled: boolean): LibraryEntry => ({
-  name: 'papyrus',
+  name: 'mochi',
   enabled,
   origin: 'builtin',
 } as LibraryEntry)
@@ -169,7 +170,7 @@ describe('libraryView holds a row in place across a toggle', () => {
  */
 describe('every builtin we ship stays reachable while disabled', () => {
   /** Concealment is a product decision; this list is the record of it. */
-  const SANCTIONED_HIDDEN = ['channels', 'workflows']
+  const SANCTIONED_HIDDEN = ['workflows']
 
   const BUILTINS = resolve(__dirname, '../../../src/kiro_crew/apps/builtins')
 
@@ -187,8 +188,10 @@ describe('every builtin we ship stays reachable while disabled', () => {
 
   it('reads the real manifests', () => {
     // Guards the walk itself: a bad path yields an empty list, and every
-    // assertion below would then pass over nothing.
-    expect(shipped.length).toBeGreaterThan(10)
+    // assertion below would then pass over nothing. Compared by name with the
+    // shipped-copies list, so it holds through each wheel-copy deletion.
+    expect(wheelCopyDrift(shipped.map(m => m.name)), 'the walk reads every shipped app.json')
+      .toEqual({ added: [], dropped: [] })
   })
 
   it('lists every builtin that does not conceal itself, while disabled', () => {
@@ -207,13 +210,13 @@ describe('every builtin we ship stays reachable while disabled', () => {
     expect(keepInLibrary(asDisabled(awsControl!))).toBe(true)
   })
 
-  it('holds the set of self-concealing builtins to the sanctioned two', () => {
+  it('holds the set of self-concealing builtins to the sanctioned one', () => {
     // Not a style rule. A new name here is an app reachable from no tab, so it
     // has to be chosen deliberately and land in this list with it.
     expect(shipped.filter(m => m.hidden).map(m => m.name).sort()).toEqual(SANCTIONED_HIDDEN)
   })
 
-  it('withholds those two while they are disabled, from their real manifests', () => {
+  it('withholds that one while it is disabled, from its real manifest', () => {
     // The contrast case, asserted over shipped bytes rather than a fixture: if
     // `hidden` stopped being honoured, the assertions above would still pass
     // (the flag is present either way) while concealment silently stopped

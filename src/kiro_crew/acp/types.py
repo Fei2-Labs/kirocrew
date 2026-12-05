@@ -8,8 +8,29 @@ import re as _re
 from dataclasses import dataclass, field
 from typing import Any
 
-# The ``_session/steering`` readers, re-exported for existing importers.
-from kiro_crew.acp.steering_wire import steering_advertised, steering_outcome  # noqa: F401
+from kiro_crew.acp.provider_labels import (  # noqa: F401 - re-exported for existing importers
+    PROVIDER_LABEL_ANTIGRAVITY,
+    PROVIDER_LABEL_BY_BACKEND,
+    PROVIDER_LABEL_CLAUDE,
+    PROVIDER_LABEL_CODEX,
+    PROVIDER_LABEL_COPILOT,
+    PROVIDER_LABEL_DEEPSEEK,
+    PROVIDER_LABEL_DEFAULT,
+    PROVIDER_LABEL_GOOSE,
+    PROVIDER_LABEL_KAS,
+    PROVIDER_LABEL_MIMOCODE,
+    PROVIDER_LABEL_OPENCODE,
+    PROVIDER_LABEL_PI,
+    PROVIDER_LABEL_STRANDS,
+)
+
+# The steer-request readers, re-exported for existing importers.
+from kiro_crew.acp.steering_wire import (  # noqa: F401
+    goose_announced_run,
+    goose_steer_echo_id,
+    steering_advertised,
+    steering_outcome,
+)
 
 # Backend identifiers, the capability sets and the selectable registry live in the
 # leaf module
@@ -18,6 +39,7 @@ from kiro_crew.acp.steering_wire import steering_advertised, steering_outcome  #
 # existing ``from kiro_crew.acp.types import ACP_BACKEND_*`` call site is
 # unchanged — see the "ACP Backend Identifiers" section below for why they moved.
 from kiro_crew.acp_backends import (  # noqa: F401 - re-exported for existing importers
+    ACP_BACKEND_ANTIGRAVITY,
     ACP_BACKEND_CLAUDE,
     ACP_BACKEND_CODEX,
     ACP_BACKEND_COPILOT,
@@ -26,6 +48,7 @@ from kiro_crew.acp_backends import (  # noqa: F401 - re-exported for existing im
     ACP_BACKEND_KAS,
     ACP_BACKEND_KIRO,
     ACP_BACKEND_LAUNCH,
+    ACP_BACKEND_MIMOCODE,
     ACP_BACKEND_OPENCODE,
     ACP_BACKEND_PI,
     ACP_BACKEND_STRANDS,
@@ -34,6 +57,8 @@ from kiro_crew.acp_backends import (  # noqa: F401 - re-exported for existing im
     ACP_BACKENDS_CLIENT_META_SETTINGS,
     ACP_BACKENDS_CLIENT_NEW_CONVERSATION,
     ACP_BACKENDS_COMPACT,
+    ACP_BACKENDS_COMPACTION_REPORTED,
+    ACP_BACKENDS_CONFIG_MODEL_SELECT_IS_CANONICAL,
     ACP_BACKENDS_CONTEXT_RECYCLE,
     ACP_BACKENDS_EFFORT_FROM_ADVERTISED_OPTION,
     ACP_BACKENDS_EFFORT_OVERLAY,
@@ -64,6 +89,7 @@ from kiro_crew.acp_backends import (  # noqa: F401 - re-exported for existing im
     ACP_BACKENDS_MEMBER_TOOL_LIMITS,
     ACP_BACKENDS_MODEL_AT_LAUNCH,
     ACP_BACKENDS_MODEL_EFFORT_PAIR_IDS,
+    ACP_BACKENDS_MODEL_SELECT_UNCHECKED,
     ACP_BACKENDS_MODEL_VIA_CONFIG_OPTION,
     ACP_BACKENDS_OPEN_EXTERNAL_URL,
     ACP_BACKENDS_PERMISSION_KIND_FROM_TOOL_CALL,
@@ -96,6 +122,7 @@ from kiro_crew.acp_backends import (  # noqa: F401 - re-exported for existing im
     selectable_backends,
 )
 from kiro_crew.agent_sdk.backends import (  # noqa: F401 - re-exported for importers
+    ACP_BACKENDS_APPROVE_FOR_ME,
     escape_user_message_markup,
     wrap_user_message,
 )
@@ -107,9 +134,6 @@ from kiro_crew.agent_sdk.backends import (  # noqa: F401 - re-exported for impor
 # docstring for why neither module is a legal home for the set form.
 from kiro_crew.agent_sdk.host_auth import (  # noqa: E402,F401 - re-exported for importers
     backends_retired_by_host_logout,
-)
-from kiro_crew.recovery.ladder import (  # noqa: E402 - see the re-export note above
-    SESSION_RECOVERY_MAX_ATTEMPTS,
 )
 from kiro_crew.rejection_reason import rejection_reason_text
 
@@ -171,6 +195,9 @@ EVENT_STRUCTURED_STATUS = "structured_status"
 #: (kiro-cli's KAS or V2 engine). Carries an ``engine_fallback.ModelFallbackNotice``
 #: on :attr:`AcpEvent.model_fallback`; see ``acp/engine_fallback.py``.
 EVENT_MODEL_FALLBACK = "model_fallback"
+#: A harness reported something the person should see outside the reply, carried on
+#: :attr:`AcpEvent.harness_notice`: ``acp/harness_notices.py``, ``acp/raw_sdk_tasks.py``.
+EVENT_HARNESS_NOTICE = "harness_notice"
 
 # ── ACP Protocol Methods ──
 
@@ -193,6 +220,14 @@ METHOD_COMMANDS_EXECUTE = "_kiro.dev/commands/execute"
 # (``ACP_BACKENDS_STEERING_REQUEST``) take a user's mid-turn message on, and the
 # outcomes that decide delivery.
 METHOD_SESSION_STEERING = "_session/steering"
+# goose's own mid-turn steer request, ``{sessionId, expectedRunId, prompt}``,
+# answered ``{runId, messageId}``; spoken by ``AcpClient`` and the shared handle.
+METHOD_GOOSE_SESSION_STEER = "_goose/unstable/session/steer"
+# Members of ``ACP_BACKENDS_STEERING_REQUEST`` whose own steer request a driver
+# speaks in place of ``_session/steering``, which they never advertise: offered a
+# steer without the handshake's ``_meta.steering.supported``. Read by
+# ``AcpClient`` and by the shared runtime's ``AcpSessionHandle`` alike.
+OWN_STEERING_REQUEST_METHODS: dict[str, str] = {ACP_BACKEND_GOOSE: METHOD_GOOSE_SESSION_STEER}
 STEERING_INJECTED = "injected"
 STEERING_STARTED_NEW_TURN = "startedNewTurn"
 # Bounds on what a session holds for steers it has sent and not settled: at most
@@ -218,7 +253,8 @@ METHOD_SESSION_LOAD = "session/load"
 #: implement full loading: it restores the session WITHOUT replaying the previous
 #: messages. Its request and response carry the same fields as ``session/load``'s,
 #: which is why one membership set (``ACP_BACKENDS_RESUME_WITHOUT_LOAD``) decides
-#: which of the two a harness is sent rather than each having a restore path.
+#: which of the two a harness is sent rather than each having a restore path. codex
+#: serves both and is sent this one, the only restore its adapter holds for MCP startup.
 METHOD_SESSION_RESUME = "session/resume"
 #: Copies a stored session into a new one and answers the new ``sessionId``; the
 #: source is left untouched. Advertised as ``sessionCapabilities.fork``.
@@ -280,6 +316,11 @@ METHOD_KAS_CODE_INTELLIGENCE = "_kiro/codeIntelligence"
 #: through kiro-cli 2.27.1 and 2.29.0; captured within one process, KAS 0.66.62
 #: through kiro-cli 2.34.0, in ``test/fixtures/acp_frames/kas/mcp-live-apply-live.jsonl``).
 METHOD_SESSION_CLOSE = "session/close"
+#: The standard ACP delete verb, advertised as ``sessionCapabilities.delete``. A
+#: REQUEST with ``{"sessionId": ...}``, answered ``{}``. pi-acp serves it by
+#: unlinking pi's session file and dropping the id from its own session map
+#: (pi-acp 0.0.34), so it is how a disposable pi session's record goes.
+METHOD_SESSION_DELETE = "session/delete"
 METHOD_COMPACTION_STATUS = "_kiro.dev/compaction/status"
 METHOD_CLEAR_STATUS = "_kiro.dev/clear/status"
 METHOD_AGENT_SWITCHED = "_kiro.dev/agent/switched"
@@ -300,13 +341,20 @@ METHOD_MCP_SERVER_INIT_FAILURE = "_kiro.dev/mcp/server_init_failure"
 MCP_ROSTER_COMPLETE_NOTE = "the stall is later in session startup, not in those servers"
 METHOD_KAS_MCP_STATUS = "_kiro/mcp/status"
 METHOD_KAS_TOOLS_CHANGED = "_kiro/tools/didChange"
+#: Engine -> client notification: the host fail-closed this session's MCP on its
+#: governance verdict. ``params`` carries ``sessionId`` and ``reason``;
+#: ``api_failure`` means the governance READ itself failed (transient -- an
+#: undeclared readiness wait ends the start early if the host then names none
+#: of the managed servers), ``admin_disabled`` is a real policy verdict and
+#: keeps the ordinary path.
+METHOD_KAS_MCP_GOVERNANCE_DISABLED = "_kiro/mcp/governance_disabled"
 #: The client-side reset KAS runs an explicit MCP sign-in through. With
 #: ``startOAuth`` true the engine keeps its OAuth callback listener open for the
 #: whole connect attempt; the ``authorizationUrl`` on a failed ``_kiro/mcp/status``
 #: entry comes from a passive attempt whose listener is already closed.
 METHOD_KAS_MCP_RESET_SERVER = "_kiro/mcp/resetServer"
 #: Engine -> client request carrying the consent URL of that sign-in. It names
-#: neither the session nor the server.
+#: no session; a mid-session one (``kas_mcp_lazy_sign_in``) names its server.
 METHOD_KAS_OPEN_EXTERNAL_URL = "_kiro/openExternalUrl"
 #: KAS's spelling of ``elicitation/create``: the engine turns an MCP server's
 #: elicitation around as this server->client request, with the elicitation
@@ -342,9 +390,9 @@ JSONRPC_METHOD_NOT_FOUND = -32601
 # kiro-cli exposes its task/TODO list as an ordinary tool call whose real name
 # arrives in `_meta.kiro.toolName` (the visible `title` is a prose sentence like
 # "Creating task list: …", so it is NOT a reliable discriminator). Note this is
-# NOT the ACP `plan` session update: kiro-cli 2.14.0 never emits `plan`, so
-# UPDATE_PLAN below stays inert and the TODO list is recovered from this tool's
-# rawOutput instead.
+# NOT the ACP `plan` session update: kiro-cli 2.14.0 never emits `plan` (claude's
+# is read by `acp.plan_checklist`), so the kiro TODO list is recovered from this
+# tool's rawOutput instead.
 KIRO_TOOL_TODO_LIST = "todo_list"
 # Hard cap on tasks retained per slot. The list is agent-authored and reaches
 # the browser on every reconnect, so it is bounded server-side.
@@ -386,10 +434,10 @@ TODO_ID_MAX = 64
 # with fields. opencode's ACP server routes tool permissions through
 # `requestPermission` and never calls the SDK's `unstable_createElicitation`;
 # pi's gated `bash` call is measured in `test_pi_real_adapter.py` under Crew's
-# own handshake and arrives as `session/request_permission`; kiro-cli, KAS,
-# claude-agent-acp and goose never send `elicitation/create`. Both modes are
-# declared because both are rendered: a form from the requested schema, and a
-# URL the person is sent to.
+# own handshake and arrives as `session/request_permission`; kiro-cli, KAS and
+# goose never send `elicitation/create`, and claude-agent-acp sends it for
+# AskUserQuestion, an MCP server's ask and a model-refusal retry. Both modes are
+# declared because both are rendered: a form from the requested schema, and a URL the person opens.
 #
 # `fs` and `terminal` stay false for the same reason, and always have: Kiro Crew
 # does not serve the agent's file or terminal requests over ACP -- the agent uses
@@ -436,52 +484,18 @@ KIRO_CLI_CLIENT_APPLICATION = "kirocrew"
 # must be able to ask a capability question without importing ``kiro_crew.acp``,
 # whose ``__init__`` pulls in the client and runtime.
 
-# ── Provider labels ──
-# The backend identity key persisted in the session map. It indexes three
-# things, so every producer must agree on it: resume compatibility
-# (detect_provider_switch), session-map persistence, and session-file cleanup
-# routing. Defined here rather than in providers.acp because session.py needs
-# the vocabulary and cannot import that module at module scope.
-#
-# An absent label means kiro-cli, which is the default backend.
-PROVIDER_LABEL_DEFAULT = "acp"
-PROVIDER_LABEL_CLAUDE = "claude_code"
-PROVIDER_LABEL_KAS = "kas"
-PROVIDER_LABEL_CODEX = "codex"
-PROVIDER_LABEL_OPENCODE = "opencode"
-PROVIDER_LABEL_PI = "pi"
-PROVIDER_LABEL_GOOSE = "goose"
-PROVIDER_LABEL_DEEPSEEK = "deepseek"
-PROVIDER_LABEL_COPILOT = "copilot"
-PROVIDER_LABEL_STRANDS = "strands"
-
-#: Backend id -> its label. The mapping is what ``provider_label`` resolves
-#: through, so a harness's label and the answer a session persists under are one
-#: fact rather than a constant here and a branch in ``providers.acp``. Closed on
-#: purpose: an id absent from it persists as a kiro session, which is why
-#: ``test_harness_parity`` asserts the keys are exactly ``ACP_BACKENDS_KNOWN``.
-#:
-#: kiro-cli's own id is the empty string and its label is the DEFAULT, so it is a
-#: row here like every other harness rather than the value a missing row falls
-#: back to -- the fallback exists for an id this build does not know at all.
-PROVIDER_LABEL_BY_BACKEND: dict = {
-    ACP_BACKEND_KIRO: PROVIDER_LABEL_DEFAULT,
-    ACP_BACKEND_KAS: PROVIDER_LABEL_KAS,
-    ACP_BACKEND_STRANDS: PROVIDER_LABEL_STRANDS,
-    ACP_BACKEND_CLAUDE: PROVIDER_LABEL_CLAUDE,
-    ACP_BACKEND_CODEX: PROVIDER_LABEL_CODEX,
-    ACP_BACKEND_OPENCODE: PROVIDER_LABEL_OPENCODE,
-    ACP_BACKEND_PI: PROVIDER_LABEL_PI,
-    ACP_BACKEND_GOOSE: PROVIDER_LABEL_GOOSE,
-    ACP_BACKEND_DEEPSEEK: PROVIDER_LABEL_DEEPSEEK,
-    ACP_BACKEND_COPILOT: PROVIDER_LABEL_COPILOT,
-}
-
 # KAS reads only fs.readTextFile / fs.writeTextFile / terminal from the top
 # level of clientCapabilities; every other capability it honours lives under
 # _meta.kiro. The ones there are CALLBACK capabilities — KAS calls back into the
 # client to service them. The settings channel is opened because that is how a
 # client selects KAS feature flags; ``openExternalUrl`` is covered below.
+#
+# ``codeIntelligence`` is declared on because KAS creates a session's ``code`` tool
+# (and answers ``_kiro/codeIntelligence``) only when the client enables it. The
+# spawn sends kiro-cli's own ``chat.enableCodeIntelligence`` in its place (on
+# unless it is false). Which agent may CALL that tool is still its spec's
+# ``tools`` list, which the engine applies, and Crew's own gate still answers
+# each call.
 #
 # ``hooks`` stays undeclared although ``acp/kas_wire.py`` serves all three of its
 # methods. Kiro Crew's own turn loop already fires every hook event this surface
@@ -504,9 +518,28 @@ PROVIDER_LABEL_BY_BACKEND: dict = {
 # ``secretStorage`` is NOT in this constant: the spawn adds it to a copy while
 # ``agent.kas_persist_mcp_sign_in`` is on (the default; ``acp/kas_secret_storage.py``),
 # and every other callback stays undeclared (= false).
+# ``approveForMeOption`` and the opt-in ``checksAutoApprovals``: ``acp/kas_approve_for_me.py``.
+#
+# ``sessionScopedMcpStatus`` is declared so each session's ``_kiro/mcp/status``
+# lists only the servers that session declares. Undeclared, KAS sends every local
+# session the merged status of all of them, and on a name clash the newest
+# session's entry wins: sub-agents sharing one KAS process declare the same Crew
+# servers, so an older child's readiness wait (``KasMcpReadiness``) read its
+# newest sibling's "connecting" as its own and held its first prompt until that
+# sibling connected, and could read a sibling's "connected" as its own. The mode
+# is process-wide and taken from the first ``initialize``, which on a process
+# Crew spawns is Crew's. The kiro-cli relay forwards this ``_meta.kiro`` block.
 KAS_CLIENT_CAPABILITIES: dict = {
     **ACP_CLIENT_CAPABILITIES,
-    "_meta": {"kiro": {"settings": {}, "openExternalUrl": True, "userInput": True}},
+    "_meta": {
+        "kiro": {
+            "settings": {"codeIntelligence": {"enabled": True}},
+            "openExternalUrl": True,
+            "userInput": True,
+            "approveForMeOption": True,
+            "sessionScopedMcpStatus": True,
+        }
+    },
 }
 
 # ── Claude backend permission modes ──
@@ -546,6 +579,7 @@ UPDATE_CURRENT_MODE = "current_mode_update"
 UPDATE_CONFIG_OPTION = "config_option_update"
 UPDATE_SESSION_INFO = "session_info_update"
 UPDATE_USAGE = "usage_update"
+UPDATE_NOTICE = "notice"
 
 # Updates we recognise but don't yet surface (plumbing-only). Listed here so the
 # "unhandled session update" log doesn't fire for them.
@@ -562,6 +596,9 @@ KNOWN_SESSION_UPDATES = frozenset(
         UPDATE_CONFIG_OPTION,
         UPDATE_SESSION_INFO,
         UPDATE_USAGE,
+        UPDATE_NOTICE,
+        "compaction_update",
+        "compaction_summary_chunk",
     }
 )
 
@@ -583,6 +620,10 @@ OUTCOME_SELECTED = "selected"
 OUTCOME_CANCELLED = "cancelled"
 OPTION_ALLOW_ONCE = "allow_once"
 OPTION_ALLOW_ALWAYS = "allow_always"
+#: Key of a request's recorded option map, present when the frame offered an
+#: ``allow_always`` option and no ``allow_once`` one: its "once" slot then holds
+#: the allow-always id, which a once-only answer must not send.
+RECORDED_ALWAYS_ONLY = "always_only"
 
 
 def rejection_reason_meta(reason: str) -> dict[str, Any] | None:
@@ -591,156 +632,30 @@ def rejection_reason_meta(reason: str) -> dict[str, Any] | None:
     return {"kiro": {"rejectionReason": text}} if text else None
 
 
-# ── Stop Reasons ──
-
-STOP_REASON_CANCELLED = "cancelled"
-STOP_REASON_END_TURN = "end_turn"
-# Model-side content refusal ("response declined by the model"). Non-retryable:
-# retrying the same prompt hits the same refusal, so chat_runner surfaces an
-# actionable message instead of churning the retry ladder.
-STOP_REASON_REFUSAL = "refusal"
-# The Kiro service's own spelling of a content-filter refusal, as it appears in
-# the ``stopReason`` field of a ``_kiro.dev/metadata`` notification. It is
-# NORMALISED to ``STOP_REASON_REFUSAL`` on the ``EVENT_COMPLETE`` that follows
-# (see ``RefusalInfo``), so no consumer outside ``acp/`` ever compares against
-# it; named here so the parser and its tests share one literal.
-STOP_REASON_CONTENT_FILTERED_WIRE = "CONTENT_FILTERED"
-# Signalled by the ACP layer when a genuinely-wedged (stale) turn was probed via
-# session/cancel and got no ack within the grace window — a confirmed wedge, not
-# a done-but-missing-frame turn (which acks and completes normally). The
-# dashboard routes this to reset+resume+continue-nudge auto-recovery.
-STOP_REASON_STALE_RECOVER = "stale_recover"
-# Signalled by the session handle when the backend never finished the turn within
-# the turn ceiling: no complete frame arrived, so the turn's text is cut off.
-STOP_REASON_TIMEOUT = "timeout"
-# Signalled by the per-session watchdog when an in-flight tool was judged dead
-# / stuck / UNKNOWN-past-budget and the session was cancelled. Kept in the
-# "error:" family so callers without a dedicated branch fall back to the
-# generic error handling; chat_runner routes it to a dedicated recovery
-# (continue-nudge, NOT a verbatim re-run of the original message).
-STOP_REASON_TOOL_STALL = "error: tool stall"
-# Signalled by the ACP layer when automatic compaction reported `failed`
-# and the backend then abandoned the turn (no prompt response, no
-# end_turn) past the post-failure budget. Kept in the "error:" family so
-# callers without a dedicated branch fall back to generic error handling;
-# it deliberately triggers NO retry — the user-visible compaction notice
-# already explains what happened, and this only releases the slot.
-STOP_REASON_COMPACTION_FAILED = "error: compaction failed"
-# Signalled by the session handle when a session/cancel got no ack within the
-# cancel grace window and the runtime is still up: the caller is unblocked with
-# this completion and the runtime is kept for its other sessions. Kept in the
-# "error:" family, so it classifies as ``failed``; to the caller that sent the
-# cancel it is that cancel, left unanswered.
-STOP_REASON_CANCEL_UNACKED = "error: cancel unacked"
-
-# ── Stop-reason classes ──
-#
-# ``EVENT_COMPLETE`` only says a stream/turn ENDED; it is not proof the work
-# succeeded. Every entry that consumes a completion (main chat, sub-agent run,
-# nested child, task runner) maps the raw ``stop_reason`` onto ONE of these
-# classes through :func:`classify_stop_reason`, so the terminal/wait state a
-# task lands in cannot drift between entries. The classes are the task-level
-# vocabulary of ``docs/system-specs/modules/subagent.md`` ("Stop reason →
-# state"): ``succeeded`` is a normal end of turn; ``stalled`` and
-# ``recovering`` are RECOVERABLE (bounded continue-nudge budget, then
-# ``failed``); ``cancelled`` and ``failed`` are terminal.
-STOP_CLASS_SUCCEEDED = "succeeded"
-STOP_CLASS_STALLED = "stalled"
-STOP_CLASS_RECOVERING = "recovering"
-STOP_CLASS_CANCELLED = "cancelled"
-STOP_CLASS_FAILED = "failed"
-
-#: Bounded continue-nudge budget shared by every entry that recovers a
-#: ``stalled`` / ``recovering`` completion. The main chat's
-#: ``slot._tool_stall_retries`` and the sub-agent run's ``_stop_recovery_used``
-#: both count against this same number, so a wedged turn is retried the same
-#: number of times whichever surface it runs on. The number itself is the
-#: recovery ladder's L3 in-place budget (``recovery.ladder``), the one place
-#: every session-level retry count is defined; this name is its re-export for
-#: the stop-reason consumers.
-STOP_RECOVERY_MAX_RETRIES = SESSION_RECOVERY_MAX_ATTEMPTS
-
-#: Prefix of the "error:" family (transport / process failures the ACP layer
-#: synthesises a completion for). Kept as one literal so no consumer spells
-#: ``startswith("error:")`` on its own.
-_STOP_REASON_ERROR_PREFIX = "error:"
-
-
-@dataclass(frozen=True)
-class StopClass:
-    """Classification of one ``EVENT_COMPLETE.stop_reason``.
-
-    ``name`` is one of the ``STOP_CLASS_*`` constants. ``recoverable`` is True
-    exactly for ``stalled`` and ``recovering``: the turn may be continued IN
-    PLACE (a continue-nudge on the same session, never a verbatim re-run of
-    the original task) within :data:`STOP_RECOVERY_MAX_RETRIES`, after which
-    the run is ``failed``. ``retryable`` is True for the generic ``error:``
-    family — an infrastructure failure the caller may re-queue the ORIGINAL
-    message for (pipe death, process exit) — and False for a refusal, a
-    non-transient compaction failure and an unknown reason, which repeat
-    identically. ``known`` is False for a reason this table does not
-    recognise; such a reason is still classified ``failed`` so it can never be
-    mistaken for success, and callers may log it as unexpected.
-    """
-
-    name: str
-    stop_reason: str
-    recoverable: bool = False
-    retryable: bool = False
-    known: bool = True
-
-    @property
-    def is_success(self) -> bool:
-        return self.name == STOP_CLASS_SUCCEEDED
-
-    @property
-    def is_terminal_failure(self) -> bool:
-        return self.name == STOP_CLASS_FAILED
-
-
-def classify_stop_reason(
-    stop_reason: str | None,
-    *,
-    compaction_transient: bool = False,
-) -> StopClass:
-    """Map a raw ACP ``stop_reason`` onto its :class:`StopClass`.
-
-    The single mapping every completion consumer uses (see the table in
-    ``docs/system-specs/modules/subagent.md``):
-
-    - ``end_turn`` / absent → ``succeeded``
-    - ``error: tool stall`` → ``stalled`` (recoverable)
-    - ``stale_recover`` → ``recovering`` (recoverable)
-    - ``cancelled`` → ``cancelled``
-    - ``error: compaction failed`` → ``failed``, or ``recovering`` when the
-      ACP layer recorded the compaction failure as transient
-      (*compaction_transient*)
-    - ``refusal`` → ``failed`` (never retried: the same prompt refuses again)
-    - any other ``error:*`` → ``failed`` (retryable: transport / process death)
-    - anything else → ``failed``, ``known=False``
-
-    An absent reason (``""``/``None``) is a normal end of turn: providers that
-    never populate the field would otherwise fail every run.
-    """
-    reason = stop_reason or ""
-    if reason in ("", STOP_REASON_END_TURN):
-        return StopClass(STOP_CLASS_SUCCEEDED, reason)
-    if reason == STOP_REASON_TOOL_STALL:
-        return StopClass(STOP_CLASS_STALLED, reason, recoverable=True)
-    if reason == STOP_REASON_STALE_RECOVER:
-        return StopClass(STOP_CLASS_RECOVERING, reason, recoverable=True)
-    if reason == STOP_REASON_CANCELLED:
-        return StopClass(STOP_CLASS_CANCELLED, reason)
-    if reason == STOP_REASON_COMPACTION_FAILED:
-        if compaction_transient:
-            return StopClass(STOP_CLASS_RECOVERING, reason, recoverable=True)
-        return StopClass(STOP_CLASS_FAILED, reason)
-    if reason == STOP_REASON_REFUSAL:
-        return StopClass(STOP_CLASS_FAILED, reason)
-    if reason.startswith(_STOP_REASON_ERROR_PREFIX):
-        return StopClass(STOP_CLASS_FAILED, reason, retryable=True)
-    return StopClass(STOP_CLASS_FAILED, reason, known=False)
-
+# The stop reasons and their classes live in their own module by size; every name
+# stays importable from here.
+from kiro_crew.acp.types_stop import (  # noqa: E402,F401 - re-exported for importers
+    _STOP_REASON_ERROR_PREFIX,
+    STOP_CLASS_CANCELLED,
+    STOP_CLASS_FAILED,
+    STOP_CLASS_RECOVERING,
+    STOP_CLASS_STALLED,
+    STOP_CLASS_SUCCEEDED,
+    STOP_REASON_CANCEL_UNACKED,
+    STOP_REASON_CANCELLED,
+    STOP_REASON_COMPACTION_FAILED,
+    STOP_REASON_CONTENT_FILTERED_WIRE,
+    STOP_REASON_END_TURN,
+    STOP_REASON_MAX_TOKENS,
+    STOP_REASON_MAX_TURN_REQUESTS,
+    STOP_REASON_REFUSAL,
+    STOP_REASON_STALE_RECOVER,
+    STOP_REASON_TIMEOUT,
+    STOP_REASON_TOOL_STALL,
+    STOP_RECOVERY_MAX_RETRIES,
+    StopClass,
+    classify_stop_reason,
+)
 
 # ── Approval Modes ──
 
@@ -981,6 +896,10 @@ class AcpEvent:
     #: title the out-of-band directive claim (``directive_tool_from_call``) reads.
     #: Empty when the frame carried none.
     wire_title: str = ""
+    #: A native KAS child's finished call only (``acp.kas_child_finished``): the
+    #: string its PostToolUse hooks match, uncut -- the parser's redacted title of
+    #: the call, as the parent's own call is matched by. ``title`` stays display text.
+    hook_subject: str = ""
     tool_kind: str = ""
     tool_purpose: str = ""
     context_usage_pct: float = 0.0
@@ -995,12 +914,17 @@ class AcpEvent:
     #: Set on ``EVENT_MODEL_FALLBACK``: the engine's fallback decision, an
     #: ``engine_fallback.ModelFallbackNotice``. ``None`` on every other event.
     model_fallback: Any = None
+    #: A ``HarnessNotice``, or a ``raw_sdk_tasks`` ``TaskEndNotice`` / ``RetryNotice``,
+    #: on ``EVENT_HARNESS_NOTICE``; a ``HarnessNotice`` on the chunk an adapter notice rides.
+    harness_notice: Any = None
     #: True when Kiro Crew fabricated this terminal event because the provider
     #: omitted its result frame. Consumers must not treat it as raw completion
     #: evidence even when compatibility requires ``stop_reason=end_turn``.
     synthetic_completion: bool = False
     request_id: str | int = ""
     options: list[dict[str, str]] = field(default_factory=list)
+    #: The offered allow ids by kind (``"once"``/``"always"``), as the builder classified them.
+    offered_allow: dict[str, str] = field(default_factory=dict)
     tool_input: str = ""
     #: True when the provider-facing tool input had secret/exfiltration bytes
     #: removed before it was placed in ``tool_input``.  This is provenance only:
@@ -1021,6 +945,13 @@ class AcpEvent:
     #: carried no result payload; a measured empty payload has byte length 0.
     tool_output_digest: str = ""
     tool_output_bytes: int = -1
+    #: The redacted result up to ``hook_output.SPEC_HOOK_OUTPUT_CHAR_CAP``, for a
+    #: hook Kiro Crew runs in kiro-cli's place; empty unless ``tool_output`` holds
+    #: only part of it (the ACP layer cut it to
+    #: ``session_directive.MAX_TOOL_RESULT_CHARS``).
+    hook_tool_output: str = ""
+    #: True when ``hook_tool_output`` holds only part of the redacted result.
+    hook_tool_output_cut: bool = False
     #: ``(fingerprint, section)`` for every credential redacted from the result,
     #: from ``security.credential_sources.tool_output_fingerprints``. Keyed
     #: digests only: the dashboard uses them to name where a credential in a
@@ -1104,6 +1035,7 @@ class AcpEvent:
     # Owning sub-agent session id (EVENT_SUBAGENT_ACTIVITY) — ties a tool call
     # to a specific native sub-agent card.
     sub_session_id: str = ""
+    auto_reject_reason: str = ""  #: an ``AUTO_REJECT_*`` on an auto-rejected ``Blocked:`` notice
     # Agent TODO-list snapshot (EVENT_TODO_UPDATE) — normalised
     # {description, tasks:[{id,text,completed}]}. Every todo_list command
     # returns the WHOLE list, so this is a full snapshot, never a delta.
@@ -1122,6 +1054,7 @@ class AcpEvent:
     #: classification (cache hit), not the miss-default False.
     raw_params_trusted: bool = False
     shell_classified: bool = False
+    tool_call_id_reused: bool = False  # args contradict the id's cached ones: refused
     #: spawn_target: the agent a KAS sub-agent spawn will start, read from the
     #: engine-written ``_meta.kiro.consent.resource`` of a consent-classified
     #: request (``_dispatch.kas_consent_tool``). Empty on every other event. The
@@ -1219,6 +1152,12 @@ class AcpEvent:
     #: denies (``AcpSessionHandle.kas_spec_denies``, a
     #: ``platform.spec_denied_grant.SpecDeniedGrant``); ``None`` everywhere else.
     spec_denied_grant: Any = None
+    #: spec_unjudged_denies: on the same requests, a Bot worker's ``deniedCommands``
+    #: entries neither KAS nor the gate can judge
+    #: (``AcpSessionHandle.kas_spec_unjudged_denies``). The gate's
+    #: ``spec-unjudged-denies`` tier then refuses a shell call that is not read-only.
+    #: Empty everywhere else, which refuses nothing.
+    spec_unjudged_denies: tuple[dict[str, Any] | str, ...] = ()
     #: spec_shell_readonly: on the same requests, whether the agent's spec sets
     #: ``autoAllowReadonly: true`` beside ``denyByDefault``
     #: (``AcpSessionHandle.kas_spec_shell_readonly``). The gate's
@@ -1234,13 +1173,20 @@ class AcpEvent:
     #: (``AcpSessionHandle.kas_crew_answered_read_paths``), against the one target
     #: of a ``read_file``. Empty grants nothing.
     spec_granted_read_paths: tuple[str, ...] = ()
+    #: spec_parent_limits: on a KAS sub-agent run's requests, the gate-only limits of
+    #: each agent above it (``AcpSessionHandle.kas_parent_limits``). Only refuses.
+    spec_parent_limits: tuple[Any, ...] = ()
     #: native_child_call: a permission request a native KAS sub-agent made under
     #: this session's own id, told apart by the tool-call id its
-    #: ``agentSubtaskId`` frame recorded (``_is_native_child_call``), or one
-    #: naming no tool call at all. Unlike a foreign-session child it has no
+    #: ``agentSubtaskId`` frame recorded (``_is_native_child_call``), one the
+    #: engine itself names a sub-agent on, or one naming no tool call at all.
+    #: Unlike a foreign-session child it has no
     #: ``sub_session_id``, so this is what keeps the parent's in-session deny
     #: overrides (``dashboard.deny_override``) away from it.
     native_child_call: bool = False
+    #: requesting_subagent: the sub-agent a KAS request names as its asker
+    #: (``_meta.kiro.requester.subagent.agentName``), for the card to show. Display only.
+    requesting_subagent: str = ""
     #: child_calls_marked: the transport that built this request reads a backend
     #: whose sub-agent calls it is proven to tell apart
     #: (``security.deny_waiver.child_calls_marked``), so ``native_child_call`` and
@@ -1248,6 +1194,8 @@ class AcpEvent:
     #: default and for every other backend (codex included): the dashboard then
     #: offers no deny override and applies no session waiver.
     child_calls_marked: bool = False
+    #: KAS ``_meta.kiro.autoApproval.by`` (``classifier``/``preset``) on a request, else ``""``.
+    kas_auto_approval: str = ""
     # Canonical, NON-model-authored tool identity from adapter-authored
     # ``_meta.kiro`` or ``_meta.goose`` (see ``_dispatch._kiro_tool_name``).
     # ``title`` is LLM-authored prose — for shell tools ``select_tool_title``
@@ -1264,6 +1212,11 @@ class AcpEvent:
     #: on a permission event, and only from that engine-written field, never from
     #: the title or the model's arguments. Empty when the frame carries none.
     harness_tool_id: str = ""
+    #: KAS said this request is an organisation's ``ask``: its ``_meta.kiro.consent``
+    #: names a ``matchedRule`` of effect ``ask`` under scope ``organization`` or
+    #: ``administration`` (``permission_requests.kas_managed_ask``). Engine-written,
+    #: like ``harness_tool_id``; False on every other harness.
+    kas_managed_ask: bool = False
     #: The kiro-cli read built-in (``fs_read``, ``web_fetch``, ...) a claude
     #: permission request is for, mapped from the ``_meta.claudeCode.toolName``
     #: claude-agent-acp stamped on the preceding ``tool_call`` frame. Set only on
@@ -1276,6 +1229,11 @@ class AcpEvent:
     #: second ``tool_call`` frame named the same id differently in the turn; empty
     #: on every other backend.
     deepseek_tool_name: str = ""
+    #: claude-agent-acp's own ``_meta.claudeCode.toolName`` on a claude ``tool_call``
+    #: frame, when it names an MCP tool (``mcp__<server>__<tool>``); empty for a
+    #: built-in and on every other backend. Adapter-authored, never the title.
+    #: Read by ``ToolCallState.identity_of`` alone, for Crew's own server.
+    claude_mcp_tool_name: str = ""
     #: Why a DeepSeek Harness READ_ONLY turn refuses this request outright: its
     #: launch did not prove stock dsh registers the read tools. Set only on a
     #: deepseek permission event; empty once proved and on every other backend.
@@ -1292,6 +1250,9 @@ class AcpEvent:
     # (no previous content). ``diff_path`` is the path from the content block.
     diff_old_text: str | None = None
     diff_path: str = ""
+    #: The argument naming a ``read`` call's file, on a harness whose read tool has one
+    #: (``acp.read_path_arg``); empty everywhere else.
+    read_path_arg: str = ""
     #: The typed status carried by an ``EVENT_STRUCTURED_STATUS`` event, and
     #: attached to a tool-stall ``EVENT_COMPLETE`` when the watchdog classified
     #: the stall (``wait_reason=waiting_input``, ``safe_retry``). ``None`` on

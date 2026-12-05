@@ -6,8 +6,9 @@ The slot-key grammar lives twice -- here in Python and in
 can import the other. The pin test at the bottom reads the JavaScript source and
 asserts the two regexes are byte-identical, so a change to one without the other
 goes red here. The same class pins the resolver's other copies of a Python rule:
-the app-name grammar, and the SSH host and crew-name rules its
-``kirocrew://remote-crew/add`` shape checks.
+the app-name grammar, the SSH host and crew-name rules its
+``kirocrew://remote-crew/add`` shape checks, and the Bot name cap and samples
+its ``kirocrew://members`` shape checks.
 """
 
 from __future__ import annotations
@@ -19,7 +20,7 @@ from pathlib import Path
 
 import pytest
 
-from kiro_crew import cli_open
+from kiro_crew import cli_open, members
 from kiro_crew.apps import manifest_names
 from kiro_crew.cli_open import DeepLinkError, build_deep_link, open_url
 from kiro_crew.instances import registry as instances_registry
@@ -33,6 +34,9 @@ _APP_NAME_SAMPLES = (
 )
 _SSH_HOST_SAMPLES = (
     _REPO_ROOT / "website" / "electron" / "test" / "fixtures" / "ssh-host-samples.json"
+)
+_MEMBER_NAME_SAMPLES = (
+    _REPO_ROOT / "website" / "electron" / "test" / "fixtures" / "member-name-samples.json"
 )
 
 
@@ -48,6 +52,19 @@ class TestBuildDeepLink:
             build_deep_link(session="hook:cos:menubar-chat")
             == "kirocrew://chat?sid=hook%3Acos%3Amenubar-chat"
         )
+
+    def test_accepts_the_percent_encoded_sid_from_the_dashboard_url(self):
+        # The help says to paste the dashboard URL's ?sid= value, which is encoded.
+        try:
+            url = build_deep_link(session="hook%3Acos%3Amenubar-chat")
+        except DeepLinkError as exc:
+            pytest.fail(f"the dashboard's encoded sid was refused: {exc}")
+        assert url == "kirocrew://chat?sid=hook%3Acos%3Amenubar-chat"
+        with pytest.raises(DeepLinkError):
+            build_deep_link(session="x%2Fy")
+        # Decoded once only: a twice-encoded key still carries '%' and is refused.
+        with pytest.raises(DeepLinkError):
+            build_deep_link(session="hook%253Acos%253Amenubar-chat")
 
     @pytest.mark.parametrize(
         "session", ["a b", "-leading", "a" * 201, "x/y", "../x", "cos-quick-chat\n"]
@@ -65,6 +82,7 @@ class TestOpenUrl:
             launched.append((url, wait_for_exit))
             return True
 
+        monkeypatch.setattr(cli_open, "desktop_launcher_available", lambda: True, raising=False)
         monkeypatch.setattr(cli_open, "open_with_default_app", launch)
         for platform in ("darwin", "linux"):
             assert open_url("kirocrew://chat?sid=k", platform=platform) == (
@@ -76,6 +94,7 @@ class TestOpenUrl:
     def test_no_registered_handler_is_a_failure(self, monkeypatch):
         # The launcher exiting non-zero ("No application knows how to open URL",
         # xdg-open's exit 3/4) is what the shared helper reports as False here.
+        monkeypatch.setattr(cli_open, "desktop_launcher_available", lambda: True, raising=False)
         monkeypatch.setattr(
             cli_open, "open_with_default_app", lambda url, *, wait_for_exit=None: False
         )
@@ -84,7 +103,20 @@ class TestOpenUrl:
             "no application is registered for kirocrew://",
         )
 
+    def test_no_desktop_session_is_named_not_reported_as_no_handler(self, monkeypatch):
+        def refuse(url, **_kwargs):
+            raise AssertionError("with no desktop session nothing is launched")
+
+        monkeypatch.setattr(cli_open, "desktop_launcher_available", lambda: False, raising=False)
+        monkeypatch.setattr(cli_open, "open_with_default_app", refuse)
+        assert open_url("kirocrew://", platform="linux") == (
+            False,
+            "no desktop session or URL opener on this host",
+        )
+
     def test_windows_uses_startfile_not_the_shared_launcher(self, monkeypatch):
+        # A user's own lookup value keeps the faked opener in process on Windows too.
+        monkeypatch.setenv("NoDefaultCurrentDirectoryInExePath", "1")
         opened = []
         monkeypatch.setattr(cli_open.os, "startfile", opened.append, raising=False)
 
@@ -99,6 +131,8 @@ class TestOpenUrl:
         def boom(url):
             raise OSError("no application is associated")
 
+        # A user's own lookup value keeps the faked opener in process on Windows too.
+        monkeypatch.setenv("NoDefaultCurrentDirectoryInExePath", "1")
         monkeypatch.setattr(cli_open.os, "startfile", boom, raising=False)
         assert open_url("kirocrew://", platform="win32") == (False, "no application is associated")
 
@@ -213,3 +247,17 @@ class TestGrammarAgreesWithTheElectronResolver:
         # A crew link names a crew by its registry id; a drifted copy would turn a
         # valid crew into an "unknown crew" error. JS `$` stands for Python `\Z`.
         assert _js_regex("CREW_ID_RE") == _ID_RE.pattern.replace("\\Z", "$")
+
+    def test_member_name_samples_agree_with_the_readable_member_rule(self):
+        # deep-link.js checks a members link's name with ``isMemberName``, which
+        # must admit every name the gateway can hold; deep-link.test.js runs the
+        # same samples through it.
+        samples = json.loads(_MEMBER_NAME_SAMPLES.read_text(encoding="utf-8"))
+        assert samples["readable"] and samples["refused"]
+        for name in samples["readable"]:
+            assert members.is_readable_member_name(name), repr(name)
+        for name in samples["refused"]:
+            assert not members.is_readable_member_name(name), repr(name)
+
+    def test_member_name_length_cap_is_the_gateway_cap(self):
+        assert _js_int("MEMBER_NAME_MAX_LENGTH") == members.MEMBER_NAME_MAX_CHARS

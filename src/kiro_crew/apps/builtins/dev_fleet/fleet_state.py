@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import functools
 import json
 import os
@@ -192,10 +193,25 @@ async def _head_contained_in_pr(path: str, branch_oid: str, pr_head_oid: str) ->
 _PR_HEAD_LOOKUP_LIMIT = 10
 
 
+#: The terminal PR states a head-OID lookup may be gated on. OPEN is never one:
+#: an open PR is live work, so no destructive caller may be handed its head.
+_PR_HEAD_LOOKUP_STATES = frozenset({"MERGED", "CLOSED"})
+
+
 async def _fetch_pr_head_oid(
-    branch: str, repo: str | None = None, rows: list[dict] | None = None
+    branch: str,
+    repo: str | None = None,
+    rows: list[dict] | None = None,
+    *,
+    state: str = "MERGED",
 ) -> str | None:
-    """Fetch the headRefOid of the PR for *branch* -- FRESH and MERGED-gated.
+    """Fetch the headRefOid of the PR for *branch* -- FRESH and *state*-gated.
+
+    *state* is the terminal state the caller's verdict rests on: ``MERGED``
+    (the default, every removal path) or ``CLOSED`` (the closed-unmerged prune
+    preview, which binds its verdict to the head of the CLOSED PR it found).
+    Every property below holds for both; only the state the returned OID must
+    come from differs.
 
     Destructive callers (prune/removal) rely on this as the authoritative
     check, so three properties must hold:
@@ -207,9 +223,10 @@ async def _fetch_pr_head_oid(
       (b) STATE AND HEAD OID FROM THE SAME RESPONSE -- both come out of one
           JSON row (``gh pr list``, or the batch), so the OID always describes
           the PR whose state was checked, never a different fetch.
-      (c) NON-MERGED RETURNS None -- a branch name reused for new work resolves
-          to an OPEN PR, so its worktree is never authorized for removal on the
-          strength of a stale MERGED verdict.
+      (c) ANY OTHER STATE RETURNS None -- a branch name reused for new work
+          resolves to an OPEN PR, so its worktree is never authorized for
+          removal on the strength of a stale MERGED (or CLOSED) verdict, and a
+          *state* other than MERGED or CLOSED is refused outright.
 
     ``gh pr list --head <branch> --state all`` is the query because it still
     finds a merged PR and its head OID after the head branch is deleted (the
@@ -229,6 +246,8 @@ async def _fetch_pr_head_oid(
     lookup refuses rather than rule on a possibly-truncated view. A head with
     that many PRs does not occur in practice.
     """
+    if state not in _PR_HEAD_LOOKUP_STATES:
+        return None
     owner_repo = repo or await _get_owner_repo()
     if not owner_repo or not branch:
         return None
@@ -272,8 +291,10 @@ async def _fetch_pr_head_oid(
     # does not describe -- refuse rather than authorize removal.
     if any(pr.get("state") == "OPEN" for pr in prs):
         return None
+    # gh sorts newest first, so with several PRs in *state* the newest one's
+    # head is returned; the caller's containment check still has to pass.
     for pr in prs:
-        if pr.get("state") == "MERGED":
+        if pr.get("state") == state:
             return pr.get("headRefOid")
     return None
 
@@ -1013,10 +1034,10 @@ def _dir_size_bytes(path: str) -> int | None:
     junction could make the walk recurse forever (there is no cycle guard or
     timeout on this walk otherwise), or walk through an ancestor-style
     junction's target -- e.g. one pointing at a network share -- resolving paths
-    and authenticating as this process. A hard-linked FILE is still counted
-    once via the ``(st_dev, st_ino)`` dedup below. Any unreadable subtree is
-    skipped rather than aborting the measurement; only a root that is not a
-    directory at all is unmeasurable and reports None.
+    and authenticating as this process. A hard-linked FILE is counted once via
+    the ``(st_dev, st_ino)`` dedup below (identity from ``os.lstat`` on Windows),
+    unless no identity can be read. An unreadable subtree is skipped; only a root
+    that is not a directory at all is unmeasurable and reports None.
 
     Returns APPARENT size, where ``du`` reports ALLOCATED blocks, so the two can
     differ by the slack of the last block per file. That is acceptable for a
@@ -1037,13 +1058,7 @@ def _dir_size_bytes(path: str) -> int | None:
         for entry in entries:
             try:
                 if entry.is_dir(follow_symlinks=False):
-                    # A junction is a reparse point, not a symlink, so
-                    # follow_symlinks=False alone does not exclude it --
-                    # is_dir() still reports True and a naive push would walk
-                    # THROUGH the junction's target with no cycle guard and
-                    # no timeout on this walk. is_link_or_junction() checks
-                    # the reparse tag directly, so it catches what
-                    # follow_symlinks cannot.
+                    # is_dir() is True for a junction; this reads its reparse tag.
                     if is_link_or_junction(entry.path):
                         continue
                     stack.append(entry.path)
@@ -1051,12 +1066,17 @@ def _dir_size_bytes(path: str) -> int | None:
                 st = entry.stat(follow_symlinks=False)
             except OSError:
                 continue
+            size = st.st_size  # the cached size, as main counts it
+            if not st.st_ino and not st.st_nlink:  # Windows' cached stat zeroes all three
+                with contextlib.suppress(OSError):  # only the dedup is lost
+                    found = os.lstat(entry.path)
+                    st = found if found.st_ino else st  # no inode, no identity: count it
             if st.st_nlink > 1:
                 key = (st.st_dev, st.st_ino)
                 if key in seen:
                     continue
                 seen.add(key)
-            total += st.st_size
+            total += size
     return total
 
 

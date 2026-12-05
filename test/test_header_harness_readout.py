@@ -11,6 +11,7 @@ kept rendering a Kiro balance nobody was spending.
 
 from __future__ import annotations
 
+import asyncio
 import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -181,11 +182,17 @@ class TestUsageEndpointGate:
         # not merely coexist with it.
         sessions_mod._usage_cache = {"credits_used": 117.0, "credits_plan": 10.0}
         sessions_mod._usage_cache_ts = time.time() - (sessions_mod._USAGE_REFRESH_SECS + 1)
+        request = self._request(backend)
+        # The GET schedules ``_fetch_usage_then_alert`` as a background task; patch
+        # that entry point and drain the task so "refreshed" is observed, not raced.
         with (
             patch.object(sessions_mod, "reject_if_kiro_unverified", AsyncMock(return_value=None)),
-            patch.object(sessions_mod, "_fetch_usage_bg", AsyncMock()) as fetch,
+            patch.object(sessions_mod, "_fetch_usage_then_alert", AsyncMock()) as fetch,
         ):
-            resp = await sessions_mod.api_sessions_usage(self._request(backend))
+            resp = await sessions_mod.api_sessions_usage(request)
+            pending = set(request.app["state"]._background_tasks)
+            if pending:
+                await asyncio.wait_for(asyncio.gather(*pending), timeout=30)
         return resp, fetch
 
     @pytest.mark.asyncio

@@ -38,12 +38,14 @@ from dashboard_approval_helpers import (
     _set_stream,
 )
 
+from kiro_crew.config.loader import KiroCrewConfig
 from kiro_crew.dashboard import session_control, session_deliver
 from kiro_crew.dashboard.chat import _run_chat
 from kiro_crew.dashboard.deny_override import (
     DENY_OVERRIDE_META_KEY,
     deny_key_family,
     deny_key_note_label,
+    deny_override_enabled,
     override_decision,
     override_offer_key,
     slot_deny_waivers,
@@ -244,6 +246,7 @@ _SELF_GUARD_COMMANDS = [
     "kirocrew gateway restart",
     "kirocrew cloud destroy",
     "kirocrew skills authority-retire",
+    "kirocrew cron remove job-1",
 ]
 
 
@@ -492,6 +495,45 @@ class TestDashboardOverrideCard:
         assert slot._deny_waivers == set()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("mode", ["normal", "yolo"])
+    async def test_an_unanswered_card_names_the_rule_not_yolo(self, tmp_path, monkeypatch, mode):
+        """The override card is left unanswered past a 0.05 s window, with and without
+        YOLO on; its timeout card names the matched rule and does not advise YOLO mode,
+        since only the owner's click approves an override card."""
+        _no_pins(monkeypatch)
+        state, client = _make_state(tmp_path, context_builder=_scripted_gate([_RM_ROOT]))
+        state.approval_timeout_for = MagicMock(return_value=0.05)
+        slot = _make_slot()
+        if mode == "yolo":
+            state.enable_yolo()
+        _set_stream(client, _stream())
+
+        with _patch_stats():
+            await finished(
+                _run_chat(
+                    state,
+                    slot,
+                    "hello",
+                    _directive_user_origin=True,
+                    _directive_owner_origin=True,
+                ),
+                "the chat turn completing",
+            )
+
+        assert _permission_rows(slot), f"{mode}: no override card was shown"
+        client.approve_tool.assert_not_called()
+        [card] = [
+            m["content"]
+            for m in slot.messages
+            if m.get("role") == "error" and "nothing came back within" in m["content"]
+        ]
+        assert "turn on YOLO mode" not in card
+        assert (
+            f"YOLO mode does not cover this call: it matched the security rule "
+            f"{deny_key_note_label(_RM_ROOT)}, which only you can allow." in card
+        )
+
+    @pytest.mark.asyncio
     async def test_an_override_card_gets_no_chat_app_buttons(self, tmp_path, monkeypatch):
         # A plain Approve from a chat app refuses an override card's call, so the
         # bridged note must not offer one: the dashboard alone answers it.
@@ -631,6 +673,130 @@ class TestDashboardOverrideCard:
         assert pre_inputs == [{"command": "touch notes.txt"}, {"command": "rm -rf /"}]
         assert client.approve_tool.call_count == 2
         client.reject_tool.assert_not_called()
+
+
+class TestPlainPromptTimeoutUnderYolo:
+    @pytest.mark.asyncio
+    async def test_a_prompt_yolo_does_not_reach_is_not_told_to_turn_yolo_on(
+        self, tmp_path, monkeypatch
+    ):
+        """A ``gateway --approval yolo`` grant is active but the slot is linked to a
+        Slack thread, so the grant does not reach it: a plain prompt left unanswered
+        past a 0.05 s window gets a card saying YOLO mode does not cover the call,
+        not advice to turn YOLO mode on."""
+        from kiro_crew.safety_override_grant import SafetyOverride
+
+        _no_pins(monkeypatch)
+        monkeypatch.setattr(SafetyOverride, "is_cli_launch", property(lambda _self: True))
+        cb = MagicMock()
+        cb.hooks.on_tool_call.return_value = ToolHookResult.allow()
+        cb.build_message.return_value = ("hello", None)
+        state, client = _make_state(tmp_path, context_builder=cb)
+        state.approval_timeout_for = MagicMock(return_value=0.05)
+        state.enable_yolo()
+        slot = _make_slot()
+        slot.linked_session_key = "slack:1793.1"
+        assert state.is_yolo_active() and not state.yolo_reaches(slot)
+        _set_stream(
+            client,
+            _stream(_shell_event(title="Running: ls", tool_input=json.dumps({"command": "ls"}))),
+        )
+
+        with _patch_stats():
+            await finished(_run_chat(state, slot, "hello"), "the chat turn completing")
+
+        assert _permission_rows(slot), "the prompt never reached the card"
+        client.approve_tool.assert_not_called()
+        [card] = [
+            m["content"]
+            for m in slot.messages
+            if m.get("role") == "error" and "nothing came back within" in m["content"]
+        ]
+        assert "turn on YOLO mode" not in card
+        assert card.endswith(
+            "approve the prompt when it appears. YOLO mode does not cover this call."
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_prompt_under_a_policy_without_yolo_is_not_told_to_turn_yolo_on(
+        self, tmp_path, monkeypatch
+    ):
+        """Policy does not permit YOLO mode, so a plain prompt left unanswered past a
+        0.05 s window gets a card saying YOLO mode does not cover the call."""
+        from kiro_crew import safety_override_grant
+
+        _no_pins(monkeypatch)
+        monkeypatch.setattr(safety_override_grant, "_yolo_policy_resolved", True)
+        monkeypatch.setattr(safety_override_grant, "_yolo_policy_permitted", False)
+        cb = MagicMock()
+        cb.hooks.on_tool_call.return_value = ToolHookResult.allow()
+        cb.build_message.return_value = ("hello", None)
+        state, client = _make_state(tmp_path, context_builder=cb)
+        state.approval_timeout_for = MagicMock(return_value=0.05)
+        slot = _make_slot()
+        assert not state.is_yolo_active()
+        _set_stream(
+            client,
+            _stream(_shell_event(title="Running: ls", tool_input=json.dumps({"command": "ls"}))),
+        )
+
+        with _patch_stats():
+            await finished(_run_chat(state, slot, "hello"), "the chat turn completing")
+
+        assert _permission_rows(slot), "the prompt never reached the card"
+        client.approve_tool.assert_not_called()
+        [card] = [
+            m["content"]
+            for m in slot.messages
+            if m.get("role") == "error" and "nothing came back within" in m["content"]
+        ]
+        assert "turn on YOLO mode" not in card
+        assert card.endswith(
+            "approve the prompt when it appears. YOLO mode does not cover this call."
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("source", ["held_bot_limit", "org_web_ask"])
+    async def test_a_prompt_no_auto_approve_answers_is_not_told_to_turn_yolo_on(
+        self, tmp_path, monkeypatch, source
+    ):
+        """YOLO mode is off, but the call falls under a held Bot limit or an
+        organisation's web ``ask``, which YOLO never answers: a plain prompt left
+        unanswered past a 0.05 s window gets a card saying YOLO mode does not cover
+        the call."""
+        from kiro_crew import mate_held_rules, web_ask_rule
+
+        _no_pins(monkeypatch)
+        if source == "held_bot_limit":
+            monkeypatch.setattr(mate_held_rules, "held_for", lambda *_a, **_k: ["no shell"])
+        else:
+            monkeypatch.setattr(web_ask_rule, "needs_person", lambda _event: "web_fetch")
+        cb = MagicMock()
+        cb.hooks.on_tool_call.return_value = ToolHookResult.allow()
+        cb.build_message.return_value = ("hello", None)
+        state, client = _make_state(tmp_path, context_builder=cb)
+        state.approval_timeout_for = MagicMock(return_value=0.05)
+        slot = _make_slot()
+        assert not state.is_yolo_active()
+        _set_stream(
+            client,
+            _stream(_shell_event(title="Running: ls", tool_input=json.dumps({"command": "ls"}))),
+        )
+
+        with _patch_stats():
+            await finished(_run_chat(state, slot, "hello"), "the chat turn completing")
+
+        assert _permission_rows(slot), f"{source}: the prompt never reached the card"
+        client.approve_tool.assert_not_called()
+        [card] = [
+            m["content"]
+            for m in slot.messages
+            if m.get("role") == "error" and "nothing came back within" in m["content"]
+        ]
+        assert "turn on YOLO mode" not in card
+        assert card.endswith(
+            "approve the prompt when it appears. YOLO mode does not cover this call."
+        )
 
 
 class TestDenyKeyFamily:
@@ -940,7 +1106,7 @@ class TestBackendAllowlist:
         direct = ACP_BACKENDS_DIRECT_CLIENT_CHILD_CALLS_MARKED
         shared = ACP_BACKENDS_SHARED_RUNTIME_CHILD_CALLS_MARKED
         assert direct == {ACP_BACKEND_KIRO, ACP_BACKEND_CLAUDE}
-        assert shared == {ACP_BACKEND_KIRO, ACP_BACKEND_KAS}
+        assert shared == {ACP_BACKEND_KIRO, ACP_BACKEND_KAS, ACP_BACKEND_CLAUDE}
         for verified in (direct, shared):
             assert not child_calls_marked(ACP_BACKEND_CODEX, verified)
             # Unknown and unreadable backends fail closed.
@@ -949,7 +1115,7 @@ class TestBackendAllowlist:
             assert not child_calls_marked(MagicMock(), verified)
 
     @pytest.mark.parametrize(
-        "backend, marked", [("", True), ("kas", True), ("codex", False), ("claude", False)]
+        "backend, marked", [("", True), ("kas", True), ("codex", False), ("claude", True)]
     )
     def test_the_shared_runtime_stamps_the_mark(self, backend, marked):
         handle = TestNativeKasChild._handle()
@@ -1051,6 +1217,21 @@ class TestOverlayNeverWaived:
         other = ToolHookResult.deny(f"{DENY_REASON_PREFIX}{_RM_ROOT}")
         other.tier = "deny-rules"
         assert override_offer_key(other, _make_slot(), _shell_event()) == _RM_ROOT
+
+    def test_no_card_is_offered_for_the_substitution_depth_cap(self, monkeypatch):
+        from kiro_crew.dashboard.deny_override import override_offer_key
+
+        _no_pins(monkeypatch)
+        command = 'echo "$(' * 33 + "true" + ')"' * 33
+        reason = is_denied(command)
+        key = deny_reason_key(reason or "")
+        assert key == "substitution nesting deeper than 32"
+        assert deny_key_is_self_guard(key)
+        verdict = ToolHookResult.deny(reason)
+        verdict.tier = "deny-rules"
+        assert override_offer_key(verdict, _make_slot(), _shell_event()) is None
+        # A waiver naming the key, however it arrived, still refuses.
+        assert is_denied(command, waived=frozenset({key})) == reason
 
     def test_an_unreadable_overlay_offers_nothing(self, monkeypatch):
         from kiro_crew.dashboard.deny_override import override_offer_key
@@ -1257,6 +1438,115 @@ class TestSessionScope:
         client.approve_tool.assert_not_called()
         assert _permission_rows(slot) == []
         assert "deny_waivers" not in cb.hooks.on_tool_call.call_args.kwargs
+
+
+def _set_deny_override(monkeypatch, enabled: bool) -> KiroCrewConfig:
+    """Make every ``KiroCrewConfig.load()`` return a config with ``agent.deny_override`` *enabled*."""
+    cfg = KiroCrewConfig()
+    cfg.agent.deny_override = enabled
+    monkeypatch.setattr(KiroCrewConfig, "load", staticmethod(lambda *a, **k: cfg))
+    return cfg
+
+
+class TestOperatorOptOut:
+    """``agent.deny_override`` off: every deny-rules refusal is final, as before the card."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("mode", ["normal", "trust", "yolo"])
+    async def test_off_refuses_at_once_with_no_card(self, tmp_path, monkeypatch, mode):
+        _no_pins(monkeypatch)
+        _set_deny_override(monkeypatch, False)
+        state, client = _make_state(tmp_path, context_builder=_scripted_gate([_RM_ROOT]))
+        slot = _make_slot(trust=(mode == "trust"))
+        if mode == "yolo":
+            state.enable_yolo()
+        _set_stream(client, _stream())
+
+        with _patch_stats():
+            await finished(
+                _run_chat(
+                    state,
+                    slot,
+                    "hello",
+                    _directive_user_origin=True,
+                    _directive_owner_origin=True,
+                ),
+                "the chat turn completing",
+            )
+
+        assert _permission_rows(slot) == []
+        client.approve_tool.assert_not_called()
+        client.reject_tool.assert_called_once()
+        assert any(_RM_ROOT in (m.get("content") or "") for m in slot.messages)
+
+    def test_off_hides_session_overrides_and_on_brings_them_back(self, monkeypatch):
+        slot = _make_slot()
+        slot._deny_waivers.add(_RM_ROOT)
+        cfg = _set_deny_override(monkeypatch, False)
+        assert slot_may_override(slot, _shell_event()) is False
+        assert slot_deny_waivers(slot, _shell_event()) == frozenset()
+
+        cfg.agent.deny_override = True
+        assert slot_deny_waivers(slot, _shell_event()) == frozenset({_RM_ROOT})
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("answer", ["deny_override_once", "deny_override_session"])
+    async def test_a_card_showing_when_turned_off_cannot_grant(self, tmp_path, monkeypatch, answer):
+        import asyncio
+
+        _no_pins(monkeypatch)
+        cfg = _set_deny_override(monkeypatch, True)
+        state, client = _make_state(tmp_path, context_builder=_scripted_gate([_RM_ROOT]))
+        slot = _make_slot()
+        _set_stream(client, _stream())
+
+        def _turn_off():
+            cfg.agent.deny_override = False
+
+        task = asyncio.create_task(_answer_approval(slot, "req-1", answer, before_answer=_turn_off))
+        try:
+            with _patch_stats():
+                await finished(
+                    _run_chat(
+                        state,
+                        slot,
+                        "hello",
+                        _directive_user_origin=True,
+                        _directive_owner_origin=True,
+                    ),
+                    "the chat turn completing",
+                )
+            await await_until(task, what="the override card being answered")
+        finally:
+            await _drain(task)
+
+        assert len(_permission_rows(slot)) == 1
+        client.approve_tool.assert_not_called()
+        client.reject_tool.assert_called_once()
+        assert slot._deny_waivers == set()
+
+    def test_unreadable_config_offers_nothing(self, monkeypatch):
+        def _boom(*_a, **_k):
+            raise OSError("config unreadable")
+
+        monkeypatch.setattr(KiroCrewConfig, "load", staticmethod(_boom))
+        assert deny_override_enabled() is False
+        assert slot_may_override(_make_slot(), _shell_event()) is False
+
+    @pytest.mark.parametrize(
+        "degraded",
+        [{"agent"}, {"*", "*config.json"}, {"*", "*config.local.json"}],
+        ids=["agent_section", "base_file", "overlay_file"],
+    )
+    def test_a_degraded_load_offers_nothing(self, monkeypatch, degraded):
+        # A discarded section loads the default true in place of the operator's false.
+        cfg = KiroCrewConfig(_degraded_sections=frozenset(degraded))
+        assert cfg.agent.deny_override is True
+        monkeypatch.setattr(KiroCrewConfig, "load", staticmethod(lambda *a, **k: cfg))
+        slot = _make_slot()
+        slot._deny_waivers.add(_RM_ROOT)
+        assert deny_override_enabled() is False
+        assert slot_deny_waivers(slot, _shell_event()) == frozenset()
 
 
 # ── The approve route ──

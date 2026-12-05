@@ -13,18 +13,19 @@ from typing import TYPE_CHECKING, Any
 
 from aiohttp import web
 
-from kiro_crew.apps.manager import TASK_RUNNER_APP, TASK_RUNNER_DISABLED_MESSAGE, app_disabled
+from kiro_crew.config.fields import _coerce_bool
 from kiro_crew.constants import DENY_CAUSE_SURFACE_POLICY
 from kiro_crew.dashboard.handlers._shared import (
     read_bounded_json,
-    require_owner_dashboard_request,
+    require_owner_for_dashboard_caller,
 )
+from kiro_crew.dashboard.host_sandbox_refusal import plan_error_text
 from kiro_crew.dashboard.request_priority import owner_start_priority
 from kiro_crew.dashboard.slot_ownership import TASK_REVIEW_SLOT_PREFIX, task_review_session_key
 from kiro_crew.dashboard.state import DashboardState
 from kiro_crew.execution_context import ExecutionContext, bind_session_execution
 from kiro_crew.hooks import FileTooLargeError, validate_file_path
-from kiro_crew.llm_helpers import _steer_host_deny, unfinished_turn_error
+from kiro_crew.llm_helpers import RefusalHopText, _steer_host_deny, unfinished_turn_error
 from kiro_crew.messaging.driver import strip_steering_markers
 from kiro_crew.security import (
     is_sensitive_path,
@@ -32,10 +33,12 @@ from kiro_crew.security import (
     redact_credentials,
     redact_exfiltration_urls,
 )
+from kiro_crew.session_directive import strip_quoted_markers
 from kiro_crew.shared_crew.turn_gate import TurnRefused
 from kiro_crew.start_priority import StartPriority
 from kiro_crew.task_planner import plan_to_yaml
 from kiro_crew.taskrunner import WorkflowInitializing
+from kiro_crew.taskrunner_switch import task_runner_off
 from kiro_crew.workflow_memory import capture_admission_execution
 
 if TYPE_CHECKING:
@@ -151,29 +154,15 @@ def _sel():
     return _pkg.sel()
 
 
-async def _require_taskrunner_owner(request: web.Request, operation: str) -> web.Response | None:
-    """Owner gate for the mutating task-runner routes, or ``None`` to proceed.
-
-    Owner identity is a property of a dashboard-user request: ``app == ""`` is
-    the class ``is_owner_dashboard_request`` can rule on at all. The other two
-    caller classes keep the control that already governs them -- an
-    ``X-Internal-Secret`` loopback process (the ``task_run`` MCP tool) reaches
-    here with ``app`` ABSENT, and an app token (the Projects app declares
-    ``/api/taskrunner``) is confined to its manifest's declared paths by
-    ``_enforce_app_scope``.
-    """
-    if request.get("app") != "":
-        return None
-    return await require_owner_dashboard_request(request, operation)
-
-
 async def _task_runner_disabled() -> web.Response | None:
-    """409 while Task Runner is off in Library: a run would have no page to watch or stop it."""
-    if not await asyncio.to_thread(app_disabled, TASK_RUNNER_APP):
+    """409 while Task Runner is turned off (``taskrunner.enabled``, or the ``apps`` policy).
+
+    The code stays ``app_disabled``, the answer every start gave while Task Runner was
+    an app, so a client reading it needs no change.
+    """
+    if (refusal := await asyncio.to_thread(task_runner_off)) is None:
         return None
-    return web.json_response(
-        {"error": TASK_RUNNER_DISABLED_MESSAGE, "code": "app_disabled"}, status=409
-    )
+    return web.json_response({"error": refusal, "code": "app_disabled"}, status=409)
 
 
 async def _gate_auto_approve(
@@ -247,6 +236,10 @@ async def _gate_auto_approve(
 
 async def api_taskrunner_status(request: web.Request) -> web.Response:
     """GET /api/taskrunner — current task runner status."""
+    # Each run's task bodies and lessons are the owner's, as its plan is.
+    denied = await require_owner_for_dashboard_caller(request, "taskrunner.status")
+    if denied is not None:
+        return denied
     state: DashboardState = request.app["state"]
     if not state.task_runner:
         return web.json_response({"running": False, "available": False})
@@ -412,6 +405,7 @@ async def _claim_plan_dir(work_dir: Path) -> tuple[str, Path]:
         try:
             _new_id, task_dir = worker.result()
         except Exception:
+            # The claim failed, so there is no directory to remove.
             pass
         else:
             try:
@@ -452,8 +446,11 @@ async def api_taskrunner_start(request: web.Request) -> web.Response:
 
     Body: ``{"spec": "path/to/file.md"}`` or ``{"spec": "__inline__:# Task content..."}``
     Inline specs are written to a temp file in the work directory.
+    Every step gets the memory group unless the body sends ``"include_memory":
+    false``. ``"memory_default": true`` (sent only by the model's ``task_run``
+    when the call named no include_memory) lets ``agent.subagent_memory`` decide.
     """
-    owner_denied = await _require_taskrunner_owner(request, "taskrunner.start")
+    owner_denied = await require_owner_for_dashboard_caller(request, "taskrunner.start")
     if owner_denied is not None:
         return owner_denied
     state: DashboardState = request.app["state"]
@@ -504,6 +501,9 @@ async def api_taskrunner_start(request: web.Request) -> web.Response:
     from kiro_crew.shared_crew.admission_run_link import link_run
     from kiro_crew.shared_crew.containment import principal_scope
 
+    # Only an explicit false withholds memory; absent, null or any other value keeps it.
+    include_memory = body.get("include_memory") is not False
+    memory_default = body.get("memory_default") is True
     runner = state.task_runner
     run_admission = await admit_background_run(
         request,
@@ -518,6 +518,8 @@ async def api_taskrunner_start(request: web.Request) -> web.Response:
             body.get("workspace_dir", ""),
             body.get("source"),
             body.get("auto_approve") is True,
+            include_memory,
+            memory_default,
         ),
     )
     if run_admission.rejected:
@@ -575,6 +577,8 @@ async def api_taskrunner_start(request: web.Request) -> web.Response:
                 auto_approve=auto_approve,
                 session_key=origin,
                 execution_context=execution,
+                include_memory=include_memory,
+                memory_default=memory_default,
                 **({"input_content": inline_content} if inline_content is not None else {}),
                 **({"task_id": run_id} if run_id else {}),
             )
@@ -622,7 +626,7 @@ async def api_taskrunner_start(request: web.Request) -> web.Response:
 
 async def api_taskrunner_cancel(request: web.Request) -> web.Response:
     """POST /api/taskrunner/cancel — cancel a specific or all running tasks."""
-    owner_denied = await _require_taskrunner_owner(request, "taskrunner.cancel")
+    owner_denied = await require_owner_for_dashboard_caller(request, "taskrunner.cancel")
     if owner_denied is not None:
         return owner_denied
     state: DashboardState = request.app["state"]
@@ -658,7 +662,7 @@ async def api_taskrunner_cancel(request: web.Request) -> web.Response:
 
 async def api_taskrunner_pause(request: web.Request) -> web.Response:
     """POST /api/taskrunner/{task_id}/pause — pause a running task (resumable via execute)."""
-    owner_denied = await _require_taskrunner_owner(request, "taskrunner.pause")
+    owner_denied = await require_owner_for_dashboard_caller(request, "taskrunner.pause")
     if owner_denied is not None:
         return owner_denied
     state: DashboardState = request.app["state"]
@@ -705,7 +709,7 @@ async def api_taskrunner_pause(request: web.Request) -> web.Response:
 
 async def api_taskrunner_delete(request: web.Request) -> web.Response:
     """DELETE /api/taskrunner/{task_id} — remove a finished run."""
-    owner_denied = await _require_taskrunner_owner(request, "taskrunner.delete")
+    owner_denied = await require_owner_for_dashboard_caller(request, "taskrunner.delete")
     if owner_denied is not None:
         return owner_denied
     state: DashboardState = request.app["state"]
@@ -736,7 +740,7 @@ def parse_run_name(value: object) -> tuple[str | None, str | None]:
 
 async def api_taskrunner_rename(request: web.Request) -> web.Response:
     """PATCH /api/taskrunner/{task_id}/name — rename a task run."""
-    owner_denied = await _require_taskrunner_owner(request, "taskrunner.rename")
+    owner_denied = await require_owner_for_dashboard_caller(request, "taskrunner.rename")
     if owner_denied is not None:
         return owner_denied
     state: DashboardState = request.app["state"]
@@ -762,7 +766,7 @@ async def api_taskrunner_rename(request: web.Request) -> web.Response:
 
 async def api_taskrunner_update_task(request: web.Request) -> web.Response:
     """PATCH /api/taskrunner/{task_id}/tasks/{index} — edit a pending task in-place."""
-    owner_denied = await _require_taskrunner_owner(request, "taskrunner.update_task")
+    owner_denied = await require_owner_for_dashboard_caller(request, "taskrunner.update_task")
     if owner_denied is not None:
         return owner_denied
     state: DashboardState = request.app["state"]
@@ -830,7 +834,7 @@ async def _admit_existing_run(
 
 async def api_taskrunner_retry(request: web.Request) -> web.Response:
     """POST /api/taskrunner/{task_id}/retry — retry from a specific step."""
-    owner_denied = await _require_taskrunner_owner(request, "taskrunner.retry")
+    owner_denied = await require_owner_for_dashboard_caller(request, "taskrunner.retry")
     if owner_denied is not None:
         return owner_denied
     state: DashboardState = request.app["state"]
@@ -876,6 +880,9 @@ async def api_taskrunner_retry(request: web.Request) -> web.Response:
 
 async def api_taskrunner_plan_context(request: web.Request) -> web.Response:
     """GET /api/taskrunner/{task_id}/plan-context — return plan text for chat pre-fill."""
+    denied = await require_owner_for_dashboard_caller(request, "taskrunner.plan_context")
+    if denied is not None:
+        return denied
     state: DashboardState = request.app["state"]
     if not state.task_runner:
         return web.json_response({"error": "task runner not available"}, status=400)
@@ -893,6 +900,9 @@ async def api_taskrunner_export_yaml(request: web.Request) -> web.Response:
     Serializes the run's tasks to the ``agents:`` schema so the file round-trips
     back through the "From YAML" import path.
     """
+    denied = await require_owner_for_dashboard_caller(request, "taskrunner.plan_yaml")
+    if denied is not None:
+        return denied
     state: DashboardState = request.app["state"]
     if not state.task_runner:
         return web.json_response({"error": "task runner not available"}, status=400)
@@ -934,7 +944,7 @@ async def api_taskrunner_export_yaml(request: web.Request) -> web.Response:
 
 async def api_taskrunner_to_chat(request: web.Request) -> web.Response:
     """POST /api/taskrunner/{task_id}/to-chat — open task results in a chat slot."""
-    owner_denied = await _require_taskrunner_owner(request, "taskrunner.to_chat")
+    owner_denied = await require_owner_for_dashboard_caller(request, "taskrunner.to_chat")
     if owner_denied is not None:
         return owner_denied
     state: DashboardState = request.app["state"]
@@ -952,6 +962,10 @@ async def api_taskrunner_to_chat(request: web.Request) -> web.Response:
         if not fresh:
             return web.json_response({"ok": True, "slot": slot.key, "task_id": task_id})
         slot.title = f"Plan: {run.task_id}"
+        # Pinned as a reload restores a saved title, so the end of the first turn
+        # does not hand the name to the auto-titler, whose fallback echoes the summary.
+        slot._titled = True
+        slot._title_origin = "user"
         slot.append("user", summary, "msg msg-u")
         from kiro_crew.dashboard.chat import _run_chat  # noqa: F811
 
@@ -983,13 +997,13 @@ async def api_taskrunner_to_chat(request: web.Request) -> web.Response:
     lines.append("\n## Step Results\n")
     for s in run.tasks:
         if s.status == TaskStatus.PASSED:
-            icon = "✅"
+            icon = "Done:"
         elif s.status == TaskStatus.FAILED:
-            icon = "❌"
+            icon = "Error:"
         elif s.status in (TaskStatus.IN_PROGRESS, TaskStatus.REVIEWING):
-            icon = "🔄"
+            icon = "Running:"
         else:
-            icon = "⏭"
+            icon = "Skipped:"
         lines.append(f"{icon} **Step {s.index}: {s.title}**")
         if s.error:
             lines.append(f"  Error: {s.error[:300]}")
@@ -1028,6 +1042,9 @@ async def api_taskrunner_to_chat(request: web.Request) -> web.Response:
         # The open review tab already holds this summary and its turn.
         return web.json_response({"ok": True, "slot": slot.key})
     slot.title = f"Review: {spec_name}"
+    # Pinned like the plan chat's name above.
+    slot._titled = True
+    slot._title_origin = "user"
     slot.append("user", summary, "msg msg-u")
 
     # Auto-trigger LLM response so user doesn't have to send a message
@@ -1047,7 +1064,7 @@ async def api_taskrunner_to_chat(request: web.Request) -> web.Response:
 
 async def api_taskrunner_plan(request: web.Request) -> web.Response:
     """POST /api/taskrunner/plan — decompose input into a plan without executing."""
-    owner_denied = await _require_taskrunner_owner(request, "taskrunner.plan")
+    owner_denied = await require_owner_for_dashboard_caller(request, "taskrunner.plan")
     if owner_denied is not None:
         return owner_denied
     state: DashboardState = request.app["state"]
@@ -1114,9 +1131,8 @@ async def api_taskrunner_plan(request: web.Request) -> web.Response:
     except asyncio.CancelledError:
         return web.json_response({"error": "Planning was cancelled."}, status=400)
     except (FileNotFoundError, PermissionError, FileTooLargeError, ValueError) as exc:
-        # A descriptor-gate refusal or an oversize spec is the caller's problem to
-        # see, not a bare 500: the message names what was withheld.
-        return web.json_response({"error": str(exc)}, status=400)
+        # The caller's to see, not a 500; host detail goes to the machine owner alone.
+        return web.json_response({"error": plan_error_text(request, exc)}, status=400)
     finally:
         state.task_runner._plan_task = None
     return web.json_response(
@@ -1146,7 +1162,7 @@ async def api_taskrunner_plan(request: web.Request) -> web.Response:
 
 async def api_taskrunner_plan_cancel(request: web.Request) -> web.Response:
     """POST /api/taskrunner/plan/cancel — cancel running plan decomposition."""
-    owner_denied = await _require_taskrunner_owner(request, "taskrunner.plan_cancel")
+    owner_denied = await require_owner_for_dashboard_caller(request, "taskrunner.plan_cancel")
     if owner_denied is not None:
         return owner_denied
     state: DashboardState = request.app["state"]
@@ -1168,7 +1184,7 @@ async def api_taskrunner_plan_cancel(request: web.Request) -> web.Response:
 
 async def api_taskrunner_update_plan(request: web.Request) -> web.Response:
     """PUT /api/taskrunner/{task_id}/plan — update steps on a planned run."""
-    owner_denied = await _require_taskrunner_owner(request, "taskrunner.update_plan")
+    owner_denied = await require_owner_for_dashboard_caller(request, "taskrunner.update_plan")
     if owner_denied is not None:
         return owner_denied
     state: DashboardState = request.app["state"]
@@ -1212,7 +1228,7 @@ async def api_taskrunner_update_plan(request: web.Request) -> web.Response:
 
 async def api_taskrunner_execute_plan(request: web.Request) -> web.Response:
     """POST /api/taskrunner/{task_id}/execute — execute a planned run."""
-    owner_denied = await _require_taskrunner_owner(request, "taskrunner.execute")
+    owner_denied = await require_owner_for_dashboard_caller(request, "taskrunner.execute")
     if owner_denied is not None:
         return owner_denied
     state: DashboardState = request.app["state"]
@@ -1226,7 +1242,10 @@ async def api_taskrunner_execute_plan(request: web.Request) -> web.Response:
         return body_err
     assert body is not None  # read_bounded_json returns (dict, None) on success
     agent = body.get("agent", "")
+    # bool("false") is True: the shared reader maps the usual spellings, and any
+    # other value keeps the same truth test as before.
     fresh = body.get("fresh", False)
+    fresh = _coerce_bool(fresh, bool(fresh))
     workspace_dir = body.get("workspace_dir", "")
     # Same provenance gate as /start: an app/proxy-embedded caller cannot mint
     # trust on the resume/execute path either (no source claim here — the run
@@ -1281,7 +1300,7 @@ async def api_taskrunner_execute_plan(request: web.Request) -> web.Response:
 
 async def api_taskrunner_from_chat(request: web.Request) -> web.Response:
     """POST /api/taskrunner/from-chat — create or update a plan from chat-provided steps."""
-    owner_denied = await _require_taskrunner_owner(request, "taskrunner.from_chat")
+    owner_denied = await require_owner_for_dashboard_caller(request, "taskrunner.from_chat")
     if owner_denied is not None:
         return owner_denied
     from kiro_crew.taskrunner import Project  # noqa: F811
@@ -1434,8 +1453,9 @@ async def _run_refine(
         client, _is_new, _resumed = await state.sessions.get_or_create(
             session_key, start_priority=start_priority
         )
-
+        refusal = RefusalHopText()
         async for event in client.stream(prompt):
+            state._refine_text = refusal.fold(event, state._refine_text)
             if event.kind == EVENT_TEXT_CHUNK:
                 state._refine_text += event.text
                 now = _time.monotonic()
@@ -1480,8 +1500,9 @@ async def _run_refine(
         state._refine_error = str(exc)
         state._refine_status = "error"
     finally:
-        # kiro-cli's [STEERING steer-…] ack is protocol: drop it before any await below.
-        state._refine_text = strip_steering_markers(state._refine_text)
+        # kiro-cli's [STEERING steer-…] ack and a quoted directive marker line are
+        # protocol: drop them before any await below.
+        state._refine_text = strip_quoted_markers(strip_steering_markers(state._refine_text))
         state._refine_answer_future = None  # type: ignore[attr-defined]
         state._refine_session_key = ""  # type: ignore[attr-defined]
         try:
@@ -1508,7 +1529,7 @@ async def _run_refine(
 
 async def api_taskrunner_refine(request: web.Request) -> web.Response:
     """POST /api/taskrunner/refine — start background spec generation from user input."""
-    owner_denied = await _require_taskrunner_owner(request, "taskrunner.refine")
+    owner_denied = await require_owner_for_dashboard_caller(request, "taskrunner.refine")
     if owner_denied is not None:
         return owner_denied
     state: DashboardState = request.app["state"]
@@ -1555,6 +1576,9 @@ async def api_taskrunner_refine(request: web.Request) -> web.Response:
 
 async def api_taskrunner_refine_status(request: web.Request) -> web.Response:
     """GET /api/taskrunner/refine — poll refine progress."""
+    denied = await require_owner_for_dashboard_caller(request, "taskrunner.refine_status")
+    if denied is not None:
+        return denied
     state: DashboardState = request.app["state"]
     return web.json_response(
         {
@@ -1569,7 +1593,7 @@ async def api_taskrunner_refine_status(request: web.Request) -> web.Response:
 
 async def api_taskrunner_refine_cancel(request: web.Request) -> web.Response:
     """POST /api/taskrunner/refine/cancel — cancel running refine."""
-    owner_denied = await _require_taskrunner_owner(request, "taskrunner.refine_cancel")
+    owner_denied = await require_owner_for_dashboard_caller(request, "taskrunner.refine_cancel")
     if owner_denied is not None:
         return owner_denied
     state: DashboardState = request.app["state"]
@@ -1580,7 +1604,7 @@ async def api_taskrunner_refine_cancel(request: web.Request) -> web.Response:
 
 async def api_taskrunner_refine_answer(request: web.Request) -> web.Response:
     """POST /api/taskrunner/refine/answer — answer a clarifying question."""
-    owner_denied = await _require_taskrunner_owner(request, "taskrunner.refine_answer")
+    owner_denied = await require_owner_for_dashboard_caller(request, "taskrunner.refine_answer")
     if owner_denied is not None:
         return owner_denied
     state: DashboardState = request.app["state"]

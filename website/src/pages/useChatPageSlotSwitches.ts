@@ -12,6 +12,8 @@ import { markChallengeAutoSend } from '../utils/channelChallengeSend'
 import { PREFILL_STORAGE_KEY, writePrefill } from '../utils/navIntent'
 import { errMessage } from '../utils/thunkError'
 import { showTranscriptForkFailure } from '../utils/forkFailure'
+import type { PrivateForkMemoryMode } from '../utils/forkMemoryModes'
+import { withReason } from '../i18n/format'
 import { i18nT } from '../i18n/t'
 import type { FollowupStartMode } from '../components/FollowUpCard'
 import { fetchDashboardConfig } from '../api/dashboardConfigQuery'
@@ -25,6 +27,7 @@ interface ForkSessionOptions {
 /**
  * Fork from a transcript row: reads whether a tail fork is offered, forks the slot at that
  * row, and switches to the new session unless the user opened another one meanwhile.
+ * `handleFork` resolves true only when the new session is the open one once the switch lands.
  *
  * Called from ChatPage at the position its statements held, so React registers its effects in the same order.
  */
@@ -36,8 +39,8 @@ export function useForkSession({
   // history; with it off the plain entry already forks with history. A primitive, so it can sit in
   // the transcript renderer's dependency list.
   const forkDirectionChoice = forkCfg?.tail_fork_enabled === true
-  const handleFork = useCallback(async (visibleIndex: number, messageId?: string, explicitDirection?: 'head') => {
-    if (!activeSlot) return
+  const handleFork = useCallback(async (visibleIndex: number, messageId?: string, explicitDirection?: 'head', memoryMode?: PrivateForkMemoryMode): Promise<boolean> => {
+    if (!activeSlot) return false
     let direction: 'head' | 'tail' = 'head' // hoisted so the catch advises the same way
     let control: string | undefined
     // Pending until the child is active or the fork failed (the `finally`), so
@@ -69,7 +72,7 @@ export function useForkSession({
       if (resolvedCfg?.tail_fork_enabled === true) {
         control = i18nT(direction === 'head' ? 'pages.chat.assistantMessage.fork_earlier_messages' : 'pages.chat.assistantMessage.fork_later_messages_only')
       }
-      const result = await dispatch(forkSlot({ slot: activeSlot, atIndex: visibleIndex, messageId, direction })).unwrap()
+      const result = await dispatch(forkSlot({ slot: activeSlot, atIndex: visibleIndex, messageId, direction, ...(memoryMode ? { memoryMode } : {}) })).unwrap()
       if (result.ok) {
         if (forkMayOpen(store.getState(), origin)) {
           const switching = dispatch(switchSlot({ key: result.key, requestSeq: origin.seq }))
@@ -80,6 +83,7 @@ export function useForkSession({
           dispatch(requestSlotFolderOpen({ key: result.key, folder_id: result.folder_id }))
           release()
           await switching
+          return store.getState().chat.activeSlot === result.key
         }
       } else {
         showTranscriptForkFailure(showActionError, result.code, result.error, direction, control)
@@ -90,6 +94,7 @@ export function useForkSession({
     } finally {
       release()
     }
+    return false
   }, [activeSlot, dispatch, forkCfg, showActionError])
   return {
     handleFork, forkDirectionChoice,
@@ -161,8 +166,8 @@ export function useSignedLinkAnchor({
     const token = takeUrlToken()
     if (!token) { tokenConsumingRef.current = false; return }
     const prompt = extractPromptFromToken(token)
-    if (!prompt) { tokenConsumingRef.current = false; return }
-    const { sessionKey, channel, threadTs } = extractSlackContextFromToken(token)
+    const { sessionKey, channel, threadTs, msgTs } = extractSlackContextFromToken(token)
+    if (!prompt && !sessionKey && !(channel && threadTs)) { tokenConsumingRef.current = false; return }
     // Backend session keys are history keys (dashboard:chat-…); the frontend
     // slot key is the bare form.
     const targetSlot = sessionKey ? sessionKey.replace(/^dashboard:/, '') : null
@@ -195,8 +200,12 @@ export function useSignedLinkAnchor({
         // responses flow into Slack. Best-effort; failure just leaves it
         // unlinked.
         if (slotKey && channel && threadTs) {
+          // msgTs lets the server tell a thread reply from a new top-level
+          // message and read the thread's first message for the first turn.
+          // Without msgTs the call is the same three-argument one as before.
           try {
-            await api.slackLink(slotKey, channel, threadTs)
+            if (msgTs) await api.slackLink(slotKey, channel, threadTs, msgTs)
+            else await api.slackLink(slotKey, channel, threadTs)
           } catch (err) {
             // The channel is served by a different agent than this new
             // session: the server refused the link. Do not run the prompt
@@ -219,11 +228,16 @@ export function useSignedLinkAnchor({
       if (slotKey) {
         newSessionRef.current = false
         dispatch(switchSlot(slotKey))
-        safeSetSessionItem(
-          PREFILL_STORAGE_KEY,
-          JSON.stringify({ slotKey, prompt, ts: Date.now() }),
-        )
+        if (prompt) {
+          safeSetSessionItem(
+            PREFILL_STORAGE_KEY,
+            JSON.stringify({ slotKey, prompt, ts: Date.now() }),
+          )
+        }
       }
+      // A long link can omit its prompt while keeping the Slack session route.
+      // Leave the target's draft intact and do not send a replacement message.
+      if (!prompt) return
       // While the switch to `slotKey` has not committed yet, the composer still
       // belongs to the old session and a write here would persist the prompt
       // into ITS draft. The slot-change effect restores the prompt from the
@@ -244,10 +258,6 @@ export function useSignedLinkAnchor({
     })()
   }, []) // eslint-disable-line react-hooks/exhaustive-deps
 }
-
-/** Characters that already close a sentence, Latin and CJK full-width. A
- *  refusal reason ending in one gets no extra full stop before the card's text. */
-const SENTENCE_ENDINGS = ['.', '!', '?', '\u3002', '\uff01', '\uff1f'] as const
 
 interface OpenFollowupSessionOptions {
   mode?: string
@@ -374,14 +384,8 @@ export function useOpenFollowupSession({
     const delivered = await send(item.prompt, slotKey, undefined, true, false, (kind, reason) => { undelivered = kind; refusalReason = reason })
     // The server's own reason (a Shared Crew limit, a policy refusal) goes
     // before the card's recovery text, so the person learns why it was refused
-    // and not only that it was.
-    // `send_failed_with_error` has no closing stop, so one is added to keep the
-    // reason and the recovery text as two sentences.
-    const withReason = (text: string) => {
-      if (!refusalReason) return text
-      const stop = SENTENCE_ENDINGS.some(c => refusalReason!.endsWith(c)) ? '' : '.'
-      return `${refusalReason}${stop} ${text}`
-    }
+    // and not only that it was (`withReason`, shared with the discussion card).
+    const withRefusal = (text: string) => withReason(refusalReason, text)
     // A lost answer is not a refusal: the turn may already be running, so the
     // start goes on as delivered (no retry that could run the prompt twice) and
     // says to check the session instead.
@@ -413,14 +417,14 @@ export function useOpenFollowupSession({
         const discard = await dispatch(deleteSlot({ key: slotKey, discard: true }))
         closed = deleteSlot.fulfilled.match(discard) && !discard.meta.alreadyGone
       }
-      if (closed) throw new Error(withReason(fail.notSent))
+      if (closed) throw new Error(withRefusal(fail.notSent))
       // The session is still there: someone else is using it, or it would not
       // close. On the worktree route it holds the worktree, so a retry would be
       // refused as in use. The item leaves the card (no retry to offer) and a
       // page notice points at the session in the sidebar instead
       // (rfc-followup-start-sends.md, failure table rows 2 and 3).
       if (originSlot) dispatch(dismissFollowupItem({ slot: originSlot, index: originIndex, ts: originTs, item }))
-      reportNotice({ message: withReason(fail.notSentKept), preserveOnSwitch: true })
+      reportNotice({ message: withRefusal(fail.notSentKept), preserveOnSwitch: true })
       return
     }
     // The prompt is running from here on, so this item leaves the card now: left

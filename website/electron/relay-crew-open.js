@@ -13,14 +13,17 @@
  * Answers `{ ok: true }` or `{ ok: false, error: <code> }`, never a token, a
  * Crew URL or an expiry. Log lines name the endpoint and the outcome only.
  *
- * When any renewal stops on SIGNED_OUT (the gateway reads the Kiro sign-in on
- * every mint), every renewal stops and every relay Crew window closes. This is
- * noticed at the next renewal, not at the moment of sign-out.
+ * Sign out and Switch account in this dashboard call `closeAll` through the
+ * preload, so every renewal stops and every relay Crew window closes at once.
+ * A sign-out anywhere else (kiro-cli, another window, a vault change) is caught
+ * at the next renewal: when any renewal stops on SIGNED_OUT (the gateway reads
+ * the Kiro sign-in on every mint), everything closes the same way.
  *
- * An account switch is caught per window: each window keeps the gateway's
+ * An account switch is caught by any page: each one keeps the gateway's
  * non-secret sign-in marker from its first grant and sends it on every
  * renewal. The gateway refuses SIGN_IN_CHANGED when the vault now holds
- * another account, and that one window closes at its own next renewal.
+ * another account, and since the account is the whole app's, every relay
+ * Crew closes then, as on a sign-out.
  *
  * A window stops waiting for its Crew, and shows a notice in place of the
  * Crew's page, when renewal stops on CREW_OFFLINE or CREW_ACCESS_NOT_GRANTED,
@@ -39,8 +42,19 @@ const { NOTICE, NOTICE_FOR_CODE, noticeText } = require("./relay-crew-notice");
 // refused this shell's secret, which rotates per gateway start) backs off.
 const RENEWAL_CODE = Object.freeze({ RELAY_VIEWER_OFF: "NOT_SET_UP", UNAVAILABLE: "UNREACHABLE" });
 
-function createRelayCrewOpener({ requestToken, openWindow, createRenewal, createTokenHolder, log }) {
-  // endpointId -> { win, holder, renewal } for each open window.
+// Main to the opening dashboard: `{ endpointId, type: "chord", index }`,
+// `{ endpointId, type: "theme", dark }` (dark: true, false or null),
+// `{ endpointId, type: "header", header }` (header: true or false, whether the pane's page
+// drew its own header), `{ endpointId, type: "loaded" }` or `{ endpointId, type: "closed" }`.
+// preload.js's `onPaneEvent` listens.
+const PANE_EVENT = "relay-crew:pane-event";
+
+// `openPane` puts the Crew in the main window instead of a window of its own
+// (the pane in relay-crew-window.js); `open` uses it only when handed a
+// pane. Its handle has the window's shape, so everything below serves both.
+function createRelayCrewOpener({ requestToken, openWindow, openPane, createRenewal, createTokenHolder, partitionCleared, log }) {
+  // endpointId -> { win, holder, renewal, crew, dashboard } for each open
+  // window or pane; `dashboard` is set for a pane only.
   const windows = new Map();
   const opening = new Map();
   const say = (endpointId, outcome) => {
@@ -58,6 +72,7 @@ function createRelayCrewOpener({ requestToken, openWindow, createRenewal, create
       const answer = await requestToken(endpointId, crew.signInMarker || null);
       if (answer && answer.ok) {
         crew.crewUrl = answer.crewUrl;
+        crew.relayDomain = answer.relayDomain;
         crew.name = answer.name;
         if (!crew.signInMarker && answer.signInMarker) crew.signInMarker = answer.signInMarker;
         return answer.grant;
@@ -68,9 +83,7 @@ function createRelayCrewOpener({ requestToken, openWindow, createRenewal, create
     };
     const onOutcome = (o) => {
       if (!o || o.stopped !== true) return;
-      if (o.code === "SIGNED_OUT") closeAll("SIGNED_OUT");
-      // An account switch closes only the window this renewal drives.
-      if (o.code === "SIGN_IN_CHANGED") closeOne(endpointId, renewal, "SIGN_IN_CHANGED");
+      if (o.code === "SIGNED_OUT" || o.code === "SIGN_IN_CHANGED") closeAll(o.code);
       const kind = NOTICE_FOR_CODE[o.code];
       if (kind) {
         const entry = windows.get(endpointId);
@@ -100,15 +113,6 @@ function createRelayCrewOpener({ requestToken, openWindow, createRenewal, create
     }
   }
 
-  // Close one window, only while `renewal` still drives it. Its close
-  // listener removes the entry.
-  function closeOne(endpointId, renewal, reason) {
-    const entry = windows.get(endpointId);
-    if (!entry || entry.renewal !== renewal) return;
-    try { entry.win.close(); } catch { /* already gone */ }
-    say(endpointId, `closed (${reason})`);
-  }
-
   // Replace the Crew's page with a notice. The name is the Crew's own, shown
   // only in the window and never logged.
   function showNotice(endpointId, entry, kind) {
@@ -122,16 +126,18 @@ function createRelayCrewOpener({ requestToken, openWindow, createRenewal, create
     entry.win.onVisibilityChange((hidden) => entry.renewal.setHidden(hidden));
   }
 
-  async function openNew(endpointId) {
+  async function openNew(endpointId, pane) {
     const holder = createTokenHolder();
-    const crew = { crewUrl: "", name: "", signInMarker: null };
+    const crew = { crewUrl: "", relayDomain: "", name: "", signInMarker: null };
     const at = epoch;
     const { renewal, error } = await startRenewal(endpointId, holder, crew);
     if (!renewal) {
       say(endpointId, error);
       return { ok: false, error };
     }
-    // Everything closed while the mint was in flight: open nothing.
+    // The last page of this Crew may still be wiping its partition.
+    if (partitionCleared) await partitionCleared(endpointId);
+    // Everything closed while the mint or the wipe was in flight: open nothing.
     if (epoch !== at) {
       renewal.stop();
       say(endpointId, "UNAVAILABLE");
@@ -139,9 +145,37 @@ function createRelayCrewOpener({ requestToken, openWindow, createRenewal, create
     }
     let win;
     try {
-      win = openWindow({ endpointId, crewUrl: crew.crewUrl, title: crew.name, getToken: holder.current });
+      const opts = { endpointId, crewUrl: crew.crewUrl, relayDomain: crew.relayDomain, title: crew.name, getToken: holder.current };
+      win = pane
+        ? openPane({
+          ...opts,
+          parent: pane.parent,
+          dashboard: pane.dashboard,
+          bounds: pane.bounds,
+          // The dashboard asked for the Crew's page to draw its own header.
+          ownHeader: pane.ownHeader === true,
+          menuReload: (o) => reloadCrew(endpointId, o),
+        })
+        : openWindow(opts);
       wire({ win, renewal });
       win.onClosed(() => { if (windows.get(endpointId)?.win === win) windows.delete(endpointId); });
+      // A pane's switch chord and its close go to the dashboard that opened it,
+      // and to nothing else: the pane's own page has no preload to hear them.
+      if (pane) {
+        const tell = (event) => {
+          try {
+            const wc = pane.dashboard.webContents;
+            if (!wc.isDestroyed()) wc.send(PANE_EVENT, { endpointId, ...event });
+          } catch { /* mid-teardown */ }
+        };
+        win.onChord((index) => tell({ type: "chord", index }));
+        if (win.onThemeDark) win.onThemeDark((dark) => tell({ type: "theme", dark }));
+        if (win.onLoaded) win.onLoaded(() => tell({ type: "loaded" }));
+        // A boolean and nothing else: the page is not trusted, and this only lets the
+        // dashboard's own bar keep to its tab strip above this pane.
+        if (win.onHeaderDrawn) win.onHeaderDrawn((drawn) => tell({ type: "header", header: drawn === true }));
+        win.onClosed(() => tell({ type: "closed" }));
+      }
       // Registered once per window, not in wire(): a restart re-wires the same window.
       win.onUnreachable(() => {
         const entry = windows.get(endpointId);
@@ -161,7 +195,7 @@ function createRelayCrewOpener({ requestToken, openWindow, createRenewal, create
       say(endpointId, "UNAVAILABLE");
       return { ok: false, error: "UNAVAILABLE" };
     }
-    windows.set(endpointId, { win, holder, renewal, crew });
+    windows.set(endpointId, { win, holder, renewal, crew, dashboard: pane ? pane.dashboard : null });
     say(endpointId, "opened");
     return { ok: true };
   }
@@ -171,16 +205,15 @@ function createRelayCrewOpener({ requestToken, openWindow, createRenewal, create
   // and reload. A refusal answers its code and leaves the window as it is,
   // except that a refusal with a notice of its own shows it, and a notice
   // already up is shown again so Check again visibly tried.
-  async function restart(endpointId, entry) {
+  async function restart(endpointId, entry, { ignoreCache = false } = {}) {
     // The same window, so the same sign-in: its first mint sends its marker.
     const crew = { signInMarker: entry.crew ? entry.crew.signInMarker : null };
     const { renewal, error } = await startRenewal(endpointId, entry.holder, crew);
     if (!renewal) {
-      // The account changed since the window opened: close it, and the next
-      // click opens as the new account.
-      if (error === "SIGN_IN_CHANGED" && windows.get(endpointId) === entry) {
-        try { entry.win.close(); } catch { /* already gone */ }
-        say(endpointId, "closed (SIGN_IN_CHANGED)");
+      // The account changed since the page opened: every page closes, and the
+      // next click opens as the new account.
+      if (error === "SIGN_IN_CHANGED") {
+        if (windows.get(endpointId) === entry) closeAll("SIGN_IN_CHANGED");
         return { ok: false, error };
       }
       say(endpointId, error);
@@ -202,7 +235,8 @@ function createRelayCrewOpener({ requestToken, openWindow, createRenewal, create
     entry.crew = crew;
     entry.notice = null;
     wire(entry);
-    entry.win.reload();
+    entry.win.reload({ ignoreCache });
+    // A window of its own comes forward; a pane's tab is the dashboard's to show.
     entry.win.focus();
     say(endpointId, "renewed");
     return { ok: true };
@@ -217,17 +251,61 @@ function createRelayCrewOpener({ requestToken, openWindow, createRenewal, create
     return pending;
   }
 
+  // Reload a Crew's page from the app menu. A stopped renewal (a notice up,
+  // or access lost) mints first, as Check again does, so the page never loads
+  // with no token; a refusal shows the notice again.
+  function reloadCrew(endpointId, { ignoreCache = false } = {}) {
+    const entry = windows.get(endpointId);
+    if (!entry || entry.win.isClosed()) return Promise.resolve({ ok: false, error: "UNAVAILABLE" });
+    if (entry.renewal.isStopped()) return once(endpointId, () => restart(endpointId, entry, { ignoreCache }));
+    entry.win.reload({ ignoreCache });
+    say(endpointId, "reloaded");
+    return Promise.resolve({ ok: true });
+  }
+
+  // `pane` is `{ parent, dashboard, bounds }`, resolved by main, or absent
+  // for a window of its own. A Crew already open stays where it is.
+  function openOrFocus(endpointId, pane) {
+    const existing = windows.get(endpointId);
+    if (existing && !existing.win.isClosed()) {
+      if (existing.renewal.isStopped()) return once(endpointId, () => restart(endpointId, existing));
+      // A window left on the relay's error page loads the Crew again, so
+      // choosing it in the switcher recovers it instead of only raising it.
+      const stale = typeof existing.win.showsError === "function" && existing.win.showsError();
+      if (stale) existing.win.reload();
+      existing.win.focus();
+      say(endpointId, stale ? "reloaded" : "focused");
+      return Promise.resolve({ ok: true });
+    }
+    return once(endpointId, () => openNew(endpointId, pane || null));
+  }
+
   return {
-    async open(endpointId) {
+    closeAll,
+    async open(endpointId, pane) {
+      if (!isEndpointId(endpointId)) return { ok: false, error: "INVALID_ENDPOINT" };
+      const res = await openOrFocus(endpointId, pane);
+      // A pane asked for, but what answered is a window of its own (focused,
+      // restarted, or an open already in flight): no pane exists, so the
+      // dashboard must not show a tab for it.
+      return pane && res.ok && !windows.get(endpointId)?.dashboard ? { ...res, window: true } : res;
+    },
+    // Load a Crew's pane in the background, for the warm set: only a Crew with no
+    // window, no pane and no open in flight, so it never raises, reloads or
+    // re-mints for a Crew that is already open. Otherwise the same open as a click.
+    async prewarm(endpointId, pane) {
       if (!isEndpointId(endpointId)) return { ok: false, error: "INVALID_ENDPOINT" };
       const existing = windows.get(endpointId);
-      if (existing && !existing.win.isClosed()) {
-        if (existing.renewal.isStopped()) return once(endpointId, () => restart(endpointId, existing));
-        existing.win.focus();
-        say(endpointId, "focused");
-        return { ok: true };
-      }
-      return once(endpointId, () => openNew(endpointId));
+      if ((existing && !existing.win.isClosed()) || opening.has(endpointId)) return { ok: false, error: "ALREADY_OPEN" };
+      return once(endpointId, () => openNew(endpointId, pane));
+    },
+    reload: reloadCrew,
+    // An open pane's handle and the dashboard view it was opened from, or null
+    // for a window, a closed pane or no Crew.
+    paneFor(endpointId) {
+      const entry = windows.get(endpointId);
+      if (!entry || !entry.dashboard || entry.win.isClosed()) return null;
+      return { handle: entry.win, dashboard: entry.dashboard };
     },
   };
 }

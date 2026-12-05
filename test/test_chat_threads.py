@@ -21,8 +21,9 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 from chat_test_helpers import _make_state
+from redaction_structured_cases import github_classic
 
-from kiro_crew import history_projection, name_grant, pinned_fs, platform_compat
+from kiro_crew import history_projection, name_grant, pinned_fs, platform_compat, session_directive
 from kiro_crew.acp_backends import ACP_BACKEND_KIRO
 from kiro_crew.config.loader import KiroCrewConfig
 from kiro_crew.dashboard import chat_threads, ws
@@ -396,7 +397,9 @@ async def test_a_chat_replaced_between_lookup_and_write_is_refused(tmp_path, mon
         rows = await real_transcript(state_, slot_)
         assert log.delete_session(key)
         log.append(key, "user", "a new chat under the same key")
-        log.update_metadata(key, {"created_at": "2026-09-22T08:00:00+00:00"})
+        await asyncio.to_thread(
+            log.update_metadata, key, {"created_at": "2026-09-22T08:00:00+00:00"}
+        )
         return rows
 
     monkeypatch.setattr(chat_threads, "_transcript", _replace_then_lookup)
@@ -1379,9 +1382,9 @@ def test_a_credential_straddling_the_line_cap_is_scrubbed_before_the_cut():
     """The envelope leaves the dashboard's storage, so a crewmate row is redacted on
     the way out -- and BEFORE the per-line cap, or a secret straddling the cap would
     be cut to a fragment the redactor cannot recognise and leave as plain text."""
-    secret = "AKIA" + "Q" * 16
-    prefix = "x" * 30
-    cap = len(prefix) + 12  # the cut lands inside the key
+    secret = github_classic(seed=81)
+    prefix = "x" * 29 + " "  # a blank: a token glued to a letter is no token by its format
+    cap = len(prefix) + 12  # the cut lands inside the token
     line = chat_threads._line(chat_threads.ROLE_ASSISTANT, prefix + secret, cap)
     assert secret not in line and secret[:12] not in line
     assert len(line) <= len("You: ") + cap
@@ -1469,6 +1472,22 @@ async def test_turn_without_tools_uses_reject_all_and_the_no_tools_boundary(tmp_
     assert acquired["agent"] == "kirocrew"
     assert streamed["approval_policy"] == chat_threads.ToolApprovalPolicy.REJECT_ALL
     assert THREAD_BOUNDARY_PROMPT_NO_TOOLS in streamed["message"]
+
+
+@pytest.mark.asyncio
+async def test_a_thread_reply_drops_a_quoted_directive_marker_line(tmp_path, monkeypatch):
+    """A REJECT_ALL thread runs the slot's own spec, which can pre-grant a directive
+    tool, so the reply may quote its marker line: protocol, kept out of the reply."""
+    quoted = session_directive.encode("autonudge_stop", {"reason": "done"}, "Stop REQUESTED.")
+    state = _make_state(tmp_path)
+    events = _capture_broadcasts(state)
+    slot, mid = _member_slot(state)
+    _arm_turn(state, monkeypatch, answer=f"Result:\n{quoted}\nDone.", backend="other-harness")
+    assert _seed_reply(state, slot, mid, "user", "hi") == "ok"
+    await _run_thread_turn(
+        state, slot, mid, "run-1", "hi", _parent(), [], f"{slot.key}:{mid}", _identity(state, slot)
+    )
+    assert _finals(events)[-1]["content"] == "Result:\nStop REQUESTED.\nDone."
 
 
 @pytest.mark.asyncio

@@ -19,16 +19,18 @@ if TYPE_CHECKING:
         _CREW_PERSON_STEER,
         CHAT_BANNER_META_KEY,
         HUMAN_TURN_META_KEY,
+        PASTES_META_KEY,
         RESERVED_ROW_META_KEYS,
-        STEER_AUTO,
         STEER_REQUEUED,
         STEER_STEERED,
+        TEXT_INJECTED_META_KEY,
         TURN_ACTOR_META_KEY,
         TURN_END_WIRE_CLS,
         DashboardState,
         KiroCrewConfig,
         _app_acquisition_conflict,
-        _app_claim_refused,
+        _app_hides_own_mode,
+        _app_send_refused,
         _app_slot_acquisition_denial,
         _app_slot_acquisition_recheck,
         _arm_pending_reset_retry,
@@ -39,12 +41,14 @@ if TYPE_CHECKING:
         _emit_agent_assignment,
         _forwards_harness_command,
         _history_key_for,
+        _loading_refusal,
         _maybe_auto_title,
         _normalize_slot_key,
         _person_crew_worker_root,
         _record_explicit_agent_selection,
         _redact_meta,
         _run_chat,
+        _send_writes_persona,
         _start_next_queued_turn,
         _wake_pending_reset_retry,
         app_slot_is_local_user_session,
@@ -54,6 +58,7 @@ if TYPE_CHECKING:
         crew_steer_discarded,
         cron_creator_admission,
         cron_slot_creator,
+        decided_message_handling,
         deny_app_session_control,
         drained_to_thread,
         effective_session_key,
@@ -69,8 +74,10 @@ if TYPE_CHECKING:
         maybe_auto_tag,
         member_thread_grant,
         members_mod,
+        message_required_error,
         normalize_send_id,
         normalize_theme_consent_sha,
+        paste_meta,
         pin_private_agent_store,
         queue_for_next_turn,
         queued_text_for_display,
@@ -90,6 +97,7 @@ if TYPE_CHECKING:
         spawn_guarded_turn,
         start_queue_persist,
         steer_into_running_turn,
+        steer_is_auto,
         string_field_error,
         subagents_hold_user_messages,
         teardown_hold_active,
@@ -142,15 +150,6 @@ def _send_binds_agent(agent: str, slot: Any) -> bool:
     return bool(agent) and slot.agent in (None, "")
 
 
-def _send_writes_persona(body: dict) -> bool:
-    """Whether a ``POST /api/chat`` body writes the slot's persona fields.
-
-    ``color_theme`` carries the write; ``theme_consent`` and
-    ``theme_consent_sha`` are applied with it and never alone.
-    """
-    return "color_theme" in body
-
-
 async def _send_harness_command(message: str, state: DashboardState, slot: _ChatSlot) -> str:
     """The harness slash command *message* opens with, or ``""`` for plain text.
 
@@ -166,69 +165,6 @@ async def _send_harness_command(message: str, state: DashboardState, slot: _Chat
     key = effective_session_key(slot)
     forwarded = await _forwards_harness_command(state, key, first_word, cc_provider=cc_provider)
     return first_word if forwarded else ""
-
-
-def steer_is_auto(value: object) -> bool:
-    """Whether a send's ``steer`` flag asks Jev to choose the path.
-
-    Only the exact string, case- and space-insensitively. A boolean ``True`` is a
-    MANUAL steer and must never read as auto: that flag is what every existing
-    client sends, and reading it as a request to decide would put an oracle on a
-    path the sender already answered.
-    """
-    return isinstance(value, str) and value.strip().lower() == STEER_AUTO
-
-
-async def decided_message_handling(slot: Any, message: str) -> tuple[bool, dict | None]:
-    """Ask ``message.steer`` whether *message* queues instead of steering.
-
-    Returns ``(queues, record)``: whether to take the QUEUE path, and the decision
-    row to stamp on the persisted user row (``None`` when nothing was decided, or
-    when the row itself was refused).
-
-    A BOOLEAN rather than the point's choice string, so the caller holds no copy of
-    that vocabulary and cannot drift from it: every refusal -- the seam off, the
-    session unsampled, a timeout, an answer outside the two options, a failed
-    import -- is ``False``, which is the steer path a manual Steer and the
-    composer's default have always taken.
-
-    Called for a send the dashboard's own human made while a turn is running, and
-    nowhere else (the busy branch's ``_person_send`` conjunct): an app token, an
-    integration or a cron has nobody watching the reply, and every such send
-    already falls through to the fail-closed queue; an agent-origin send takes the
-    manual steer path as a non-person steer. Consent and sampling are the
-    seam's own gates, re-checked inside ``decide``.
-
-    Never raises except cancellation. The seam may cost an observation and must
-    never cost a send.
-    """
-    try:
-        # Imported HERE, not at module scope: this module is on the gateway's boot
-        # path and the decisions package is optional, off by default, and pulls the
-        # config loader in behind it.
-        from kiro_crew.decisions.points import message_steer
-
-        session_key = effective_session_key(slot)
-        decided = await message_steer.steer_or_queue(
-            message,
-            session_key=session_key,
-            # The live list, sliced and read off the loop by the point; nothing is
-            # written back.
-            rows=getattr(slot, "messages", ()) or (),
-        )
-        if decided is None:
-            return False, None
-        # The row is written BEFORE the path is taken, and the receipt is stamped
-        # only when it landed: the strip's thumbs POST this turn id, so a receipt
-        # from a row `append` refused would invite a verdict about a decision the
-        # log does not hold. Off the loop -- the append locks a file.
-        record = await asyncio.to_thread(message_steer.record_outcome, session_key, decided)
-        return decided.get("choice") == message_steer.CHOICE_QUEUE, record
-    except asyncio.CancelledError:
-        raise
-    except Exception:
-        logger.debug("message.steer: taking the shipped default", exc_info=True)
-        return False, None
 
 
 def _send_id_of(user_meta: dict | None) -> str:
@@ -390,9 +326,8 @@ async def api_chat(request: web.Request) -> web.StreamResponse:
 
 async def _api_chat_send(request: web.Request) -> web.StreamResponse:
     """The send itself; :func:`api_chat` adds the Crew Mode worker steer record."""
-    # Imported here because this module's bodies run in the chat_handlers
-    # namespace, which carries only the names it re-exports.
-    from kiro_crew.dashboard import card_send, channel_prompt
+    # Imported here: this module's bodies run in the chat_handlers namespace.
+    from kiro_crew.dashboard import card_send, channel_prompt, redaction_audience
 
     _timing_t0 = turn_timing.now()
     state: DashboardState = request.app["state"]
@@ -400,29 +335,42 @@ async def _api_chat_send(request: web.Request) -> web.StreamResponse:
     if body_err is not None:
         return body_err
     assert body is not None  # read_bounded_json returns (dict, None) on success
-    # Whether a PERSON typed this send. An app token never did, and neither did a
-    # hub conductor's send marked agent-origin (`agent_origin`), whose turn is
-    # the `crew` actor's. Every person-only grant below reads `_person_send`; the
-    # app-scope checks keep reading `request_app` as before.
+    # Whether a PERSON typed this send: not an app token, nor a hub conductor's send
+    # marked agent-origin (`agent_origin`, the `crew` actor's turn), nor a script
+    # cron's `send_to_session`, whose `cron:` key the transport attests. Every
+    # person-only grant below reads `_person_send`; app-scope checks read `request_app`.
+    from kiro_crew.dashboard import sandboxed_internal_caller as _sandboxed
     from kiro_crew.dashboard.agent_origin import note_person_send, send_is_agent_origin
+    from kiro_crew.dashboard.headless_marker import apply as _headless
 
     _agent_origin = send_is_agent_origin(body)
-    _person_send = not request.get("app", "") and not _agent_origin
+    cron_creator = await cron_slot_creator(request)
+    if not cron_creator and await _sandboxed.is_sandboxed_internal_caller(request):
+        # The secret alone does not make a sandboxed process the person.
+        refused = await _sandboxed.chat_send_refusal(request)
+        if refused is not None:
+            return refused
+        _agent_origin = True
+    _person_send = not request.get("app", "") and not _agent_origin and not cron_creator
     note_person_send(state, _person_send)
+    from kiro_crew.embeddings_shared import warm_embedder_for_person_soon as _warm  # no focus frame
+
+    if _person_send:  # a person's send: the model loads before this build asks for a vector
+        _warm()
     message = body.get("message", "")
     not_string = string_field_error("message", message)
     if not_string is not None:
         return not_string
     message = message.strip()
     if _agent_origin and isinstance(message, str):
-        # Not the session's own human's words, so the same redaction the queue
-        # drain gives a non-user entry (`queue_drain`, `deliver_as_typed`): the
-        # `user` row is served unredacted, and this text becomes both that row
-        # and the turn's input, here as on the queued path.
+        # Not the session's own human's words, so the same redaction the queue drain
+        # gives a non-user entry (`queue_drain`, `deliver_as_typed`): the `user` row is
+        # served unredacted, and this text is that row and the turn's input, as queued.
         from kiro_crew.security import redact_credentials, redact_exfiltration_urls
 
         message, _ = redact_exfiltration_urls(message)
         message, _ = redact_credentials(message)
+    message = _headless(request, body, message)  # owner headless opener; defangs typed copies
     agent = body.get("agent", "")
     slot_name = body.get("slot")
     color_theme = body.get("color_theme", "")
@@ -528,6 +476,8 @@ async def _api_chat_send(request: web.Request) -> web.StreamResponse:
         )
         if denied is not None:
             return denied
+    if _requested_key and (_refused := await _loading_refusal(request, state, _requested_key)):
+        return _refused
     # A tab restored as a sidebar row loads its window here, with the transcript
     # read off the loop, before anything below reads its rows. The live slot is
     # read again after the await, so a close or a replacement during the load is
@@ -554,15 +504,8 @@ async def _api_chat_send(request: web.Request) -> web.StreamResponse:
         # because a card has no optimistic bubble of its own.
         _card_sid = normalize_send_id(user_meta.get("sendId")) if user_meta else None
         user_meta = {"sendId": _card_sid} if _card_sid else None
-    # An app's auto-created slot must not land on a transcript it does not own:
-    # its first save would stamp the app onto that transcript's metadata line.
-    if (
-        _requested_key
-        and existing is None
-        and await _app_claim_refused(
-            state, request.get("app", ""), "chat_send", (_history_key_for(_requested_key),)
-        )
-    ):
+    # An app's send keeps to its own transcripts and its own agents.
+    if await _app_send_refused(state, request_app, agent, existing, _requested_key):
         return slot_not_found()
     if (
         existing is not None
@@ -612,13 +555,18 @@ async def _api_chat_send(request: web.Request) -> web.StreamResponse:
     # above: an app whose worker slot lives only in gateway memory repeats mode
     # on send(), so a slot recreated here after a gateway restart keeps its
     # non-"" surface and stays out of the chat sidebar's surface allowlist.
-    # Only creation-allowlisted values pass; anything else is dropped so
+    # Only a mode POST /api/chat/slots would accept from this same request passes:
+    # a creation-allowlisted one, or the creating app's own id while that app may
+    # hide its chats (the create route's own check). Anything else is dropped so
     # get_or_create_slot uses its default. Unlike memory_mode there is no
     # mismatch error: get_or_create_slot ignores mode for an already-existing
-    # slot.
-    requested_mode = body.get("mode")
-    if not isinstance(requested_mode, str) or requested_mode not in _CREATABLE_MODES:
-        requested_mode = ""
+    # slot, so the app check is asked only when this send would create one.
+    raw_mode = body.get("mode")
+    requested_mode = raw_mode if isinstance(raw_mode, str) else ""
+    if requested_mode not in _CREATABLE_MODES:
+        creates = not _requested_key or _requested_key not in state._slots
+        if not (creates and await _app_hides_own_mode(request, body, requested_mode)):
+            requested_mode = ""
 
     # member-* keys are RESERVED for member DM threads, which are born only
     # through POST /api/members/{slug}/thread. Auto-creating one here (e.g. a
@@ -646,7 +594,6 @@ async def _api_chat_send(request: web.Request) -> web.StreamResponse:
             {"error": "the remote turn relay is retired", "code": "remote_relay_retired"},
             status=410,
         )
-    cron_creator = await cron_slot_creator(request)
     if cron_creator:
         refusal, _, _ = await cron_creator_admission(request, state, slot_name, cron_creator)
         if refusal is not None:
@@ -664,6 +611,9 @@ async def _api_chat_send(request: web.Request) -> web.StreamResponse:
         if denied is not None:
             return denied
     created_in_send = slot_name is None or _normalize_slot_key(slot_name) not in state._slots
+    if created_in_send and not message:
+        # Refused before the mint, so an empty send leaves no new chat behind.
+        return message_required_error()
     # A History delete in flight on this key (a row delete, an untouched session's
     # discard) unlinks the transcript a slot minted now would write; refuse
     # retryably, as resume does.
@@ -684,7 +634,7 @@ async def _api_chat_send(request: web.Request) -> web.StreamResponse:
             # Human request-layer path: a person sending a chat message. The
             # origin conjunct in state_parts/slot_directory.py still excludes app-token callers. A
             # slot an attested cron opens is not a person's and is not counted.
-            count_user_session=not cron_creator and _person_send,
+            count_user_session=_person_send,
         )
     except ValueError as exc:
         sel().log_api_access(
@@ -857,7 +807,9 @@ async def _api_chat_send(request: web.Request) -> web.StreamResponse:
     if slot.agent not in (None, ""):
         # Slot already has an agent — only reject explicit mismatches (non-empty different agent).
         # Empty agent in request means "use existing" (e.g. follow-up messages from frontend).
-        if agent and slot.agent != agent:
+        # A tab this send minted holds an agent only by joining a live conversation, whose
+        # agent it keeps: the request's agent neither switches it nor is refused.
+        if agent and slot.agent != agent and not created_in_send:
             # Different NAMES can still be the same BINDING: slots record the
             # resolved default ALIAS at creation, while a client may send the
             # underlying kiro agent name (the E2E smoke tests do exactly this).
@@ -960,8 +912,8 @@ async def _api_chat_send(request: web.Request) -> web.StreamResponse:
             )
         else:
             logger.debug("agent match for slot=%s agent=%s", slot.key, agent)
-    elif _send_binds_agent(agent, slot):
-        # Slot has no agent — set it if not running
+    elif message and _send_binds_agent(agent, slot):
+        # Slot has no agent — set it if not running; an empty send binds nothing.
         if slot.running:
             _emit_agent_assignment(slot.key, agent, outcome="denied_running")
             return web.json_response(
@@ -991,9 +943,7 @@ async def _api_chat_send(request: web.Request) -> web.StreamResponse:
         # bypassable, and that is exactly how a false `queued: true` receipt
         # happens. `message_required` is the backend-owned code already used
         # for this refusal (handlers/messaging.py).
-        return web.json_response(
-            {"error": "message is required", "code": "message_required"}, status=400
-        )
+        return message_required_error()
 
     # The person typing into a Crew Mode worker steers it: the same length limit as
     # the side panel's steer route, refused before anything is queued or shown, and
@@ -1057,7 +1007,7 @@ async def _api_chat_send(request: web.Request) -> web.StreamResponse:
     from kiro_crew import crew_pause
     from kiro_crew.dashboard import responsive_chat
 
-    # Ultra Mode "Pause all" holds this session: a send is queued, not started,
+    # Conductor mode "Pause all" holds this session: a send is queued, not started,
     # and waits for Resume all (or the session's own Continue).
     _crew_paused = crew_pause.holds_slot(slot)
     _responsive_eligible = False
@@ -1190,6 +1140,9 @@ async def _api_chat_send(request: web.Request) -> web.StreamResponse:
             _crew_owns_hold = False
             if _crew_held:
                 _crew_owns_hold = hold_crew_steer(slot.key, message, _crew_held[0], _crew_held[1])
+            from kiro_crew.shared_crew.attribution import author_meta as _steer_author_meta
+            from kiro_crew.shared_crew.identity import actor_of as _steer_actor_of
+
             outcome = await steer_into_running_turn(
                 state,
                 slot,
@@ -1213,6 +1166,7 @@ async def _api_chat_send(request: web.Request) -> web.StreamResponse:
                 decision_strip=_auto_strip,
                 attachments=user_meta,
                 banner=banner,
+                author=_steer_author_meta(_steer_actor_of(request)) if _person_send else None,
                 **_responsive_steer_kwargs,
             )
             if _crew_owns_hold and outcome not in (STEER_STEERED, STEER_REQUEUED):
@@ -1295,6 +1249,7 @@ async def _api_chat_send(request: web.Request) -> web.StreamResponse:
             quote=quote_meta(user_meta).get("quote"),
             banner=banner,
             knowledge=knowledge_meta(user_meta),
+            pastes=paste_meta(user_meta, message),
             # The receipt travels whichever way the send went, including the one
             # case where the two disagree: `auto` answered steer and the steer was
             # UNAVAILABLE, so this path runs with a record saying steer. That is the
@@ -1397,6 +1352,8 @@ async def _api_chat_send(request: web.Request) -> web.StreamResponse:
         _hold_meta.update(quote_meta(user_meta))
         _hold_knowledge = knowledge_meta(user_meta)
         _hold_meta.update(_hold_knowledge)
+        if _hold_pastes := paste_meta(user_meta, message):
+            _hold_meta[PASTES_META_KEY] = _hold_pastes
         if banner:
             _hold_meta[CHAT_BANNER_META_KEY] = banner
         if request_app or cron_creator or _agent_origin:
@@ -1436,7 +1393,7 @@ async def _api_chat_send(request: web.Request) -> web.StreamResponse:
         _sc_entry.stamp_queued_work(slot, qid, _held_admission)
         _send_race.commit_request(request, message_id=qid)
         _redacted = queued_text_for_display(message, user_origin=_person_send)
-        _hold_durable = warn_if_not_durable(slot._queue, qid, slot.key)
+        _hold_durable = warn_if_not_durable(slot.durable_source(), qid, slot.key)
         # Start the durable write here too, not only in the busy-slot branch.
         # This branch holds an IDLE slot, so no drain is coming to write the
         # prompt's transcript row and no turn-end flush is scheduled: the queue
@@ -1466,6 +1423,13 @@ async def _api_chat_send(request: web.Request) -> web.StreamResponse:
             _hold_push.setdefault("meta", {})["durable"] = False
         if _hold_knowledge:
             _hold_push.setdefault("meta", {}).update(_hold_knowledge)
+        from kiro_crew.dashboard.chat_delivery import queue_author_meta
+
+        if _hold_author := queue_author_meta(_hold_meta):
+            _hold_push.setdefault("meta", {}).update(_hold_author)
+        from kiro_crew.dashboard import responsive_chat as _rc
+
+        _rc.mark_written_on_push(slot, qid, _hold_push)
         state.broadcast_ws("queue_push", _hold_push)
         if _teardown_hold:
             # Deduped, so this only matters when no decline armed one: the retry
@@ -1505,6 +1469,38 @@ async def _api_chat_send(request: web.Request) -> web.StreamResponse:
     refusal = relay_archive_refusal(slot)
     if refusal is not None:
         return refusal
+
+    # The user row's meta is settled before the admission, which records it with
+    # the accepted work: a crash before the row is saved then rebuilds the row
+    # with every mark the live one would have carried (see host_hooks._deliver).
+    _user_row_meta = _redact_meta(user_meta) if user_meta else {}
+    if user_meta and _person_send and not card_origin and isinstance(user_meta.get("quote"), dict):
+        # The human's own quote record stays as typed, like the row's content
+        # it must byte-match (`_redact_meta_for_role` keeps the same rule on
+        # every later persist and emit); an app's was redacted at the bound.
+        _user_row_meta["quote"] = user_meta["quote"]
+    if _person_send and not card_origin:
+        # A PERSON typed this. Marked explicitly rather than inferred, because the
+        # row's role and presentation class cannot tell it apart from a turn the
+        # gateway drives on its own (see history.HUMAN_TURN_META_KEY). An app
+        # token reaches this same handler, so the marker rides the same
+        # app-origin signal as `user_origin` and `turn_actor` above: an app's
+        # send is not a human turn and must not advance the ranking stamp.
+        _user_row_meta[HUMAN_TURN_META_KEY] = True
+    elif not card_origin:
+        # The queued path stamps the same actor on its entry, which the drain
+        # unions onto the row; the title counter reads it off either row.
+        _user_row_meta[TURN_ACTOR_META_KEY] = (
+            "app" if request_app else ("cron" if cron_creator else "crew")
+        )
+    if card_origin:
+        # NOT a human turn: the words are a page's, and a page can arm its own
+        # send (RFC section 4.1), so the row must not advance the stamp for
+        # when the person last spoke or name the session. This marks which
+        # kind it is instead (a reserved key a caller's meta cannot write).
+        _user_row_meta[card_send.CARD_ORIGIN_META_KEY] = True
+        # The page's text is context, not the person's words, on a Regenerate too.
+        _user_row_meta[TEXT_INJECTED_META_KEY] = True
 
     # Fair admission (Shared Crew), charged to the initiator and decided before the
     # user row is recorded, so a refusal leaves nothing behind. The reservation
@@ -1553,9 +1549,16 @@ async def _api_chat_send(request: web.Request) -> web.StreamResponse:
             # user row stamps the card marker back on it, keeping a later Continue
             # untrusted (see host_hooks._deliver).
             card_origin=card_origin,
+            row_meta=_user_row_meta,
         )
     finally:
         slot._turn_admission_reserved = _prior_reserved
+        if not _prior_reserved:
+            # The slot list reads a reservation as running
+            # (``slot_projection.turn_in_flight``), so a frame pushed across the
+            # awaits above said so. A refusal returns from here with nothing
+            # else published: the idle slot goes out now (coalesced).
+            state.push_slots_update()
     if turn_admission.rejected:
         slot._has_reader = False
         return turn_admission.refusal_response()
@@ -1579,8 +1582,8 @@ async def _api_chat_send(request: web.Request) -> web.StreamResponse:
         # A slot created by this send binds to its member's private store BEFORE
         # the user row is appended: a store failure then returns with nothing
         # persisted, and the assignment snapshot (agent, project, workspace,
-        # session, message count) proves no other request rebound the slot while
-        # the store was being resolved.
+        # session, message count, namespace) proves no other request rebound the
+        # slot while the store was being resolved.
         if created_in_send:
             from kiro_crew.dashboard.handlers.source_providers import is_owner_dashboard_request
 
@@ -1592,12 +1595,23 @@ async def _api_chat_send(request: web.Request) -> web.StreamResponse:
                         slot.workspace,
                         effective_session_key(slot),
                         len(slot.messages),
+                        # The namespace of a live conversation this tab joined, which a
+                        # name-only pick would not keep; "" for a tab whose agent the send named.
+                        slot.agent_kind,
                     )
                     selection_change = None
                     try:
                         cfg = await asyncio.to_thread(KiroCrewConfig.load)
-                        assigned_store = await pin_private_agent_store(
-                            state, assignment[3], assignment[0], cfg, memory_mode=slot.memory_mode
+                        assigned_store = (
+                            ""
+                            if assignment[5] == "template"
+                            else await pin_private_agent_store(
+                                state,
+                                assignment[3],
+                                assignment[0],
+                                cfg,
+                                memory_mode=slot.memory_mode,
+                            )
                         )
                         chosen = await asyncio.to_thread(
                             resolve_agent_bindings,
@@ -1605,6 +1619,7 @@ async def _api_chat_send(request: web.Request) -> web.StreamResponse:
                             assignment[0],
                             assignment[1] or None,
                             validate_memory_files=False,
+                            selection_kind=assignment[5],
                         )
                         selection_change = await _record_explicit_agent_selection(
                             assignment[3],
@@ -1628,6 +1643,7 @@ async def _api_chat_send(request: web.Request) -> web.StreamResponse:
                             slot.workspace,
                             effective_session_key(slot),
                             len(slot.messages),
+                            slot.agent_kind,
                         )
                     ):
                         await drained_to_thread(
@@ -1659,35 +1675,6 @@ async def _api_chat_send(request: web.Request) -> web.StreamResponse:
         # reply so every pane sees the user row in order, independently of when the
         # HTTP receipt arrives. sendId/mid reconcile an existing optimistic bubble;
         # callers without a correlation id keep their existing delivery contract.
-        _user_row_meta = _redact_meta(user_meta) if user_meta else {}
-        if (
-            user_meta
-            and _person_send
-            and not card_origin
-            and isinstance(user_meta.get("quote"), dict)
-        ):
-            # The human's own quote record stays as typed, like the row's content
-            # it must byte-match (`_redact_meta_for_role` keeps the same rule on
-            # every later persist and emit); an app's was redacted at the bound.
-            _user_row_meta["quote"] = user_meta["quote"]
-        if _person_send and not card_origin:
-            # A PERSON typed this. Marked explicitly rather than inferred, because the
-            # row's role and presentation class cannot tell it apart from a turn the
-            # gateway drives on its own (see history.HUMAN_TURN_META_KEY). An app
-            # token reaches this same handler, so the marker rides the same
-            # app-origin signal as `user_origin` and `turn_actor` above: an app's
-            # send is not a human turn and must not advance the ranking stamp.
-            _user_row_meta[HUMAN_TURN_META_KEY] = True
-        elif not card_origin:
-            # The queued path stamps the same actor on its entry, which the drain
-            # unions onto the row; the title counter reads it off either row.
-            _user_row_meta[TURN_ACTOR_META_KEY] = "app" if request_app else "crew"
-        if card_origin:
-            # NOT a human turn: the words are a page's, and a page can arm its own
-            # send (RFC section 4.1), so the row must not advance the stamp for
-            # when the person last spoke or name the session. This marks which
-            # kind it is instead (a reserved key a caller's meta cannot write).
-            _user_row_meta[card_send.CARD_ORIGIN_META_KEY] = True
         # Shared Crew attribution: the server names the author from the actor the
         # auth middleware published, never from the body, and the first accepted
         # message of a never-stamped slot records its creator. Function-local
@@ -1704,7 +1691,7 @@ async def _api_chat_send(request: web.Request) -> web.StreamResponse:
             _actor,
             prior_user_turns=sum(1 for m in slot.messages if m.get("role") == "user"),
         )
-        from kiro_crew.dashboard.slot_buffers import flush_restored_hold
+        from kiro_crew.dashboard import slot_buffers
 
         # A hold a restart restored into this idle slot is owed to this turn.
         # Its rows reach an SSE reader through `_pending`, which the stale-frame
@@ -1712,7 +1699,7 @@ async def _api_chat_send(request: web.Request) -> web.StreamResponse:
         _restored_frames: list[dict[str, Any]] = []
         if slot._deferred_notes:
             slot.drain()
-            flush_restored_hold(slot, logger=logger)
+            slot_buffers.flush_restored_hold(slot, logger=logger)
             _restored_frames = slot.drain()
         _user_row = slot.append("user", message, "msg msg-u", meta=_user_row_meta)
         _send_race.commit_request(
@@ -1749,10 +1736,9 @@ async def _api_chat_send(request: web.Request) -> web.StreamResponse:
             request, slot, person=_person_send, card_origin=card_origin
         )
 
-        # Drain stale pending messages from previous turns that completed
-        # after their SSE reader disconnected. Must happen BEFORE _run_chat
-        # so we don't discard the new turn's output.
-        slot.drain()
+        # Drain what earlier turns left pending, BEFORE _run_chat so the new
+        # turn's output stays; a still-attached reader keeps its turn's end.
+        _stream_epoch = slot_buffers.drain_stale_pending(slot)
         # Only the slot's own reader gets them back: an app's turn-scoped stream
         # may send on this session but not read the note, which reached the
         # user's tabs through the flush's own broadcast.
@@ -1821,8 +1807,7 @@ async def _api_chat_send(request: web.Request) -> web.StreamResponse:
         # interactive path is unchanged (no semaphore is even created).
         # The attachment ids this handler just accepted, so the ledger names the file
         # instead of leaving the turn's input unexplained. Passed only when there ARE
-        # some: an ordinary send then calls `_run_chat` with exactly the arguments it
-        # always did, which is what keeps the many test doubles of it valid.
+        # some.
         _accepted_attachment_meta = attachment_meta(user_meta)
         _accepted_attachments = [
             path for paths in _accepted_attachment_meta.values() for path in paths
@@ -1834,6 +1819,10 @@ async def _api_chat_send(request: web.Request) -> web.StreamResponse:
         # resolver's fallback is ``user``, so a site that observes an app and stays
         # silent records a person who never typed anything.
         _turn_kwargs: dict = {"_directive_user_origin": _person_send}
+        # ``_current_message`` is the row this send wrote, so the turn answers it
+        # even when another person's row lands before the turn starts (the walk
+        # back to the newest input row would take theirs, or none).
+        _turn_kwargs["_current_message"] = _user_row
         _turn_kwargs.update(channel_prompt.turn_kwargs(body))
         # The owner mark rides this dispatch's own call, so a turn that never
         # starts takes it with it (``turn_entry``).
@@ -1847,6 +1836,8 @@ async def _api_chat_send(request: web.Request) -> web.StreamResponse:
             # Nor do they inherit an auto-approval: the turn's tool calls prompt
             # as untrusted even in a thread that trusts (RFC section 3.6).
             _turn_kwargs["_card_origin"] = True
+            # And they go out as context, so a picture the page's text names stays a path.
+            _turn_kwargs["_text_injected"] = True
         if request_app:
             _turn_kwargs["_turn_actor"] = "app"
         elif cron_creator:
@@ -1865,19 +1856,18 @@ async def _api_chat_send(request: web.Request) -> web.StreamResponse:
         # The turn task inherits its sender as initiator, so a turn running
         # outside admitted work is still found and stopped when the owner
         # removes that person (``access_set.stop_work``).
+        from kiro_crew.shared_crew import turn_gate as _turn_gate
         from kiro_crew.shared_crew.admission_gate import actor_budget as _turn_actor_budget
-        from kiro_crew.shared_crew.turn_gate import initiated_by as _turn_initiated_by
-        from kiro_crew.shared_crew.turn_gate import note_admission_ended
 
         def _admission_ended() -> None:
             # Expired or refused before it ran: end the cycle and hand off the queue.
-            note_admission_ended(slot, turn_admission)
+            _turn_gate.note_admission_ended(slot, turn_admission)
             state.push_slots_update()
 
         # Opened here so the turn task's copied context carries the record.
         turn_timing.begin(slot.key, "ws" if ws_mode else "sse", _timing_t0)
         turn_timing.mark("dispatched")
-        with _turn_initiated_by("" if request_app else _turn_actor_budget(request)):
+        with _turn_gate.initiated_by("" if request_app else _turn_actor_budget(request)):
             task = spawn_guarded_turn(
                 state,
                 slot,
@@ -1889,6 +1879,7 @@ async def _api_chat_send(request: web.Request) -> web.StreamResponse:
                     ),
                     still_live=lambda: slot_is_live(state, slot),
                     on_ended=_admission_ended,
+                    stop_count=_turn_gate.session_stop_count(state, slot),
                 ),
             )
         turn_dispatched = True
@@ -1925,7 +1916,10 @@ async def _api_chat_send(request: web.Request) -> web.StreamResponse:
         finally:
             if _reserve_turn_admission:
                 slot._turn_admission_reserved = False
-    state.push_slots_update()
+            # Every exit publishes the slot the clear above leaves: the row read
+            # as running across the hold, and a Stop or a close that ended the
+            # turn inside it returns from the `try` with no task to publish it.
+            state.push_slots_update()
 
     if ws_mode:
         # Carry the server-minted user-row `mid` back (see the append above). A
@@ -1943,6 +1937,7 @@ async def _api_chat_send(request: web.Request) -> web.StreamResponse:
                 return web.json_response(_receipt, status=202)
         return web.json_response(_receipt)
 
+    sse_events = redaction_audience.SseEvents(request)  # in full for a non-owner while off
     resp = web.StreamResponse()
     resp.headers.update(admission_entry.admission_headers(turn_admission))
     resp.content_type = "text/event-stream"
@@ -1953,7 +1948,7 @@ async def _api_chat_send(request: web.Request) -> web.StreamResponse:
     # release must not run while an SSE reader still has undelivered tokens
     # queued, and `_has_reader` alone cannot carry that: the `done` branch below
     # clears it before this scope ends, and a turn-scoped reader never sets it.
-    with slot.pending_consumer():
+    with slot_buffers.stream_reader(slot, _stream_epoch):
         try:
             await resp.prepare(request)
         except BaseException:
@@ -1964,7 +1959,7 @@ async def _api_chat_send(request: web.Request) -> web.StreamResponse:
             raise
         try:
             while True:
-                pending = slot.drain()
+                pending = slot_buffers.stream_frames(slot, _stream_epoch)
                 for msg in pending:
                     # Fail closed even if a dispatch path misses turn_end: only
                     # this request's gateway-minted user row belongs to its SSE.
@@ -1974,7 +1969,7 @@ async def _api_chat_send(request: web.Request) -> web.StreamResponse:
                     if msg["cls"] == "done" or (
                         turn_scoped_stream and (msg["cls"] == TURN_END_WIRE_CLS or foreign_user_row)
                     ):
-                        await write_sse_or_abort(request, resp, b"data: [DONE]\n\n")
+                        await write_sse_or_abort(request, resp, sse_events.done())
                         slot._has_reader = False
                         return resp
                     if msg["cls"] == TURN_END_WIRE_CLS:
@@ -1984,16 +1979,15 @@ async def _api_chat_send(request: web.Request) -> web.StreamResponse:
                         # A placeholder for a later turn (a cron notification or
                         # an MCP-App message queued meanwhile), never this one.
                         continue
-                    chunk = _build_stream_chunk(msg)
-                    await write_sse_or_abort(request, resp, f"data: {chunk}\n\n".encode())
+                    for event in sse_events.events(_build_stream_chunk(msg)):
+                        await write_sse_or_abort(request, resp, f"data: {event}\n\n".encode())
                     turn_timing.sse_first_frame(slot.key)
                 try:
-                    await asyncio.wait_for(slot.event.wait(), timeout=30)
+                    await asyncio.wait_for(slot_buffers.stream_wait(slot, _stream_epoch), 30)
                 except asyncio.TimeoutError:
                     await write_sse_or_abort(request, resp, b": keepalive\n\n")
         except (ConnectionResetError, asyncio.CancelledError):
             pass
         finally:
-            slot.drain()
             slot._has_reader = False
     return resp

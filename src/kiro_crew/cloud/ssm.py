@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import json
 import logging
 import os
 import platform
@@ -38,6 +39,11 @@ from kiro_crew.deploy.engine import (
     resolve_aws_bin,
     resolve_aws_tool_bin,
     resolve_aws_tool_bin_with_refusals,
+)
+from kiro_crew.instances.validation import (
+    SsmTargetUnresolvedError,
+    split_ecs_target,
+    ssm_target_matches,
 )
 from kiro_crew.sandbox import without_python_env
 
@@ -181,8 +187,6 @@ def run_command(
             region,
         )
         if rc == 0:
-            import json
-
             try:
                 inv = json.loads(out or "{}")
             except json.JSONDecodeError:
@@ -444,11 +448,18 @@ def _plugin_ownership_remedy(candidate: str, reason: str) -> str:
     return ""
 
 
-def session_manager_plugin_install_hint(rerun: str = "kirocrew cloud connect") -> str:
-    """Human-readable install hint for the local SSM plugin prerequisite."""
+_CLI_CONNECT_RETRY = "rerun `kirocrew cloud connect`"
+
+
+def session_manager_plugin_install_hint(retry: str = _CLI_CONNECT_RETRY) -> str:
+    """Human-readable install hint for the local SSM plugin prerequisite.
+
+    *retry* is the step after the install, in the words of the surface that
+    shows the hint: a CLI command, or the dashboard's Connect button.
+    """
     return (
         "session-manager-plugin is not installed locally. Install the AWS "
-        f"Session Manager plugin, then rerun `{rerun}`: "
+        f"Session Manager plugin, then {retry}: "
         f"{_SESSION_MANAGER_PLUGIN_DOC_URL}"
     )
 
@@ -473,17 +484,18 @@ REFUSAL_NEXT_STEP = {
 }
 
 
-def session_manager_plugin_unavailable_message() -> str:
+def session_manager_plugin_unavailable_message(retry: str = _CLI_CONNECT_RETRY) -> str:
     """Why the plugin cannot be used: the refusal when one was found, else the install hint.
 
     A plugin that is installed but refused by the provenance check is not "not
     installed", and the install hint would hide the reason. The message then
     names the file, the check's reason and, when one is known, the command that
-    clears it. Changes nothing about what is accepted.
+    clears it. Changes nothing about what is accepted. *retry* goes to the
+    install hint.
     """
     refusal = session_manager_plugin_refusal()
     if refusal is None:
-        return session_manager_plugin_install_hint()
+        return session_manager_plugin_install_hint(retry)
     message = (
         f"session-manager-plugin is installed at {refusal.path} but was refused: "
         f"{refusal.reason}."
@@ -498,6 +510,12 @@ def session_manager_plugin_unavailable_message() -> str:
             f"and rerun: {refusal.remedy_command}"
         )
     return f"{message} {REFUSAL_NEXT_STEP.get(refusal.code, REFUSAL_NEXT_STEP[''])}"
+
+
+def refusal_next_step(reason: str) -> str:
+    """The step that clears a provenance refusal, worded for its *reason*."""
+    code, _owner_uid = _classify_refusal(reason)
+    return REFUSAL_NEXT_STEP.get(code, REFUSAL_NEXT_STEP[""])
 
 
 def reinstall_cannot_clear_refusal() -> bool:
@@ -525,9 +543,8 @@ def session_manager_plugin_install_command() -> str:
     AWS's public distribution bucket at the pinned release, the same artifacts
     :func:`install_session_manager_plugin` uses, and each line checks the
     package's sha256 before its ``sudo`` step. Returns "" when the
-    platform has no one-liner (callers should fall back to the doc URL); in
-    practice the cloud surfaces are POSIX-only, so Darwin and Linux are the
-    reachable cases.
+    platform has no one-liner (Windows, or Linux with neither ``dpkg`` nor
+    ``dnf``/``yum``); callers then fall back to the doc URL.
     """
     system = platform.system()
     arch = _normalized_arch()
@@ -566,6 +583,28 @@ def session_manager_plugin_install_command() -> str:
     return ""
 
 
+def session_manager_plugin_can_install() -> bool:
+    """True when :func:`install_session_manager_plugin` has an install plan for this host."""
+    return _session_manager_plugin_install_plan(Path()) is not None
+
+
+def session_manager_plugin_next_step(rerun: str) -> list[str]:
+    """The lines that tell the user how to get a usable plugin by hand, then what to rerun."""
+    refusal = session_manager_plugin_refusal()
+    if refusal is not None and refusal.remedy_command:
+        # A reinstall rewrites the same refused file; only its fix command clears it.
+        return [f"Run this command, then rerun `{rerun}`:", f"  {refusal.remedy_command}"]
+    command = session_manager_plugin_install_command()
+    if not command:
+        return [
+            f"Install it from AWS's page, then rerun `{rerun}`: {_SESSION_MANAGER_PLUGIN_DOC_URL}"
+        ]
+    return [
+        f"Install it with this command, then rerun `{rerun}`:",
+        f"  {command}",
+    ]
+
+
 def install_session_manager_plugin() -> PluginInstallResult:
     """Install the local AWS Session Manager plugin for SSM port-forwarding."""
     if session_manager_plugin_installed():
@@ -596,6 +635,14 @@ def install_session_manager_plugin() -> PluginInstallResult:
 
         for argv in commands:
             rc, _out, err = _run_install_command(argv)
+            if rc != 0 and _sudo_cannot_prompt():
+                return PluginInstallResult(
+                    ok=False,
+                    message=(
+                        "Installing it needs your admin password, and with no terminal "
+                        "sudo cannot ask for it."
+                    ),
+                )
             if rc != 0:
                 return PluginInstallResult(ok=False, message=_install_error(argv, err))
 
@@ -685,6 +732,8 @@ def open_port_forward(
     # ``os.getpgid`` of the reaped pid names nothing.
     with contextlib.suppress(AttributeError):  # a Popen stand-in without a __dict__
         proc.ssm_pgid = _spawned_group(proc)  # type: ignore[attr-defined]
+        proc.ssm_start_time = _spawned_start_time(proc)  # type: ignore[attr-defined]
+        proc.ssm_local_port = local_port  # type: ignore[attr-defined]
     if capture_stdout:
         _start_stdout_drain(proc)
     return proc
@@ -704,6 +753,19 @@ def _spawned_group(proc: subprocess.Popen) -> Optional[int]:
     # No poll() here: nothing has waited on the child yet, so even a wrapper
     # that already exited is an un-reaped zombie whose pid still names it.
     return pid if platform_compat.pgroup_of(pid) == pid else None
+
+
+def _spawned_start_time(proc: subprocess.Popen) -> Optional[str]:
+    """The creation identity of a just-spawned forward's wrapper, or ``None``.
+
+    Windows only: it is the identity :func:`_reap_windows_survivors` pins to drain
+    the wrapper's descendants once the wrapper has exited, when ``taskkill /T``
+    cannot walk them. POSIX records the group instead.
+    """
+    pid = getattr(proc, "pid", None)
+    if os.name != "nt" or type(pid) is not int or pid <= 1:
+        return None
+    return platform_compat.process_start_time(pid)
 
 
 def _start_stdout_drain(proc: subprocess.Popen) -> None:
@@ -774,13 +836,19 @@ def kill_port_forward(proc: Optional[subprocess.Popen]) -> None:
     (``ssm_pgid``, see :func:`open_port_forward`) is what gets signalled, and
     any member it still has after the wrapper is gone is sent SIGTERM, then
     SIGKILL, each followed by a bounded wait for the group to empty. Only that
-    one group is signalled, so another forward's plugin is never touched.
+    one group is signalled, so another forward's plugin is never touched. On
+    Windows ``taskkill /T`` cannot walk a tree whose root has exited, so every
+    teardown ends with :func:`_reap_windows_survivors`, which drains what the
+    exited wrapper still anchors through the creation time recorded at spawn
+    (``ssm_start_time``). It also runs after a tree kill that succeeded, since
+    the wrapper can exit between ``poll()`` and ``taskkill``.
     """
     if proc is None:
         return
     pgid = _recorded_group(proc)
     if proc.poll() is not None:
         _reap_group_survivors(pgid, term_sent=False)
+        _reap_windows_survivors(proc)
         return
     group_term_sent = False
 
@@ -794,9 +862,9 @@ def kill_port_forward(proc: Optional[subprocess.Popen]) -> None:
             group_term_sent = group_term_sent or sig == platform_compat.SIGTERM
             return True
         try:
-            os.killpg(os.getpgid(proc.pid), sig)
-            return True
-        except (ProcessLookupError, PermissionError, OSError, AttributeError):
+            group = platform_compat.pgroup_of(proc.pid)
+            return group is not None and platform_compat.kill_process_group(group, sig)
+        except (OSError, AttributeError, ValueError):
             return False
 
     def _kill_tree_windows() -> bool:
@@ -845,6 +913,7 @@ def kill_port_forward(proc: Optional[subprocess.Popen]) -> None:
 
     if os.name == "nt":
         if _kill_tree_windows():
+            _reap_windows_survivors(proc)
             return
         # Fall through: better a parent-only kill than nothing.
 
@@ -869,6 +938,34 @@ def kill_port_forward(proc: Optional[subprocess.Popen]) -> None:
         with contextlib.suppress(Exception):
             proc.wait(timeout=5)
     _reap_group_survivors(pgid, term_sent=group_term_sent)
+    _reap_windows_survivors(proc)
+
+
+def _reap_windows_survivors(proc: subprocess.Popen) -> None:
+    """End what an exited wrapper left running, on Windows.
+
+    The drain is :func:`platform_compat.kill_process_tree_pinned` against the
+    wrapper's creation time recorded at spawn: it opens the exited wrapper's
+    process object, which *proc* still holds, ends the descendants it anchors and
+    confirms their exit. When the identity was unreadable at spawn, cannot be
+    pinned, or the drain does not complete, one WARNING names the forwarded port
+    the plugin may still hold. One without the spawn record is left alone.
+    """
+    pid = getattr(proc, "pid", None)
+    if os.name != "nt" or type(pid) is not int or pid <= 1 or not hasattr(proc, "ssm_start_time"):
+        return
+    token = proc.ssm_start_time
+    drained = False
+    if isinstance(token, str) and token:
+        with contextlib.suppress(OSError):
+            drained = platform_compat.kill_process_tree_pinned(pid, token, platform_compat.SIGKILL)
+    if not drained:
+        logger.warning(
+            "session-manager-plugin under aws wrapper pid %d could not be ended or"
+            " identified; forwarded port %s may still be held",
+            pid,
+            getattr(proc, "ssm_local_port", "unknown"),
+        )
 
 
 def _recorded_group(proc: subprocess.Popen) -> Optional[int]:
@@ -1111,6 +1208,87 @@ def task_exec_readiness(
     return TaskExecReadiness(ready=True)
 
 
+def resolve_ssm_target(kind: str, name: str, profile: str = "", region: str = "") -> str:
+    """The instance id an ``asg:``/``param:`` ``ssm_target`` names now, from one read.
+
+    *kind* and *name* are what :func:`~kiro_crew.instances.validation.split_ssm_resolver`
+    returns. ``asg`` reads the group (``autoscaling:DescribeAutoScalingGroups``) and
+    takes its one ``InService`` instance; ``param`` reads the parameter's value
+    (``ssm:GetParameter``, never decrypted). Both are read-only, and the answer is
+    never stored. Raises :class:`SsmTargetUnresolvedError` when the read fails or
+    does not name exactly one EC2 or managed-instance id. The message never quotes a
+    parameter's value: whatever the row points at is printed back nowhere.
+    """
+    if kind == "asg":
+        rc, out, err = aws.run_aws(
+            [
+                "autoscaling",
+                "describe-auto-scaling-groups",
+                "--auto-scaling-group-names",
+                name,
+                "--query",
+                "AutoScalingGroups[0].Instances[?LifecycleState==`InService`].InstanceId",
+                "--output",
+                "json",
+            ],
+            profile,
+            region,
+        )
+        if rc != 0:
+            raise SsmTargetUnresolvedError(
+                f"could not read Auto Scaling group {name!r}: "
+                f"{err.strip()[:_MAX_AWS_ERROR_CHARS]!r}"
+            )
+        # An unknown group is an empty group list, whose [0] the CLI prints as null.
+        if out.strip() == "null":
+            raise SsmTargetUnresolvedError(
+                f"there is no Auto Scaling group named {name!r} in this AWS account and region"
+            )
+        try:
+            ids = json.loads(out)
+        except ValueError:
+            ids = None
+        if not isinstance(ids, list):
+            raise SsmTargetUnresolvedError(
+                f"could not read the instances of Auto Scaling group {name!r}"
+            )
+        if len(ids) != 1:
+            # Several is what a rolling replacement looks like for a moment: the
+            # forward is not built until one is left, rather than built to a guess.
+            raise SsmTargetUnresolvedError(
+                f"Auto Scaling group {name!r} has {len(ids)} InService instances; "
+                f"this crew connects to the group once it has exactly one"
+            )
+        target = ids[0] if isinstance(ids[0], str) else ""
+        source = f"Auto Scaling group {name!r}"
+    else:
+        rc, out, err = aws.run_aws(
+            [
+                "ssm",
+                "get-parameter",
+                "--name",
+                name,
+                "--query",
+                "Parameter.Value",
+                "--output",
+                "text",
+            ],
+            profile,
+            region,
+        )
+        if rc != 0:
+            raise SsmTargetUnresolvedError(
+                f"could not read SSM parameter {name!r}: {err.strip()[:_MAX_AWS_ERROR_CHARS]!r}"
+            )
+        target = out.strip()
+        source = f"SSM parameter {name!r}"
+    if not ssm_target_matches(target) or split_ecs_target(target) is not None:
+        raise SsmTargetUnresolvedError(
+            f"{source} does not name an EC2 instance id (i-...) or managed-instance id (mi-...)"
+        )
+    return target
+
+
 # --- small helpers ---------------------------------------------------------
 
 
@@ -1196,13 +1374,16 @@ def _verified_install_one_liner(url_arch: str, filename: str, check: str, instal
     predictable /tmp path: on a shared host a local user could preplant or swap
     that file and have the root install step run their package. *install* names
     the file ``"$p"`` and runs only when *check* (``sha256sum -c`` or
-    ``shasum -a 256 -c``) accepts it. The dir is removed either way.
+    ``shasum -a 256 -c``) accepts it. The dir is removed either way, and the
+    line exits with the status of the step that ended it, so a failed ``sudo``
+    reads as a failure. The subshell keeps that ``exit`` from closing the
+    user's own shell.
     """
     url, sha256 = _plugin_artifact(url_arch, filename)
     return (
-        f'd="$(mktemp -d)"; p="$d/{filename}"; '
+        f'(d="$(mktemp -d)"; p="$d/{filename}"; '
         f'curl -fsSL -o "$p" "{url}" && echo "{sha256}  $p" | {check} && {install}; '
-        'rm -rf "$d"'
+        's=$?; rm -rf "$d"; exit "$s")'
     )
 
 
@@ -1229,6 +1410,33 @@ def _download_file(url: str, dest: Path, sha256: str) -> None:
         )
 
 
+def _sudo_cannot_prompt() -> bool:
+    """True when ``sudo`` needs a password and has no terminal to ask for it on.
+
+    sudo asks on the controlling terminal, not on stdin, so a piped or closed
+    stdin inside a terminal still gets its prompt. With no terminal,
+    ``sudo -n true`` says whether it runs without asking (root, NOPASSWD, a
+    cached ticket). A host with no ``sudo`` is left to the install step, which
+    names the missing binary.
+    """
+    try:
+        with open("/dev/tty", "rb"):
+            return False
+    except OSError:
+        pass
+    try:
+        probe = subprocess.run(  # noqa: S603 — fixed argv
+            ["sudo", "-n", "true"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+    except FileNotFoundError:
+        return False
+    return probe.returncode != 0
+
+
 def _run_install_command(argv: list[str]) -> tuple[int, str, str]:
     try:
         proc = subprocess.run(argv, check=False)  # noqa: S603 — fixed platform plan
@@ -1245,6 +1453,4 @@ def _install_error(argv: list[str], err: str) -> str:
 
 def _json_str_list(items: list[str]) -> str:
     """Render a JSON array of strings for the --parameters commands=[...] form."""
-    import json
-
     return json.dumps(items)

@@ -1,9 +1,9 @@
 """``POST /api/chat/slots/resume-all`` -- the bulk form of the Continue button.
 
 Pins the candidate set (idle + interrupted; relay archives, running slots and
-slots with live sub-agents out), at most ``RESUME_ALL_MAX_RUNNING`` resumed
-turns at once in registration order, each entry's BACKGROUND start stamp, the
-per-slot refusal and failure
+slots with live sub-agents out; a Bot thread only when the press names it), at
+most ``RESUME_ALL_MAX_RUNNING`` resumed turns at once in registration order,
+each entry's BACKGROUND start stamp, the per-slot refusal and failure
 isolation, a candidate that finished before its dispatch, the background run
 (202 at once, one run at a time, one outcome frame however the run ends), the
 owner gate (app tokens and non-owner dashboard sessions refused before any
@@ -17,6 +17,7 @@ import asyncio
 import inspect
 import json
 import threading
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -55,6 +56,12 @@ def dispatched(monkeypatch):
 def _interrupted(slot) -> None:
     """A user row with no reply: the shape a gateway restart mid-turn leaves."""
     slot.append("user", "refactor the parser", "msg msg-u")
+
+
+def _interrupted_long_ago(slot) -> None:
+    """The same unanswered user row, left a month ago."""
+    _interrupted(slot)
+    slot.messages[-1]["ts"] = (datetime.now(timezone.utc) - timedelta(days=30)).isoformat()
 
 
 def _start_failed(slot) -> None:
@@ -130,20 +137,23 @@ def test_collects_only_idle_interrupted_slots(tmp_path, dispatched):
     assert names == ["cut-short", "start-failed"]
 
 
-def test_a_reserved_slot_is_counted_as_the_sidebar_counts_it(tmp_path, dispatched):
-    """The projection serializes ``running`` as ``turn_running``, so a slot whose
-    admission is reserved but whose turn has not started shows as idle and is
-    counted on the button. It is a candidate here too, and the per-slot check
-    reports it as skipped, so ``total`` matches the count."""
+def test_a_reserved_slot_is_left_out_as_the_sidebar_leaves_it_out(tmp_path, dispatched):
+    """The projection serializes ``running`` from ``turn_in_flight``, which
+    counts a send's reservation, so a slot whose admission is reserved but whose
+    turn has not started shows as running, not interrupted, and the button does
+    not count it. It is not a candidate here either, so ``total`` matches."""
     state = _make_state(tmp_path)
     reserved = state.get_or_create_slot("reserved")
     _interrupted(reserved)
     reserved._turn_admission_reserved = True
 
-    assert [name for name, _ in mod.collect_interrupted_idle(state)] == ["reserved"]
-    out = _run(state)
-    assert out["total"] == 1
-    assert out["skipped"] == [{"slot": "reserved", "code": "slot_running"}]
+    assert reserved.to_dict()["interrupted"] is False
+    assert [name for name, _ in mod.collect_interrupted_idle(state)] == []
+
+    async def drive():
+        return mod.start_resume_all(state, {"app": ""})
+
+    assert asyncio.run(drive()) == (200, {"ok": True, "total": 0, "run_id": ""})
     dispatched.started.assert_not_awaited()
 
 
@@ -556,10 +566,21 @@ _COUNT_FIXTURE = Path(__file__).parent / "fixtures" / "resume_all_candidates.jso
 #: The slots-payload fields the browser's count reads (``interruptedIdleSlots``
 #: plus the chat page's ``isChatPageSurface`` filter).
 _COUNT_ROW_FIELDS = frozenset(
-    {"mode", "surface", "running", "interrupted", "subagents_running", "executor"}
+    {
+        "mode",
+        "surface",
+        "running",
+        "interrupted",
+        "interrupted_stale",
+        "subagents_running",
+        "executor",
+    }
 )
+#: Fields a fixture row names only where they are set.
+_OPTIONAL_ROW_FIELDS = frozenset({"crew_root", "cron_run_read_only"})
 _TRANSCRIPTS = {
     "interrupted": _interrupted,
+    "interrupted_long_ago": _interrupted_long_ago,
     "start_failed": _start_failed,
     "finished": _finished,
     "empty": lambda _slot: None,
@@ -590,6 +611,8 @@ def _build_from_facts(state, entries: list[dict], monkeypatch) -> None:
             building.add(slot.key)
         if "executor" in facts:
             slot.executor = facts["executor"]
+        if facts.get("cron_run_read_only"):
+            slot.cron_run_read_only = True
         if "mode" in facts:
             slot.mode = facts["mode"]
         if "agent" in facts:
@@ -630,13 +653,15 @@ def test_the_server_total_is_the_count_the_sidebar_reads_from_the_shared_fixture
             assert entry["key"] not in payload, f"{entry['key']} is in the slots payload"
             continue
         assert (
-            _COUNT_ROW_FIELDS <= set(want) <= _COUNT_ROW_FIELDS | {"crew_root"}
+            _COUNT_ROW_FIELDS <= set(want) <= _COUNT_ROW_FIELDS | _OPTIONAL_ROW_FIELDS
         ), f"{entry['key']}: name every field the count reads"
         # ``crew_root`` is on a worker's row only; a row the fixture gives none
         # must carry none, or the sidebar would drop a row this case counts.
+        # ``cron_run_read_only`` is named only on the row that is marked.
         got = {field: payload[entry["key"]].get(field) for field in _COUNT_ROW_FIELDS}
         got["crew_root"] = payload[entry["key"]].get("crew_root") or None
-        assert got == {"crew_root": None, **want}, entry["key"]
+        got["cron_run_read_only"] = payload[entry["key"]].get("cron_run_read_only")
+        assert got == {"crew_root": None, "cron_run_read_only": False, **want}, entry["key"]
 
     crew = case.get("crew_mode", False)
     picked = mod.collect_interrupted_idle(state, crew_mode=crew)
@@ -1041,6 +1066,49 @@ async def test_the_press_resumes_only_the_sessions_it_names(slots, want, tmp_pat
         assert dispatched.started.await_count == 0
 
 
+@pytest.mark.parametrize(
+    ("slots", "want"),
+    [
+        (["chat", "dm"], ["chat", "dm"]),
+        (["chat"], ["chat"]),
+        (None, ["chat"]),
+    ],
+    ids=["kirocrew-resume", "sidebar", "no-slots"],
+)
+@pytest.mark.asyncio
+async def test_a_press_that_names_a_bot_thread_resumes_it(
+    slots, want, tmp_path, dispatched, monkeypatch
+):
+    """``kirocrew resume`` names every chat the last stop cut, a Bot thread
+    (slot mode ``member``) included, so the run resumes that Bot thread too. A
+    press that does not name it, or names nothing, still leaves it out."""
+    from kiro_crew import crew_mode
+
+    monkeypatch.setattr(crew_mode, "_known_roots", set())
+    monkeypatch.setattr(crew_mode, "_known_mate_roots", set())
+    monkeypatch.setattr(crew_mode, "persisted_parents", dict)
+    monkeypatch.setattr(crew_mode, "_live_cfg", lambda: None)
+    state = _make_state(tmp_path)
+    frames = _frames(state)
+    _interrupted(state.get_or_create_slot("chat"))
+    dm = state.get_or_create_slot("dm")
+    _interrupted(dm)
+    dm.mode = "member"
+    body: dict = {"crew_mode": True}
+    if slots is not None:
+        body["slots"] = slots
+
+    async with TestClient(TestServer(_app(state))) as client:
+        resp = await client.post("/api/chat/slots/resume-all", json=body)
+        data = await resp.json()
+        await _drain(state)
+
+    assert resp.status == 202
+    assert data["total"] == len(want)
+    assert sorted(frames.call_args.args[1]["resumed"]) == want
+    assert [e["content"] for e in dm._queue] == ([_MANUAL_RESUME_MSG] if "dm" in want else [])
+
+
 @pytest.mark.parametrize("raw", ["not json", "[1, 2]", "null"])
 @pytest.mark.asyncio
 async def test_a_body_that_is_no_json_object_resumes_nothing(raw, tmp_path, dispatched):
@@ -1071,7 +1139,7 @@ def test_a_candidate_waits_for_memory_preparation_startup_has_not_published(
     preparing = [True]
     monkeypatch.setattr(memory_startup, "memory_startup_preparing", lambda: preparing[0])
     # A zero poll only yields, so the waits below are a count of loop turns.
-    monkeypatch.setattr(mod, "_MEMORY_TASK_POLL_SECONDS", 0)
+    monkeypatch.setattr(memory_startup, "_TASK_PUBLICATION_POLL_SECONDS", 0)
     state = _make_state(tmp_path)
     _interrupted(state.get_or_create_slot("a"))
 
@@ -1125,6 +1193,51 @@ def test_no_resumed_turn_starts_while_memory_preparation_runs(tmp_path, dispatch
 
     assert len(outcome["resumed"]) == mod.RESUME_ALL_MAX_RUNNING + 2
     assert dispatched.started.await_count == mod.RESUME_ALL_MAX_RUNNING + 2
+
+
+def test_a_run_ends_once_the_backstop_fails_a_wedged_preparation(tmp_path, dispatched, monkeypatch):
+    """The backstop fails the fence but cannot cancel the worker thread, so the
+    published task stays pending. Each candidate is then reported failed, the run
+    sends its one frame, and a later press starts a new run instead of getting
+    409. No recovery entry is queued: the drain would park it behind that task.
+    """
+    from kiro_crew import memory_startup
+
+    monkeypatch.setattr(memory_startup, "_active", None)
+    # A zero recheck only yields, so the waits below are a count of loop turns.
+    monkeypatch.setattr(memory_startup, "_FENCE_RECHECK_SECONDS", 0)
+    state = _make_state(tmp_path)
+    for i in range(6):
+        _interrupted(state.get_or_create_slot(f"s{i}"))
+
+    async def drive():
+        frames = _frames(state)
+        startup = memory_startup.MemoryStartup.begin()
+        try:
+            state.memory_startup_task = asyncio.get_running_loop().create_future()
+            status, _body = mod.start_resume_all(state, {"app": ""})
+            assert status == 202
+            for _ in range(20):
+                await asyncio.sleep(0)
+            assert frames.call_count == 0, "a live pass still holds them"
+            startup.fail(TimeoutError("memory preparation did not finish"))
+            await _drain(state)
+            ((_event, outcome),) = [c.args for c in frames.call_args_list]
+            second, _body = mod.start_resume_all(state, {"app": ""})
+            await _drain(state)
+            return outcome, second
+        finally:
+            startup.stop()
+            startup.release()
+
+    outcome, second = asyncio.run(drive())
+
+    assert outcome["resumed"] == [] and outcome["skipped"] == []
+    assert sorted(f["slot"] for f in outcome["failed"]) == [f"s{i}" for i in range(6)]
+    assert {f["error"] for f in outcome["failed"]} == {"MemoryStartupUnavailable"}
+    assert dispatched.started.await_count == 0
+    assert all(not slot._queue for slot in state._slots.values())
+    assert second == 202, "the first run ended, so a later press is not a 409"
 
 
 @pytest.mark.asyncio

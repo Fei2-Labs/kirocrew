@@ -21,12 +21,14 @@ from kiro_crew.apps.routes import register_app_routes
 from kiro_crew.constants import env_flag_enabled
 from kiro_crew.dashboard import handlers
 from kiro_crew.dashboard.handlers import agent_plugins_list
+from kiro_crew.dashboard.handlers import gateway_cutover as gateway_cutover_handlers
 from kiro_crew.dashboard.handlers import redaction as redaction_handlers
 from kiro_crew.dashboard.handlers import restart_gate as restart_gate_handlers
 from kiro_crew.dashboard.handlers.remote_control import (
     api_remote_control_get,
     api_remote_control_put,
 )
+from kiro_crew.dashboard.handlers.sel_failures import api_sel_recurring_failures
 from kiro_crew.dashboard.handlers.tunnel import api_tunnel_status
 from kiro_crew.dashboard.token_auth_paths import AGENT_HOOK_STATUS_PATH
 from kiro_crew.edition_locks import local_enable_locked
@@ -42,7 +44,7 @@ RELEASED_BUILTIN_PACKAGES = web.AppKey("released_builtin_packages", frozenset)
 
 def register(app: web.Application) -> None:
     """Register the system routes on *app*."""
-    # Redaction cards: allowed hosts (Settings -> Security).
+    # Blocked link cards: allowed hosts (Settings -> Security).
     app.router.add_get(
         "/api/redaction/allowed-hosts", redaction_handlers.api_redaction_allowed_hosts
     )
@@ -65,6 +67,8 @@ def register(app: web.Application) -> None:
     app.router.add_post("/api/notifications/push/subscribe", handlers.api_push_subscribe)
     app.router.add_post("/api/notifications/push/unsubscribe", handlers.api_push_unsubscribe)
     app.router.add_get("/api/update/check", handlers.api_update_check)
+    # A click in About: may fetch with the owner's own git config.
+    app.router.add_post("/api/update/check", handlers.api_update_check_now)
     app.router.add_get("/api/changelog", handlers.api_changelog)
     app.router.add_get("/api/releases", handlers.api_releases)
     app.router.add_post("/api/update", handlers.api_update_apply)
@@ -107,6 +111,10 @@ def register(app: web.Application) -> None:
     # The idle check `kirocrew restart --when-idle` asks before restarting.
     # Host-only: a strict internal path, re-asserted by the handler.
     app.router.add_post("/api/restart/when-idle", restart_gate_handlers.api_restart_when_idle)
+    # The live-target cutover and the pointer state and removal lease beside it
+    # (handlers/gateway_cutover.py). The cutover is the machine owner's alone; the
+    # other two answer only an app token holding the route's exact entry.
+    gateway_cutover_handlers.register(app)
     # Only expose the simulation endpoint in dev/debug environments. Both are local
     # developer switches, which an LTS build ignores (RFC D3).
     _is_dev_env = os.environ.get("KIROCREW_HOME", "").endswith("-dev")
@@ -136,16 +144,22 @@ def register(app: web.Application) -> None:
     app.router.add_get("/api/usage/series", handlers.api_usage_series)
     app.router.add_get("/api/telemetry/startup", handlers.api_telemetry_startup)
     app.router.add_get("/api/telemetry/context-trace", handlers.api_context_trace)
+    app.router.add_get("/api/telemetry/prompt-as-sent", handlers.api_prompt_as_sent)
     app.router.add_get("/api/usage/turns", handlers.api_usage_turns)
     app.router.add_get("/api/wakatime/stats", handlers.api_wakatime_stats)
     app.router.add_get("/api/wakatime/export", handlers.api_wakatime_export)
     app.router.add_post("/api/wakatime/oauth/authorize", handlers.api_wakatime_oauth_authorize)
     app.router.add_get("/api/wakatime/oauth/callback", handlers.api_wakatime_oauth_callback)
     app.router.add_post("/api/wakatime/oauth/disconnect", handlers.api_wakatime_oauth_disconnect)
+    app.router.add_get("/api/wakatime/oauth/status", handlers.api_wakatime_oauth_status)
     app.router.add_get("/api/telemetry/beacon", handlers.api_beacon_status)
     app.router.add_get("/api/telemetry/collection", handlers.api_collection_status)
     # Owner-only, closed one-field body, no disk write (handlers/telemetry_ui_control.py).
     app.router.add_post("/api/telemetry/ui-control", handlers.api_ui_control_clicked)
+    # Owner-only, 256-byte closed body, no disk write (handlers/telemetry_app_view.py).
+    app.router.add_post("/api/telemetry/app-view", handlers.api_app_view)
+    # Owner-only, closed two-field body, no disk write (handlers/telemetry_onboarding_step.py).
+    app.router.add_post("/api/telemetry/onboarding-step", handlers.api_onboarding_step)
     app.router.add_get("/api/tailnet/status", handlers.api_tailnet_status)
     # Mobile access: a LIVE probe (the status route above reports the startup
     # value) plus setup/publish/withdraw mutations and the QR mint. Registered
@@ -153,12 +167,16 @@ def register(app: web.Application) -> None:
     # system routes' owner.
     app.router.add_get("/api/tailnet/mobile", handlers.api_tailnet_mobile_status)
     app.router.add_post("/api/tailnet/mobile/configure", handlers.api_tailnet_mobile_configure)
+    app.router.add_post(
+        "/api/tailnet/mobile/clear-overrides", handlers.api_tailnet_mobile_clear_overrides
+    )
     app.router.add_post("/api/tailnet/mobile/publish", handlers.api_tailnet_mobile_publish)
     app.router.add_post("/api/tailnet/mobile/unpublish", handlers.api_tailnet_mobile_unpublish)
     app.router.add_post("/api/tailnet/mobile/qr", handlers.api_tailnet_mobile_qr)
     app.router.add_post("/api/sessions/restart", handlers.api_sessions_restart)
     # NOTE: /search must be registered before /{key} to avoid the path param catching "search"
     app.router.add_get("/api/sessions/search", handlers.api_sessions_search)
+    app.router.add_get("/api/sessions/search/messages", handlers.api_sessions_search_messages)
     app.router.add_post("/api/sessions/summarize", handlers.api_sessions_summarize)
     # Two segments, so /{key} (a single segment) cannot catch it — but registered
     # ahead of /{key} anyway, matching the ordering discipline the note above sets.
@@ -170,6 +188,7 @@ def register(app: web.Application) -> None:
     app.router.add_get("/api/logs/level", handlers.api_log_level_get)
     app.router.add_post("/api/logs/level", handlers.api_log_level)
     app.router.add_get("/api/sel/events", handlers.api_sel_events)
+    app.router.add_get("/api/sel/recurring-failures", api_sel_recurring_failures)
     app.router.add_get("/api/sel/verify", handlers.api_sel_verify)
     app.router.add_get("/api/security/stats", handlers.api_security_stats)
     app.router.add_get("/api/security/posture", handlers.api_security_posture)
@@ -210,6 +229,11 @@ def register(app: web.Application) -> None:
     app.router.add_post(
         "/api/security/trusted-registries/revoke", handlers.api_trusted_registry_revoke
     )
+    # Per-tool "Always allow" grants: the MCP tool list's toggle and the
+    # approval card's "Always allow this tool" (dashboard.always_allow_tool).
+    app.router.add_get("/api/security/tool-grants", handlers.api_tool_grants_list)
+    app.router.add_post("/api/security/tool-grants", handlers.api_tool_grant_add)
+    app.router.add_post("/api/security/tool-grants/remove", handlers.api_tool_grant_remove)
     # Read-only governance policy viewer — effective Level-1 ∩ Level-2 ceiling
     # across every governed scope (no write path; the ceiling is file-authored).
     app.router.add_get("/api/governance/policy", handlers.api_governance_policy)
@@ -220,6 +244,9 @@ def register(app: web.Application) -> None:
     # set and is registered in ``_register_mcp_routes``.
     app.router.add_get("/api/computer-use/config", handlers.api_computer_use_config_get)
     app.router.add_put("/api/computer-use/config", handlers.api_computer_use_config_save)
+    # The setup document behind the first-use dialog: same trust model, owner only.
+    app.router.add_get("/api/computer-use/setup", handlers.api_computer_use_setup_get)
+    app.router.add_post("/api/computer-use/setup", handlers.api_computer_use_setup_post)
 
     # Paid-AWS-service consent (Settings > Voice). Browser-called and
     # cookie-authed like the computer-use pair above, and for the same reason:
@@ -232,6 +259,11 @@ def register(app: web.Application) -> None:
     # the handler: it names each plugin's stdio server commands. There is
     # no write route; turning a plugin on is held (agent-plugins spec §6).
     app.router.add_get("/api/agent-plugins", agent_plugins_list.api_agent_plugins_get)
+    # SSH_AUTH_SOCK forward consent: the same one-act grant / revoke shape as the
+    # AWS consent above, owner-gated in the handler.
+    app.router.add_get("/api/ssh-agent/consent", handlers.api_ssh_agent_consent_get)
+    app.router.add_post("/api/ssh-agent/consent", handlers.api_ssh_agent_consent_post)
+    app.router.add_delete("/api/ssh-agent/consent", handlers.api_ssh_agent_consent_delete)
     # Project AWS profile binding (the composer's project chip). Owner-gated in
     # the handler and browser-called like the consent pair: which account an
     # agent's AWS commands reach by default is the operator's choice.
@@ -267,8 +299,16 @@ def register(app: web.Application) -> None:
     # legitimate caller is the owner's browser.
     app.router.add_get("/api/security/credential-redaction", handlers.api_credential_redaction_get)
     app.router.add_put("/api/security/credential-redaction", handlers.api_credential_redaction_put)
+    # MCP safety switches, owner-gated in the handler like the redaction switch.
+    app.router.add_get("/api/security/safety-switches", handlers.api_safety_switches_get)
+    app.router.add_put("/api/security/safety-switches", handlers.api_safety_switches_put)
     app.router.add_get("/api/project-hooks/consent", handlers.api_project_hooks_consent_get)
     app.router.add_put("/api/project-hooks/consent", handlers.api_project_hooks_consent_put)
+    # MCP message-body fields. Owner-gated in the handler, and the only writer of
+    # ``mcp_body_fields.json``; no MCP tool reaches it.
+    app.router.add_get("/api/security/mcp-body-fields", handlers.api_mcp_body_fields_get)
+    app.router.add_post("/api/security/mcp-body-fields", handlers.api_mcp_body_fields_add)
+    app.router.add_delete("/api/security/mcp-body-fields", handlers.api_mcp_body_fields_remove)
     app.router.add_post("/api/security/redacted-value", handlers.api_owner_value_reveal)
     app.router.add_get("/api/approvals", handlers.api_approvals)
     app.router.add_post("/api/approvals/{id}/{action}", handlers.api_approval_resolve)
@@ -284,6 +324,9 @@ def register(app: web.Application) -> None:
 
     # Session revocation (called by `kirocrew logout` CLI)
     app.router.add_post("/api/logout", handlers.api_logout)
+    # One link's revocation (`kirocrew logout --link`): its own route, so a gateway
+    # that predates it answers 404 instead of revoking every session.
+    app.router.add_post("/api/logout/link", handlers.api_logout_link)
     app.router.add_post("/api/shutdown", handlers.api_shutdown)
 
     # Webhook hooks (external triggers)

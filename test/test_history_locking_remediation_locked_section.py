@@ -409,18 +409,33 @@ class TestOnLoopFdCleanupDeferred:
 
         seen: list[int] = []
         real_close = os.close
+        real_open = platform_compat.open_create_or_existing
+        ours: set[int] = set()
+
+        # os.close is process-wide, so another thread in this worker can close
+        # its own fd while the spy is in place. Record only the closes of fds
+        # this log opened under tmp_path (the sidecar lock fd among them).
+        def _spy_open(path: str, *args: object, **kwargs: object) -> int:
+            fd = real_open(path, *args, **kwargs)
+            if str(path).startswith(str(tmp_path)):
+                ours.add(fd)
+            return fd
 
         def _spy_close(fd: int) -> None:
-            seen.append(threading.get_ident())
+            if fd in ours:
+                ours.discard(fd)
+                seen.append(threading.get_ident())
             real_close(fd)
 
         log = ConversationLog(base_dir=tmp_path)
         with_patch = os.close
         try:
+            platform_compat.open_create_or_existing = _spy_open  # type: ignore[assignment]
             os.close = _spy_close  # type: ignore[assignment]
             log.append("k", "user", "seed")
         finally:
             os.close = with_patch  # type: ignore[assignment]
+            platform_compat.open_create_or_existing = real_open  # type: ignore[assignment]
         # Off the loop: the sidecar-fd close ran inline on this (caller) thread.
         assert seen, "expected the lock fd to be closed"
         assert all(t == threading.get_ident() for t in seen)
@@ -478,7 +493,7 @@ class TestOnLoopFdCleanupDeferred:
         )
 
 
-# ── GPT 5.6 HIGH: append_if_absent collapses the workflow/cron double-append ─
+# ── append_if_absent collapses the workflow/cron double-append ─────────────
 class TestAppendIfAbsent:
     """``inject_workflow_result`` / ``inject_cron_result_to_dashboard`` reflect
     a result in the DIRTY in-memory slot (``slot.append``) AND schedule a
@@ -596,3 +611,55 @@ class TestAppendIfAbsent:
         assert seen.get("thread") is not None
         assert seen["thread"] != loop_thread, "ran on the event loop thread"
         assert any(m.get("content") == "hi" for m in log.read_messages("k"))
+
+
+class TestMetadataLineRowsAreCopiedInChunks:
+    """A one-line metadata edit never reads the whole transcript into memory.
+
+    A long transcript held several times over for a one-line change left hundreds
+    of MiB in the allocator after each consolidation pass.
+    """
+
+    @pytest.mark.parametrize(("write", "applied"), _HOT_METADATA_WRITES)
+    def test_the_rows_are_streamed_and_kept_byte_for_byte(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, write, applied
+    ) -> None:
+        from kiro_crew import history_rewrite
+
+        log = _two_rows(tmp_path)
+        path = log._path("k")
+        # append writes os.linesep, so on Windows the rows end in CRLF, and a row
+        # holding "\r" takes the whole-file path (pinned below). LF rows pin the
+        # chunked copy on every platform.
+        path.write_bytes(path.read_bytes().replace(b"\r\n", b"\n"))
+        before = path.read_bytes()
+        whole_reads: list[Path] = []
+        real_snapshot = history_rewrite._snapshot
+
+        def recording_snapshot(target):
+            whole_reads.append(Path(target))
+            return real_snapshot(target)
+
+        monkeypatch.setattr(history_rewrite, "_snapshot", recording_snapshot)
+
+        write(log)
+
+        assert whole_reads == [], f"the whole transcript was read: {whole_reads}"
+        after = path.read_bytes()
+        assert after.split(b"\n", 1)[1] == before.split(b"\n", 1)[1]
+        fresh = ConversationLog(base_dir=tmp_path)
+        assert applied(fresh.get_metadata("k"))
+        assert [m["content"] for m in fresh._read_messages("k")] == ["a", "b"]
+
+    def test_a_row_with_a_carriage_return_takes_the_whole_file_path(self, tmp_path: Path) -> None:
+        log = _two_rows(tmp_path)
+        path = log._path("k")
+        with open(path, "ab") as handle:
+            handle.write(b'{"role": "user", "content": "c"}\r\n')
+
+        log.update_metadata("k", {"title": "renamed"})
+
+        fresh = ConversationLog(base_dir=tmp_path)
+        assert fresh.get_metadata("k")["title"] == "renamed"
+        assert [m["content"] for m in fresh._read_messages("k")] == ["a", "b", "c"]
+        assert b"\r" not in path.read_bytes()

@@ -32,8 +32,8 @@ def _init_repo(path) -> None:
 def _pin_probe_git(monkeypatch, tmp_path):
     """Resolve the worktree probe's git to a fake under ``tmp_path``.
 
-    ``update_capability._git_toplevel`` finds git through ``trusted_system_bin``
-    (fixed system directories, never PATH) and asks ``rev-parse --show-toplevel``
+    ``update_capability._git_toplevel`` finds git through ``trusted_git_bin``
+    (fixed install directories, never PATH) and asks ``rev-parse --show-toplevel``
     about the install root. Left alone, that is the HOST's git running from the
     test process -- and on a host that keeps git outside those directories the
     probe silently degrades to the on-disk fallback, so which branch a test
@@ -80,9 +80,7 @@ def _pin_probe_git(monkeypatch, tmp_path):
             encoding="utf-8",
         )
         fake.chmod(0o755)
-    monkeypatch.setattr(
-        "kiro_crew.platform.update_capability.trusted_system_bin", lambda _name: str(fake)
-    )
+    monkeypatch.setattr("kiro_crew.platform.update_capability.trusted_git_bin", lambda: str(fake))
     return fake
 
 
@@ -106,6 +104,24 @@ class TestDetectInstallLayout:
         assert layout.kind == "git"
         assert layout.is_git is True
         assert layout.is_externally_managed is False
+        assert layout.proj == str(proj)
+
+    def test_the_running_checkout_is_the_layout_without_a_project_dir(
+        self, monkeypatch, tmp_path
+    ) -> None:
+        proj = tmp_path / "project"
+        proj.mkdir()
+        _init_repo(proj)
+        _pin_probe_git(monkeypatch, tmp_path)
+        monkeypatch.delenv("KIROCREW_PROJECT_DIR", raising=False)
+        monkeypatch.setattr(
+            "kiro_crew.platform.update_capability._source_checkout_root", lambda: proj
+        )
+
+        from kiro_crew.platform.update_layout import detect_install_layout
+
+        layout = detect_install_layout()
+        assert layout.kind == "git"
         assert layout.proj == str(proj)
 
     def test_an_externally_managed_stamp_beats_a_mounted_checkout(
@@ -532,6 +548,43 @@ class TestUpdateWheelCli:
         out = capsys.readouterr().out
         assert "curl" in out  # shows manual command
         assert "cli.sh" in out
+
+    @pytest.mark.parametrize(
+        "reason,shown",
+        [
+            (ConnectionRefusedError(111, "Connection refused"), "connection refused"),
+            ("Network is down", "<urlopen error Network is down>"),
+        ],
+        ids=["refused", "other-keeps-its-text"],
+    )
+    def test_an_unreachable_feed_is_reported_with_the_cause(
+        self, monkeypatch, tmp_path, capsys, reason, shown
+    ) -> None:
+        monkeypatch.delenv("KIROCREW_PROJECT_DIR", raising=False)
+        monkeypatch.setattr("kiro_crew.platform.update_layout.distribution", lambda: "wheel")
+        monkeypatch.setattr("kiro_crew.platform.update_layout.data_home", lambda: tmp_path)
+        monkeypatch.delenv("KIROCREW_CDN_BASE", raising=False)
+        (tmp_path / "channel").write_text("stable\n")
+
+        import urllib.error
+
+        import kiro_crew.cli_server as cs
+        from kiro_crew.platform.update_layout import InstallLayout
+
+        layout = InstallLayout(
+            kind="wheel", proj="", is_git=False, is_externally_managed=False, guidance=""
+        )
+
+        def unreachable(*a, **k):
+            raise urllib.error.URLError(reason)
+
+        monkeypatch.setattr("urllib.request.urlopen", unreachable)
+
+        with pytest.raises(SystemExit):
+            cs._update_wheel(layout)
+        out = capsys.readouterr().out
+        assert f"  ❌ Could not reach release feed: {shown}\n" in out
+        assert "cli.sh" in out  # the manual command still follows
 
     def test_schema_mismatch_exits(self, monkeypatch, tmp_path, capsys) -> None:
         """Feed with wrong schema prints guidance and exits."""
@@ -1049,7 +1102,7 @@ class TestUpdateDivergenceGuard:
             from kiro_crew.cli import main
 
             main()
-            mock_update.assert_called_once_with(force=True)
+            mock_update.assert_called_once_with(force=True, release=None)
 
     def test_cli_defaults_force_off(self, monkeypatch) -> None:
         """A bare ``kirocrew update`` keeps the guard armed (force=False)."""
@@ -1063,4 +1116,4 @@ class TestUpdateDivergenceGuard:
             from kiro_crew.cli import main
 
             main()
-            mock_update.assert_called_once_with(force=False)
+            mock_update.assert_called_once_with(force=False, release=None)

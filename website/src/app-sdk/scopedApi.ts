@@ -61,6 +61,9 @@ class ScopedApiError extends ApiError implements AppApiError {
 export interface AppPermissions {
   api: string[]
   events: string[]
+  /** The `permissions.browser` verbs the owner approved (`view`, `read`, `act`);
+   *  absent on a host that predates it or for an app that declares none. */
+  browser?: string[]
 }
 
 /**
@@ -90,10 +93,16 @@ export interface AppInfo {
   name: string
   version: string
   permissions: AppPermissions
+  /** Whether the app is turned on, as the host last read it; absent when the host
+   *  does not say (treat as on). The SDK's `BrowserView` stops once it is false. */
+  enabled?: boolean
   /** Whether the app's host surface is currently visible. A routed page is
-   *  always the visible surface (`true`); a body-owning side-panel tab stays
-   *  mounted while hidden and reads this to pause polling or release global
-   *  keys. Absent on hosts that predate the flag — treat `undefined` as `true`. */
+   *  visible (`true`) unless the shell keeps it running after the person left
+   *  (`useKeepAlive`); that page and a body-owning side-panel tab stay mounted
+   *  while hidden and read this to pause polling or release global keys. While
+   *  it is false the SDK's own paths to shared dashboard state wait: `navigate`,
+   *  `openChat` and `ChatPanel`'s session switch. Absent on hosts that predate the
+   *  flag — treat `undefined` as `true`. */
   active?: boolean
   /**
    * Update state for this app, when the host has an answer.
@@ -105,16 +114,57 @@ export interface AppInfo {
    * Also absent on hosts that predate this field.
    */
   update?: AppUpdate
+  /**
+   * The chat session this host surface is bound to: the same key the scoped
+   * client sends as `X-Session-Key`. Present when the host binds a session (a
+   * `contributes.panelTabs` side-panel tab, a session control); ABSENT on a
+   * routed `ui.pages` page, which is not session-scoped. A side-panel tab uses
+   * it to show the data that belongs to its own chat.
+   */
+  session?: AppSession
+}
+
+/** A hidden host surface (a kept app page the person left, a side-panel tab out of
+ *  view) does not move the dashboard the person is using. True when *active* is
+ *  false, after saying so on the console, the only signal an app has. */
+export function navigationHeldWhileHidden(active: boolean, app: string, path: string): boolean {
+  if (active) return false
+  // eslint-disable-next-line no-console -- the app asked to navigate and nothing happened; say why
+  console.warn(`[app-sdk] ${app}: navigation to ${path} ignored while the app's page is hidden`)
+  return true
+}
+
+/** The session key a routed `ui.pages` page sends (InstalledAppSurface); not a chat. */
+const ROUTED_PAGE_SESSION_KEY = 'dashboard:ui'
+
+export interface AppSession {
+  /** Session key, e.g. `dashboard:chat-2-1787502679`. */
+  sessionKey: string
 }
 
 export interface AppSdkContextValue {
   api: AppApi
   info: AppInfo
   subscribe: (event: string, cb: (data: unknown) => void) => () => void
+  /** Moves the dashboard; does nothing while the host surface is hidden. */
   navigate: (path: string) => void
+  /** Whether the host surface is on screen right now; absent on hosts that do not say. */
+  isActive?: () => boolean
   notify: (message: string, opts?: { type?: 'info' | 'success' | 'error' }) => void
   /** The host's per-slot change signal; absent when the host has none (see slotPush.ts). */
   slotPush?: SlotPush
+  /** Create or reopen the person's chat the app's manifest `permissions.chatLaunch`
+   *  declares; resolves to its slot key. Behind `useChatLauncher().createChat`. */
+  launchChat?: (opts: ChatLaunchCreate) => Promise<string>
+}
+
+/** One app-launched chat, as `useChatLauncher().createChat` passes it on. */
+export interface ChatLaunchCreate {
+  slotKey: string
+  agent: string
+  title?: string
+  folderId?: string
+  memoryMode?: string
 }
 
 export const AppSdkContext = createContext<AppSdkContextValue | null>(null)
@@ -126,13 +176,33 @@ export function useCtx(): AppSdkContextValue {
 }
 
 
+/** The leading mark of an entry that names one path and no child (`=/api/apps`),
+ *  as `token_auth_app_scope.EXACT_API_ENTRY_MARK`. Seam level 7. */
+const EXACT_API_ENTRY_MARK = '='
+
 /** Whether a NORMALIZED pathname matches one of the declared API patterns.
- *  Mirrors token_auth._api_pattern_matches: only declared trailing wildcards
- *  are interpreted, and there are no implicit feature grants. */
+ *  Mirrors token_auth._api_pattern_matches: trailing wildcards are interpreted,
+ *  a `*` part before the last one stands for exactly one non-empty segment
+ *  (seam level 23), an entry marked exact matches only itself, and there are
+ *  no implicit feature grants. */
 function matchesDeclared(allowedPaths: readonly string[], normalized: string): boolean {
   return allowedPaths.some(entry => {
-    const pattern = entry.trim()
+    let pattern = entry.trim()
     if (!pattern) return false
+    if (pattern.startsWith(EXACT_API_ENTRY_MARK)) {
+      const exact = pattern.slice(EXACT_API_ENTRY_MARK.length)
+      return exact !== '' && normalized === exact
+    }
+    const parts = pattern.split('/')
+    if (parts.slice(0, -1).includes('*')) {
+      const segments = normalized.split('/')
+      for (let i = 0; i < parts.length - 1; i++) {
+        if (parts[i] !== '*') continue
+        if (!segments[i]) return false
+        parts[i] = segments[i]
+      }
+      pattern = parts.join('/')
+    }
     if (pattern.endsWith('/*')) {
       const base = pattern.slice(0, -2)
       return normalized === base || normalized.startsWith(base + '/')
@@ -154,6 +224,33 @@ export function apiPathAllowed(allowedPaths: readonly string[], path: string): b
   return matchesDeclared(allowedPaths, new URL(path, 'http://localhost').pathname)
 }
 
+/** The refusal for a path the app's `permissions.api` does not admit: the
+ *  developer diagnostic names the path to declare and what is declared. One
+ *  spelling for every SDK surface that checks a path before it sends. */
+export function permissionDenied(appName: string, path: string, allowedPaths: readonly string[], appLabel: string): AppApiPermissionError {
+  return new AppApiPermissionError(`[app-sdk] App "${appName}" not permitted to access ${path}. Declared: [${allowedPaths.join(', ')}]`, appLabel)
+}
+
+/** The one wire under the scoped client and the chat launcher: send a request
+ *  whose path is already scoped (the client's declared paths, or the launcher's
+ *  create the gateway holds to `chatLaunch`), and throw a scoped non-2xx. */
+async function sendScoped(path: string, init: RequestInit): Promise<Response> {
+  const res = await fetch(path, init)
+  noteSessionExpiredResponse(res)
+  if (!res.ok) {
+    const text = await res.text().catch(() => res.statusText)
+    // A stale pre-owner session denial raises the dashboard's re-auth prompt
+    // (installed by api/client); in a document without it — the vendored
+    // iframe copy of this SDK — detection is a no-op and the throw below is
+    // unchanged either way.
+    noteStaleOwnerResponse(res.status, text)
+    // The gateway's own signed-out 403, read the way api/client reads it, so
+    // a caller can tell "sign in again" from any other refusal (#20398).
+    throw new ScopedApiError(res.status, text, res.status === 403 && res.headers.get('X-Auth-Required') === 'true')
+  }
+  return res
+}
+
 function createScopedApi(allowedPaths: string[], appName: string, sessionKey: string | undefined, appLabel: string): AppApi {
   const check = (path: string): string => {
     // Reject absolute and protocol-relative URLs to prevent SSRF. Backslashes
@@ -168,7 +265,7 @@ function createScopedApi(allowedPaths: string[], appName: string, sessionKey: st
     const parsed = new URL(path, 'http://localhost')
     const normalized = parsed.pathname
     if (!matchesDeclared(allowedPaths, normalized)) {
-      throw new AppApiPermissionError(`[app-sdk] App "${appName}" not permitted to access ${normalized}. Declared: [${allowedPaths.join(', ')}]`, appLabel)
+      throw permissionDenied(appName, normalized, allowedPaths, appLabel)
     }
     return normalized + parsed.search
   }
@@ -184,20 +281,7 @@ function createScopedApi(allowedPaths: string[], appName: string, sessionKey: st
     } else if (headers.has('X-Session-Key')) {
       throw new Error('[app-sdk] X-Session-Key requires a host session binding')
     }
-    const res = await fetch(safePath, { ...init, headers })
-    noteSessionExpiredResponse(res)
-    if (!res.ok) {
-      const text = await res.text().catch(() => res.statusText)
-      // A stale pre-owner session denial raises the dashboard's re-auth prompt
-      // (installed by api/client); in a document without it — the vendored
-      // iframe copy of this SDK — detection is a no-op and the throw below is
-      // unchanged either way.
-      noteStaleOwnerResponse(res.status, text)
-      // The gateway's own signed-out 403, read the way api/client reads it, so
-      // a caller can tell "sign in again" from any other refusal (#20398).
-      throw new ScopedApiError(res.status, text, res.status === 403 && res.headers.get('X-Auth-Required') === 'true')
-    }
-    return res
+    return sendScoped(safePath, { ...init, headers })
   }
 
   const jsonFetch = async <T,>(path: string, init?: RequestInit): Promise<T> => {
@@ -261,6 +345,39 @@ function createScopedApi(allowedPaths: string[], appName: string, sessionKey: st
 }
 
 /**
+ * The host-mediated create behind `useChatLauncher().createChat`.
+ *
+ * Not through the scoped client: the page declares no `/api/chat/slots`. The
+ * create names the app (`app_launch`, and `embed_app` as the scoped client's own
+ * create does), and the gateway holds it to that app's `permissions.chatLaunch`:
+ * the declared key prefix, agents, folder and memory modes, nothing else, never a
+ * slot another app or the person owns (`dashboard/app_chat_launch.py`).
+ */
+function createChatLauncher(appName: string, sessionKey: string | undefined): (opts: ChatLaunchCreate) => Promise<string> {
+  return async opts => {
+    // The host's binding, as the scoped client sends it, so a restricted-session
+    // check sees the surface the launch came from.
+    const headers = new Headers({ 'Content-Type': 'application/json' })
+    if (sessionKey) headers.set('X-Session-Key', sessionKey)
+    const res = await sendScoped('/api/chat/slots', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        name: opts.slotKey,
+        agent: opts.agent,
+        memory_mode: opts.memoryMode ?? 'persistent',
+        ...(opts.title ? { title: opts.title } : {}),
+        ...(opts.folderId ? { folder_id: opts.folderId } : {}),
+        app_launch: appName,
+        embed_app: appName,
+      }),
+    })
+    const slot = await res.json().catch(() => null) as { key?: unknown } | null
+    return typeof slot?.key === 'string' && slot.key ? slot.key : opts.slotKey
+  }
+}
+
+/**
  * Stable defaults for the three props every caller was hand-writing identically.
  *
  * Module-scope constants, not inline literals: the provider memoizes its context
@@ -310,6 +427,8 @@ export function AppScopedApiProvider({
   notifyFn = hostNotify,
   sessionKey,
   slotPush,
+  approvedBrowserVerbs,
+  appEnabled,
   children,
 }: {
   allowedApiPaths: string[]
@@ -341,6 +460,10 @@ export function AppScopedApiProvider({
   sessionKey?: string
   /** The host's per-slot change signal (slotPush.ts). Omitted, embeds poll. */
   slotPush?: SlotPush
+  /** Published as `info.permissions.browser`: the owner-approved browser verbs. */
+  approvedBrowserVerbs?: string[]
+  /** Published as `info.enabled`: whether the app is turned on. */
+  appEnabled?: boolean
   children: ReactNode
 }) {
   const identity = useAppIdentity()
@@ -359,25 +482,41 @@ export function AppScopedApiProvider({
   // this object from a fetch, so a fresh identity every render would rebuild
   // the context — and with it the scoped API client — on every render.
   const updateKey = JSON.stringify(appUpdate ?? null)
+  const browserKey = JSON.stringify(approvedBrowserVerbs ?? null)
+  // Read at call time, so a navigate an app kept from an earlier render is fenced too.
+  const activeRef = React.useRef(active)
+  activeRef.current = active
+  const navigate = React.useCallback((path: string) => {
+    if (navigationHeldWhileHidden(activeRef.current, resolvedName, path)) return
+    navigateFn(path)
+  }, [navigateFn, resolvedName])
   const value = React.useMemo<AppSdkContextValue>(() => ({
     api: createScopedApi(allowedApiPaths, resolvedName, sessionKey, appDisplayName || resolvedName),
     info: {
       name: resolvedName,
       version: appVersion,
-      permissions: { api: allowedApiPaths, events: allowedEvents },
+      permissions: { api: allowedApiPaths, events: allowedEvents, ...(approvedBrowserVerbs ? { browser: approvedBrowserVerbs } : {}) },
       active,
+      ...(appEnabled === undefined ? {} : { enabled: appEnabled }),
       // Spread, so the key is ABSENT rather than explicitly undefined when the
       // host has no answer: `'update' in info` then separates "not consulted"
       // from "consulted, nothing newer", which is the distinction the field
       // exists to carry.
       ...(appUpdate ? { update: appUpdate } : {}),
+      // Absent, not undefined, on a surface with no session binding, for the
+      // same `'session' in info` reading as `update`. A routed page passes the
+      // dashboard's own request identity (InstalledAppSurface), which is not a
+      // chat: it still goes out as X-Session-Key but is not published here.
+      ...(sessionKey && sessionKey !== ROUTED_PAGE_SESSION_KEY ? { session: { sessionKey } } : {}),
     },
     subscribe: subscribeFn,
-    navigate: navigateFn,
+    navigate,
+    isActive: () => activeRef.current,
     notify: notifyFn,
     slotPush,
+    launchChat: createChatLauncher(resolvedName, sessionKey),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }), [resolvedName, appDisplayName, appVersion, updateKey, apiKey, eventsKey, sessionKey, active, subscribeFn, navigateFn, notifyFn, slotPush])
+  }), [resolvedName, appDisplayName, appVersion, updateKey, apiKey, eventsKey, browserKey, appEnabled, sessionKey, active, subscribeFn, navigate, notifyFn, slotPush])
 
   return React.createElement(AppSdkContext.Provider, { value }, children)
 }

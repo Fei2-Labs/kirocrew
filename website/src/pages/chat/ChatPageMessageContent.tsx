@@ -6,6 +6,7 @@ import Clickable from '../../components/Clickable'
 import ErrorNotice from '../../components/ErrorNotice'
 import { revealOrOpen, useRevealFailure } from '../../components/FilePathMenu'
 import MarkdownRenderer from '../../components/MarkdownRenderer'
+import { ReadOnlyCodeCtx } from '../../components/markdown/contexts'
 import MessageErrorBoundary from '../../components/MessageErrorBoundary'
 import PastedChip from '../../components/PastedChip'
 import { i18nT } from '../../i18n/t'
@@ -27,6 +28,7 @@ import {
 } from '../../utils/fileTokens'
 import { findTokenRanges, recollapsePastes, type PasteBlock } from '../../utils/pasteTokens'
 import { stripKnowledgeEnvelope } from '../../utils/knowledgeEnvelope'
+import { shownPath } from '../../utils/pathBasename'
 
 /** Per-message identity key with row-id tie-break. `msgKey` alone is NOT
  *  unique — a coarse OS clock can stamp two rows appended in one tick with the
@@ -121,6 +123,10 @@ export type UserContentRenderOpts = {
   meta?: Record<string, unknown>
   onFileOpen?: (path: string) => void
   onFolderOpen?: (path: string) => void
+  /** The chat's side Artifacts panel opener, the same one assistant and note
+   *  rows pass, so an `/artifacts/<slug>` link in a USER message opens the
+   *  panel instead of a new tab. Absent, the link stays a new-tab link. */
+  onArtifactOpen?: (slug: string) => void
   linkPreviews?: boolean
   onSessionOpen?: (key: string) => void
   sessions?: ReadonlyMap<string, string>
@@ -150,9 +156,16 @@ export function renderUserContent(opts: UserContentRenderOpts) {
   // to MarkdownRenderer, which owns the CompactImagesCtx provider internally.
   // (Done there, not here, so tests that mock MarkdownRenderer don't need the
   // context export.)
+  //
+  // Fenced code in a user's message is copy-only: EditableCodeBlock's scratch
+  // editor never writes back to the message, so its pencil would read as
+  // editing what was sent. Edit & resend is the message's real edit. The
+  // context reaches every renderer below, an expanded paste chip included.
   return (
     <MessageErrorBoundary rawContent={opts.content}>
-      {renderUserContentInner(opts)}
+      <ReadOnlyCodeCtx.Provider value={true}>
+        {renderUserContentInner(opts)}
+      </ReadOnlyCodeCtx.Provider>
     </MessageErrorBoundary>
   )
 }
@@ -253,7 +266,9 @@ function renderUserContentInner(opts: UserContentRenderOpts) {
   const orderedFiles = parseFiles(text, meta)
   const unreferenced = orderedFiles.length ? findUnreferencedAttachments(text, orderedFiles) : []
   if (unreferenced.length) {
-    const labels = buildFileLabels(unreferenced)
+    // Labelled against the whole list, as the segments' chips are, so a card
+    // and a chip of one message never read the same.
+    const labels = buildFileLabels(orderedFiles)
     out.push(
       <div key="msg-cards" className="flex flex-col gap-1.5 mt-1">
         {unreferenced.map((p, i) => (
@@ -418,6 +433,7 @@ function mentionPart(part: string, known: (key: string) => boolean): { key: stri
 
 function FileMentionChip({ label, fullPath, onOpen }: { label: string; fullPath: string; onOpen?: (path: string) => void }) {
   const base = 'inline-flex items-center px-1.5 py-0.5 mx-0.5 rounded bg-accent/15 text-accent text-[12px] font-mono'
+  const shown = shownPath(fullPath, label)
   if (!onOpen) {
     // No file viewer on this host (a split pane or member DM without an
     // opener): the same degrade DirChip makes, so the chip never LOOKS
@@ -425,10 +441,10 @@ function FileMentionChip({ label, fullPath, onOpen }: { label: string; fullPath:
     // full path rides along as visually-hidden text; the visible label is
     // aria-hidden so the basename is not spoken twice; `select-none` keeps the
     // path out of a copied selection. Pinned by pointerOnlyPath.a11y.test.tsx.
-    return <span className={base} title={fullPath}><span aria-hidden="true">@{label}</span><span className="sr-only select-none">{fullPath}</span></span>
+    return <span className={base} title={shown}><span aria-hidden="true">@{label}</span><span className="sr-only select-none">{shown}</span></span>
   }
   return (
-    <Clickable className={`${base} cursor-pointer hover:bg-accent/25 transition-colors`} title={fullPath} onClick={() => onOpen(fullPath)} aria-label={i18nT('pages.chatPage.open_file', { path: fullPath })}>@{label}</Clickable>
+    <Clickable className={`${base} cursor-pointer hover:bg-accent/25 transition-colors`} title={shown} onClick={() => onOpen(fullPath)} aria-label={i18nT('pages.chatPage.open_file', { path: shown })}>@{label}</Clickable>
   )
 }
 
@@ -445,6 +461,7 @@ function FileAttachmentCard({ fullPath, label, onFileOpen }: { fullPath: string;
       <span className="font-medium truncate">{label}</span>
     </>
   )
+  const shown = shownPath(fullPath, label)
   if (!onFileOpen) {
     // The tooltip says WHERE the file opens, because the card looks exactly
     // like the main chat's clickable one and a click here answers nothing.
@@ -453,7 +470,7 @@ function FileAttachmentCard({ fullPath, label, onFileOpen }: { fullPath: string;
     // sentence already contains the path, so reading both would say the
     // filename twice per card. `select-none` keeps it out of a copied
     // selection. Pinned by pointerOnlyPath.a11y.test.tsx (#13855).
-    const inert = i18nT('pages.chatPage.attached_file_inert', { path: fullPath })
+    const inert = i18nT('pages.chatPage.attached_file_inert', { path: shown })
     return (
       <span className={base} title={inert}>
         <span aria-hidden="true" className="flex items-center gap-2.5 min-w-0">{body}</span>
@@ -464,9 +481,9 @@ function FileAttachmentCard({ fullPath, label, onFileOpen }: { fullPath: string;
   return (
     <Clickable
       className={`${base} hover:border-accent transition-colors cursor-pointer`}
-      title={fullPath}
+      title={shown}
       onClick={() => onFileOpen(fullPath)}
-      aria-label={i18nT('pages.chatPage.open_file', { path: fullPath })}
+      aria-label={i18nT('pages.chatPage.open_file', { path: shown })}
     >
       {body}
     </Clickable>
@@ -485,7 +502,7 @@ function FileAttachmentCard({ fullPath, label, onFileOpen }: { fullPath: string;
  *  Files referenced inline stay inline chips; the rest become block cards.
  *  Images keep their inline `![image](path)` markdown and are excluded here. */
 function renderFileSegment(opts: FileSegmentOpts) {
-  const { content, meta, onFileOpen, keyBase = 'seg', dirMap, onFolderOpen, linkPreviews, onSessionOpen, sessions, activeSession, messageTs } = opts
+  const { content, meta, onFileOpen, keyBase = 'seg', dirMap, onFolderOpen, onArtifactOpen, linkPreviews, onSessionOpen, sessions, activeSession, messageTs } = opts
   const parsedFiles = parseFiles(content, meta)
   const dirKeys = dirMap ? [...dirMap.keys()].filter(k => tokenPresent(content, k)).slice(0, 20) : []
 
@@ -505,7 +522,7 @@ function renderFileSegment(opts: FileSegmentOpts) {
   // inline-widget seam; a folder-referencing prompt with block markdown is
   // the uncommon combination.
   if (!parsedFiles.length && !dirKeys.length) {
-    return <MarkdownRenderer content={content} softBreaks compactImages linkPreviews={linkPreviews} textPreviews onSessionOpen={onSessionOpen} sessions={sessions} activeSession={activeSession} messageTs={messageTs} />
+    return <MarkdownRenderer content={content} softBreaks compactImages linkPreviews={linkPreviews} textPreviews onArtifactOpen={onArtifactOpen} onSessionOpen={onSessionOpen} sessions={sessions} activeSession={activeSession} messageTs={messageTs} />
   }
 
   // Pass the ORIGINAL ordered list (images included) so [attached_file N] token
@@ -569,7 +586,7 @@ function renderFileSegment(opts: FileSegmentOpts) {
   // then the cards.
   if (!mentionMap.size && !dirKeys.length) {
     const caption = display.trim()
-    return <>{caption ? <MarkdownRenderer key={`${keyBase}-cap`} content={caption} softBreaks compactImages linkPreviews={linkPreviews} textPreviews onSessionOpen={onSessionOpen} sessions={sessions} activeSession={activeSession} messageTs={messageTs} /> : null}{cards}</>
+    return <>{caption ? <MarkdownRenderer key={`${keyBase}-cap`} content={caption} softBreaks compactImages linkPreviews={linkPreviews} textPreviews onArtifactOpen={onArtifactOpen} onSessionOpen={onSessionOpen} sessions={sessions} activeSession={activeSession} messageTs={messageTs} /> : null}{cards}</>
   }
 
   // Inline-mention path: render the split computed above.

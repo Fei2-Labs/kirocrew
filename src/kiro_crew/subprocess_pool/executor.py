@@ -213,7 +213,12 @@ def proc_syscall(pid: int) -> bytes | None:
     """First token of ``/proc/<pid>/syscall``, or ``None`` where it cannot be read.
 
     A thread id works too: Linux exposes every task under ``/proc/<tid>``.
+    Off Linux the file never exists, so no open is attempted: the sample is taken
+    on the caller's thread, which can be the event loop, and a failing open there
+    is still a filesystem wait on a host with slow file scanning.
     """
+    if not sys.platform.startswith("linux"):
+        return None
     try:
         with open(f"/proc/{pid}/syscall", "rb") as fh:
             head = fh.read().split()
@@ -364,9 +369,10 @@ class _Child:
         resolver the caller is the event loop, and a ``Popen`` there is a loop freeze
         per empty slot.  Non-blocking: a child mid-request holds the lock and is
         skipped.  A slot is left empty only while the pool's bounded list of
-        killed-but-unexited children is full.  A spawn that raises
-        leaves the slot empty and the ``OSError`` in ``spawn_error`` for the executor
-        to report to its callers.
+        killed-but-unexited children is full.  A spawn that raises leaves the slot
+        empty and the exception in ``spawn_error`` (a non-``OSError`` wrapped in one)
+        for the executor to report to its callers.  Any exception counts: one escaping
+        here would end the reaper thread, the pool's only spawn site, for good.
         """
         if not self._lock.acquire(blocking=False):
             return False
@@ -383,10 +389,14 @@ class _Child:
                 return False
             try:
                 self.proc = self._spawn()
-            except OSError as exc:
-                # Cannot spawn here (a hardened host, a broken venv): the slot stays
-                # empty and the executor reports the failure to its callers.
-                self.spawn_error = exc
+            except Exception as exc:
+                # Cannot spawn here: the slot stays empty and the executor reports the
+                # failure.  Callers treat only an ``OSError`` as "no child can be
+                # started", so another type is wrapped to reach that same path.
+                if isinstance(exc, OSError):
+                    self.spawn_error = exc
+                else:
+                    self.spawn_error = OSError(f"{type(exc).__name__}: {exc}")
                 return False
             self.spawn_error = None
             return True
@@ -549,7 +559,9 @@ class _Child:
                 if header is None:
                     raise SubprocessPoolUnavailable("child closed the connection")
                 (length,) = _LEN.unpack(header)
-                response = _read_exactly(stdout, length, deadline)
+                response = _read_exactly(
+                    stdout, length, deadline, drain_secs=_ANSWERED_FRAME_DRAIN_SECS
+                )
                 if response is None:
                     raise SubprocessPoolUnavailable("child truncated its response")
                 if len(response) < 5:
@@ -619,7 +631,21 @@ class _ReaderLost(Exception):
 _CAN_SELECT_PIPES = os.name != "nt"
 
 
-def _read_exactly(stream: Any, count: int, deadline: float | None) -> bytes | None:
+# The least a read of an answer whose length header has already arrived waits for each
+# further chunk, before or after the caller's deadline.  The child builds its whole
+# response before it writes any of it, so after the header the realpath is done and
+# what is left is pipe transfer: the header and body are separate writes, and a body
+# larger than the pipe buffer arrives in pieces, so a child preempted between two
+# writes, or a caller that gets the GIL back late, would otherwise refuse an answer
+# the child has already given.  Each wait starts when the caller is running again,
+# so the caller's own scheduling never spends it, and a child that stops writing
+# mid-frame is still refused this long after.
+_ANSWERED_FRAME_DRAIN_SECS = 0.5
+
+
+def _read_exactly(
+    stream: Any, count: int, deadline: float | None, *, drain_secs: float = 0.0
+) -> bytes | None:
     """Read exactly *count* bytes. ``None`` on EOF; :class:`_ChildTimeout` past *deadline*.
 
     A pipe read has no timeout of its own, so the deadline is armed with
@@ -627,15 +653,24 @@ def _read_exactly(stream: Any, count: int, deadline: float | None) -> bytes | No
     moment this fd has data. That is the property the whole design rests on: the
     waiting thread costs one GIL reacquisition, not one per path component, and
     not a poll loop that would reacquire on every tick.
+
+    A deadline that has passed is checked against the pipe, not against the clock
+    alone: the calling thread can get the GIL back after its deadline although the
+    child answered in time, and calling that a timeout kills a healthy child and
+    samples it idle in ``read`` on its request pipe, which the resolver then counts
+    as a load-arm miss.  So a spent deadline still polls the fd once with a zero
+    timeout and reads a frame that is already there.  The child's ``realpath`` has
+    completed when its answer is in the pipe, so this admits nothing the child did
+    not answer.  *drain_secs* is the least each wait gets for the body of a frame
+    whose header has arrived, before or after the deadline
+    (see ``_ANSWERED_FRAME_DRAIN_SECS``).
     """
     chunks: list[bytes] = []
     remaining = count
     fileno = stream.fileno()
     while remaining:
         if deadline is not None and _CAN_SELECT_PIPES:
-            left = deadline - time.monotonic()
-            if left <= 0:
-                raise _ChildTimeout
+            left = max(deadline - time.monotonic(), drain_secs)
             ready, _, _ = select.select([fileno], [], [], left)
             if not ready:
                 raise _ChildTimeout
@@ -957,6 +992,12 @@ class SubprocessPoolExecutor(Executor):
         child = self._lease(deadline)
         release = child
         try:
+            if deadline is not None and time.monotonic() >= deadline:
+                # The lease can return after the deadline (a thread that got the GIL
+                # back late).  No request is sent then: no answer arrives in zero
+                # time, and a timed-out child is killed.  The slot goes back unused
+                # and the caller is refused as if no child had been free.
+                raise TimeoutError("no free child within the budget")
             if deadline is None or _CAN_SELECT_PIPES:
                 return child.request(op, payload, deadline)
             return self._request_bounded_by_thread(child, op, payload, deadline)
@@ -1043,10 +1084,16 @@ class SubprocessPoolExecutor(Executor):
         docstring measures (two extra GIL handoffs per answer), accepted here
         because the alternative is a caller blocked until the reaper fires and a
         wedge that is never classified as a timeout -- on the resolver that meant
-        the stall cooldown never opened on Windows.  A wedge at the deadline is
-        sampled (``None`` off Linux), the child is killed so the blocked read sees
-        EOF, and the caller returns AT the deadline: it never waits for the reader's
-        own cleanup, which runs on the reader thread when the EOF arrives.  The slot
+        the stall cooldown never opened on Windows.  The reader can deliver the
+        child's answer after the timed wait's own last check and before this handler
+        runs, which under GIL load in this process can be seconds; that answer is
+        returned, or the child's fault raised, as before the deadline -- the analogue
+        of ``_read_exactly`` reading a frame already in the pipe.  An answer still in
+        the pipe that the reader has not delivered is not seen.  Only a reader with
+        no answer is a wedge: it is sampled (``None`` off Linux), the child is killed
+        so the blocked read sees EOF, and the caller returns AT the deadline: it
+        never waits for the reader's own cleanup, which runs on the reader thread
+        when the EOF arrives.  The slot
         is reported as :class:`_ReaderLost` so ``call_op`` retires it and leases a
         fresh one, rather than handing the next caller a slot whose lock the reader
         may still hold.
@@ -1055,10 +1102,12 @@ class SubprocessPoolExecutor(Executor):
         try:
             return future.result(timeout=max(0.0, deadline - time.monotonic()))
         except FuturesTimeoutError:
-            proc = child.proc
-            sampled = proc_syscall(proc.pid) if proc is not None else None
-            child.kill_async()
-            raise _ReaderLost(proc, sampled) from None
+            if not future.done():
+                proc = child.proc
+                sampled = proc_syscall(proc.pid) if proc is not None else None
+                child.kill_async()
+                raise _ReaderLost(proc, sampled) from None
+        return future.result()
 
     def submit_op(self, op: int, payload: bytes) -> Future[bytes]:
         """Run *op* on a child; the future raises :class:`SubprocessPoolUnavailable` on fault.

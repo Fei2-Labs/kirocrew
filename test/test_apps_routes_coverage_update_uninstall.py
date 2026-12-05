@@ -11,6 +11,7 @@ names the other route modules; the shared helpers live in
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 import logging
 import shutil
@@ -35,6 +36,9 @@ from apps_routes_coverage_helpers import (
 import kiro_crew.apps.routes as routes_mod
 from kiro_crew.apps.manager import AppResult, disable_app, enable_app, register_external_app
 from kiro_crew.apps.routes import register_app_routes
+from kiro_crew.testing.synthetic_credentials import github_classic
+
+_TOKEN = github_classic(seed=33)
 
 # POST /api/apps/{name}/update
 
@@ -200,6 +204,62 @@ class TestUpdateApp:
             assert resp.status == 400
             assert (await resp.json())["error"] == "clone failed"
         assert calls == ["install"], calls
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "source", ["a\x00b", "~no-such-user-42342/app"], ids=["nul-byte", "unknown-user-home"]
+    )
+    async def test_a_folder_update_from_a_path_that_does_not_resolve_restores_the_app(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str
+    ) -> None:
+        # update_app's resolve() raised after the backend was stopped: a 500 with no
+        # restore. It is a path that is not a directory, like any other.
+        _setup_env(tmp_path, monkeypatch)
+        _install(tmp_path)
+        enable_app(APP)
+        calls: list[str] = []
+        monkeypatch.setattr(routes_mod, "deregister_app", _deregister_into(calls))
+        monkeypatch.setattr(routes_mod, "register_app", lambda n: calls.append("register"))
+        monkeypatch.setattr(routes_mod, "stop_app_backend", lambda n: calls.append("stop"))
+        monkeypatch.setattr(routes_mod, "start_app_backend", lambda n: calls.append("start"))
+
+        async with TestClient(TestServer(_make_app(dashboard_user="owner"))) as client:
+            resp = await client.post(f"/api/apps/{APP}/update", json={"source": source})
+            assert resp.status == 400
+            assert (await resp.json())["error"].startswith("source is not a directory: ")
+        assert calls == ["stop", "deregister (agents kept)", "register", "start"], calls
+
+    @pytest.mark.asyncio
+    async def test_a_folder_update_from_a_folder_it_cannot_stat_restores_the_app(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # update_app stats the source after the backend is stopped; on Python 3.12 an
+        # EACCES there is a folder it cannot use, so the restore runs. Patched for this
+        # one path so it holds as root and on Windows.
+        _setup_env(tmp_path, monkeypatch)
+        _install(tmp_path)
+        enable_app(APP)
+        src = tmp_path / "no-stat-app"
+        src.mkdir()
+        denied, real_is_dir = src.resolve(), Path.is_dir
+
+        def _is_dir(self: Path, *args: Any, **kwargs: Any) -> bool:
+            if self == denied:
+                raise PermissionError(errno.EACCES, "Permission denied", str(self))
+            return real_is_dir(self, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "is_dir", _is_dir)
+        calls: list[str] = []
+        monkeypatch.setattr(routes_mod, "deregister_app", _deregister_into(calls))
+        monkeypatch.setattr(routes_mod, "register_app", lambda n: calls.append("register"))
+        monkeypatch.setattr(routes_mod, "stop_app_backend", lambda n: calls.append("stop"))
+        monkeypatch.setattr(routes_mod, "start_app_backend", lambda n: calls.append("start"))
+
+        async with TestClient(TestServer(_make_app(dashboard_user="owner"))) as client:
+            resp = await client.post(f"/api/apps/{APP}/update", json={"source": str(src)})
+            assert resp.status == 400
+            assert (await resp.json())["error"].startswith("source is not a directory: ")
+        assert calls == ["stop", "deregister (agents kept)", "register", "start"], calls
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -873,7 +933,7 @@ class TestUninstallRefusals:
         ) -> dict[str, Any]:
             seen_env.update(extra_env or {})
             return {
-                "output": "wiped with token=ghp_0123456789abcdefghijABCDEFGHIJ0123456789",
+                "output": f"wiped with token={_TOKEN}",
                 "failed": True,
             }
 
@@ -883,7 +943,7 @@ class TestUninstallRefusals:
             resp = await client.post(f"/api/apps/{APP}/uninstall", json={})
             assert resp.status == 200
             log = (await resp.json())["uninstall_log"]
-        assert "ghp_0123456789abcdefghijABCDEFGHIJ0123456789" not in log
+        assert _TOKEN not in log
         assert "onUninstall script failed" in log
         # The script is told which data disposition was chosen.
         assert seen_env == {"KEEP_DATA": "1", "PURGE_DATA": "0"}
@@ -981,7 +1041,7 @@ class TestMigrateCleanup:
             routes_mod._stop_backend_and_observe.return_value = (12345, True)
         if warning == "deregister":
             routes_mod._deregister_app_off_loop.return_value.errors = [
-                "cleanup failed: https://user:secret@example.test/path"
+                "cleanup failed: https://user:Pw9x-s3cr3t@example.test/path"
             ]
         from kiro_crew.apps import manager
 
@@ -992,7 +1052,8 @@ class TestMigrateCleanup:
             body = await resp.json()
         assert resp.status == 200, body
         assert body["ok"] and bool(body.get("notice")) == (warning != "none")
-        assert "user:secret" not in body.get("notice", "")
+        # Only the password is masked; ``secret`` would be a placeholder word, kept.
+        assert "Pw9x-s3cr3t" not in body.get("notice", "")
         assert {p.name for p in dest.iterdir()} == {"data"}
         assert (dest / "data" / "keep.txt").read_text(encoding="utf-8") == "keep me"
         assert {p.name for p in (dest / "data").iterdir()} == {"keep.txt", ".kirocrew-deps.lock"}

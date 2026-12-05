@@ -619,18 +619,19 @@ def _snapshot_write_target(
             snapshot["pending_str_replace"] = pending
         return snapshot
 
-    # Fallback: read from disk (correct on the blocking permission-request path
-    # where the write has NOT yet executed). One read: the whole file when it is
-    # within _MAX_RECONSTRUCT_BYTES (capped here exactly as the ordinary read
-    # caps it), else the ordinary capped read and no whole text.
+    return _disk_before_snapshot(path, canonical, pending)
+
+
+def _disk_before_snapshot(path: str, canonical: str, pending: dict | None = None) -> dict[str, Any]:
+    """*path*'s before read from disk, for a write that has not run yet (a permission wait).
+
+    Whole file within _MAX_RECONSTRUCT_BYTES, else the capped read; missing or unreadable: "".
+    """
     whole = _safe_read_file_text(path, whole=True)
     content = _truncate_snapshot(whole.content) if whole is not None else _safe_read_snapshot(path)
     if content is None:
-        # File doesn't exist yet (`create` on a new file is the common case)
-        # OR was unreadable. Either way, record an empty before so the chip
-        # still surfaces.
         return {"path": path, "canonical_path": canonical, "content": "", "truncated": False}
-    snapshot = {
+    snapshot: dict[str, Any] = {
         "path": path,
         "canonical_path": canonical,
         "content": content.content,
@@ -868,18 +869,18 @@ def _settle_failed_write(
     write, so neither "no change" nor the requested hunk can be claimed.
     Unprovable entries are returned in neither list and stay ``unverified_write``.
 
-    Reads up to ``_MAX_RECONSTRUCT_BYTES`` per path, so it runs off the loop.
-    A file that is gone, unreadable or past the bound is unprovable too.
+    Reads up to ``_MAX_RECONSTRUCT_BYTES`` per path: run it off the loop. A path empty before and
+    after (``before_missing``) is no change; one gone since, unreadable or too large is unprovable.
     """
     same: list[dict[str, Any]] = []
     changed: list[dict[str, Any]] = []
     for held in entries:
-        digest = held.get("pre_call_digest")
-        if not digest:
-            continue
-        now = _safe_read_file_text(held["path"], whole=True)
-        if now is not None:
-            (same if _disk_digest(now.content) == digest else changed).append(held)
+        if (probed := held.get("before_missing")) and not os.path.lexists(probed):
+            same.append(held)
+        elif digest := held.get("pre_call_digest"):
+            now = _safe_read_file_text(held["path"], whole=True)
+            if now is not None:
+                (same if _disk_digest(now.content) == digest else changed).append(held)
     return same, changed
 
 

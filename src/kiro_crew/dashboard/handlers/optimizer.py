@@ -10,6 +10,8 @@ from collections import Counter
 
 from aiohttp import web
 
+from kiro_crew.agent_sdk.drivers.acp_vocab import RefusalHopText
+from kiro_crew.config.loader import KiroCrewConfig
 from kiro_crew.constants import DENY_CAUSE_SURFACE_POLICY
 from kiro_crew.dashboard.request_priority import owner_start_priority
 from kiro_crew.dashboard.state import DashboardState
@@ -19,9 +21,7 @@ from kiro_crew.providers.base import EVENT_COMPLETE, EVENT_PERMISSION_REQUEST, E
 from kiro_crew.security import (
     contains_injection,
     redact_credentials,
-    redact_exfiltration_urls_with_records,
 )
-from kiro_crew.security.exfil import _scan_span_urls
 from kiro_crew.sel import sel
 
 logger = logging.getLogger(__name__)
@@ -35,10 +35,6 @@ _OPTIMIZER_DENY_REASON = (
     "the prompt optimizer runs no tools: it only rewrites the prompt it was "
     "given and answers with text, so every tool call is refused here"
 )
-
-#: Sentence punctuation a URL match can include at the end. Stripped
-#: from both the draft's URLs and the redacted addresses before they are compared.
-_URL_TRAILING_PUNCT = ".,;:!?]"
 
 # Placeholder the frontend collapses large pastes into (mirrors formatToken in
 # pasteTokens.ts: "[ Paste #N · M lines ]"). The middle dot is U+00B7. Captured
@@ -279,7 +275,7 @@ async def handle_optimize(request: web.Request) -> web.Response:
     try:
         data = await request.json()
     except Exception:
-        return web.json_response({"error": "invalid JSON"}, status=400)
+        return web.json_response({"error": "invalid JSON", "code": "invalid_json"}, status=400)
     # Shape validation: valid JSON like `[]` has no .get(), and a non-string
     # prompt/context has no .strip() and cannot be scrubbed — either would
     # 500. 400 instead. An absent field still defaults to "".
@@ -375,20 +371,30 @@ async def handle_optimize(request: web.Request) -> web.Response:
     full_prompt = f"[System-{nonce}: {OPTIMIZER_SYSTEM}]\n\n{user_msg}"
 
     try:
+        logger.debug("Optimizer: acquiring dedicated session")
+        # The optimizer role pins; unset, the start runs on the kirocrew-lite
+        # spec's background model and the background role effort.
+        agent_cfg = (await asyncio.to_thread(KiroCrewConfig.load)).agent
+        # Not under the 30s budget below: a slow start it cancelled would be
+        # killed as a failed setup and the draft handed back unchanged. The
+        # start's own stage budgets bound it instead.
+        client, _is_new, _resumed = await state.sessions.get_or_create(
+            optimizer_session_key,
+            agent="kirocrew-lite",
+            model=agent_cfg.role_models.get("optimizer") or None,
+            reasoning_effort_override=agent_cfg.role_efforts.get("optimizer") or None,
+            # The owner is waiting on the composer (kiro_crew.start_priority).
+            start_priority=owner_start_priority(request),
+        )
 
         async def _optimize() -> str:
-            """Acquire session, stream, release — all under one timeout."""
-            logger.debug("Optimizer: acquiring dedicated session")
-            client, _is_new, _resumed = await state.sessions.get_or_create(
-                optimizer_session_key,
-                agent="kirocrew-lite",
-                # The owner is waiting on the composer (kiro_crew.start_priority).
-                start_priority=owner_start_priority(request),
-            )
+            """Stream the rewrite and release the session."""
             logger.debug("Optimizer: session acquired, streaming")
             try:
                 text = ""
+                refusal = RefusalHopText()
                 async for event in client.stream(full_prompt):
+                    text = refusal.fold(event, text)
                     if event.kind == EVENT_TEXT_CHUNK:
                         text += event.text
                     elif event.kind == EVENT_PERMISSION_REQUEST:
@@ -480,23 +486,8 @@ async def handle_optimize(request: web.Request) -> web.Response:
         )
         return web.json_response({"optimized": prompt, "changed": False})
 
-    # Redact any exfiltration URLs or credentials from LLM output. When the pass
-    # removes a URL the user wrote in the draft, the rewrite would hand back a
-    # placeholder for their own link, so keep the draft instead. Nothing in the
-    # model's text is exempted: the whole reply is redacted either way. A URL
-    # match can swallow the sentence punctuation after it, so both sides drop
-    # trailing ``.,;:!?]`` before the comparison; a looser match only ever
-    # keeps the user's own draft.
-    removed: list[tuple[str, str]] = []
-    optimized, _, _ = redact_exfiltration_urls_with_records(optimized, removed_out=removed)
-    # The draft's URLs are read with the redactor's own spans, so any span it
-    # can remove is recognized as the user's.
-    draft_urls = {url.rstrip(_URL_TRAILING_PUNCT) for url in _scan_span_urls(prompt)}
-    if any(address.rstrip(_URL_TRAILING_PUNCT) in draft_urls for address, _ in removed):
-        logger.info("Optimizer rewrite redacted a URL from the draft; returning original")
-        return web.json_response(
-            {"optimized": prompt, "changed": False, "reason": "draft_url_redacted"}
-        )
+    # Redact credentials from LLM output, inside a URL or not. Nothing in the
+    # model's text is exempted.
     optimized, _ = redact_credentials(optimized)
 
     changed = optimized.lower().strip() != prompt.lower().strip()

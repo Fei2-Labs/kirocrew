@@ -48,6 +48,12 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
+from kiro_crew.apps.browser_sdk import GRANT_FAMILY as BROWSER_KEY
+from kiro_crew.apps.browser_sdk import declared_verbs as declared_browser_verbs
+from kiro_crew.apps.chat_launch import MANIFEST_KEY as CHAT_LAUNCH_KEY
+from kiro_crew.apps.chat_launch import parse_chat_launch
+from kiro_crew.apps.desktop_capabilities import GRANT_FAMILY as DESKTOP_CAPABILITIES_KEY
+from kiro_crew.apps.desktop_capabilities import declared_capabilities
 from kiro_crew.apps.manifest import KEBAB_RE, app_name_error
 from kiro_crew.apps.store_links import sanitize_links
 from kiro_crew.apps.user_session_reach import GRANT_FAMILY as USER_SESSION_REACH_KEY
@@ -543,28 +549,114 @@ def _curated_links(entry: dict[str, Any]) -> list[dict[str, str]]:
 
 
 #: The permissions the trust prompt names before install, each a literal ``true``.
-_DISCLOSED_PERMISSIONS = ("sessionApproval", "workerAutoApprove")
+_DISCLOSED_PERMISSIONS = (
+    "sessionApproval",
+    "workerAutoApprove",
+    "chatSlots",
+    "hiddenSessions",
+    "webhookSource",
+    "mcpInventory",
+    "sandboxedChildren",
+    "members",
+)
 
 
 def _disclosed_permissions_manifest(entry: dict[str, Any]) -> dict[str, Any] | None:
     """Project the explicit grants the trust prompt discloses before install.
 
     ``memberThreads`` rides along only with ``sessionApproval``, the grant it scopes.
-    ``reachableByUserSessions`` is a list of verbs, kept to the known ones.
+    ``reachableByUserSessions`` is a list of verbs and ``desktopCapabilities`` a list
+    of capabilities, each kept to the known ones; ``browser`` (``apps/browser_sdk.py``)
+    is a list of verbs too, ``kiroOperations`` a list of the valid operation names
+    (``apps/kiro_operations.py``), ``githubCli`` a list of the catalog's ``gh``
+    commands (``apps/github_cli_commands.py``) and ``workflows`` a list of the valid
+    workflow ids (``apps/app_workflows.py``). ``chatLaunch`` is kept only as it
+    parses (``apps/chat_launch.py``), normalized. ``api`` is kept to its non-empty
+    string entries, the ones the scope check can match. A top-level ``agentTools``
+    block is kept to each tool's name and description (:func:`_disclosed_agent_tools`).
     """
+    try:
+        tools = _disclosed_agent_tools(entry.get("agentTools"))
+    except (TypeError, ValueError, AttributeError):
+        logger.debug("app %s: invalid agentTools omitted", entry.get("name"), exc_info=True)
+        tools = None
     permissions = entry.get("permissions")
     if not isinstance(permissions, dict):
-        return None
+        return {"agentTools": tools} if tools else None
     disclosed: dict[str, Any] = {
         key: True for key in _DISCLOSED_PERMISSIONS if permissions.get(key) is True
     }
     if reach := declared_verbs(permissions.get(USER_SESSION_REACH_KEY)):
         disclosed[USER_SESSION_REACH_KEY] = reach
+    if desktop := declared_capabilities(permissions.get(DESKTOP_CAPABILITIES_KEY)):
+        disclosed[DESKTOP_CAPABILITIES_KEY] = desktop
+    if browser := declared_browser_verbs(permissions.get(BROWSER_KEY)):
+        disclosed[BROWSER_KEY] = browser
+    if launch := parse_chat_launch(permissions.get(CHAT_LAUNCH_KEY)):
+        disclosed[CHAT_LAUNCH_KEY] = launch.to_dict()
+    # Deferred, like the grant registration: off an MCP server's pre-list budget.
+    from kiro_crew.apps.kiro_operations import GRANT_FAMILY as KIRO_OPERATIONS_KEY
+    from kiro_crew.apps.kiro_operations import declared_operations
+
+    if operations := declared_operations(permissions.get(KIRO_OPERATIONS_KEY)):
+        disclosed[KIRO_OPERATIONS_KEY] = operations
+    from kiro_crew.apps.github_cli_commands import GRANT_FAMILY as GITHUB_CLI_KEY
+    from kiro_crew.apps.github_cli_commands import declared_commands as github_cli_commands
+
+    if gh_commands := github_cli_commands(permissions.get(GITHUB_CLI_KEY)):
+        disclosed[GITHUB_CLI_KEY] = gh_commands
+    from kiro_crew.apps.aws_cli_operations import GRANT_KEY as AWS_CLI_KEY
+    from kiro_crew.apps.aws_cli_operations import declared_aws_operations
+
+    if aws_operations := declared_aws_operations(permissions.get(AWS_CLI_KEY)):
+        disclosed[AWS_CLI_KEY] = aws_operations
+    from kiro_crew.apps.app_workflows import GRANT_FAMILY as WORKFLOWS_KEY
+    from kiro_crew.apps.app_workflows import declared_workflows
+
+    if workflows := declared_workflows(permissions.get(WORKFLOWS_KEY)):
+        disclosed[WORKFLOWS_KEY] = workflows
+    from kiro_crew.apps.host_data_grants import GRANT_KEY as HOST_DATA_KEY
+    from kiro_crew.apps.host_data_grants import declared_host_data
+
+    if host_data := declared_host_data(permissions.get(HOST_DATA_KEY)):
+        disclosed[HOST_DATA_KEY] = host_data
+    from kiro_crew.apps.browser_recipes import GRANT_FAMILY as BROWSER_RECIPES_KEY
+    from kiro_crew.apps.browser_recipes import browser_recipe_grant_entries
+
+    if recipes := browser_recipe_grant_entries(permissions)[BROWSER_RECIPES_KEY]:
+        # Disclosed as the raw recipes, each one exactly as it will be approved.
+        disclosed[BROWSER_RECIPES_KEY] = [json.loads(e) for e in recipes]
+    api = permissions.get("api")
+    if isinstance(api, list) and (paths := [p for p in api if isinstance(p, str) and p.strip()]):
+        disclosed["api"] = paths
     if not disclosed:
-        return None
+        return {"agentTools": tools} if tools else None
     if disclosed.get("sessionApproval") and permissions.get("memberThreads") is True:
         disclosed["memberThreads"] = True
-    return {"permissions": disclosed}
+    return {"permissions": disclosed, **({"agentTools": tools} if tools else {})}
+
+
+def _disclosed_agent_tools(block: Any) -> dict[str, Any] | None:
+    """The tools an entry's ``agentTools`` block names, as the trust prompt lists them.
+
+    Each tool's name, description and grant entry (``agent_tool_grants.tool_entry``),
+    kept as the manifest parser keeps them (``apps/manifest_agent_tools.py``). The
+    prompt sends back the entries it listed, and the install approves only those the
+    cloned manifest still declares, so a block that changed since this row was
+    disclosed approves no changed tool.
+    """
+    from kiro_crew.apps.agent_tool_grants import tool_entry  # noqa: PLC0415
+    from kiro_crew.apps.manifest_agent_tools import AgentToolsConfig  # noqa: PLC0415
+
+    parsed = AgentToolsConfig.from_value(block) if isinstance(block, dict) else None
+    if parsed is None or parsed.errors or not parsed.tools or not parsed.route:
+        return None
+    return {
+        "tools": [
+            {"name": t.name, "description": t.description, "entry": tool_entry(parsed.route, t)}
+            for t in parsed.tools
+        ]
+    }
 
 
 #: The largest integer JavaScript can represent exactly (2**53 - 1). A star
@@ -809,6 +901,17 @@ class CatalogNoInstallSource(CatalogUnavailable):
     CatalogUnavailable`` keeps refusing exactly as before; only a caller that
     reports the cause to a person needs to tell it from an unreachable catalog.
     """
+
+
+def log_unavailable(log: logging.Logger, what: str, exc: CatalogUnavailable) -> None:
+    """Log an expected refusal as one WARNING line naming its cause.
+
+    Offline or backing off, every store listing gets this answer, so a traceback
+    per listing buries the log. Call it from the ``except`` block: the stack is
+    still logged, at DEBUG.
+    """
+    log.warning("%s: %s", what, exc)
+    log.debug("%s", what, exc_info=True)
 
 
 def fetch_inventory_entries(*, ignore_failure_memory: bool = False) -> list[dict[str, Any]]:

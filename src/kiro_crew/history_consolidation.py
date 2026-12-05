@@ -61,6 +61,7 @@ from kiro_crew.executors import run_in_embed_pool
 from kiro_crew.frontmatter import SKILL_UPDATE, frontmatter_value
 from kiro_crew.history_consolidation_skills import _session_touched_sensitive
 from kiro_crew.history_consolidation_span import (
+    _CONSOLIDATION_DEFERRED,
     _CONSOLIDATION_EMPTY,
     _CONSOLIDATION_STALE,
     AttemptedSpan,
@@ -71,6 +72,7 @@ from kiro_crew.history_consolidation_span import (
     _PersistenceDisabledMidRun,
     _RunCommitState,
 )
+from kiro_crew.history_files import transcript_stems
 from kiro_crew.history_projection import DISPLAY_ONLY_ROLES
 from kiro_crew.image_refs import strip_image_refs
 from kiro_crew.lesson_validation import (
@@ -119,9 +121,19 @@ _CONSOLIDATION_BACKOFF_MAX_SECS = 86400.0
 # How long a preference-only window waits after a pass whose result the live
 # conversation outran (``_CONSOLIDATION_STALE``) before the next turn may start one.
 _CONSOLIDATION_STALE_RETRY_SECS = 300.0
+# Rows a preference-only pass re-reads when the transcript records no position for
+# it: the rows past the marker it may not have read yet. Older ones are left to the
+# history pass, so a long session that lost its position does not re-read them all.
+_PREFS_RESEED_MAX_ROWS = 4 * _CONSOLIDATION_THRESHOLD
 # Seeded sessions (restored from disk after a restart) examined per idle sweep:
 # a large backlog drains a few per heartbeat instead of all at once.
 _SEEDED_PER_SWEEP = 3
+# Idle keys one sweep examines (a stat and a metadata read each, on the event loop).
+# The rest wait their turn: each examined key moves to the back of the queue.
+_IDLE_EXAMINED_PER_SWEEP = 64
+# Passes and off-loop counts in flight at which a sweep starts nothing more, so a
+# backlog of idle sessions drains a few at a time instead of all at once.
+_IDLE_MAX_IN_FLIGHT = 8
 # Oldest transcript the restart seed backfills: older stranded work is left to a
 # manual ``kirocrew consolidate``, so one boot cannot bill a long-idle backlog.
 _SEED_MAX_AGE_SECS = 7 * 86400
@@ -237,6 +249,19 @@ class HistoryConsolidator:
         self._last_lifecycle: float = 0.0
         self._running: set[str] = set()
         self._tasks: set[asyncio.Task] = set()  # type: ignore[type-arg]
+        # True while a session may still carry an environment-failure backoff
+        # from a host that could not run turns. Starts True: the backoff is on
+        # disk and survives the restart (or upgrade) that fixed the host. The
+        # first turn that reaches a provider releases it, once, through
+        # :meth:`_release_environment_backoff`.
+        self._env_backoff_pending = True
+        # Monotonic deadline of the process-wide wait a refused start of the shared
+        # consolidation session begins (see _call_llm), one base backoff window
+        # long. An answered turn and a Summarize now press end it at once. The lock
+        # makes the passes queued behind a refused start see the wait it began.
+        self._shared_session_wait_secs = _CONSOLIDATION_BACKOFF_BASE_SECS
+        self._shared_session_wait_until = 0.0
+        self._shared_session_lock = asyncio.Lock()
         # Transcript files whose rows are being counted off the loop, keyed by
         # file name like _busy so alias spellings of one transcript share one
         # claim. See _claim_count and _release_count.
@@ -269,14 +294,18 @@ class HistoryConsolidator:
         # consolidate; check_idle_sessions skips the key while the stamp is unchanged.
         # _forget_key drops it with the key, so it never holds more than _last_activity.
         self._idle_clean: dict[str, tuple[CacheIdentity, int]] = {}
-        # Separate offset for prefs-only consolidation (doesn't advance main offset)
+        # Separate offset for prefs-only consolidation (doesn't advance main offset).
+        # Each completed window is also recorded on the metadata line
+        # (``prefs_consolidated``), which the first pass after a restart reads back.
         self._prefs_offset: dict[str, int] = {}
         # key -> the rotation_generation _prefs_offset was counted under. A
         # rotation or rewrite replaces the rows it counts, so an offset from
         # another generation is dropped rather than skipped past.
         self._prefs_generation: dict[str, int] = {}
+        # Uncompleted reseed (start, generation), separate from completed progress.
+        self._prefs_seed: dict[str, tuple[int, int]] = {}
         # key -> (consecutive prefs passes with no usable answer, retry-at wall
-        # time). In memory like _prefs_offset: the preference-only window has no
+        # time). In memory only: the preference-only window has no
         # durable failure record, so this only spaces out re-sends of a prompt
         # that keeps failing instead of re-sending it on every user turn.
         self._prefs_retry: dict[str, tuple[int, float]] = {}
@@ -598,6 +627,7 @@ class HistoryConsolidator:
             return
         if failures < 1:
             return
+        self._env_backoff_pending = True
         self._logger.warning(
             "Consolidation for %s could not reach the LLM (%s; environment "
             "failure #%d, nothing billed); retrying in %.0fs without consuming "
@@ -608,10 +638,65 @@ class HistoryConsolidator:
             max(0.0, retry_at - _time.time()),
         )
 
+    def _release_environment_backoff(self) -> None:
+        """Release the environment backoff of every tracked session, once per recovery.
+
+        Called when a consolidation turn has reached a provider, which proves the
+        host can run turns again. Sessions refused while it could not (a missing
+        kiro-cli, a background session refused before it started) would
+        otherwise keep their widened deadline, up to a day, after the fix.
+
+        Runs off the event loop as a tracked task and never raises into the pass
+        that reached the provider. The keys are the sessions the idle sweep
+        already tracks (live activity plus the startup seed), so the cost is one
+        metadata read each. :meth:`ConversationLog.clear_consolidation_environment_backoff`
+        leaves a session with a billed attempt alone.
+        """
+        if not self._env_backoff_pending:
+            return
+        self._env_backoff_pending = False
+        keys = list(self._last_activity)
+
+        def _release() -> int:
+            released = 0
+            for key in keys:
+                try:
+                    if self._log.clear_consolidation_environment_backoff(key):
+                        released += 1
+                except Exception:
+                    self._logger.debug(
+                        "Could not release the environment backoff for %s", key, exc_info=True
+                    )
+            return released
+
+        async def _run() -> None:
+            try:
+                released = await asyncio.to_thread(_release)
+            except Exception:
+                self._env_backoff_pending = True
+                self._logger.warning("Releasing the environment backoff failed", exc_info=True)
+                return
+            if released:
+                self._logger.info(
+                    "Consolidation reached the LLM again; released the environment "
+                    "backoff of %d session(s)",
+                    released,
+                )
+
+        t = asyncio.ensure_future(_run())
+        self._tasks.add(t)
+        t.add_done_callback(self._tasks.discard)
+
     def _busy(self, key: str) -> bool:
-        """True when *key*, or any other key naming the same transcript file, is running."""
-        target = self._log._path(key).name
-        return any(self._log._path(running).name == target for running in self._running)
+        """True when *key*, or any other key that can name the same transcript file, is running.
+
+        Decided from the key strings alone, never the disk: it runs on the event loop,
+        once per running key, from every entry point. Two keys whose possible
+        filenames (:func:`transcript_stems`) overlap count as one, so a pass is
+        deferred, never doubled.
+        """
+        stems = set(transcript_stems(key))
+        return any(not stems.isdisjoint(transcript_stems(running)) for running in self._running)
 
     def _transcript_stamp(self, key: str) -> tuple[CacheIdentity, int] | None:
         """Return *key*'s transcript stamp from a stat with no read, or ``None``.
@@ -696,6 +781,9 @@ class HistoryConsolidator:
             if _safe_key(key) not in tracked:
                 self._last_activity[key] = mtime
                 self._seeded_keys.add(key)
+                # A turn may have reached a provider before this scan finished
+                # and spent the startup release on the live keys alone.
+                self._env_backoff_pending = True
 
     def maybe_consolidate(self, key: str) -> None:
         """Fire preferences/projects consolidation if message threshold exceeded.
@@ -729,15 +817,39 @@ class HistoryConsolidator:
     async def _threshold_pass(self, key: str, claim: _CountClaim) -> None:
         """Count *key*'s rows off the loop, then run a prefs pass at the threshold."""
         try:
+            floor = self._prefs_offset.get(key)
+            floor_generation = self._prefs_generation.get(key)
+            seed = None
+            if floor is None:
+                # First pass for this key in this process: resume where the last
+                # completed window ended, as recorded on the metadata line.
+                position = await asyncio.to_thread(self._log.prefs_position, key)
+                if position is not None:
+                    floor, floor_generation = position
+                else:
+                    seed = self._prefs_seed.get(key)
+                    if seed is not None:
+                        floor, floor_generation = seed
             counted = await self._count_off_loop(
-                key,
-                claim,
-                floor=self._prefs_offset.get(key, 0),
-                floor_generation=self._prefs_generation.get(key),
+                key, claim, floor=floor, floor_generation=floor_generation
             )
             if counted is None:
                 return
-            total, pending = counted
+            total, pending, counted_generation = counted
+            if seed is not None and seed[1] != counted_generation:
+                self._prefs_seed.pop(key, None)
+                floor = None
+            if floor is None:
+                # Nothing recorded: a new session, or one from before the position
+                # was recorded. ``pending`` counted from the marker; re-read at most
+                # the newest _PREFS_RESEED_MAX_ROWS of it. The rows before stay
+                # unconsolidated for the history pass, which reads from the marker.
+                floor = max(total - pending, total - _PREFS_RESEED_MAX_ROWS)
+                floor_generation = counted_generation
+                # Keep the seed across every non-success exit. Recomputing it
+                # after new rows arrive would skip the start of a failed window.
+                self._prefs_seed[key] = (floor, floor_generation)
+                pending = total - floor
             # Re-checked after the await: an idle or session-end pass may have
             # claimed this transcript, or finished one, while the count ran.
             if self._busy(key):
@@ -757,13 +869,21 @@ class HistoryConsolidator:
             self._running.add(key)
         finally:
             self._release_count(claim)
-        window = PrefsWindow(self._prefs_offset.get(key, 0), self._prefs_generation.get(key))
+        window = PrefsWindow(floor, floor_generation)
         try:
-            result = await self._consolidate(key, include_history=False, prefs_window=window)
+            result = await self._consolidate(
+                key, include_history=False, prefs_window=window, defer_unattended=True
+            )
         except Exception:
             # _consolidate has already logged it and released its claim; a
             # failed pass leaves the offset alone so the window is retried.
             return
+        finally:
+            if (
+                window.snapshot_generation is not None
+                and window.snapshot_generation != floor_generation
+            ):
+                self._prefs_seed.pop(key, None)
         # A refusal ran no pass over the window. Advancing the offset anyway
         # would mark the window consolidated, so once the backoff expires the
         # threshold test skips it until a whole new threshold of messages
@@ -788,8 +908,12 @@ class HistoryConsolidator:
                 delay,
             )
             return
-        if result is _CONSOLIDATION_STALE:
-            # The user spoke while the model read the window, so its answer was
+        if result is _CONSOLIDATION_STALE or result is _CONSOLIDATION_DEFERRED:
+            # Deferred: no person sent a row of the window, so it waits for one
+            # (memory.defer_unattended_consolidation). Not a failure, and without
+            # a wait every later automated turn would snapshot the window again.
+            #
+            # Stale: the user spoke while the model read the window, so its answer was
             # discarded. In a live chat that is every pass: without a wait, each
             # later turn would start (and bill) another pass that ends the same way.
             # Keep the window pending and the failure count as it is, and try again
@@ -802,10 +926,23 @@ class HistoryConsolidator:
             # budget leaves short of ``total``: the next threshold pass starts
             # there. ``end`` is unset only when nothing reported a span (a
             # stand-in for ``_consolidate``); the scheduled count stands then.
-            self._prefs_offset[key] = total if window.end is None else window.end
+            end = total if window.end is None else window.end
+            self._prefs_offset[key] = end
+            self._prefs_seed.pop(key, None)
+            self._prefs_retry.pop(key, None)
             if window.snapshot_generation is not None:
                 self._prefs_generation[key] = window.snapshot_generation
-            self._prefs_retry.pop(key, None)
+                try:
+                    await asyncio.to_thread(
+                        self._log.mark_prefs_consolidated, key, end, window.snapshot_generation
+                    )
+                except Exception:
+                    # The in-memory offset still holds. After a restart the window
+                    # from the last recorded end is prompted again; when its bounds
+                    # are unchanged its receipt replays without a second write.
+                    self._logger.warning(
+                        "Could not record the preference-only position for %s", key, exc_info=True
+                    )
 
     def _claim_count(self, key: str) -> _CountClaim | None:
         """Claim *key*'s transcript for one off-loop count; None when one is in flight."""
@@ -845,8 +982,8 @@ class HistoryConsolidator:
         *,
         floor: int | None,
         floor_generation: int | None = None,
-    ) -> tuple[int, int] | None:
-        """``(total, total - floor)`` for *key*, counted in a worker thread.
+    ) -> tuple[int, int, int] | None:
+        """``(total, total - floor, generation)`` for *key*, counted in a worker thread.
 
         The one row count the per-turn check and the idle sweep share. It runs
         in a worker thread, shielded: cancelling the caller leaves the thread
@@ -870,7 +1007,7 @@ class HistoryConsolidator:
 
     def _count_rows(
         self, key: str, floor: int | None, floor_generation: int | None = None
-    ) -> tuple[int, int] | None:
+    ) -> tuple[int, int, int] | None:
         """Worker thread: count *key*'s rows one line at a time.
 
         A key inside its retry deadline is refused by ``retry_eligible`` after
@@ -884,13 +1021,18 @@ class HistoryConsolidator:
         """
         if self._inside_retry_deadline(key):
             return None
+        generation = self._log.rotation_generation(key)
         if floor is not None and floor_generation is not None:
-            if self._log.rotation_generation(key) != floor_generation:
+            if generation != floor_generation:
                 floor = None  # counted rows a rotation or rewrite replaced
         if floor is None:
             floor = self._log.consolidated_offset(key)
         total = self._log._count_messages(key, hold_writer_lock=False)
-        return total, max(0, total - floor)
+        # The count takes no writer lock. Discard a read spanning a rotation
+        # rather than pairing its offset with another generation's rows.
+        if self._log.rotation_generation(key) != generation:
+            return None
+        return total, max(0, total - floor), generation
 
     async def _idle_pass(
         self, key: str, claim: _CountClaim, now: float, stamp: tuple[CacheIdentity, int] | None
@@ -906,7 +1048,7 @@ class HistoryConsolidator:
             counted = await self._count_off_loop(key, claim, floor=None)
             if counted is None:
                 return
-            total, unconsolidated = counted
+            total, unconsolidated, _generation = counted
             if stamp is not None:
                 if unconsolidated < 1:
                     self._idle_clean[key] = stamp
@@ -928,12 +1070,15 @@ class HistoryConsolidator:
         finally:
             self._release_count(claim)
         try:
-            result = await self._consolidate(key, include_history=True)
+            result = await self._consolidate(key, include_history=True, defer_unattended=True)
         except Exception:
             return  # logged by _consolidate; no throttle, so the next sweep retries
         # A refusal is not a completed pass; setting the throttle for it would
-        # delay the retry past the backoff deadline.
-        if not _no_pass_ran(result):
+        # delay the retry past the backoff deadline. A deferral sets it, so the
+        # heartbeat does not snapshot the same span every tick, and never
+        # _idle_clean: a span that stops growing is checked again once the
+        # idle window passes, which is how the age cap fires with no new row.
+        if not _no_pass_ran(result) or result is _CONSOLIDATION_DEFERRED:
             self._history_consolidated[key] = now
 
     def check_idle_sessions(self) -> None:
@@ -946,16 +1091,25 @@ class HistoryConsolidator:
                 self._activity_seeded = True
         now = _time.time()
         seeded_budget = _SEEDED_PER_SWEEP
+        # Both bounds keep one sweep's loop-thread work flat however many sessions
+        # are tracked: each key examined costs a stat and a metadata read here.
+        examine_budget = _IDLE_EXAMINED_PER_SWEEP
         for key, last in list(self._last_activity.items()):
             if now - last < self._history_idle_secs:
                 continue
+            if (
+                examine_budget < 1
+                or len(self._running) + len(self._counting) >= _IDLE_MAX_IN_FLIGHT
+            ):
+                break
             seeded = key in self._seeded_keys
             if seeded:
                 if seeded_budget < 1:
                     continue
                 seeded_budget -= 1
-                # Re-queue at the end so a seed that keeps being skipped cannot starve the rest.
-                self._last_activity[key] = self._last_activity.pop(key)
+            examine_budget -= 1
+            # Re-queue at the end, so the next sweep starts with the keys this one did not reach.
+            self._last_activity[key] = self._last_activity.pop(key)
             # A key whose last count found nothing left is skipped while its transcript's
             # stamp is unchanged, so a finished session costs a stat, not a read, per
             # sweep. The stamp is taken here, before the off-loop count, so a row that
@@ -990,7 +1144,9 @@ class HistoryConsolidator:
             # ``_consolidate`` snapshots it off the loop and enforces the backoff.
             self._running.add(key)
             captured_now = now
-            t = asyncio.create_task(self._consolidate(key, include_history=True))
+            t = asyncio.create_task(
+                self._consolidate(key, include_history=True, defer_unattended=True)
+            )
             self._tasks.add(t)
 
             def _on_idle_done(
@@ -1007,8 +1163,13 @@ class HistoryConsolidator:
                     and not _no_pass_ran(fut.result())
                 ):
                     self._history_consolidated[k] = ts
-                elif k in self._seeded_keys and not fut.cancelled() and fut.exception() is None:
-                    self._history_consolidated[k] = ts  # refused seed: retried once per idle window
+                elif (
+                    not fut.cancelled()
+                    and fut.exception() is None
+                    and (k in self._seeded_keys or fut.result() is _CONSOLIDATION_DEFERRED)
+                ):
+                    # A refused seed, or a deferred span: retried once per idle window.
+                    self._history_consolidated[k] = ts
 
             t.add_done_callback(_on_idle_done)
 
@@ -1057,13 +1218,14 @@ class HistoryConsolidator:
     def _session_end_eligibility(self, key: str) -> tuple[int, int, bool]:
         """Worker thread: ``(total, unconsolidated, sensitive)`` for *key*.
 
-        One cold parse at most: the sensitive scan reuses the entry the count
-        just published. ``sensitive`` is only computed when there is a tail.
+        The count keeps no rows, and ``sensitive`` is only computed when there
+        is a tail, by a scan that does not hold a long transcript in memory.
         """
         total, unconsolidated = self._log.consolidation_counts(key)
         if unconsolidated < 1:
             return total, unconsolidated, False
-        return total, unconsolidated, _session_touched_sensitive(self._log._read_messages(key))
+        sensitive = self._log.read_newest_first(key, _session_touched_sensitive)
+        return total, unconsolidated, sensitive
 
     async def _session_end_pass(self, key: str, claim: _CountClaim) -> None:
         """Check *key*'s eligibility off the loop, then run its history pass.
@@ -1101,14 +1263,19 @@ class HistoryConsolidator:
         finally:
             self._release_count(claim)
         try:
-            result = await self._consolidate(key, include_history=True)
+            result = await self._consolidate(key, include_history=True, defer_unattended=True)
         except Exception as exc:
             self._logger.warning("consolidate_session failed for %s: %s", key, exc)
             return
         finally:
             self._running.discard(key)
-        # A refusal is not a completed pass; leave the throttle unset.
-        if not _no_pass_ran(result):
+        # A refusal, a deferral included, is not a completed pass; leave the
+        # throttle unset. A deferred key is tracked (an expiry can reach one no
+        # turn or seed did), so the idle sweep checks the span again and the age
+        # cap still fires with no new row.
+        if result is _CONSOLIDATION_DEFERRED:
+            self._last_activity.setdefault(key, _time.time())
+        elif not _no_pass_ran(result):
             self._history_consolidated[key] = _time.time()
 
     async def consolidate_now(self, key: str) -> bool:
@@ -1148,10 +1315,13 @@ class HistoryConsolidator:
         _consolidate(), and _run_skill_detection() re-checks the sensitive
         guard over its own window.
         """
-        remaining = self._log.unconsolidated_count(key)
+        # Every transcript read here runs in a worker thread: on the loop a read's
+        # retry over a transient OSError cannot pause, so a Windows sharing
+        # violation during another process's metadata rewrite fails every attempt.
+        remaining = await asyncio.to_thread(self._log.unconsolidated_count, key)
         if remaining < 1:
             return True
-        messages = self._log._read_messages(key)
+        messages = await asyncio.to_thread(self._log._read_messages, key)
         if _session_touched_sensitive(messages):
             self._logger.info("consolidate_now skipped for %s: sensitive session", key)
             return True
@@ -1174,7 +1344,7 @@ class HistoryConsolidator:
             outcome = await self._consolidate(key, include_history=True)
             if _no_pass_ran(outcome):
                 return not first_pass
-            after = self._log.unconsolidated_count(key)
+            after = await asyncio.to_thread(self._log.unconsolidated_count, key)
             if after >= remaining:
                 if after > 0:
                     self._logger.warning(

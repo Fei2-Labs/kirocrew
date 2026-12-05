@@ -796,10 +796,16 @@ class TestNoCredentialedScopeJobMaterializesTheChangeUnderReview:
         Both lanes: on the fork lane `in_scope=false` publishes a green check-run, so a
         failed diff would pass a fork tightening unmeasured.
         """
-        for lane in ("security-scope-review.yml", "fork-security-scope-review.yml"):
+        # The same-repo range starts at the base branch the checkout fetched; the
+        # fork lane's base.sha is read from the pulls API when the job runs.
+        ranges = {
+            "security-scope-review.yml": '"$diff_base...$HEAD_SHA"',
+            "fork-security-scope-review.yml": '"$BASE_SHA...$HEAD_SHA"',
+        }
+        for lane, rng in ranges.items():
             body = str(_step_by_name(lane, "generate", "Resolve review scope")["run"])
             assert "could not diff" in body, f"{lane}: a failed surface diff is not reported"
-            assert 'git diff --name-only "$BASE_SHA...$HEAD_SHA"' in body, lane
+            assert f"git diff --name-only {rng}" in body, lane
             assert "rc=$?" in body, f"{lane}: the surface diff's exit status is not captured"
             assert '2>/dev/null || true)"' not in body, (
                 f"{lane}: the surface diff still swallows its own failure into an "
@@ -813,3 +819,84 @@ class TestNoCredentialedScopeJobMaterializesTheChangeUnderReview:
             _step_by_name("security-scope-review.yml", "generate", "Resolve review scope")["run"]
         )
         assert "is not present after fetching it" in same_repo
+
+
+class TestTheSameRepoUpstreamSyncProbe:
+    """The sync-aware base is resolved in the credentialless diff job, not beside Bedrock."""
+
+    def _doc(self) -> dict:
+        return yaml.safe_load(_workflow("security-scope-review.yml"))
+
+    def test_the_probe_output_crosses_from_diff_to_generate_only(self) -> None:
+        doc = self._doc()
+        diff = doc["jobs"]["diff"]
+        assert diff["outputs"]["upstream_sha"] == "${{ steps.probe.outputs.upstream_sha }}"
+        scope = _step_by_name("security-scope-review.yml", "generate", "Resolve review scope")
+        assert scope["env"]["UPSTREAM_SYNC_SHA"] == "${{ needs.diff.outputs.upstream_sha }}"
+        # The classifier stages consume only artifacts; no second consumer of the
+        # raw revision appears beside the deterministic validation machinery.
+        validate_text = yaml.safe_dump(doc["jobs"]["validate"])
+        assert "UPSTREAM_SYNC_SHA" not in validate_text
+
+    def test_the_probe_is_base_owned_validated_and_fallback_only(self) -> None:
+        diff = self._doc()["jobs"]["diff"]
+        assert (diff.get("permissions") or {}) == {"contents": "read"}
+        names = [str(s.get("name") or "") for s in diff["steps"]]
+        assert names.index("Resolve the upstream sync base (base-owned probe)") < names.index(
+            "Build the review diff (base-owned builder, data only)"
+        )
+        probe = _step_by_name("security-scope-review.yml", "diff", "Resolve the upstream sync base")
+        body = str(probe["run"])
+        assert 'git show "$BASE_SHA:.github/scripts/code-review-history.sh"' in body
+        assert "cp .github/scripts/code-review-history.sh" not in body
+        assert "UPSTREAM_PROBE_ONLY=1" in body
+        assert "UPSTREAM_PROBE_MATERIALIZE=1" in body
+        # Materialize is requested when the base script knows it, but is not a
+        # hard requirement: PR #130's base generation is probe-only, and this
+        # Stage-0 job consumes the same object graph it probes.
+        assert "has no probe-only materializing mode" not in body
+        # The probe compares the base branch the range really starts at, while
+        # base.sha remains the trusted source of the script.
+        assert (
+            'diff_base="$(git rev-parse --verify -q "refs/remotes/origin/$BASE_REF^{commit}")"'
+            in body
+        )
+        assert 'BASE_TIP="$diff_base"' in body
+        # Every malformed, absent, unreadable or failed probe is the pre-existing
+        # wide base; only exactly 40 lowercase hex that names a local commit crosses.
+        for fragment in (
+            "is absent on the base commit",
+            "has no probe-only mode",
+            "upstream sync probe failed",
+            "malformed revision",
+            "cannot read",
+            '[[ "$upstream_sha" =~ ^[0-9a-f]{40}$ ]]',
+            'git cat-file -e "$upstream_sha^{commit}"',
+        ):
+            assert fragment in body, fragment
+        assert body.count("standard_base") >= 8
+        assert 'echo "upstream_sha=$upstream_sha" >> "$GITHUB_OUTPUT"' in body
+
+    def test_the_same_narrowed_range_builds_the_patch_and_resolves_scope(self) -> None:
+        build = _step_by_name("security-scope-review.yml", "diff", "Build the review diff")
+        assert build["env"]["UPSTREAM_SYNC_SHA"] == "${{ steps.probe.outputs.upstream_sha }}"
+        build_body = str(build["run"])
+        override = build_body.index('diff_base="$UPSTREAM_SYNC_SHA"')
+        assert build_body.index('if [ -n "$UPSTREAM_SYNC_SHA" ]; then') < override
+        assert override < build_body.index('"$diff_base...$HEAD_SHA"')
+        scope = _step_by_name("security-scope-review.yml", "generate", "Resolve review scope")
+        scope_body = str(scope["run"])
+        assert 'if [ -n "$UPSTREAM_SYNC_SHA" ]; then' in scope_body
+        assert 'diff_base="$UPSTREAM_SYNC_SHA"' in scope_body
+        assert 'git diff --name-only "$diff_base...$HEAD_SHA"' in scope_body
+
+    def test_the_probe_adds_no_credential_or_checkout_of_the_reviewed_tree(self) -> None:
+        diff = self._doc()["jobs"]["diff"]
+        assert "id-token" not in yaml.safe_dump(diff.get("permissions") or {})
+        checkouts = [s for s in diff["steps"] if "actions/checkout" in str(s.get("uses", ""))]
+        assert len(checkouts) == 1
+        assert checkouts[0]["with"]["ref"] == "${{ github.event.pull_request.base.sha }}"
+        assert checkouts[0]["with"]["persist-credentials"] is False
+        probe = _step_by_name("security-scope-review.yml", "diff", "Resolve the upstream sync base")
+        # The head sha is data the probe compares; it is never checked out as files.
+        assert probe["env"]["HEAD_SHA"] == "${{ github.event.pull_request.head.sha }}"

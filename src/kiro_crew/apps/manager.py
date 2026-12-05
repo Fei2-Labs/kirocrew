@@ -62,14 +62,17 @@ if TYPE_CHECKING:  # every owner-defined name in _EXPORTS, for type checkers and
         disable_app,
         enable_app,
         mark_session_approval_consent_pending,
+        revoke_agent_tools,
         session_approval_consent_candidates,
     )
     from kiro_crew.apps.manager_adopt import (  # noqa: F401
         _LEFTOVER_STEM_RE,
         _SWAP_LEFTOVER_RE,
         _leftover_owner_dead,
+        _recover_whole_tree_swap,
         _retired_trees,
         _sweep_dead_leftovers,
+        _tree_stem,
         adopt_builtin_record,
         logger,
         recover_interrupted_adoption,
@@ -82,6 +85,7 @@ if TYPE_CHECKING:  # every owner-defined name in _EXPORTS, for type checkers and
         _DEFAULT_ON_BACKFILL,
         _DEFAULT_ON_BUILTINS,
         _REQUIRED_BUILTIN_FIELDS,
+        RETIRED_RECORD_SUFFIX,
         _adoption_pin_names,
         _app_declares_backend,
         _audit_default_on_backfill,
@@ -96,9 +100,11 @@ if TYPE_CHECKING:  # every owner-defined name in _EXPORTS, for type checkers and
         _validate_builtin_app,
         _wheel_copy_released,
         backfill_default_on_builtins,
+        builtin_approved_grants,
         builtin_owns_installed,
         cleanup_migrated_builtin,
         detect_orphaned_builtins,
+        folded_switch_state,
         invalidate_orphan_cache,
         migrated_builtin_cleanup_applies,
         register_builtin_apps,
@@ -119,22 +125,21 @@ if TYPE_CHECKING:  # every owner-defined name in _EXPORTS, for type checkers and
         update_app,
     )
     from kiro_crew.apps.manager_lookup import (  # noqa: F401
-        TASK_RUNNER_APP,
-        TASK_RUNNER_DISABLED_MESSAGE,
         AgentOwner,
         _absence_is_genuine,
         _add_adoption_row,
+        _add_shadowed_builtin_row,
         _adoption_rows_context,
         _app_agent_names,
         _app_agent_registration,
         _app_display_name,
         _app_registered_agent,
+        _declared_agents,
         _owner_json,
         _screened_spec_path,
         app_agent_backend_refusal,
         app_agent_launch_refusal,
         app_command_agent_refusal,
-        app_disabled,
         app_enabled_state,
         get_app,
         is_app_enabled,
@@ -153,8 +158,12 @@ if TYPE_CHECKING:  # every owner-defined name in _EXPORTS, for type checkers and
         _EXPLICIT_ONLY_FAMILIES,
         _GRANT_AND_SCOPE_WIDENING,
         _GRANT_WIDENING,
+        _MISSING_RECORD_ERRNOS,
+        _OWNER_APPROVED_FAMILIES,
         _RECORD_READ_CAP,
+        _RECORDED_NAMES_SETTLE_NS,
         _SCOPE_WIDENING,
+        _STALE_SIGNATURE,
         _TREE_SWAP_LAST_CAP,
         _VALID_LIFECYCLE,
         _VALID_ORIGIN,
@@ -165,8 +174,10 @@ if TYPE_CHECKING:  # every owner-defined name in _EXPORTS, for type checkers and
         MEMBER_THREADS_CONSENT_KEY,
         SESSION_APPROVAL_PENDING_KEY,
         STAGED_GRANT_FAMILIES,
+        UPDATE_TREE_PHASES,
         AppResult,
         InstalledApp,
+        InstalledRecordShapeError,
         SessionControlWidening,
         _approved_grants_after_manifest_change,
         _approved_grants_path,
@@ -174,7 +185,9 @@ if TYPE_CHECKING:  # every owner-defined name in _EXPORTS, for type checkers and
         _approved_grants_snapshot,
         _approved_grants_stored,
         _approved_grants_text,
+        _card_approved_agent_tools,
         _config_keys_refresh_lock,
+        _consented_grant_entries,
         _credential_free_source_metadata,
         _declared_grant_entries,
         _disabled_before_upgrade,
@@ -197,6 +210,8 @@ if TYPE_CHECKING:  # every owner-defined name in _EXPORTS, for type checkers and
         _read_schema_version,
         _record_lock_path,
         _record_lock_state,
+        _recorded_app_names,
+        _recorded_names_cache,
         _restore_approved_grants,
         _scan_installed_app_config_keys,
         _session_approval_consent_unrecorded,
@@ -214,7 +229,9 @@ if TYPE_CHECKING:  # every owner-defined name in _EXPORTS, for type checkers and
         _update_in_progress,
         _update_marker_dir,
         _update_retired_tree_prefix,
+        _update_tree_prefix,
         _UpdateMarker,
+        _widening_entries,
         _write_approve_declared,
         _write_approved_grants,
         _write_awaiting_manifest,
@@ -226,6 +243,7 @@ if TYPE_CHECKING:  # every owner-defined name in _EXPORTS, for type checkers and
         approved_manifest_permissions,
         apps_dir,
         get_app_manifest,
+        held_back_app_grants,
         hold_app_record_lock,
         holds_app_record_locks,
         refresh_app_config_keys,
@@ -239,23 +257,48 @@ if TYPE_CHECKING:  # every owner-defined name in _EXPORTS, for type checkers and
         _check_path_safety,
         _copy_app_tree,
         _is_generated_deps_artifact_name,
+        _list_pinned,
+        _lstat_pinned,
+        _min_version_refusal_code,
+        _move_entry,
+        _move_in_new_entries,
+        _move_into,
+        _move_out_old_entries,
+        _names_pinned,
+        _new_pinned_dir,
         _owned_data_dir,
+        _pin,
+        _pinned_app_dir,
         _remove_any_shape,
+        _remove_in,
+        _remove_tree,
+        _remove_unpinned_tree,
+        _rename_pinned,
         _reserved_name_code,
+        _restore_old_entries,
+        _swapped_root_entries,
         _temp_data_name_obstruction,
+        _update_trees,
         _validate_source_path,
         copy_app_tree_as_installed,
         gateway_data_dir_obstruction,
         preserved_data_awaits,
     )
     from kiro_crew.apps.manager_uninstall import (  # noqa: F401
+        _APP_DELETE_USES_DIR_FD,
+        _UNINSTALL_RETRY_HINT,
+        _app_entry_exists_at,
+        _count_uninstall,
         _drop_trust_grant,
         _has_trust_grant,
         _holds_base_grant,
+        _remove_posix_app_entry,
         _restore_trust_grant,
         _rmtree_app_dir,
+        _same_directory_at_path,
         _trust_grant_local,
         _trust_grant_repository,
+        _uninstall_labels,
         trust_grant_removal_blocked,
         uninstall_app,
     )
@@ -263,6 +306,7 @@ if TYPE_CHECKING:  # every owner-defined name in _EXPORTS, for type checkers and
 if TYPE_CHECKING:  # names it serves from outside the family, from their homes
     import asyncio  # noqa: F401
     import contextlib  # noqa: F401
+    import errno  # noqa: F401
     import functools  # noqa: F401
     import ipaddress  # noqa: F401
     import json  # noqa: F401
@@ -307,17 +351,25 @@ if TYPE_CHECKING:  # names it serves from outside the family, from their homes
 
     from kiro_crew import (  # noqa: F401
         member_records,
+        pinned_fs,
         platform_compat,
     )
     from kiro_crew.apps import (  # noqa: F401
+        agent_readonly_dirs,
         credential_masks,
         protected_app_state,
     )
     from kiro_crew.apps.admission import (  # noqa: F401
         app_admission_denied,
     )
+    from kiro_crew.apps.builtin_fold import (  # noqa: F401
+        carry_folded_switch,
+    )
     from kiro_crew.apps.composer_action_grants import (  # noqa: F401
         composer_action_grant_row,
+    )
+    from kiro_crew.apps.desktop_capabilities import (  # noqa: F401
+        desktop_capabilities_grant_row,
     )
     from kiro_crew.apps.discovery import (  # noqa: F401
         discover_builtin_apps,
@@ -348,6 +400,9 @@ if TYPE_CHECKING:  # names it serves from outside the family, from their homes
         cron_permission_error,
         is_reserved_app_name,
     )
+    from kiro_crew.apps.manifest_sections import (  # noqa: F401
+        BOT_GRANT_FAMILY,
+    )
     from kiro_crew.apps.message_action_grants import (  # noqa: F401
         message_action_grant_row,
     )
@@ -374,7 +429,7 @@ if TYPE_CHECKING:  # names it serves from outside the family, from their homes
     from kiro_crew.apps.worker_auto_approve import (  # noqa: F401
         worker_auto_approve_grant_row,
     )
-    from kiro_crew.atomic_write import atomic_write  # noqa: F401
+    from kiro_crew.atomic_write import atomic_write, replace_with_retry  # noqa: F401
     from kiro_crew.config.loader import (  # noqa: F401
         ConfigReadError,
         config_dir,
@@ -403,6 +458,7 @@ if TYPE_CHECKING:  # names it serves from outside the family, from their homes
     from kiro_crew.platform_compat import (  # noqa: F401
         is_link_or_junction,
         pid_exists,
+        rmtree_force,
     )
     from kiro_crew.sel import (  # noqa: F401
         sel,

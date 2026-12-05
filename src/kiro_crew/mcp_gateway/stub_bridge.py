@@ -193,6 +193,10 @@ class StubSession:
         self.init_result: Optional[dict] = None
         #: Successful reconnects so far, for logging and the audit record.
         self.reconnects: int = 0
+        #: Set when a reconnect reached a gateway that has stopped serving this
+        #: server (it was switched off sharing): the gateway answered, so the
+        #: terminal error must not say it stopped responding.
+        self.target_withdrawn: bool = False
         self._subscribed: bool = False
         self._line_q: Optional["asyncio.Queue[bytes]"] = None
         #: Lines already taken off the queue that no pump has forwarded yet.
@@ -347,6 +351,7 @@ class StubSession:
                 try:
                     asyncio.run_coroutine_threadsafe(line_q.put(b""), loop).result(timeout=1.0)
                 except Exception:
+                    # If the EOF cannot be queued, the reader thread still ends here.
                     pass
 
         threading.Thread(target=_blocking_reader, name="stub-stdin", daemon=True).start()
@@ -442,6 +447,7 @@ async def run_bridge(
                 try:
                     await _write_frame(writer, {"type": "unregister"})
                 except Exception:
+                    # The unregister frame is a courtesy; the session ends here either way.
                     pass
                 return
             # Track outbound JSON-RPC request IDs (have "method" + "id"), and
@@ -543,7 +549,9 @@ async def run_bridge(
             while True:
                 try:
                     line = await reader.readuntil(b"\n")
-                except (asyncio.IncompleteReadError, asyncio.LimitOverrunError):
+                except (asyncio.IncompleteReadError, asyncio.LimitOverrunError, OSError):
+                    # OSError: a reset or closing pipe (Windows raises
+                    # BrokenPipeError here) is the same transport loss as EOF.
                     session.reason = session.reason or "socket_eof"
                     return
                 if not line:
@@ -598,6 +606,15 @@ async def run_bridge(
             # Best-effort stop signal; the daemon thread is never joined, so
             # shutdown never blocks on it regardless.
             if writer_thread is not None:
+                queued, failed = write_q.qsize(), writer_failed.is_set()
+                if queued or failed:
+                    # Frames kiro-cli may never get: the stub can exit before
+                    # the writer drains them, or the writer is already gone.
+                    logger.info(
+                        "stub stdout pump ended: queued_frames=%d writer_failed=%s",
+                        queued,
+                        failed,
+                    )
                 try:
                     write_q.put_nowait(None)
                 except queue.Full:
@@ -642,7 +659,9 @@ async def run_bridge(
             try:
                 await _write_frame(writer, {"type": _BRIDGE_PING_TYPE})
             except (OSError, ConnectionError, BrokenPipeError):
-                # Socket already broken — bridge will tear down on its own.
+                # Socket already broken. This task can end the bridge before a
+                # pump sees the loss, so name it here or it ends as "unknown".
+                session.reason = session.reason or "socket_write_failed"
                 return
             # Stamped AFTER the write, not before: _write_frame awaits the
             # shared writer lock and drain, so a stamp taken first would count
@@ -701,7 +720,7 @@ async def run_bridge(
     }
     # Gated on negotiation, not assumed: an older gatewayd has no ping handler,
     # so pinging it would guarantee a miss streak and force-degrade a healthy
-    # session. No capability, no monitor — the bridge behaves exactly as before.
+    # session. No capability, no monitor.
     if peer_supports_ping:
         tasks.add(asyncio.create_task(_liveness_monitor(), name="kirocrew-mcp-stub-liveness"))
     try:

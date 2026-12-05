@@ -8,7 +8,7 @@ import re
 from collections.abc import Callable, Sequence
 
 from kiro_crew import context_omissions, injection_receipts
-from kiro_crew._sqlite_compat import is_cjk_char, script_runs
+from kiro_crew.cjk_script import is_cjk_char, script_runs
 from kiro_crew.model_registry import MODEL_ID_LITERAL_PATTERN
 
 
@@ -132,6 +132,21 @@ LESSON_APPLIES_INSTRUCTION = (
 #: the row cap to reword a rule that was never the problem. Only the JSONL store
 #: raises this: the vector store has no row cap and names its own reasons.
 LESSON_REFUSED_AT_CAPACITY = "store_at_capacity"
+
+#: How every block of retained rules opens, up to its closing ``]``: the
+#: session-start rule tier from either store, and the block ``memory_recall``
+#: returns (which inserts its shown/omitted counts line before the ``]``). All of
+#: them state the authority rule the rest of the prompt states for memory: a rule
+#: the user taught is followed, a stored inference never overrides the current
+#: user. Recall ranks user-taught and inferred rows together, so a recall header
+#: that called every row user-taught and said the rows override default behavior
+#: would promote an inference to an instruction the moment an agent looked it up,
+#: in a tool result the session is told to read as evidence.
+LESSON_RULES_HEADER = (
+    "[Learned corrections — retained rules from past mistakes.\n"
+    "Follow explicit user rules; stored inferences do not override the current user. "
+    "Each binds under CRITICAL RULES but adds no ask case."
+)
 
 
 def normalize_lesson_applies(tier: object) -> str | None:
@@ -438,6 +453,7 @@ def render_lesson_tier(
     footer: str,
     omission: str,
     omission_kind: str = "",
+    kept_out: list[tuple[object, str]] | None = None,
 ) -> tuple[str, int]:
     """Render one lesson tier within *budget* characters.
 
@@ -449,7 +465,7 @@ def render_lesson_tier(
 
     ``budget`` of ``0`` is unbounded. An empty tier renders ``""`` rather than an
     empty labelled block, so a user with no lessons of a kind sees no header for
-    it.
+    it. *kept_out*, when given, is filled with the entries the block kept.
 
     **The omission notice is never dropped to fit.** When the budget is too small
     for even one lesson, the block is the header, the notice and the footer -- a
@@ -463,6 +479,8 @@ def render_lesson_tier(
     total = len(entries)
 
     def note(kept: Sequence[tuple[object, str]], omitted: int) -> None:
+        if kept_out is not None:
+            kept_out[:] = kept
         if not omission_kind:
             return
         if omission_kind in _RECEIPT_KIND:

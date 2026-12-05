@@ -12,10 +12,10 @@ Instance fields written: ``_answer_tasks``, ``_last_activity``, ``_load_replay_f
 ``_unrouted_child_frames``.
 
 Instance fields read: ``_acp_backend``, ``_announced_children``, ``_announced_overflow``,
-``_kas_host_auth``, ``_launch_cwd_roots``,
+``_agent_capabilities``, ``_fold_mcp_frame``, ``_follow_shared_model_picker``, ``_kas_host_auth``, ``_launch_cwd_roots``,
 ``_map_launch_cwd_paths``, ``_max_answer_tasks``,
-``_mcp_secret_server``, ``_native_skill_projection``, ``_process``,
-``_session_inits_in_flight``, ``_session_queues``, ``_start_collectors``,
+``_mcp_secret_server``, ``_native_skill_projection``, ``_process``, ``_repeated_payloads``,
+``_session_harness_states``, ``_session_inits_in_flight``, ``_session_queues``, ``_start_collectors``,
 ``_subagent_owner``, ``_subagent_roster_overflow``, ``_subagent_sessions``,
 ``_turn_active_sessions``, ``mcp_connect_progress``, ``recording_allowed``.
 """
@@ -28,11 +28,21 @@ import re
 import time
 from typing import TYPE_CHECKING, Any
 
-from kiro_crew.acp import kas_secret_storage
+from kiro_crew import kas_registry_loopback
+from kiro_crew.acp import kas_agent_config_error
+from kiro_crew.acp import kas_mcp_lazy_sign_in as _lazy_sign_in
+from kiro_crew.acp import kas_secret_storage, kas_shared_model_picker
 from kiro_crew.acp._frame_record import record_frame
+from kiro_crew.acp.elicitation import is_elicitation_request
 from kiro_crew.acp.harness import NotificationAliases
-from kiro_crew.acp.runtime_frame_accounting import _DROP_NO_SESSION, _ROSTER_OVERFLOW_REJECT_REASON
+from kiro_crew.acp.kas_agent_config_error import METHOD_KAS_CUSTOM_AGENT_CONFIG_ERROR
+from kiro_crew.acp.runtime_frame_accounting import (
+    _DROP_NO_SESSION,
+    _ROSTER_OVERFLOW_REJECT_REASON,
+    is_unread_session_start_notice,
+)
 from kiro_crew.acp.runtime_host_requests import _UNREGISTERED_REJECT_REASON
+from kiro_crew.acp.session_frame_queue import drop_superseded_if_parked
 from kiro_crew.acp.session_handle import AcpFrameTooLarge, AcpModeNotFound, AcpRuntimeError
 from kiro_crew.acp.structured_error_data import OVERSIZE_REPLY_DATA
 from kiro_crew.acp.transport_framing import (
@@ -48,6 +58,7 @@ from kiro_crew.acp.types import (
 )
 from kiro_crew.agent_spec_format import NATIVE_SKILL_ALIAS_PREFIX
 from kiro_crew.config.paths import kiro_agents_dir
+from kiro_crew.dashboard.side_readonly_spec import _home_relative
 from kiro_crew.json_line import parse_json_object_line
 from kiro_crew.metrics.events import CHILD_PERMISSION_ROUTED, emit_counter
 
@@ -108,7 +119,8 @@ def _oversize_frame_message(size: int) -> str:
     return (
         f"The agent backend's reply was {size:,} bytes, over Kiro Crew's "
         f"{_STDOUT_BUFFER_LIMIT:,}-byte frame limit, so it was dropped. On kiro-cli, a "
-        "session/new or session/load reply lists every agent in ~/.kiro/agents with its "
+        "session/new or session/load reply lists every agent in "
+        f"{_home_relative(kiro_agents_dir())} with its "
         "description and welcomeMessage, so an agent package whose specs carry very large "
         "welcomeMessage text is the usual cause: trim those fields, or remove agents you "
         "do not use."
@@ -208,7 +220,84 @@ def _runtime_rpc_exception(error: object) -> AcpRuntimeError:
         match = _MODE_NOT_FOUND_RE.search(str(error.get("data", "") or ""))
         if match:
             return AcpModeNotFound(message, match.group("name"))
-    return AcpRuntimeError(message)
+    exc = AcpRuntimeError(message)
+    # The error frame itself, for a caller that reads more than the sentence (the
+    # model-substitution advisory a refused ``session/new`` carries).
+    exc.rpc_error = error
+    return exc
+
+
+#: The reason a child's question declined with no turn of its owner running is
+#: recorded under, as the permission answer's ``owner_no_active_turn``.
+_CHILD_QUESTION_DECLINE_REASON = "owner_no_active_turn"
+
+
+def _audit_child_question_declined(
+    runtime: AcpRuntime,
+    msg: JsonRpcMessage,
+    owner: str,
+    child_sid: str,
+    reason: str = _CHILD_QUESTION_DECLINE_REASON,
+) -> None:
+    """SEL-record a child's declined question, off the loop and before the reply.
+
+    Under the operation every elicitation decision is recorded under
+    (``ELICITATION_AUDIT_TOOL``), keyed on the owner's session (the child's own,
+    when no owner is known), naming the child and *reason*. The decision is
+    already made, so a failed record is logged and nothing else.
+    """
+    from kiro_crew.acp.elicitation import ELICITATION_DECLINE
+    from kiro_crew.acp.session_handle_elicitation import ELICITATION_AUDIT_TOOL
+
+    request_id = msg.id if isinstance(msg.id, (str, int)) else ""
+    session_key = f"acp:{owner or child_sid}"
+
+    def _audit() -> None:
+        try:
+            from kiro_crew.sel import sel
+
+            sel().log_tool_invocation(
+                session_key=session_key,
+                agent="kirocrew",
+                source="acp_runtime",
+                tool_name=ELICITATION_AUDIT_TOOL,
+                outcome=ELICITATION_DECLINE,
+                request_id=request_id,
+                metadata={"reason": reason, "child_session_id": child_sid},
+            )
+        except Exception:
+            logger.exception("SEL audit for a child's declined question failed")
+
+    task = asyncio.ensure_future(asyncio.to_thread(_audit))
+    runtime._audit_tasks.add(task)
+    task.add_done_callback(runtime._audit_tasks.discard)
+
+
+async def _decline_child_question(
+    runtime: AcpRuntime,
+    msg: JsonRpcMessage,
+    owner: str,
+    child_sid: str,
+    reason: str = _CHILD_QUESTION_DECLINE_REASON,
+) -> None:
+    """Decline a child's question no turn of its owner can show. Never raises.
+
+    Recorded first (:func:`_audit_child_question_declined`), then answered. Bounded
+    as the permission auto-answer is: a write that cannot land in 30s means the
+    backend is not reading, so the runtime is marked dead.
+    """
+    from kiro_crew.acp.elicitation import ELICITATION_DECLINE, elicitation_reply
+
+    _audit_child_question_declined(runtime, msg, owner, child_sid, reason)
+    reply = elicitation_reply(msg.method, ELICITATION_DECLINE, person=False)
+    try:
+        await asyncio.wait_for(runtime.send_response(msg.id, reply), timeout=30.0)
+    except asyncio.TimeoutError:
+        runtime._mark_dead(
+            "question-decline write stalled (backend not reading)", stdin_stalled=True
+        )
+    except Exception:  # noqa: BLE001 - an answer task must not raise into the loop
+        logger.debug("declining a child's question failed", exc_info=True)
 
 
 async def _route_owned_child_frame(
@@ -223,14 +312,39 @@ async def _route_owned_child_frame(
     (an outstanding routed request = the dispatch loop is consuming the queue).
     Between turns nothing reads the queue until the next prompt's drain, so a
     background child's request would sit unanswered -- the original hang with
-    extra steps. It is answered fail-closed NOW instead.
+    extra steps. It is answered fail-closed NOW instead. A child's question
+    (an elicitation request) is declined then, for the same reason.
+
+    An owner whose queue reads turns the agent starts on its own (a watched
+    ``AgentTurnQueue``, claude) has a reader between turns too: the frame goes to
+    that queue, so a background child's request opens a turn and an approval card
+    there rather than being refused. Not while that queue can open no turn (a
+    prompt whose reader left before its terminal): the request is answered
+    fail-closed as for any owner with no reader.
     """
-    _owner_turn_active = owner in self._turn_active_sessions
+    opens_turn = getattr(self._session_queues.get(owner), "opens_turn", None)
+    _owner_turn_active = owner in self._turn_active_sessions or (
+        opens_turn is not None and opens_turn()
+    )
     # The child is working for its owner whatever happens to the frame below --
     # answered, routed or dropped between turns -- so it counts as the owner's
     # activity, which keeps the owner off the idle sweep.
     self._session_activity_at[owner] = time.monotonic()
-    if msg.id is not None and msg.is_method(METHOD_REQUEST_PERMISSION) and not _owner_turn_active:
+    if is_elicitation_request(msg) and not _owner_turn_active:
+        self._unrouted_child_frames += 1
+        # The one answer-task set and its bound, as the permission answer below.
+        if not await self._wait_for_answer_capacity(
+            msg,
+            request_kind="child question",
+            session_id=session_id,
+            audit_reason="answer_task_cap_runtime_dead",
+        ):
+            return
+        _t = asyncio.ensure_future(_decline_child_question(self, msg, owner, session_id))
+        self._answer_tasks.add(_t)
+        _t.add_done_callback(self._answer_tasks.discard)
+        await asyncio.sleep(0)
+    elif msg.id is not None and msg.is_method(METHOD_REQUEST_PERMISSION) and not _owner_turn_active:
         self._unrouted_child_frames += 1
         await self._spawn_answer_task(
             msg,
@@ -274,10 +388,12 @@ async def _reader_loop(self: AcpRuntime) -> None:
     Routing:
       1. Response with id in _pending_requests → resolve Future
       2. Response with id in _routed_requests → put in session queue
-      3. Notification with params.sessionId → session queue
-      4. Request (method + id) with no sessionId → answered ONCE at
+      3. An agent file kiro-cli could not load (_kiro/customAgent/config_error)
+         → logged once per process, never routed
+      4. Notification with params.sessionId → session queue
+      5. Request (method + id) with no sessionId → answered ONCE at
          connection level (-32601), never broadcast
-      5. No sessionId → broadcast to all queues
+      6. No sessionId → broadcast to all queues
     """
     assert self._process and self._process.stdout
     stdout = self._process.stdout
@@ -297,6 +413,15 @@ async def _reader_loop(self: AcpRuntime) -> None:
         _announces_children = "subagents" in self._harness.client_capabilities
     except ValueError:
         _announces_children = False
+    # The host's reader of its own session frames, resolved once with the
+    # declaration above; a backend with no runtime harness reads none.
+    try:
+        _take_session_frame = self._harness.take_session_frame
+    except ValueError:
+        _take_session_frame = None
+    # The live map, never a copy: sessions register after the reader starts.
+    # Read with getattr: a runtime built without __init__ has none.
+    _harness_states: dict[str, Any] = getattr(self, "_session_harness_states", {})
 
     try:
         while True:
@@ -561,6 +686,15 @@ async def _reader_loop(self: AcpRuntime) -> None:
                 self._answer_tasks.add(_secret_task)
                 _secret_task.add_done_callback(self._answer_tasks.discard)
                 continue
+            # The end of a mid-session sign-in. It names no session, so it goes
+            # only to the one that was shown the link, never to every session.
+            if (
+                msg.id is None
+                and msg.method == _lazy_sign_in.METHOD_KAS_MCP_OAUTH_COMPLETED
+                and self._harness.opens_external_urls
+            ):
+                await _lazy_sign_in.settle_mid_session_sign_in(self, msg.params)
+                continue
             # Any other request that arrives without a sessionId is
             # unroutable and is answered -32601 by
             # _answer_ownerless_request below, rather than being left to
@@ -574,6 +708,43 @@ async def _reader_loop(self: AcpRuntime) -> None:
             _progress = getattr(self, "mcp_connect_progress", None)
             if _progress is not None:
                 _progress.observe(msg)
+            if session_id:
+                # The session's MCP report follows the frame HERE, once, whoever
+                # reads it off the session's queue later and whether or not a
+                # turn is running.
+                self._fold_mcp_frame(session_id, msg)
+                if msg.id is None:
+                    # Kept here: these arrive before the session they name is
+                    # registered, and its start reads them if its servers fail.
+                    kas_registry_loopback.note_sandbox_frame(msg.method, msg.params)
+            if msg.id is None and msg.method == METHOD_KAS_CUSTOM_AGENT_CONFIG_ERROR:
+                # An agent file kiro-cli skipped. It arrives before the
+                # session/new response, while the session it names is not
+                # registered, and it is about a file every session shares, so
+                # it is logged here rather than routed. Only a report past the
+                # log's cap is counted as a drop.
+                if not kas_agent_config_error.report(msg.params):
+                    self._note_dropped_frame(session_id or _DROP_NO_SESSION, msg.method)
+                continue
+            if msg.id is None and msg.method == kas_shared_model_picker.STATE_NOTIFICATION:
+                # The engine pushed a configuration view. A connection view from an
+                # engine that serves the shared picker carries the account's hidden
+                # models, which may have changed on another client; it is recorded
+                # for the chat picker as a task, since the vault read must not hold
+                # this loop, under the same cap as the other answer tasks. A session
+                # view, a view without the row, or an engine that does not serve the
+                # picker is dropped here, counted.
+                if (
+                    not kas_shared_model_picker.serves_shared_picker(self._agent_capabilities)
+                    or kas_shared_model_picker.hidden_models_from_state(msg.params) is None
+                    or len(self._answer_tasks) >= self._max_answer_tasks
+                ):
+                    self._note_dropped_frame(_DROP_NO_SESSION, msg.method)
+                    continue
+                _picker_task = asyncio.ensure_future(self._follow_shared_model_picker(msg.params))
+                self._answer_tasks.add(_picker_task)
+                _picker_task.add_done_callback(self._answer_tasks.discard)
+                continue
             if not session_id and _subagent_list_update and msg.method == _subagent_list_update:
                 # Snapshot backend-internal subagent session ids before the
                 # broadcast below delivers the frame to the UI consumers.
@@ -584,6 +755,13 @@ async def _reader_loop(self: AcpRuntime) -> None:
                 # session. Route to it if registered; otherwise DROP it.
                 # Broadcasting a known-but-unregistered session's frame to
                 # every other session would be cross-talk.
+                if (
+                    _take_session_frame is not None
+                    and _take_session_frame(_harness_states.get(session_id), msg) is True
+                ):
+                    # Read into that session's own harness state, as the host
+                    # reads it (``HarnessAdapter.take_session_frame``).
+                    continue
                 _child_frame = (
                     msg.is_method(METHOD_REQUEST_PERMISSION) or msg.method in _session_update
                 )
@@ -611,16 +789,23 @@ async def _reader_loop(self: AcpRuntime) -> None:
                     if msg.is_method(METHOD_AGENT_SWITCHED):
                         self._note_switched_model(session_id, msg.params)
                     self._session_activity_at[session_id] = time.monotonic()
+                    # An idle session holds every frame until its next turn:
+                    # its catalogs share one copy with the frames before it,
+                    # and a parked queue keeps one of each re-sent state.
+                    self._repeated_payloads.share(msg)
+                    drop_superseded_if_parked(queue, msg)
                     await queue.put(msg)
                 elif (
                     _announced_owner is not None
                     and _announced_owner in self._session_queues
-                    and _child_frame
+                    and (_child_frame or is_elicitation_request(msg))
                 ):
                     # A child announced ON a registered session (codex-acp's
-                    # native subagents). The announcing frame named its owner,
-                    # so this routes even while other sessions share the
-                    # runtime; the governance below is the roster route's.
+                    # native subagents, claude-agent-acp's Agent-tool children).
+                    # The announcing frame named its owner, so this routes even
+                    # while other sessions share the runtime; the governance
+                    # below is the roster route's. A child's question
+                    # (``elicitation/create``) routes too: it waits on an answer.
                     await self._route_owned_child_frame(msg, session_id, _announced_owner)
                 elif (
                     session_id in self._subagent_sessions
@@ -689,6 +874,34 @@ async def _reader_loop(self: AcpRuntime) -> None:
                     )
                     # Same yield rationale as the routed-owner branch above.
                     await asyncio.sleep(0)
+                elif is_elicitation_request(msg):
+                    # A question no registered session owns (a child past the
+                    # announcement cap, or one never announced): nobody can
+                    # show it, and it waits on an answer, so it is declined NOW,
+                    # recorded and bounded as the permission answer above.
+                    self._unrouted_child_frames += 1
+                    if await self._wait_for_answer_capacity(
+                        msg,
+                        request_kind="child question",
+                        session_id=session_id,
+                        audit_reason="answer_task_cap_runtime_dead",
+                    ):
+                        _q = asyncio.ensure_future(
+                            _decline_child_question(
+                                self,
+                                msg,
+                                "",
+                                session_id,
+                                (
+                                    _ROSTER_OVERFLOW_REJECT_REASON
+                                    if self._subagent_roster_overflow or self._announced_overflow
+                                    else _UNREGISTERED_REJECT_REASON
+                                ),
+                            )
+                        )
+                        self._answer_tasks.add(_q)
+                        _q.add_done_callback(self._answer_tasks.discard)
+                    await asyncio.sleep(0)
                 elif msg.method in _mcp_init and (
                     # Read live, never hoisted beside _mcp_init: collectors
                     # appear and settle during one reader lifetime.
@@ -696,17 +909,22 @@ async def _reader_loop(self: AcpRuntime) -> None:
                     or self._start_collectors
                 ):
                     self._stage_init_frame(msg)
+                elif is_unread_session_start_notice(msg):
+                    # A session-start notice Crew does not read, for a session
+                    # not registered yet: no frame lost, so not counted.
+                    pass
                 else:
-                    if (
+                    _replayed = (
                         session_id in self._load_replay_frames
                         and msg.method in _session_update
                         and _is_replayed_turn_frame(msg.params)
-                    ):
+                    )
+                    if _replayed:
                         self._load_replay_frames[session_id] += 1
                     # Counted, not logged per frame: this is the measured
                     # flood (transcript replay during session/load, plus any
                     # backend still streaming after teardown).
-                    self._note_dropped_frame(session_id, msg.method)
+                    self._note_dropped_frame(session_id, msg.method, replay=_replayed)
                 continue
 
             # No sessionId. An id-carrying frame that still has a method is
@@ -750,6 +968,10 @@ async def _reader_loop(self: AcpRuntime) -> None:
                     msg.fanout_no_owner = True
                 for queue in _queues:
                     await queue.put(msg)
+            elif is_unread_session_start_notice(msg):
+                # Sent before a fresh runtime's first session is registered,
+                # and read by no session: no frame lost, so not counted.
+                pass
             else:
                 # Same unbounded shape as the unknown-session branch: with
                 # zero registered sessions EVERY global notification lands
@@ -775,6 +997,26 @@ async def _reader_loop(self: AcpRuntime) -> None:
         # exit is the last chance to state what they were holding.
         self._flush_dropped_frames()
         self._flush_roster_overflow()
+
+
+async def _follow_shared_model_picker(self: AcpRuntime, params: object) -> None:
+    """Record the account's hidden models a pushed connection view states.
+
+    A push of another view, or one stating no row, records nothing. The vault
+    identity is read off the loop; it is the account the engine signed the read
+    under, since the engine takes its credential from the vault per call.
+    """
+    hidden = kas_shared_model_picker.hidden_models_from_state(params)
+    if hidden is None:
+        return
+    from kiro_crew.agent_sdk import kas_model_catalog
+
+    logger.debug("KAS shared model picker: a pushed view states %d hidden model(s)", len(hidden))
+    # Stamped before the vault read yields, so two views whose reads finish out of
+    # order still land in the order the engine sent them.
+    seq = kas_model_catalog.next_hidden_models_seq()
+    identity = await asyncio.to_thread(kas_model_catalog.spawn_identity, self._harness)
+    kas_model_catalog.record_hidden_models(hidden, identity=identity, seq=seq)
 
 
 def _notification_aliases(self: AcpRuntime) -> NotificationAliases:

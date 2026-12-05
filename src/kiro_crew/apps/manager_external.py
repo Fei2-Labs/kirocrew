@@ -19,6 +19,7 @@ from kiro_crew.apps import protected_app_state
 from kiro_crew.apps.admission import app_admission_denied
 from kiro_crew.apps.execution import repository_bound_grant_denied
 from kiro_crew.apps.host_exec_grants import grant_host_exec
+from kiro_crew.apps.manager_activation import _app_activation_denied
 from kiro_crew.apps.manager_builtins import _builtin_owns_install
 from kiro_crew.apps.manager_records import (
     _AWAITING_MANIFEST_TEXT,
@@ -28,14 +29,15 @@ from kiro_crew.apps.manager_records import (
     InstalledApp,
     _approved_grants_after_manifest_change,
     _approved_grants_snapshot,
-    _declared_grant_entries,
+    _card_approved_agent_tools,
+    _consented_grant_entries,
     _effective_approved_grants,
-    _held_back_entries,
     _now_iso,
     _pending_session_approval_after_manifest_change,
     _read_installed,
     _restore_approved_grants,
     _session_control_widening,
+    _widening_entries,
     _write_approved_grants,
     _write_awaiting_manifest,
     _write_installed,
@@ -80,12 +82,19 @@ def register_external_app(
     source_repository: str = "",
     start_disabled: bool = False,
     version_checked: bool = False,
+    activation_permitted: bool | None = None,
+    third_party: bool | None = None,
+    agent_tools_consent: list[str] | tuple[str, ...] = (),
 ) -> AppResult:
     """Register a self-managed app with Kiro Crew's app system.
 
     ``version_checked=True`` says the caller already asked the governance
     ``app_versions`` list off the loop (``admission.app_version_refusal``), so
-    admission skips that blocking read here.
+    admission skips that blocking read here. ``activation_permitted`` is the caller's
+    off-loop answer to the ``apps`` activation check (``_app_activation_denied``) that
+    a carried-over record's owner-enable marker waits on; ``None`` asks it here.
+    ``third_party`` is the caller's off-loop provenance check for agent-tool widening;
+    ``None`` computes it here when tools are held back.
 
     Self-managed apps (``resources="app"``) handle their own agent/skill/MCP
     registration.  Kiro Crew only tracks metadata so the dashboard can display them.
@@ -106,6 +115,8 @@ def register_external_app(
             is a metadata refresh, not permission to erase its provenance.
         start_disabled: Create a new record disabled until an explicit enable.
             Existing records retain their enabled state, subject to consent.
+        agent_tools_consent: Entries the owner's install card disclosed. Only a
+            fresh registration approves entries its manifest still declares.
 
     Returns:
         AppResult indicating success or failure.
@@ -239,6 +250,27 @@ def register_external_app(
             ),
         )
 
+    # A marketplace record's ``market:`` source and zip sha256 are its
+    # provenance and trust coordinate; the update branch below would replace
+    # them. Refused like a folder update (manager_install.update_app).
+    from kiro_crew.apps.market_source import MARKET_OVERWRITE_HINT, is_market_source
+
+    if existing and is_market_source(existing.source):
+        error = f"{name!r} cannot be replaced by self-registration. {MARKET_OVERWRITE_HINT}"
+        sel().log_api_access(
+            caller="app_register_external",
+            operation="provenance",
+            outcome="rejected",
+            resources=f"name={name!r}",
+            error=error,
+        )
+        return AppResult(
+            ok=False,
+            name=name,
+            error=error,
+            error_code="app_update_market_source",
+        )
+
     # Self-registration admits a new manifest the way install and update do, so it
     # applies the same cron-grant rule. A re-registration at the version already on
     # record, whose recorded manifest already scheduled crons without the grant, is
@@ -317,7 +349,7 @@ def register_external_app(
         # The first manifest of a registration that declared nothing, sent by this
         # owner route: approved as declared, as a first registration with it would be.
         # The sealed store, not the agent-writable app.json, says none came before.
-        approved_grants = _declared_grant_entries(new_permissions)
+        approved_grants = _consented_grant_entries(new_permissions)
     elif existing:
         approved_grants = _approved_grants_after_manifest_change(
             existing_approved=prior_grants,
@@ -325,9 +357,12 @@ def register_external_app(
             new_permissions=new_permissions,
         )
     else:
-        approved_grants = _declared_grant_entries(new_permissions)
+        approved_grants = _consented_grant_entries(new_permissions)
+        approved_grants["agentTools"] = _card_approved_agent_tools(
+            name, new_permissions, agent_tools_consent
+        )
     widened_grants = bool(manifest_data) and any(
-        _held_back_entries(approved_grants, new_permissions).values()
+        _widening_entries(name, approved_grants, new_permissions, third_party=third_party).values()
     )
 
     if existing:
@@ -413,8 +448,45 @@ def register_external_app(
             if rollback_errors:
                 detail += f" ({'; '.join(rollback_errors)})"
             return AppResult(ok=False, name=name, error=detail)
+        finally:
+            # A refresh asked for by the first write may read the record before the
+            # manifest (or its rollback) lands; ask once more now both are final.
+            from kiro_crew.apps.hidden_sessions import request_hiding_refresh
+
+            request_hiding_refresh()
     else:
-        # New registration
+        # New registration. Ticked Bots that an earlier install under this name left
+        # behind go first; if they cannot be removed, nothing is registered.
+        # Deferred: an MCP server lists its tools without loading the Bot grant store.
+        from kiro_crew.apps.bot_grant_store import remove_granted_bots
+
+        try:
+            remove_granted_bots(name)
+        except (OSError, ValueError) as exc:
+            return AppResult(
+                ok=False, name=name, error=f"could not clear earlier Bot access for {name!r}: {exc}"
+            )
+        # Memory consent an earlier install under this name left behind goes too; if
+        # it cannot be removed, nothing is registered.
+        from kiro_crew.memory_provider.consent import revoke_app
+
+        try:
+            revoke_app(name)
+        except (OSError, ValueError) as exc:
+            return AppResult(
+                ok=False,
+                name=name,
+                error=f"could not clear earlier memory consent for {name!r}: {exc}",
+            )
+        # Browsing sites the owner added for an earlier install go too.
+        try:
+            protected_app_state.forget_owner_browser_sites(name)
+        except (OSError, ValueError) as exc:
+            return AppResult(
+                ok=False,
+                name=name,
+                error=f"could not clear earlier browsing sites for {name!r}: {exc}",
+            )
         dest.mkdir(parents=True, exist_ok=True)
         meta = InstalledApp(
             name=name,
@@ -461,15 +533,20 @@ def register_external_app(
     if is_new_secret:
         secret = generate_app_secret()
         write_app_secret(name, secret)
-        if not existing and meta.enabled:
-            # A first registration is an owner-authenticated install+enable (the
-            # route requires an owner dashboard request), so it records the owner-
-            # enable marker the token exchange reads (``validate_app_secret``). A
-            # re-registration never does: it would read ``enabled`` back from the
-            # agent-writable installed.json.
+        # A first registration is an owner-authenticated install+enable (the route
+        # requires an owner dashboard request), so it records the owner-enable marker
+        # the token exchange reads (``validate_app_secret``). A re-registration records
+        # it, governance permitting, only for a record a release that kept the secret in
+        # the app's folder left: no stored secret, and a grant set sealed by the upgrade's
+        # one-time import (``_import_app_tree_grants``). ``enabled`` is off while an owner
+        # disable stands (``_read_installed``). Spec: dashboard-token-auth, "Who can mint one".
+        carried_over = existing is not None and prior_grants_text is not None
+        if meta.enabled and carried_over and activation_permitted is None:
+            activation_permitted = _app_activation_denied(name) is None
+        if meta.enabled and (not existing or (carried_over and activation_permitted)):
             if not grant_host_exec(name):
                 # The record is written; enabling it (the "already enabled" path)
-                # retries the marker, which a re-registration would not.
+                # retries the marker.
                 return AppResult(
                     ok=False,
                     name=name,

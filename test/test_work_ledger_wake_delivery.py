@@ -261,7 +261,7 @@ class TestAWakeOwedAfterTheTurnEnds:
                 patch.object(
                     service,
                     "_arm_from_deadline",
-                    lambda _loop: armed.append("deadline"),
+                    lambda _loop, after_turn=False: armed.append("deadline"),
                 ),
             ):
                 service._pending_monitor_wake[loop.id] = "[work-ledger wake] item=it_1 status=done"
@@ -285,7 +285,7 @@ class TestAWakeOwedAfterTheTurnEnds:
                 patch.object(
                     service,
                     "_arm_from_deadline",
-                    lambda _loop: armed.append("deadline"),
+                    lambda _loop, after_turn=False: armed.append("deadline"),
                 ),
             ):
                 service.notify_turn_complete(loop.slot_key)
@@ -311,7 +311,7 @@ class TestAWakeOwedAfterTheTurnEnds:
                 patch.object(
                     service,
                     "_arm_from_deadline",
-                    lambda _loop: armed.append("deadline"),
+                    lambda _loop, after_turn=False: armed.append("deadline"),
                 ),
             ):
                 service.notify_turn_complete(loop.slot_key)
@@ -421,7 +421,11 @@ class TestSteeringAWakeIntoARunningTurn:
         assert steer.await_args.kwargs["nudge_meta"] == {
             "cycle": loop.cycle_count + 1,
             "loop_id": loop.id,
-        }, "the wake is automation, so its row is the loop's nudge chip (#22747)"
+            "generation": loop.config_generation,
+        }, (
+            "the wake is automation, so its row is the loop's nudge chip, and "
+            "the turn that carries it charges this loop's generation"
+        )
 
     @pytest.mark.asyncio
     async def test_the_steer_carries_the_whole_wake_and_fences_nothing(self):

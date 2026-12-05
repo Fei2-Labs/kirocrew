@@ -21,7 +21,7 @@ from dataclasses import dataclass, field
 
 from aiohttp import web
 
-from kiro_crew import aws_consent, speech_providers
+from kiro_crew import aws_consent, platform_compat, speech_providers
 from kiro_crew.config.loader import (
     ConfigReadError,
     ConfigWriteRefused,
@@ -30,7 +30,10 @@ from kiro_crew.config.loader import (
     update_config_locked,
 )
 from kiro_crew.dashboard.chat_utils import run_config_write
-from kiro_crew.dashboard.handlers._shared import read_bounded_json
+from kiro_crew.dashboard.handlers._shared import (
+    read_bounded_json,
+    require_owner_for_dashboard_caller,
+)
 from kiro_crew.dashboard.state import DashboardState
 from kiro_crew.metrics import voice as voice_metrics
 from kiro_crew.sandbox import SandboxUnavailableError, without_python_env
@@ -270,6 +273,11 @@ def _tts_language_codes() -> list[str]:
 
 async def api_voice_config(request: web.Request) -> web.Response:
     """GET/PUT /api/voice/config — read or update voice settings."""
+    # The settings name the host's AWS profile and region, and synthesis spends
+    # on them, so only the owner or a teammate reads or writes them.
+    denied = await require_owner_for_dashboard_caller(request, "voice.config")
+    if denied is not None:
+        return denied
     if request.method == "GET":
         return web.json_response(
             {
@@ -298,6 +306,12 @@ async def api_voice_config(request: web.Request) -> web.Response:
     if body_err is not None:
         return body_err
     assert body is not None  # read_bounded_json returns (dict, None) on success
+    # An app token reaching this route still may not pick the AWS profile or region.
+    from kiro_crew.dashboard.handlers.core import deny_non_owner_speech_fields
+
+    field_denied = deny_non_owner_speech_fields(request, body, "voice.config")
+    if field_denied is not None:
+        return field_denied
 
     # Validate the WHOLE patch before touching _vc, then apply it in one pass.
     # Mutating as we walk the fields makes a rejected request a torn write: the
@@ -437,6 +451,9 @@ async def api_voice_config(request: web.Request) -> web.Response:
 
 async def api_voice_synthesize(request: web.Request) -> web.Response:
     """POST /api/voice/synthesize — identified, cancellable provider streaming."""
+    denied = await require_owner_for_dashboard_caller(request, "voice.synthesize")
+    if denied is not None:
+        return denied
     body, body_err = await read_bounded_json(request)
     if body_err is not None:
         return body_err
@@ -929,6 +946,7 @@ async def api_voice_voices(request: web.Request) -> web.Response:
     if region:
         cmd += ["--region", region]
 
+    proc = None
     try:
         # A Python-based `aws` (aws-cli v1) must not import the gateway's own
         # interpreter packages, so the launcher's Python settings stay behind.
@@ -959,7 +977,13 @@ async def api_voice_voices(request: web.Request) -> web.Response:
         _voices_cache_ts = now
         _voices_cache_key = cache_key
         return web.json_response({"voices": voices})
+    except asyncio.CancelledError:
+        # A torn-down request must not leave the aws child running with no owner.
+        if proc is not None:
+            await platform_compat.kill_and_reap(proc)
+        raise
     except asyncio.TimeoutError:
+        assert proc is not None  # only the wait under wait_for can time out
         with contextlib.suppress(ProcessLookupError):
             proc.kill()
         # Reap via communicate(), not wait(): wait_for cancelled the pipe

@@ -15,6 +15,7 @@ import { ensureMsgId, finalizeTrailingStreaming, floorForGen, mintMsgId, raiseCh
 import { isOutOfBandRow, isTurnBoundaryUser, mergePreservedThinking, reinsertThinkingOrphans } from './thinking'
 import { retainServerTotal, setPagingCursor, writeSlotPage } from './slotCache'
 import { evictMcpApps } from './mcpApps'
+import { mergePreservedPastes } from '../../utils/pasteTokens'
 import { persistedSendIds, pruneDeliveredAttempts } from './sendAttempts'
 import { isPendingCoordinatorApproval } from './coordinatorApprovals'
 
@@ -258,6 +259,25 @@ export const messageReducers = {
     }
     drop(state.messages, true)
     drop(state.slotMessages[safeKey(slot)])
+  },
+  /** A handed-back send that turned out delivered is no longer "never confirmed": take its id group
+   *  off the reload notice's `recoveredNoticeFor`, and drop the notice once no send it names is left. */
+  retireRecoveredNotice(state: ChatState, action: PayloadAction<{ slot: string; sendId: string }>) {
+    const { slot, sendId } = action.payload
+    if (isUnsafeKey(slot)) return
+    const retire = (msgs: ChatMessage[] | undefined, active = false) => {
+      if (!msgs) return
+      for (let i = msgs.length - 1; i >= 0; i--) {
+        const groups = msgs[i].role === 'notice' ? msgs[i].meta?.recoveredNoticeFor : undefined
+        if (!Array.isArray(groups) || !groups.some(g => Array.isArray(g) && g.includes(sendId))) continue
+        const left = groups.filter(g => !(Array.isArray(g) && g.includes(sendId)))
+        if (left.length) { msgs[i].meta = { ...msgs[i].meta, recoveredNoticeFor: left }; continue }
+        msgs.splice(i, 1)
+        if (active && state._switchLiveFrom !== undefined && i < state._switchLiveFrom) state._switchLiveFrom -= 1
+      }
+    }
+    retire(state.messages, true)
+    retire(state.slotMessages[safeKey(slot)])
   },
   /** Resolve an optimistic steer bubble against the steer POST's own receipt.
    *
@@ -521,12 +541,14 @@ export const messageReducers = {
    *  crewmate pane that refetches unbounded is not left on the trimmed window.
    *  No-op for the active slot (its mirror is already live). */
   hydrateSlotMessages(state: ChatState, action: PayloadAction<{ slot: string; messages: ChatMessage[]; queue?: unknown; hasMore?: boolean; bounded?: boolean; total?: number; running?: boolean; nextBefore?: number }>) {
-    const { slot, messages, queue, hasMore, bounded, total, running, nextBefore } = action.payload
+    const { slot, messages: serverPage, queue, hasMore, bounded, total, running, nextBefore } = action.payload
     if (isUnsafeKey(slot)) return
     if (slot === state.activeSlot) return
     // A persisted row carrying a send's id proves that send was delivered.
-    pruneDeliveredAttempts(state, slot, persistedSendIds(messages))
+    pruneDeliveredAttempts(state, slot, persistedSendIds(serverPage))
     const k = safeKey(slot)
+    // The backend never stores `meta.pastes`, so re-collapse the page's sent pastes first.
+    const messages = mergePreservedPastes(state.slotMessages[k] ?? [], serverPage)
     // Only retainer that can seed a BACKGROUND slot -- the others sit behind an
     // activeSlot guard. Accept paths only: a declined page is not evidence.
     if (state.slotHydrated?.[slot]) {

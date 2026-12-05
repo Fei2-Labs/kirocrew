@@ -56,6 +56,7 @@ _COMPOSED: dict[str, str] = {
     "_loop_slot_keys": "restore_drivers",
     "_may_restore_as_row": "restore_drivers",
     "_open_slot_restore_plan": "restore_drivers",
+    "_restore_queue": "restore_drivers",
     "_over_restore_budget": "restore_drivers",
     "_PERSON_ORIGINS": "restore_drivers",
     "_prefetch_open_slot_inputs": "restore_drivers",
@@ -85,6 +86,7 @@ _COMPOSED: dict[str, str] = {
     "_apply_recent_session": "slot_builders",
     "_apply_restored_open_slot": "slot_builders",
     "_await_takeover_ordering_settled": "slot_builders",
+    "_commit_tab_id_backfills": "slot_builders",
     "_IDENTITY_UNRESOLVED": "slot_builders",
     "_WINDOW_ROWS": "slot_builders",
     "_load_rehydrated_window": "slot_builders",
@@ -583,7 +585,9 @@ class TestPatchReach:
         monkeypatch.setattr(
             cp,
             "_save_slot_to_history",
-            lambda state, slot, force, takeover_basis=None: saved.append(slot),
+            lambda state, slot, force, takeover_basis=None, unless_unchanged=False: saved.append(
+                slot
+            ),
         )
         slot = SimpleNamespace(key="k")
         state = SimpleNamespace(

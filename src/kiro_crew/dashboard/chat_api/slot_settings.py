@@ -10,6 +10,8 @@ from typing import TYPE_CHECKING, Any
 from aiohttp import web
 
 if TYPE_CHECKING:
+    from collections.abc import Coroutine
+
     from kiro_crew.dashboard.chat_handlers import (
         AUTOCOMPACT_PCT_MAX,
         AUTOCOMPACT_PCT_MIN,
@@ -33,11 +35,13 @@ if TYPE_CHECKING:
         read_bounded_json,
         redact_credentials,
         redact_exfiltration_urls,
+        require_owner_for_dashboard_caller,
         resolve_agent_bindings,
         resolve_session_agent_bindings,
         save_slot_off_loop,
         slot_history_key,
         slot_not_found,
+        turn_timeout_commits,
     )
     from kiro_crew.dashboard.slot_color import write_slot_color
 
@@ -48,6 +52,28 @@ def _autocompact_txn_lock(history_key: str) -> asyncio.Lock:
         lock = asyncio.Lock()
         _autocompact_txn_locks[history_key] = lock
     return lock
+
+
+async def _save_dropping_commit_on_cancel(
+    save: Coroutine[Any, Any, bool], commits: dict[str, Any], history_key: str
+) -> bool:
+    """Await *save*; if the request is cancelled, drop its commit once the save settles.
+
+    The save's worker runs on after the request unwinds and may record the commit
+    later, so the save runs as its own task and the pop waits for it. The task starts
+    eagerly, so the save dispatches in the caller's tick, as an awaited save does. The
+    caller still holds the transcript's transaction lock, so no later request's commit
+    can be the one dropped.
+    """
+    task = asyncio.eager_task_factory(asyncio.get_running_loop(), save)
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        try:
+            await asyncio.wait([task])
+        finally:
+            commits.pop(history_key, None)
+        raise
 
 
 async def api_chat_slot_autocompact(request: web.Request) -> web.Response:
@@ -65,6 +91,9 @@ async def api_chat_slot_autocompact(request: web.Request) -> web.Response:
     immediately via the SessionManager override map and persists with the slot
     metadata, so it survives gateway restarts.
     """
+    denied = await require_owner_for_dashboard_caller(request, "slot_autocompact")
+    if denied is not None:
+        return denied
     state: DashboardState = request.app["state"]
     name = request.match_info["slot"]
     slot = state._slots.get(name)
@@ -171,14 +200,18 @@ async def api_chat_slot_autocompact(request: web.Request) -> web.Response:
 
         if state.conversation_log:
             try:
-                applied = await save_slot_off_loop(
-                    state,
-                    slot,
-                    force=True,
-                    best_effort=False,
-                    expected_history_key=authorized_history_key,
-                    autocompact_override=(pct,),
-                    after_commit_on_transcript=_record_commit,
+                applied = await _save_dropping_commit_on_cancel(
+                    save_slot_off_loop(
+                        state,
+                        slot,
+                        force=True,
+                        best_effort=False,
+                        expected_history_key=authorized_history_key,
+                        autocompact_override=(pct,),
+                        after_commit_on_transcript=_record_commit,
+                    ),
+                    autocompact_commits,
+                    authorized_history_key,
                 )
             except Exception:
                 logger.exception("Slot %s autocompact_pct persist failed", name)
@@ -315,9 +348,10 @@ def _slot_next_agent_autocompact_default(session_key: str, slot: Any) -> tuple[s
     """The crew a fresh session of *slot* would run, and the default it declares.
 
     Resolves the slot's selection the way a dashboard turn does before it
-    starts a session: the crew is the resolved alias, and a template
-    selection runs under no crew. Config and binding reads touch files, so
-    callers run this off the event loop.
+    starts a session (its execution record, else the namespace the slot was
+    stamped in): the crew is the resolved alias, and a template selection
+    runs under no crew. Config and binding reads touch files, so callers run
+    this off the event loop.
     """
     try:
         cfg = KiroCrewConfig.load()
@@ -327,6 +361,7 @@ def _slot_next_agent_autocompact_default(session_key: str, slot: Any) -> tuple[s
             session_key,
             slot.agent or None,
             slot.project or None,
+            agent_kind=slot.agent_kind,
         )
     except Exception:
         logger.debug("autocompact: could not resolve slot %s's agent", session_key, exc_info=True)
@@ -395,6 +430,9 @@ async def api_chat_slot_turn_timeout(request: web.Request) -> web.Response:
     transcript, and the live field changes only once the write has committed
     (see the comment at the save).
     """
+    denied = await require_owner_for_dashboard_caller(request, "slot_turn_timeout")
+    if denied is not None:
+        return denied
     state: DashboardState = request.app["state"]
     name = request.match_info["slot"]
     slot = state._slots.get(name)
@@ -427,70 +465,72 @@ async def api_chat_slot_turn_timeout(request: web.Request) -> web.Response:
         authorized_history_key = slot_history_key(slot)
         if authorized_history_key != locked_history_key:
             return _gone()
-        committed = False
         if state.conversation_log:
             # Persist before publishing. The new value reaches disk as a STAGED
-            # value while the live field keeps the committed one, so a turn
-            # dispatched during the save still runs under the committed limit
-            # and a failed save leaves nothing to undo. The live field (and the
-            # live field of every alias slot on this transcript) flips in the
-            # save's commit hook, which runs under the transcript lock right
-            # after the write lands: an alias flush needs that lock to
-            # serialize, so none can write the old value back over this one.
-            # The aliases are listed inside the hook, so a slot bound to this
-            # transcript while the save ran is published to as well.
+            # value while the field, which every live alias on this transcript
+            # shares (``transcript_binding.py``), keeps the committed one, so a
+            # turn dispatched during the save still runs under the committed
+            # limit and a failed save leaves nothing to undo. The commit hook
+            # runs in the save's worker under the transcript lock, and only
+            # records the value for the transcript: every save of it writes that
+            # value until the publish below, so no alias flush can write the old
+            # one back in between. It is the transcript's hook, so it runs even
+            # when this slot is rebound while the save runs, and for a tab with
+            # no metadata line yet, whose slot then holds the only copy.
+            committed = False
 
-            def _publish_committed() -> None:
+            def _record_commit() -> None:
                 nonlocal committed
                 committed = True
-                others = [other for other in list(state._slots.values()) if other is not slot]
-                for other in (slot, *others):
-                    if slot_history_key(other) == authorized_history_key:  # type: ignore[arg-type]
-                        other.turn_timeout_secs = secs  # type: ignore[union-attr]
-                        other._turn_timeout_hydrated = True  # type: ignore[union-attr]
+                turn_timeout_commits[authorized_history_key] = (secs,)
 
             try:
-                saved = await save_slot_off_loop(
-                    state,
-                    slot,
-                    force=True,
-                    best_effort=False,
-                    expected_history_key=authorized_history_key,
-                    turn_timeout_override=(secs,),
-                    after_commit_under_lock=_publish_committed,
+                saved = await _save_dropping_commit_on_cancel(
+                    save_slot_off_loop(
+                        state,
+                        slot,
+                        force=True,
+                        best_effort=False,
+                        expected_history_key=authorized_history_key,
+                        turn_timeout_override=(secs,),
+                        after_commit_on_transcript=_record_commit,
+                    ),
+                    turn_timeout_commits,
+                    authorized_history_key,
                 )
             except Exception:
-                # Nothing committed and nothing was published. Dirty only so an
-                # unrelated flush re-converges the unchanged durable record.
-                slot._dirty = True
                 logger.exception("Slot %s turn_timeout_secs persist failed", name)
-                return web.json_response(
-                    {"error": "could not persist turn time limit", "code": "persist_failed"},
-                    status=500,
-                )
+                if not committed:
+                    # Nothing was published. Dirty only so an unrelated flush
+                    # re-converges the unchanged durable record.
+                    slot._dirty = True
+                    return web.json_response(
+                        {"error": "could not persist turn time limit", "code": "persist_failed"},
+                        status=500,
+                    )
+                saved = True  # it failed after the write landed
             if not saved:
                 # Refused without writing: the session was deleted, or the slot
                 # was rebound to another transcript mid-request.
                 return _gone()
+            # Published on the event loop, where every rebind runs, so none can
+            # land between finding a live slot on the committed transcript and
+            # writing the binding they all share. The requester may have left it.
+            for other in (slot, *state._slots.values()):
+                if slot_history_key(other) == authorized_history_key:
+                    other.turn_timeout_secs = secs
+                    break
+            turn_timeout_commits.pop(authorized_history_key, None)
             # The persist await is a rebind window. A slot that now routes to
-            # another transcript holds THAT transcript's limit, set by whatever
-            # rebound it, so a rejection here leaves the slot's field alone.
+            # another transcript holds THAT transcript's limit, and the commit
+            # stays with the transcript it landed on.
             stale = _reauthorize_after_await(state, slot, name, request_app, "slot_turn_timeout")
             if stale is not None:
                 return stale
             if slot_history_key(slot) != authorized_history_key:
                 return _gone()
-            if not committed:
-                # A tab with no metadata line yet: the empty-window merge does
-                # not materialize one, so there is no durable record to be the
-                # authority. The slot is the only copy until the tab's first
-                # full save, which writes this field, the same way a model
-                # picked on a fresh tab persists.
-                slot.turn_timeout_secs = secs
         else:
             slot.turn_timeout_secs = secs
-        # The picked value is now the slot's own, read or not before.
-        slot._turn_timeout_hydrated = True
         committed_secs = slot.turn_timeout_secs
         logger.info("Slot %s turn_timeout_secs set to %r", name, committed_secs)
         return web.json_response({"ok": True, **await _turn_timeout_payload(committed_secs)})
@@ -507,6 +547,9 @@ async def api_chat_slot_color(request: web.Request) -> web.Response:
     ``in body``-gated so an old client sending only ``color_index`` cannot
     silently null an existing hex.
     """
+    denied = await require_owner_for_dashboard_caller(request, "slot_color")
+    if denied is not None:
+        return denied
     state: DashboardState = request.app["state"]
     name = request.match_info["slot"]
     slot = state._slots.get(name)

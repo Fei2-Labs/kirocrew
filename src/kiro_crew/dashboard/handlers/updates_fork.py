@@ -13,6 +13,7 @@ the next start (docs/decisions/2026-11-10-updates-never-restart-a-running-gatewa
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import os
 import re
@@ -35,11 +36,12 @@ RELEASES_API = f"https://api.github.com/repos/{FORK_REPO}/releases/latest"
 
 # Matches "v0.11.0+fork.gabcdef12" → version="0.11.0", sha="abcdef12"
 _TAG_RE = re.compile(r"^v(?P<version>[^+]+)\+fork\.g(?P<sha>[0-9a-f]+)$")
+_SHA256_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 
 
 def _parse_tag(tag: str) -> tuple[str, str] | None:
     """Extract (version, short_sha) from a fork release tag."""
-    m = _TAG_RE.match(tag)
+    m = _TAG_RE.fullmatch(tag)
     return (m.group("version"), m.group("sha")) if m else None
 
 
@@ -50,18 +52,62 @@ async def _fetch_latest_release() -> dict[str, Any]:
 
     def _get() -> dict[str, Any]:
         req = urllib.request.Request(RELEASES_API, headers={"Accept": "application/json"})
+        # The endpoint is the pinned fork repository's release metadata, read only
+        # after the operator asks this update lane to check or apply a release.
+        # nosemgrep: python.lang.security.audit.dynamic-urllib-use-detected.dynamic-urllib-use-detected -- owner-initiated fork release lane; URL pinned to the fork's own GitHub release coordinates
         with urllib.request.urlopen(req, timeout=15) as resp:
             return json.loads(resp.read())  # type: ignore[no-any-return]
 
     return await asyncio.to_thread(_get)
 
 
-def _find_wheel_url(release: dict[str, Any]) -> str | None:
-    """Return the browser_download_url of the first .whl asset, or None."""
+def _find_wheel_asset(release: dict[str, Any]) -> tuple[str, str] | None:
+    """Return ``(browser_download_url, digest)`` for the first wheel asset.
+
+    GitHub computes the digest when the asset is uploaded and serves it in the
+    same release metadata as the URL. It is an integrity check on the download,
+    not independent provenance: the fork's pinned GitHub Releases lane is the
+    trusted distribution channel for this owner-initiated updater.
+    """
     for asset in release.get("assets", []):
         if asset.get("name", "").endswith(".whl"):
-            return asset["browser_download_url"]  # type: ignore[no-any-return]
+            url = asset.get("browser_download_url")
+            if not isinstance(url, str) or not url:
+                return None
+            digest = asset.get("digest")
+            return url, digest if isinstance(digest, str) else ""
     return None
+
+
+def _find_wheel_url(release: dict[str, Any]) -> str | None:
+    """Return the browser_download_url of the first .whl asset, or None."""
+    asset = _find_wheel_asset(release)
+    return asset[0] if asset is not None else None
+
+
+def _download_wheel(wheel_url: str, wheel_path: str, expected_sha256: str) -> str:
+    """Download a wheel while hashing it; return an error string or ``""``.
+
+    The digest authenticates corrupted or truncated transport bytes against the
+    release metadata. It is not a signature independent of GitHub, and is not
+    presented as one: the operator has explicitly chosen the fork's GitHub
+    Releases lane as the distribution root.
+    """
+    import urllib.request
+
+    req = urllib.request.Request(wheel_url, headers={"Accept": "application/octet-stream"})
+    digest = hashlib.sha256()
+    # The URL is the pinned fork repository's release asset, and the bytes are
+    # sha256-checked below before pip ever sees them.
+    # nosemgrep: python.lang.security.audit.dynamic-urllib-use-detected.dynamic-urllib-use-detected -- owner-initiated fork release asset download; bytes are sha256-checked against the release metadata before installation
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        with open(wheel_path, "wb") as out:
+            while chunk := resp.read(1024 * 1024):
+                digest.update(chunk)
+                out.write(chunk)
+    if digest.hexdigest() != expected_sha256:
+        return "downloaded wheel sha256 mismatch"
+    return ""
 
 
 def _current_fork_sha() -> str:
@@ -209,8 +255,8 @@ async def api_update_fork_apply(request: web.Request) -> web.Response:
             status=409,
         )
 
-    wheel_url = _find_wheel_url(release)
-    if not wheel_url:
+    wheel_asset = _find_wheel_asset(release)
+    if not wheel_asset:
         return web.json_response(
             {
                 "ok": False,
@@ -219,19 +265,28 @@ async def api_update_fork_apply(request: web.Request) -> web.Response:
             },
             status=404,
         )
+    wheel_url, wheel_digest = wheel_asset
+    if not _SHA256_DIGEST_RE.fullmatch(wheel_digest):
+        return web.json_response(
+            {
+                "ok": False,
+                "error": "latest release wheel asset has no sha256 digest",
+                "code": "fork_release_wheel_digest_missing",
+            },
+            status=502,
+        )
 
     logger.info("fork update: applying %s from %s", tag, wheel_url)
 
     def _download_and_install() -> str:
         """Download wheel + pip install. Runs off the event loop."""
-        import urllib.request
-
         tmpdir = tempfile.mkdtemp(prefix="kirocrew-fork-update-")
         wheel_name = wheel_url.rsplit("/", 1)[-1]
         wheel_path = os.path.join(tmpdir, wheel_name)
 
-        # Download
-        urllib.request.urlretrieve(wheel_url, wheel_path)
+        error = _download_wheel(wheel_url, wheel_path, wheel_digest.removeprefix("sha256:"))
+        if error:
+            return error
 
         # Find the Python that runs this gateway — same interpreter, same site.
         python = sys.executable

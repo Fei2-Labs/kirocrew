@@ -100,6 +100,9 @@ class _Watchdog:
         self.calls.append(("claim", threading.current_thread().name))
         return sum(1 for name, _ in self.calls if name == "claim") == 1
 
+    def default_executor_live(self, loop: asyncio.AbstractEventLoop) -> bool:
+        return True
+
     def beat(self) -> None:
         self.calls.append(("beat", threading.current_thread().name))
 
@@ -304,18 +307,21 @@ async def test_a_staged_skill_rings_the_bell_on_the_serving_loop(
     on_staged, on_consumed = _skill_hooks(monkeypatch, state)
     info = {"slug": "tidy-up", "name": "Tidy", "kind": "update", "target": "tidy"}
     await asyncio.to_thread(on_staged, info)
+    push = state.notification_bus.push
     await async_wait_until(
-        lambda: state.notify.called,
+        lambda: push.called,
         describe=lambda: (
-            f"notify calls: {state.notify.call_args_list!r}; "
+            f"push calls: {push.call_args_list!r}; "
             f"broadcast calls: {state.broadcast_ws.call_args_list!r}"
         ),
     )
     payload = {"slug": "tidy-up", "candidate_kind": "update", "target": "tidy"}
     title, body, url, actions = server._pending_skill_notification(info)
-    state.notify.assert_called_once_with(
-        "skills", title, body, meta=payload, url=url, actions=actions
-    )
+    push.assert_called_once()
+    note = push.call_args.args[0]
+    assert (note.kind, note.title, note.body, note.meta) == ("skills", title, body, payload)
+    assert (note.url, note.actions, note.priority, note.no_sound) == (url, actions, None, True)
+    state.notify.assert_not_called()
     state.broadcast_ws.assert_called_once_with("skills.pending_changed", payload)
     await asyncio.to_thread(on_consumed, {"slug": "tidy-up", "consumed_at": "t1"})
     await asyncio.to_thread(on_consumed, {"slug": "", "consumed_at": "t2"})
@@ -337,12 +343,13 @@ def test_without_a_serving_loop_the_bell_rings_inline_and_retires_nothing(
 ) -> None:
     state = MagicMock()
     state.serving_loop = None
-    state.notify.side_effect = RuntimeError("feed unavailable")
+    state.notification_bus.push.side_effect = RuntimeError("feed unavailable")
     on_staged, on_consumed = _skill_hooks(monkeypatch, state)
     on_staged({"slug": "tidy-up", "name": "Tidy"})
-    state.notify.assert_called_once()
-    assert state.notify.call_args.args[0] == "skills"
-    assert state.notify.call_args.kwargs["meta"]["slug"] == "tidy-up"
+    state.notification_bus.push.assert_called_once()
+    note = state.notification_bus.push.call_args.args[0]
+    assert note.kind == "skills"
+    assert note.meta["slug"] == "tidy-up"
     state.broadcast_ws.assert_not_called()
     on_consumed({"slug": "tidy-up", "consumed_at": "t1"})
     state.resolve_skill_review_notifications.assert_not_called()
@@ -352,6 +359,21 @@ def test_without_a_serving_loop_the_bell_rings_inline_and_retires_nothing(
 
     monkeypatch.setattr(server, "set_pending_staged_hook", _refuse)
     server._register_pending_skill_hooks(state)
+
+
+def test_an_invalid_skill_note_is_dropped_and_the_queue_still_refreshes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from kiro_crew.notifications.bus import NotificationValidationError
+
+    state = MagicMock()
+    state.serving_loop = None
+    state.notification_bus.push.side_effect = NotificationValidationError("bad url")
+    on_staged, _on_consumed = _skill_hooks(monkeypatch, state)
+    on_staged({"slug": "tidy-up", "name": "Tidy"})
+    state.broadcast_ws.assert_called_once_with(
+        "skills.pending_changed", {"slug": "tidy-up", "candidate_kind": "new", "target": ""}
+    )
 
 
 class _Recorder:
@@ -547,7 +569,10 @@ async def test_a_prior_crash_dump_is_reported_once_with_its_stacks(
     monkeypatch.setattr(server, "claim_dump_notification", lambda path: claims.append(path) or True)
     monkeypatch.setattr(server, "dump_replay_lines", lambda path: (["frame a", "frame b"], True))
     monkeypatch.setattr(server, "data_home", lambda: tmp_path)
-    monkeypatch.setattr(server, "attribute_dump", lambda path, home: ("attributed", path, home))
+    monkeypatch.setattr(
+        server, "attribute_dump", lambda path, home: types.SimpleNamespace(host_pause_secs=None)
+    )
+    monkeypatch.setattr(server, "dump_fired_at", lambda path: "2026-11-07T18:28:28Z")
     monkeypatch.setattr(server, "describe", lambda attribution: ["It was running cron nightly"])
     state = MagicMock()
     with caplog.at_level(logging.WARNING, logger=_FACADE):
@@ -560,7 +585,7 @@ async def test_a_prior_crash_dump_is_reported_once_with_its_stacks(
     ]
     state.notify.assert_called_once_with(
         "heartbeat",
-        "⚠️ Gateway restarted after an event-loop stall",
+        "Warning: Gateway restarted after an event-loop stall",
         "The previous gateway stopped responding and exited 2.0h ago, then restarted. "
         "Work in flight at that moment was interrupted and not saved. "
         f"It was running cron nightly. Thread stacks: {dump}",
@@ -830,10 +855,15 @@ async def test_the_workflow_service_hooks_redact_announce_and_authorize(
     prompt = slot.enqueue_or_run_prompt.call_args.args[0]
     assert prompt.startswith("[Workflow `nightly` finished: done] Its result was just posted")
     # The gateway's words: an inject row, run as a synthetic payload.
+    # A queued turn names the run it reports, so its trace joins that run's.
     assert slot.enqueue_or_run_prompt.call_args.kwargs == {
-        "gateway_prompt_kind": "workflow_followup"
+        "gateway_prompt_kind": "workflow_followup",
+        "extra_meta": {"workflow_run_id": "run-1"},
     }
-    assert slot.enqueue_or_run_prompt.call_args.args[1].keywords == {"_synthetic_payload": True}
+    assert slot.enqueue_or_run_prompt.call_args.args[1].keywords == {
+        "_synthetic_payload": True,
+        "_text_injected": True,
+    }
     state.push_slots_update.assert_called_once_with()
     assert state._background_tasks == set()
 
@@ -899,7 +929,7 @@ async def test_a_raising_cleanup_step_does_not_skip_the_crew_log_drain(
     """aiohttp stops at the first cleanup hook that raises, so each step contains its own.
 
     The steps here are registered in the order the dashboard entrypoint uses: the Kiro
-    services, the remote puller, then the instance tunnels and the crew-log drain. Every
+    services, then the instance tunnels and the crew-log drain. Every
     one before the drain raises, the way a network close or a gone process does at
     shutdown; the drain must still write out the session logs' buffered appends.
     """
@@ -915,19 +945,11 @@ async def test_a_raising_cleanup_step_does_not_skip_the_crew_log_drain(
         async def shutdown(self) -> None:
             raise ProcessLookupError("ssh child already gone")
 
-        async def stop(self) -> None:
-            raise OSError("socket closed under the puller")
-
-    puller = types.ModuleType("kiro_crew.dashboard.handlers.remote_puller")
-    puller.stop = _Raises().stop  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, puller.__name__, puller)
-
     app = web.Application()
     app["kiro_prerequisite_service"] = _Raises()
     app["kas_login_service"] = _Raises()
     state = types.SimpleNamespace(instances_manager=_Raises())
     server._register_kiro_service_shutdown(app)
-    app.on_cleanup.append(server._stop_remote_puller)
     server._register_instances_hooks(app, state, 0)
     app.on_cleanup.freeze()
 
@@ -935,7 +957,7 @@ async def test_a_raising_cleanup_step_does_not_skip_the_crew_log_drain(
         await app.on_cleanup.send(app)
 
     assert drained == [True]
-    for what in ("Kiro prerequisite", "KAS login", "Remote report puller", "Instance tunnel"):
+    for what in ("Kiro prerequisite", "KAS login", "Instance tunnel"):
         assert what in caplog.text
 
 

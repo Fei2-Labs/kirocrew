@@ -67,7 +67,8 @@ const SILENCED: Record<string, string> = {
  *  the same file rendering the same value, not the toast. Each entry is the file and that value. */
 const SIBLING_LIVE: Record<string, string> = {
   // The top bar's offline notice; the connection dot's sr-only status span announces the cause.
-  'shell/topbar/shellHeader.tsx': 'gatewayStatusMsg',
+  // `gatewayStatusAnnounce` is the cause, blank only while a relay Crew window's centre view speaks.
+  'shell/topbar/shellHeader.tsx': 'gatewayStatusAnnounce',
 }
 
 describe('nothing sets a silenced in-place error except through the helper', () => {
@@ -128,8 +129,8 @@ describe('a switch clears the stale toast before reporting a new failure', () =>
 
   const reporters = bodies.filter(b => b.body.includes('reportSlotWriteFailure('))
 
-  it('finds both switch actions, so neither can be renamed out of this pin', () => {
-    expect(reporters.map(r => r.name).sort()).toEqual(['switchAgent', 'switchModel'])
+  it('finds every switch action, so none can be renamed out of this pin', () => {
+    expect(reporters.map(r => r.name).sort()).toEqual(['switchAgent', 'switchModel', 'switchProject'])
   })
 
   for (const { name, body } of reporters) {
@@ -153,9 +154,10 @@ describe('an auto-compact retry clears the stale toast before it writes again', 
 })
 
 describe('the banner renders in every layout', () => {
-  it('mounts once for the popout and embed frames and once for the dashboard', () => {
+  it('mounts once for the popout and embed frames, once for the dashboard and once for the fullscreen hint over a Remote Crew tab', () => {
     const app = readFileSync(join(SRC, 'App.tsx'), 'utf8')
-    expect(app.match(/<AgentSwitchNoticeBanner\b/g)).toHaveLength(2)
+    expect(app.match(/<AgentSwitchNoticeBanner\b/g)).toHaveLength(3)
     expect(app).toMatch(/\{\(isPopout \|\| isEmbed\) && agentSwitchNotice && <AgentSwitchNoticeBanner\b/)
+    expect(app).toMatch(/\{activeInstanceId !== null && isFullScreenExitHint\(agentSwitchNotice\) && <AgentSwitchNoticeBanner\b/)
   })
 })

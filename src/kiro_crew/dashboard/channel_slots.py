@@ -72,6 +72,7 @@ from kiro_crew.dashboard.chat_utils import (
     effective_session_key,
     slot_history_key,
 )
+from kiro_crew.dashboard.slack_session_list import auto_folder_id as slack_auto_folder_id
 from kiro_crew.dashboard.slot_persistence.message_entries import remember_unknown_row_fields
 from kiro_crew.dashboard.state import (
     _normalize_slot_key,
@@ -80,9 +81,13 @@ from kiro_crew.dashboard.state import (
     row_mid,
 )
 from kiro_crew.dashboard.transcript_binding import (
+    agent_holders,
     bind_transcript,
+    live_model_outranks_disk,
     seed_autocompact_from_disk,
     seed_project_from_disk,
+    seed_surfaced_unit,
+    seed_turn_timeout_from_disk,
 )
 from kiro_crew.history import HUMAN_TURN_META_KEY, carry_provenance, is_incognito_transcript
 from kiro_crew.history_projection import METADATA_LINE_CORRUPT
@@ -537,6 +542,7 @@ def surface_channel_session(
         session_key = ""
     if not session_key:
         logger.info("channel surface: %s has no mapped session key; surfacing unbound", stem)
+    held = agent_holders(state)  # before the join, so the line's agent below does not count
     try:
         slot = state.get_or_create_slot(
             name=slot_name,
@@ -578,16 +584,16 @@ def surface_channel_session(
     # Model and reasoning_effort go through the shared restore helper so this
     # path validates them exactly like the persistence loaders and History
     # resume (non-string model dropped, deprecated name mapped, effort checked
-    # against the known values). No restore config is loaded here -- that would
-    # be I/O on the event loop -- so cfg=None skips provider canonicalization.
-    # *effort_marker* is the caller's off-loop ``_has_validated_effort_marker``
-    # read, so a backend-advertised level (e.g. ``minimal``) survives a restart
-    # that runs this pass before any session has re-advertised it. Local import:
-    # chat_persistence imports from this module, so a module-level import
-    # would be circular.
+    # against the known values), unless a live tab beside it holds a chosen one.
+    # No restore config is loaded here (I/O on the loop), so cfg=None skips
+    # provider canonicalization. *effort_marker* is the caller's off-loop
+    # ``_has_validated_effort_marker`` read, so a backend-advertised level (e.g.
+    # ``minimal``) survives a restart that runs this pass before any session has
+    # re-advertised it. Local import: chat_persistence imports from this module.
     from kiro_crew.dashboard.chat_persistence import _restore_model_fields
 
-    _restore_model_fields(slot, meta, cfg=None, effort_marker=effort_marker)
+    if not live_model_outranks_disk(state, slot):
+        _restore_model_fields(slot, meta, cfg=None, effort_marker=effort_marker)
     # `jev_route` is deliberately NOT read back here, for the reason the two
     # persistence loaders state: it records an owner pick that spends money, and
     # this file is editable by the agent's own tools.
@@ -605,10 +611,13 @@ def surface_channel_session(
         if slot.autocompact_pct is not None and state.sessions:
             state.sessions.set_autocompact_pct(effective_session_key(slot), slot.autocompact_pct)
     # The session's own turn time limit, for the same reason: without it a
-    # surfaced slot follows the global limit and its next save drops the key.
+    # surfaced slot follows the global limit and its next save drops the key. A
+    # live alias's limit stays, as its threshold does.
     from kiro_crew.dashboard.chat_persistence import _validate_turn_timeout_secs
 
-    slot.turn_timeout_secs = _validate_turn_timeout_secs(meta.get("turn_timeout_secs"))
+    seed_turn_timeout_from_disk(
+        state, slot, _validate_turn_timeout_secs(meta.get("turn_timeout_secs"))
+    )
     # Restore the dismissed source-link tombstones, mirroring the persistence
     # loaders: this surfacing path applies metadata by hand rather than going
     # through _rehydrate_slot_from_history, so without it an unlinked chip
@@ -616,13 +625,15 @@ def surface_channel_session(
     # the persisted tombstone. Local import for the same circular-import reason
     # as _validate_autocompact_pct above.
     from kiro_crew.dashboard.chat_persistence import _restore_dismissed_source_links
+    from kiro_crew.dashboard.slot_persistence import metadata_values as mv
 
     _restore_dismissed_source_links(slot, meta.get("dismissed_source_links"))
-    if meta.get("workspace"):
-        slot.workspace = meta["workspace"]
-    if meta.get("memory_store"):
-        slot.memory_store = str(meta["memory_store"])
-    seed_project_from_disk(state, slot, meta.get("project") or "")
+    if meta:  # the chips-off switch too; a line this pass did not observe stays on disk
+        mv._restore_source_links_off(slot, meta)
+    else:
+        mv._mark_source_links_off_unread(slot)
+    seed_surfaced_unit(slot, meta, held)
+    seed_project_from_disk(state, slot, meta.get("project") or "", meta.get("project_picked"))
     if meta.get("channel_folder_filed"):
         slot._channel_folder_filed = True
     # Persisted tags are applied on EVERY surface, not just first filing: the
@@ -760,7 +771,7 @@ def _window_matches_disk(slot: "_ChatSlot", messages: list[dict[str, Any]]) -> b
 
     Matched on ``(role, ts, content)``: the window's ``cls`` and ``meta`` are
     presentation state that a persisted line need not carry, and content is
-    comparable because the write boundary already redacted non-user text before
+    comparable because the write boundary already redacted the text before
     it reached disk.
     """
     older = slot._disk_older_count
@@ -1125,6 +1136,7 @@ def _linked_running_flipped(state: "DashboardState") -> bool:
         try:
             now[name] = bool(slot.linked_turn_running)
         except Exception:
+            # One slot that cannot report must not stop the scan; the next reconcile reads it again.
             continue
     flipped = any(seen.get(name, False) != running for name, running in now.items())
     # A tab that closed while its turn ran needs no push of its own.
@@ -1359,6 +1371,11 @@ async def _reconcile_channel_slots_locked(
         ns = channel_namespace_of(key)
         if ns and ns not in folder_ids:
             folder_ids[ns] = await lookup_channel_folder(state, ns)
+            if ns == "slack" and not folder_ids[ns]:
+                # Listed Slack conversations with no ``slack.session_folder``
+                # file into a "Slack" folder made on first use, in one locked
+                # store transaction (see ``slack_session_list.auto_folder_id``).
+                folder_ids[ns] = await slack_auto_folder_id(state)
 
     # Folder tags are deliberately NOT read here: the raw ids are read fresh
     # under ``tags_write_lock`` immediately before validation and the filing
@@ -1683,9 +1700,9 @@ async def backfill_channel_folder(state: "DashboardState", namespace: str) -> di
 
     loop = asyncio.get_running_loop()
     try:
-        sessions = await loop.run_in_executor(None, log.list_sessions)
+        sessions = await loop.run_in_executor(None, log.list_sessions_indexed)
     except Exception:
-        logger.warning("channel backfill: list_sessions failed for %s", namespace, exc_info=True)
+        logger.warning("channel backfill: session listing failed for %s", namespace, exc_info=True)
         report["reason"] = "unavailable"
         return report
 

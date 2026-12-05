@@ -91,6 +91,9 @@ with no row here.
      - pre-session registry query (whether a top-level dashboard chat slot may
        share a runtime -- distinct from subagent sharing because the chat
        teardown must leave this session's own resume record intact)
+   * - ``ACP_BACKENDS_SHARED_RUNTIME_ONLY_FOR_CHATS``
+     - pre-session registry query (which chat-sharing members take the shared
+       runtime only for a chat that shares, and keep their own process otherwise)
    * - ``ACP_BACKENDS_MEMBER_CAPABILITIES``
      - pre-session registry query (whether enrolled members can load a full saved spec)
    * - ``ACP_BACKENDS_MEMBER_TOOL_LIMITS``
@@ -137,6 +140,10 @@ with no row here.
      - frame translation (whether a compaction pair with no marker is read)
    * - ``ACP_BACKENDS_SENT_IMAGE_RECORD``
      - driver-internal (whether a session keeps a record of the pictures it sent)
+   * - ``ACP_BACKENDS_COMPACTION_REPORTED``
+     - semantic question (``LLMProvider.reports_compaction``: whether Crew sees
+       this harness's compaction, so what it sends once per conversation can be
+       sent again after one)
    * - ``ACP_BACKENDS_HARNESS_MANAGED_COMPACTION``
      - semantic question (whether a skipped autocompact is answered by the harness)
    * - ``ACP_BACKENDS_CONTEXT_RECYCLE``
@@ -181,6 +188,8 @@ with no row here.
      - driver-internal (whether the model is a launch argument, so the startup
        apply sends nothing and a mid-session switch relaunches the process and
        reloads the session)
+   * - ``ACP_BACKENDS_MODEL_PER_SESSION``
+     - semantic question (``SessionCapabilities.takes_model_per_session``)
    * - ``ACP_BACKENDS_EFFORT_AT_LAUNCH``
      - driver-internal (whether the reasoning effort is a launch argument, so a
        change relaunches the process and reloads the session)
@@ -189,10 +198,16 @@ with no row here.
    * - ``ACP_BACKENDS_MODEL_EFFORT_PAIR_IDS``
      - driver-internal (whether an advertised ``<model>[<effort>]`` id is applied
        as two config-option writes)
+   * - ``ACP_BACKENDS_MODEL_SELECT_UNCHECKED``
+     - driver-internal (whether the client checks a model value against the
+       advertised select before writing it, because the harness does not)
    * - ``effort_config_option_id``
      - driver-internal (which ``configId`` carries the reasoning effort)
    * - ``effort_config_option_value``
      - driver-internal (which VALUE that option spells a Crew effort level with)
+   * - ``effort_refused_by_model``
+     - driver-internal (whether an effort write's error says the current model
+       takes no effort level)
    * - ``effort_config_option_levels``
      - driver-internal (which advertised values are levels, not "no override")
    * - ``effort_config_option_clear_value``
@@ -206,8 +221,18 @@ with no row here.
    * - ``ACP_BACKENDS_ULTRACODE_CONFIG_OPTION``
      - driver-internal (whether the session's advertised ``ultracode`` switch is
        read and written, by ``AcpProvider.ultracode_enabled`` / ``set_ultracode``)
+   * - ``ACP_BACKENDS_FAST_MODE_CONFIG_OPTION``
+     - driver-internal (whether the session's advertised ``fast`` switch is read
+       and written, by ``AcpProvider.fast_mode_enabled`` / ``set_fast_mode``)
+   * - ``ACP_BACKENDS_APPROVE_FOR_ME``
+     - driver-internal (whether a session may opt into ``approveForMe``: its engine
+       switch, the option's settle and the audit row, by ``acp.kas_approve_for_me``,
+       and the dashboard's approve-for-me route)
    * - ``ACP_BACKENDS_ADVERTISED_MODEL_SELECTION``
      - semantic question (``SessionCapabilities.resolves_model_from_advertised_list``)
+   * - ``ACP_BACKENDS_ADVERTISED_SHRINK_AT_ONCE``
+     - driver-internal (whether a session's advertised list that drops ids replaces
+       the saved cross-session model list at once rather than after a second read)
    * - ``ACP_BACKENDS_SEED_LOCAL_SETTINGS``
      - driver-internal (whether ``settings.local.json`` is re-seeded on switch)
    * - ``ACP_BACKENDS_AGENT_STARTED_TURNS``
@@ -221,6 +246,40 @@ with no row here.
        the kiro-cli / KAS branch), and the card's kiro-family marker
    * - ``ACP_BACKENDS_NATIVE_TODOS``
      - semantic question (``SessionCapabilities.supports_native_todos``)
+   * - ``ACP_BACKENDS_PLAN_CHECKLIST``
+     - semantic question (``SessionCapabilities.keeps_own_checklist``: the dashboard
+       sends such a harness no ``todo_list`` sync or recovery block), and
+       driver-internal everywhere else (whether ``AcpClient`` reads an ACP ``plan``
+       update as the agent's read-only checklist, ``EVENT_TODO_UPDATE``, and whether
+       the claude launch asks Claude Code for its checklist tools)
+   * - ``ACP_BACKENDS_HARNESS_NOTICES``
+     - driver-internal (whether ``AcpClient`` declares ``session.notices``, reads
+       the harness's ``notice`` and ``current_mode_update`` updates as notice rows,
+       and lets a ``notice`` between prompts start an agent-started turn)
+   * - ``ACP_BACKENDS_RAW_SDK_TASKS``
+     - driver-internal (whether a claude session asks for the raw SDK messages of
+       its background tasks and API retries, and ``AcpClient`` reads them as
+       Workflow agent cards and notice rows)
+   * - ``ACP_BACKENDS_READ_PATH_ARG``
+     - driver-internal (whether ``AcpClient`` marks a ``read`` tool call with the
+       argument naming its file, ``AcpEvent.read_path_arg``, which the dashboard
+       keeps on the tool row for its image thumbnails)
+   * - ``ACP_BACKENDS_SUMMARIZED_THINKING``
+     - driver-internal (whether the claude launch asks the harness for summarized
+       thinking text, ``CLAUDE_CODE_THINKING_DISPLAY``, when nothing else decides it)
+   * - ``ACP_BACKENDS_NATIVE_CHILD_CANCEL``
+     - driver-internal (whether ``AcpClient.cancel_native_child`` sends
+       ``session/cancel`` naming a native child whose announce granted
+       ``capabilities.cancel``; the dashboard's card Stop asks the client, never
+       the set)
+   * - ``ACP_BACKENDS_COMPACTION_SUMMARY``
+     - driver-internal (whether ``AcpClient`` carries a native compaction's
+       summary, streamed or on its ``completed`` update, on the compaction event
+       the dashboard's compaction card folds)
+   * - ``ACP_BACKENDS_TOOL_TITLE_REFINEMENT``
+     - semantic question (``SessionCapabilities.refines_tool_call_titles``: whether
+       a Crew-spawned subagent's card, or a channel turn's task card, takes a
+       ``tool_call_update``'s title)
    * - ``ACP_BACKENDS_HARNESS_OWNED_SLASH_COMMANDS``
      - semantic question (``SessionCapabilities.runs_own_slash_commands``)
    * - ``ACP_BACKENDS_NATIVE_WORKFLOWS``
@@ -254,6 +313,9 @@ with no row here.
    * - ``ACP_BACKENDS_TEMPLATE_ADDITIONS_AT_SPAWN``
      - pre-session registry query (whether a per-template MCP addition reaches a
        session of a template Crew does not own)
+   * - ``ACP_BACKENDS_DEFAULT_CREW_SERVERS_IN_ARRAY``
+     - driver-internal (whether a mirror's shared translation adds Crew's own
+       servers to a custom agent's spec before it builds the ``session/new`` array)
    * - ``ACP_BACKENDS_SPEC_FILE_GRANTS``
      - pre-session registry query (whether a start on a crew-bound spec Crew does
        not own is refused while the file's grants exceed the ceiling)
@@ -276,6 +338,12 @@ with no row here.
      - driver-internal (whether that transport's permission events say
        ``child_calls_marked``, which a deny-rule override card and a session
        waiver require; read per frame by each transport's permission builder)
+   * - ``ACP_BACKENDS_PERMISSION_REQUESTS_NAME_CHILD``
+     - semantic question (``SessionCapabilities.permission_requests_name_child``:
+       whether the dashboard's native-crew auto-approve rung may treat a request
+       raised while a native sub-agent card is open as that sub-agent's. Not the
+       two ``..._CHILD_CALLS_MARKED`` sets above: those let a transport mark one
+       request for a deny-rule override, and claude is in them but not here)
    * - ``ACP_BACKENDS_HOOKS_LIST``
      - driver-internal (whether this harness's agent asks its client for the hooks
        matching a trigger and to run one, read by the session dispatch loop that
@@ -286,8 +354,9 @@ with no row here.
      - semantic question (``SessionCapabilities.crew_fires_spec_observer_hooks``)
    * - ``ACP_BACKENDS_CREW_ENFORCES_SPEC_TOOLS_SETTINGS``
      - driver-internal (whether the direct client stamps the spec's shell and
-       write allowlists on its own permission requests, and the claude seed adds
-       the ``permissions.ask`` rules that make those calls reach the gate)
+       write allowlists on its own permission requests; the claude seed adds
+       the ``permissions.ask`` rules that make those calls reach the gate, and
+       opencode's seeded ``"*": "ask"`` already does)
    * - ``ACP_BACKENDS_CREW_LOADS_SPEC_STEERING``
      - context assembly (whether Crew puts the agent spec's ``file://`` steering
        and the global and project steering trees into the prompt, asked by
@@ -295,7 +364,9 @@ with no row here.
    * - ``ACP_BACKENDS_NATIVE_PROJECT_AGENTS_MD``
      - context assembly (whether that steering load leaves out the project's
        ``AGENTS.md`` because the harness reads it from its working directory,
-       asked through ``drivers.acp.reads_project_agents_md``)
+       asked through ``drivers.acp.reads_project_agents_md``; claude is out of the
+       set and leaves it out per session instead, through
+       ``context_assembly.agent_spec.harness_reads_agents_md``)
    * - ``ACP_BACKENDS_HOST_AUTH_CALLBACK``
      - driver-internal (whether the reader loop may answer the engine's
        ``_kiro/auth/getAccessToken`` from Crew's own vault)
@@ -310,13 +381,17 @@ with no row here.
      - driver-internal (whether a timed-out session start names the unanswered
        starts and mode switches it was sent behind on the same process)
    * - ``ACP_BACKENDS_HARNESS_OWNED_SESSIONS``
-     - driver-internal (whether ``session/load`` is gated on a Crew-side transcript)
+     - driver-internal (whether a restore is gated on a Crew-side transcript)
    * - ``ACP_BACKENDS_LOAD_WITHOUT_MODES``
      - driver-internal (whether a successful session-restore result carries no
        ``modes`` block)
    * - ``ACP_BACKENDS_RESUME_WITHOUT_LOAD``
      - driver-internal (which ACP verb restores a session, and which capability
        key advertises it)
+   * - ``ACP_BACKENDS_CWD_BOUND_SESSIONS``
+     - pre-session registry query (whether a saved session is restored only in
+       the directory it was created in, so a chat whose folder changed starts
+       fresh and replays its conversation)
    * - ``ACP_BACKENDS_FORK_AT_MESSAGE``
      - driver-internal (whether ``session/fork`` honours a fork point, so a
        rewind keeps the retained native history)
@@ -333,9 +408,21 @@ with no row here.
        is the resulting server list, which it already receives
    * - ``ACP_BACKENDS_HONOR_ZERO_TOOL_BAN``
      - semantic question (``SessionCapabilities.honors_zero_tool_ban``)
+   * - ``ACP_BACKENDS_UNASKED_NATIVE_TOOLS``
+     - driver-internal (whether some of the harness's own tools run with no
+       permission request under the seeded asking posture; an input to
+       ``ACP_BACKENDS_HONOR_ZERO_TOOL_BAN``'s membership rule, which no consumer
+       above the boundary asks on its own)
    * - ``ACP_BACKENDS_PRUNE_UNSTARTABLE_MCP``
      - driver-internal (whether a ``session/new`` stdio element whose command
        cannot be found is left out and reported as failed before the request)
+   * - ``ACP_BACKENDS_NO_MCP_INIT_FRAMES``
+     - driver-internal (whether the drain after ``session/new`` folds only the
+       frames already buffered, because the harness sends no MCP init frame over
+       ACP)
+   * - ``ACP_BACKENDS_CONFIG_MODEL_SELECT_IS_CANONICAL``
+     - driver-internal (whether a ``configOptions`` model select overrides a
+       conflicting ``models`` object as the ids the picker may send)
    * - ``ACP_BACKENDS_ACP_CLIENT_SPAWNABLE``
      - semantic question (``SessionCapabilities.acp_client_spawnable``)
    * - ``ACP_BACKENDS_REMOTE_MCP_OAUTH``
@@ -355,7 +442,7 @@ from __future__ import annotations
 
 import logging
 import threading
-from typing import FrozenSet, Set
+from typing import FrozenSet, Iterable, Set
 
 logger = logging.getLogger(__name__)
 
@@ -411,7 +498,7 @@ ACP_BACKEND_PI = "pi"
 # ``session-load-live.jsonl``). Re-verify all three against a fresh capture before raising
 # this range, and re-capture the mode move deliberately -- it is the one a routine
 # re-record would not exercise. A session on a release outside the range is named at the
-# handshake (``AcpClient._note_goose_version`` reads ``agentInfo.version`` off
+# handshake (``GooseAcpClient._note_goose_version`` reads ``agentInfo.version`` off
 # ``initialize``), so the one silent loss has a signal before the first prompt.
 ACP_BACKEND_GOOSE = "goose"
 # DeepSeek Harness: a plugin host whose ``acp`` profile serves ACP v1 over stdio
@@ -436,10 +523,24 @@ ACP_BACKEND_COPILOT = "copilot"
 # Strands interrupt, so Crew loads the project through its own gate module, which
 # raises one for every tool call -- see :data:`Routing.VERIFIED_GATE_EXTENSION`.
 #
-# VERIFIED RANGE: @strands-agents/cli 0.2.4 over strands-harness 0.3.3 /
-# strands-agents 1.63.0. The captures (``test/fixtures/acp_frames/strands/``) were
-# taken on 0.2.3; the published 0.2.4 package differs from it only in its version.
+# VERIFIED RANGE: @strands-agents/cli 0.6.0 over strands-harness 0.6.0 /
+# strands-agents 1.67.0, the release the captures (``test/fixtures/acp_frames/strands/``)
+# were taken on.
 ACP_BACKEND_STRANDS = "strands"
+# MiMo Code: Xiaomi's fork of OpenCode, a single binary that serves ACP itself
+# (``mimo acp``). It keeps OpenCode's permission rule algebra and its
+# ``debug config`` read-back, and its launch and mirror are its own modules
+# (``acp.harness.mimocode``, ``providers.mirrors.mimocode``) with its own spellings: a
+# different config variable (``MIMOCODE_CONFIG_CONTENT``), a different tested line
+# (0.1), and environment overrides that a read-back cannot see and the launch
+# therefore strips. A separate id, not an alias of ``opencode``: a saved choice or
+# a governance rule naming ``opencode`` must keep meaning OpenCode.
+ACP_BACKEND_MIMOCODE = "mimocode"
+# Google Antigravity's standalone ACP runtime from the ACP Registry. This is
+# ``agy_acp_server``, not the interactive ``agy`` TUI. The distribution carries a
+# launcher and its sibling ``localharness_external`` helper, so its probe and spawn
+# resolution live beside the adapter rather than in the one-binary launch table.
+ACP_BACKEND_ANTIGRAVITY = "antigravity"
 # The kiro-cli backend is spelled as the empty string throughout, so name it
 # rather than leaving every call site to infer it from "not claude".
 ACP_BACKEND_KIRO = ""
@@ -463,9 +564,10 @@ DEFAULT_ACP_BACKEND = ACP_BACKEND_KAS
 # :func:`resolve_selected_backend` hands the pick
 # to Crew's KAS path, which drives that engine with KAS's launch, projection,
 # permissions and compaction -- but only after the gateway's ``acp --help`` probe
-# has CONFIRMED v3 (:func:`confirm_kiro_cli_offers_kas`) and while KAS is
-# selectable. Without that evidence (another process, an unknown verdict, the
-# bundle route, a policy that denies KAS) the pick keeps the v2 launch, which
+# has CONFIRMED v3 and one start of that engine was not refused
+# (:func:`confirm_kiro_cli_offers_kas`), and while KAS is selectable. Without that
+# evidence (another process, an unknown verdict, a help verdict with no start yet,
+# the bundle route, a policy that denies KAS) the pick keeps the v2 launch, which
 # passes ``--agent-engine v2`` itself (``kiro_cli.kiro_acp_engine_args``). The stored
 # value is never rewritten: ``config.json`` still says ``"kiro"`` until the user
 # saves KAS (the a-kiro-cli-choice-runs-on-kas entry in docs/decisions).
@@ -486,6 +588,8 @@ ACP_BACKENDS_KNOWN: FrozenSet[str] = frozenset(
         ACP_BACKEND_GOOSE,
         ACP_BACKEND_DEEPSEEK,
         ACP_BACKEND_COPILOT,
+        ACP_BACKEND_MIMOCODE,
+        ACP_BACKEND_ANTIGRAVITY,
     }
 )
 
@@ -493,6 +597,12 @@ ACP_BACKENDS_KNOWN: FrozenSet[str] = frozenset(
 # known to launch independently. New adapters opt in after their install and
 # sandbox path is verified; a KAS-like backend cannot inherit the bypass merely
 # because its id is neither Kiro nor KAS.
+#
+# mimocode opts in on both: the install is one global npm package whose ``mimo``
+# binary the self-served ladder resolves, and a gateway on a host whose launcher
+# can create the user namespace spawned ``mimo acp`` under the sandbox with its
+# credential mask, read its routing back and ran sessions and sub-agents on
+# MiMo Code 0.1.15. Nothing on that path runs kiro-cli.
 ACP_BACKENDS_INDEPENDENT_SETUP: FrozenSet[str] = frozenset(
     {
         ACP_BACKEND_STRANDS,
@@ -503,6 +613,8 @@ ACP_BACKENDS_INDEPENDENT_SETUP: FrozenSet[str] = frozenset(
         ACP_BACKEND_GOOSE,
         ACP_BACKEND_DEEPSEEK,
         ACP_BACKEND_COPILOT,
+        ACP_BACKEND_MIMOCODE,
+        ACP_BACKEND_ANTIGRAVITY,
     }
 )
 
@@ -619,6 +731,21 @@ ACP_BACKENDS_INDEPENDENT_SETUP: FrozenSet[str] = frozenset(
 #:   ``Agent`` the project builds, and a read-back boot proves the gate loaded from
 #:   Crew's file under this session's nonce before the session starts. See
 #:   :data:`Routing.VERIFIED_GATE_EXTENSION` and :data:`Readback.LOAD_MARKER`.
+#:
+#: ``ACP_BACKEND_MIMOCODE`` is included on the same two conditions as OpenCode, met by
+#: the same mechanism with MiMo Code's own spellings:
+#:
+#: * ``backend_install`` probes for the ``mimo`` binary, one component, because
+#:   the harness's own package ships the executable that serves ACP.
+#: * its tool calls are ROUTED and the routing is VERIFIED: the client seeds
+#:   ``permission: "ask"`` through ``MIMOCODE_CONFIG_CONTENT`` and reads the
+#:   harness's resolved configuration back with ``mimo debug config``. Two
+#:   environment overrides change the asking posture without showing in that
+#:   read-back (``MIMOCODE_DANGEROUSLY_SKIP_PERMISSIONS`` and
+#:   ``MIMOCODE_AUTO_APPROVE_DELETE``), so the launch strips them; and because
+#:   the ACP server's own loopback HTTP listener can switch the session to
+#:   auto-allow mid-session, a shell call that completes without having asked
+#:   stops the harness (``acp.harness.mimocode``).
 BASELINE_SELECTABLE_BACKENDS: FrozenSet[str] = frozenset(
     {
         ACP_BACKEND_KIRO,
@@ -631,6 +758,8 @@ BASELINE_SELECTABLE_BACKENDS: FrozenSet[str] = frozenset(
         ACP_BACKEND_GOOSE,
         ACP_BACKEND_DEEPSEEK,
         ACP_BACKEND_COPILOT,
+        ACP_BACKEND_MIMOCODE,
+        ACP_BACKEND_ANTIGRAVITY,
     }
 )
 
@@ -666,6 +795,8 @@ POLICY_ID_BY_BACKEND: dict = {
     ACP_BACKEND_GOOSE: ACP_BACKEND_GOOSE,
     ACP_BACKEND_DEEPSEEK: ACP_BACKEND_DEEPSEEK,
     ACP_BACKEND_COPILOT: ACP_BACKEND_COPILOT,
+    ACP_BACKEND_MIMOCODE: ACP_BACKEND_MIMOCODE,
+    ACP_BACKEND_ANTIGRAVITY: ACP_BACKEND_ANTIGRAVITY,
 }
 
 #: The backend a deployment policy may never deny.
@@ -760,10 +891,19 @@ KAS_CLI_FLOOR_DEFAULT_NOTICE = (
 # Whether THIS process has positive evidence that the host's kiro-cli offers its v3
 # (KAS) engine: set by the gateway's KAS floor when ``acp --help`` ran and names the
 # engine (and, for a stored Kiro CLI pick, a v3 start was not refused), and cleared
-# when a KAS start proves kiro-cli refuses the engine here. The one condition under
-# which a Kiro CLI pick runs on :data:`KIRO_SELECTION_BACKEND`; an unknown verdict
-# leaves it unset.
+# when a KAS start proves kiro-cli refuses the engine here. What the Agent Harness
+# panel's Kiro CLI row and a Bot's Kiro CLI pin read (:func:`kiro_cli_listed_backend`);
+# an unknown verdict leaves it unset.
 _kiro_cli_offers_kas: bool = False
+
+# Whether that evidence includes one start of the v3 engine kiro-cli did not refuse
+# (``kas_engine_start_verdict``). The one condition under which a stored Kiro CLI pick
+# in ``agent.acp_backend`` runs on :data:`KIRO_SELECTION_BACKEND`
+# (:func:`kiro_cli_pick_backend`): kiro-cli's help lists v3 on hosts where it then
+# refuses to run it, so the help verdict the floor records when no pick is stored
+# leaves a pick saved later on the v2 launch until its own start check lands. Kept
+# apart from the flag above because the panel row and a Bot pin read the help verdict.
+_kiro_cli_kas_started: bool = False
 
 # Whether :func:`ensure_kiro_cli_kas_verdict` has already run its one bounded probe
 # in THIS process. The probe spawns ``kiro-cli acp --help``, then one v3 start; a process that
@@ -858,11 +998,12 @@ def apply_selectable_denials(denied: Set[str]) -> FrozenSet[str]:
     counterpart to :func:`register_selectable_backend`: rather than adding a second
     gate somewhere downstream, the ``agent_backend`` governance scope narrows this
     registry (``agent_backend_governance.narrow_selectable_backends``, driven from
-    ``bootstrap_context`` at boot AND from ``policy_distribution.apply_ceiling``
-    whenever a ceiling is installed at runtime). Everything downstream —
-    ``resolve_selected_backend``, the PATCH allowlist, ``GET /api/config/schema``,
-    the provider factory — then reads the narrowed answer with no code of its own,
-    which is what keeps selectability at exactly one gate (harness-parity H4) and
+    ``bootstrap_context`` at each process boot; a ceiling installed at runtime by
+    ``policy_distribution.apply_ceiling`` deliberately does not re-run it).
+    Everything downstream — ``resolve_selected_backend``, the PATCH allowlist,
+    ``GET /api/config/schema``, the provider factory — then reads the narrowed
+    answer with no code of its own, which is what keeps selectability at exactly
+    one gate (harness-parity H4) and
     the Kiro construction path free of an adapter-driven conditional (H13).
 
     ASSIGNS rather than subtracts, so calling it again with a smaller ``denied``
@@ -900,15 +1041,19 @@ def mark_backend_unservable(backend: str, reason: str) -> None:
     _selectable.discard(backend)
 
 
-def confirm_kiro_cli_offers_kas() -> None:
+def confirm_kiro_cli_offers_kas(*, started: bool = True) -> None:
     """Record that this host's kiro-cli offers its v3 (KAS) engine.
 
     Called by the gateway's KAS floor only on a probe that RAN and names the
-    engine. From then on a Kiro CLI pick resolves to :data:`KIRO_SELECTION_BACKEND`
-    while KAS is selectable.
+    engine. *started* says one start of that engine was not refused as well; only
+    then does a stored Kiro CLI pick resolve to :data:`KIRO_SELECTION_BACKEND`
+    (while KAS is selectable). A help verdict alone (*started* false) is what the
+    panel's Kiro CLI row and a Bot's Kiro CLI pin read.
     """
-    global _kiro_cli_offers_kas
+    global _kiro_cli_offers_kas, _kiro_cli_kas_started
     _kiro_cli_offers_kas = True
+    if started:
+        _kiro_cli_kas_started = True
 
 
 def revoke_kiro_cli_offers_kas() -> None:
@@ -918,14 +1063,25 @@ def revoke_kiro_cli_offers_kas() -> None:
     (``acp.kas_engine_refusal``): from then on a Kiro CLI pick loads as the v2
     launch again, and :func:`ensure_kiro_cli_kas_verdict` does not probe it back.
     """
-    global _kiro_cli_offers_kas, _kiro_cli_kas_probed
+    global _kiro_cli_offers_kas, _kiro_cli_kas_started, _kiro_cli_kas_probed
     _kiro_cli_offers_kas = False
+    _kiro_cli_kas_started = False
     _kiro_cli_kas_probed = True
 
 
 def kiro_cli_offers_kas() -> bool:
     """Whether :func:`confirm_kiro_cli_offers_kas` ran in this process and still stands."""
     return _kiro_cli_offers_kas
+
+
+def kiro_cli_pick_verdict_open() -> bool:
+    """Whether a Kiro CLI pick could still move onto KAS: no v3 start confirmed, KAS still selectable.
+
+    A gap or a refusal marks KAS unservable (except where KAS is the governance
+    floor), so in practice an unknown start verdict, or a help verdict recorded
+    while no pick was stored, is what leaves this true.
+    """
+    return not _kiro_cli_kas_started and KIRO_SELECTION_BACKEND in selectable_backends()
 
 
 def ensure_kiro_cli_kas_verdict() -> None:
@@ -1188,10 +1344,47 @@ def kiro_cli_pick_backend() -> str:
     Called only where the stored value is read (``_read_backend_choice``), never
     from :func:`resolve_selected_backend`: an already-resolved Kiro CLI id may be
     a degraded value's floor (harness-parity H3), not a pick.
+
+    The evidence is a v3 start kiro-cli did not refuse (``started`` on the
+    confirmation), the check a gateway runs for a pick stored at boot or saved
+    while it runs. The help verdict alone answers :func:`kiro_cli_listed_backend`.
+    """
+    if _kiro_cli_kas_started and KIRO_SELECTION_BACKEND in selectable_backends():
+        return KIRO_SELECTION_BACKEND
+    return ACP_BACKEND_KIRO
+
+
+def kiro_cli_listed_backend() -> str:
+    """The runtime id a Kiro CLI choice runs on where kiro-cli's help verdict decides.
+
+    :data:`KIRO_SELECTION_BACKEND` once the floor recorded that kiro-cli's
+    ``acp --help`` names v3 (:func:`confirm_kiro_cli_offers_kas`, with or without a
+    start) and while KAS is selectable, else :data:`ACP_BACKEND_KIRO`. Read by a
+    Bot's stored Kiro CLI pin (``crewmate_harness``) and by the Agent Harness
+    panel's Kiro CLI row (``kiro_on_kas_notice.kiro_cli_runs_on_kas``). A stored
+    ``agent.acp_backend`` pick reads :func:`kiro_cli_pick_backend` instead.
     """
     if _kiro_cli_offers_kas and KIRO_SELECTION_BACKEND in selectable_backends():
         return KIRO_SELECTION_BACKEND
     return ACP_BACKEND_KIRO
+
+
+def requested_kiro_pick(backend: str | None, available: Iterable[str]) -> str | None:
+    """*backend*, or the id a Kiro CLI pin runs on when *backend* is the Kiro CLI id.
+
+    For a backend a caller names for one run (``spawn_run(backend=...)``, a
+    workflow step's ``backend=``): a requested ``"kiro"`` follows the rule a Bot's
+    Kiro CLI pin follows (:func:`kiro_cli_listed_backend`), so it runs kiro-cli's v3
+    engine through KAS once this process recorded that kiro-cli's help names it
+    (:func:`confirm_kiro_cli_offers_kas`). The answer must also be in *available*
+    (what can start here), so a KAS this host cannot run never replaces a Kiro CLI
+    that can.
+    """
+    if backend == ACP_BACKEND_KIRO:
+        picked = kiro_cli_listed_backend()
+        if picked in available:
+            return picked
+    return backend
 
 
 # ── Capability membership (harness-parity H6, H7) ──
@@ -1227,13 +1420,12 @@ def kiro_cli_pick_backend() -> str:
 # ``backend_identity`` beside them are consumers that read it through this module.
 
 
-# ``ACP_BACKENDS_KIRO_IDENTITY_STORE`` is gone, and it has no replacement HERE.
-# Whether a ``kiro-cli logout`` may retire a running child is a fact about how the
-# harness SIGNS IN, and it was the third hand-maintained copy of that fact -- beside
-# the credential floor and the sandbox mask, each of which had to agree with it. It is
-# now ``host_auth.backends_retired_by_host_logout()``, projected from the harness's own
-# declaration, which is where the same declaration also supplies the leaf the floor
-# fences and the leaf the mask spares.
+# There is no backend set HERE for "a ``kiro-cli logout`` retires this child".
+# That is a fact about how the harness SIGNS IN, which the credential floor and the
+# sandbox mask must also agree with, so it has one home:
+# ``host_auth.backends_retired_by_host_logout()``, projected from the harness's own
+# declaration, which also supplies the leaf the floor fences and the leaf the mask
+# spares.
 #
 # It could not become a projected SET in this module: this module supplies the backend
 # ids that table is keyed by, so importing ``host_auth`` from here would close a cycle.
@@ -1257,6 +1449,7 @@ from kiro_crew.agent_sdk.backends_launch import (  # noqa: E402,F401 - re-export
     COPILOT_VERIFIED_VERSION,
     NODE_ADAPTER_ENTRY_SEGMENTS,
     STRANDS_NODE_FLOOR,
+    STRANDS_PYTHON_CRT_REQUIREMENT,
     STRANDS_PYTHON_REQUIREMENT,
     STRANDS_VERIFIED_VERSION,
     SelfServedLaunch,
@@ -1267,12 +1460,14 @@ from kiro_crew.agent_sdk.backends_launch import (  # noqa: E402,F401 - re-export
 from kiro_crew.agent_sdk.backends_mcp import (  # noqa: E402,F401 - re-exported vocabulary
     ACP_BACKENDS_CLIENT_META_SETTINGS,
     ACP_BACKENDS_CREW_OAUTH_BRIDGE,
+    ACP_BACKENDS_DEFAULT_CREW_SERVERS_IN_ARRAY,
     ACP_BACKENDS_EFFORT_OVERLAY,
     ACP_BACKENDS_HONOR_ZERO_TOOL_BAN,
     ACP_BACKENDS_MARKDOWN_AGENT_SPECS,
     ACP_BACKENDS_MCP_CONFIG_HOT_RELOAD,
     ACP_BACKENDS_MCP_RELAUNCH_RELOAD,
     ACP_BACKENDS_MCP_WIRE_REINJECT,
+    ACP_BACKENDS_NO_MCP_INIT_FRAMES,
     ACP_BACKENDS_PRUNE_UNSTARTABLE_MCP,
     ACP_BACKENDS_REMOTE_MCP_OAUTH,
     ACP_BACKENDS_SESSION_MCP_ARRAY,
@@ -1280,6 +1475,7 @@ from kiro_crew.agent_sdk.backends_mcp import (  # noqa: E402,F401 - re-exported 
     ACP_BACKENDS_SPEC_SERVERS_OFF_WIRE,
     ACP_BACKENDS_TEMPLATE_ADDITIONS_AT_SPAWN,
     ACP_BACKENDS_TOOL_SEARCH_OVERLAY,
+    ACP_BACKENDS_UNASKED_NATIVE_TOOLS,
     ACP_BACKENDS_USER_LEVEL_AGENT_SPECS_ONLY,
     overlay_project_scope,
 )
@@ -1296,15 +1492,22 @@ from kiro_crew.agent_sdk.backends_members import (  # noqa: E402,F401 - re-expor
     crewmate_inherited_backend,
 )
 from kiro_crew.agent_sdk.backends_models import (  # noqa: E402,F401 - re-exported vocabulary
+    _EFFORT_MODEL_REFUSAL_PHRASE_BY_BACKEND,
     _MODEL_REFUSAL_PHRASE_BY_BACKEND,
     _MODEL_REGISTRY_NAMESPACE_BY_BACKEND,
     ACP_BACKENDS_ADVERTISED_MODEL_SELECTION,
+    ACP_BACKENDS_ADVERTISED_SHRINK_AT_ONCE,
+    ACP_BACKENDS_APPROVE_FOR_ME,
+    ACP_BACKENDS_CONFIG_MODEL_SELECT_IS_CANONICAL,
     ACP_BACKENDS_DEFAULT_PSEUDO_MODEL,
     ACP_BACKENDS_EFFORT_AT_LAUNCH,
     ACP_BACKENDS_EFFORT_FROM_ADVERTISED_OPTION,
     ACP_BACKENDS_EFFORT_VIA_CONFIG_OPTION,
+    ACP_BACKENDS_FAST_MODE_CONFIG_OPTION,
     ACP_BACKENDS_MODEL_AT_LAUNCH,
     ACP_BACKENDS_MODEL_EFFORT_PAIR_IDS,
+    ACP_BACKENDS_MODEL_PER_SESSION,
+    ACP_BACKENDS_MODEL_SELECT_UNCHECKED,
     ACP_BACKENDS_MODEL_VIA_CONFIG_OPTION,
     ACP_BACKENDS_SEED_LOCAL_SETTINGS,
     ACP_BACKENDS_ULTRACODE_CONFIG_OPTION,
@@ -1317,11 +1520,13 @@ from kiro_crew.agent_sdk.backends_models import (  # noqa: E402,F401 - re-export
     EFFORT_CONFIG_OPTION_NO_OVERRIDE_VALUES,
     EFFORT_CONFIG_OPTION_VALUES,
     EFFORT_LEVELS_AT_LAUNCH_BY_BACKEND,
+    FAST_MODE_CONFIG_OPTION_ID,
     ULTRACODE_CONFIG_OPTION_ID,
     effort_config_option_clear_value,
     effort_config_option_id,
     effort_config_option_levels,
     effort_config_option_value,
+    effort_refused_by_model,
     launch_effort_supported,
     model_refusal_phrase,
     model_registry_namespace,
@@ -1354,10 +1559,14 @@ from kiro_crew.agent_sdk.backends_routing import (  # noqa: E402,F401 - re-expor
     ACP_BACKENDS_SHARED_RUNTIME_CHILD_CALLS_MARKED,
     ACP_BACKENDS_SIDE_READONLY,
     ACP_BACKENDS_TOOL_SILENCE_TIMER,
+    KNOWN_LIMITATIONS,
+    KnownLimitation,
     Readback,
     Routing,
     gate_probe_command_for,
     gate_readback_for,
+    known_limitation_issue,
+    offers_config_value,
     permission_config_for,
     permission_setting_for,
     permission_value_for,
@@ -1370,6 +1579,7 @@ from kiro_crew.agent_sdk.backends_sessions import (  # noqa: E402,F401 - re-expo
     ACP_BACKENDS_ACP_RUNTIME,
     ACP_BACKENDS_CHAT_RUNTIME_SHARING,
     ACP_BACKENDS_CLIENT_NEW_CONVERSATION,
+    ACP_BACKENDS_CWD_BOUND_SESSIONS,
     ACP_BACKENDS_FORK_AT_MESSAGE,
     ACP_BACKENDS_HARNESS_OWNED_SESSIONS,
     ACP_BACKENDS_LOAD_WITHOUT_MODES,
@@ -1378,20 +1588,31 @@ from kiro_crew.agent_sdk.backends_sessions import (  # noqa: E402,F401 - re-expo
     ACP_BACKENDS_SERIAL_SESSION_STARTS,
     ACP_BACKENDS_SESSION_EVICTION,
     ACP_BACKENDS_SESSION_SHARING,
+    ACP_BACKENDS_SHARED_RUNTIME_ONLY_FOR_CHATS,
+    CHAT_RUNTIME_SHARING_HARNESSES,
+    can_restore_session,
 )
 from kiro_crew.agent_sdk.backends_turns import (  # noqa: E402,F401 - re-exported vocabulary
     ACP_BACKEND_PROMPT_HANDLER_COMMANDS,
     ACP_BACKENDS_AGENT_STARTED_TURNS,
     ACP_BACKENDS_COMPACT,
+    ACP_BACKENDS_COMPACTION_REPORTED,
+    ACP_BACKENDS_COMPACTION_SUMMARY,
     ACP_BACKENDS_CONTEXT_RECYCLE,
     ACP_BACKENDS_HARNESS_MANAGED_COMPACTION,
+    ACP_BACKENDS_HARNESS_NOTICES,
     ACP_BACKENDS_HARNESS_OWNED_SLASH_COMMANDS,
     ACP_BACKENDS_INLINE_COMPACTION,
     ACP_BACKENDS_KIRO_FAMILY,
     ACP_BACKENDS_KIRO_SLASH_COMMANDS,
     ACP_BACKENDS_LOCAL_CLEAR,
     ACP_BACKENDS_LOCAL_HARNESS_COMMANDS,
+    ACP_BACKENDS_NATIVE_CHILD_CANCEL,
     ACP_BACKENDS_NATIVE_TODOS,
+    ACP_BACKENDS_PERMISSION_REQUESTS_NAME_CHILD,
+    ACP_BACKENDS_PLAN_CHECKLIST,
+    ACP_BACKENDS_RAW_SDK_TASKS,
+    ACP_BACKENDS_READ_PATH_ARG,
     ACP_BACKENDS_REPORT_USAGE,
     ACP_BACKENDS_SENT_IMAGE_RECORD,
     ACP_BACKENDS_STEER,
@@ -1399,6 +1620,8 @@ from kiro_crew.agent_sdk.backends_turns import (  # noqa: E402,F401 - re-exporte
     ACP_BACKENDS_STEER_RETRACT,
     ACP_BACKENDS_STEERING_REQUEST,
     ACP_BACKENDS_STRUCTURED_REFUSAL,
+    ACP_BACKENDS_SUMMARIZED_THINKING,
+    ACP_BACKENDS_TOOL_TITLE_REFINEMENT,
     ACP_BACKENDS_UNATTRIBUTED_TERMINAL_ERROR,
     ACP_BACKENDS_UNMARKED_COMPACTION_PAIR,
     CLAUDE_PROMPT_CACHE_TTL_ENV,

@@ -149,6 +149,18 @@ import importlib as _importlib  # noqa: E402
 import sys as _sys  # noqa: E402
 
 from kiro_crew import _facade_mirror  # noqa: E402
+from kiro_crew.dashboard.state_parts.bot_worker_cap import (  # noqa: E402,F401 -- re-exported; see state_parts
+    bot_max_workers,
+    bot_member,
+    bot_worker_cap_refusal,
+    count_restored_workers,
+    note_bot_session,
+    note_new_worker,
+    own_worker_member,
+    read_worker_execution,
+    refresh_bot_session,
+    worker_cap_refusal,
+)
 from kiro_crew.dashboard.state_parts.chat_slot import (  # noqa: E402,F401 -- re-exported; see state_parts
     _ChatSlot,
 )
@@ -194,6 +206,8 @@ from kiro_crew.dashboard.state_parts.injected_turns import (  # noqa: E402,F401 
     SUBAGENT_SYNTHESIS_PREFIX,
     SUBAGENT_SYNTHESIS_PROMPT,
     TOOL_STALL_RECOVERY_PREFIX,
+    WEBHOOK_WAKE_END,
+    WEBHOOK_WAKE_PREFIX,
     build_infra_retry_prompt,
     build_refusal_recovery_prompt,
     build_stale_recovery_prompt,
@@ -381,6 +395,7 @@ from kiro_crew.dashboard.state_parts.transcript_rows import (  # noqa: E402,F401
     chat_message_frame,
     chat_message_note,
     durable_row_count,
+    is_interruption_stale,
     is_model_unavailable_row,
     is_quiet_end_row,
     is_stop_event_row,
@@ -507,6 +522,7 @@ _OWNERS = (
     "kiro_crew.dashboard.state_parts.session_events",
     "kiro_crew.dashboard.state_parts.status_payload",
     "kiro_crew.dashboard.state_parts.slot_directory",
+    "kiro_crew.dashboard.state_parts.bot_worker_cap",
     "kiro_crew.dashboard.state_parts.sidebar_stores",
     "kiro_crew.dashboard.state_parts.slots_diff",
     "kiro_crew.dashboard.state_parts.slots_frame",

@@ -10,12 +10,38 @@ import MarkdownRenderer from './MarkdownRenderer'
 
 import { i18nT } from '../i18n/t'
 import { Glass } from './Glass'
+import { COMPOSER_RADIUS } from './composerRadius'
 import { Btn, IconButton } from './ui'
 
 // The resolver lives in `utils/docsLink`: a pure function must not live behind a
 // component module, or importing it drags this file's router and markdown
 // dependencies along with it.
 import { tipDocHref } from '../utils/docsLink'
+
+// The curated-tip copy (100 catalog keys) is needed only once a tip is fetched,
+// so it loads with the tip and stays off the dashboard's first load.
+type CuratedTips = typeof import('../utils/curatedTips')
+
+let curatedTips: CuratedTips | null = null
+let curatedTipsLoad: Promise<void> | null = null
+
+/** Settles once the curated-tip copy has loaded or failed to; never rejects,
+ *  so a failed load leaves every tip as served. */
+export function loadCuratedTips(): Promise<void> {
+  if (!curatedTipsLoad) {
+    curatedTipsLoad = import('../utils/curatedTips').then(
+      (loaded) => { curatedTips = loaded },
+      () => {},
+    )
+  }
+  return curatedTipsLoad
+}
+
+/** Exported for tests, which need to clear the module-scope cache between cases. */
+export function __resetCuratedTipsCache(): void {
+  curatedTips = null
+  curatedTipsLoad = null
+}
 
 // Optional one-click action button on a tip. A single 'route' kind for now:
 // navigate to an internal dashboard path (an exact settings tab/control via
@@ -58,7 +84,8 @@ interface TipCardProps {
   onDismiss: () => void
 }
 
-export function TipCard({ tip, onDismiss }: TipCardProps) {
+export function TipCard({ tip: servedTip, onDismiss }: TipCardProps) {
+  const tip = curatedTips ? curatedTips.localizedTip(servedTip) : servedTip
   const queryClient = useQueryClient()
   const feedbackMutation = useMutation({
     mutationFn: ({ id, action }: { id: string; action: 'dismiss' }) =>
@@ -235,7 +262,7 @@ export function TipCard({ tip, onDismiss }: TipCardProps) {
     ) : (
       <Glass
         variant="chip"
-        radius={12}
+        radius={COMPOSER_RADIUS}
         data-testid="tip-card"
         className="glass-shadow w-full flex"
         role="complementary"
@@ -397,7 +424,8 @@ export function useTipTrigger(isRunning: boolean, suppressed = false, slotKey: s
 
   const { data: tipResponse } = useQuery({
     queryKey: ['tips-next'],
-    queryFn: api.tipsNext,
+    // A tip waits for the curated copy's load, so it shows localized from its first frame.
+    queryFn: () => Promise.all([api.tipsNext(), loadCuratedTips()]).then(([next]) => next),
     enabled: enabled && isRunning && !suppressed && !blocked && !shownThisTurnRef.current,
     staleTime: 20 * 60 * 1000,
     retry: false,

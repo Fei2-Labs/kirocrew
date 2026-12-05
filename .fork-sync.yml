@@ -401,6 +401,94 @@ conflict_policy:
       missing there, the fix is an upstream PR, not a fork edit.
 
 divergences:
+  - id: real-adapter-session-handoff-byte-ceilings
+    what: |
+      `test/real_adapters/harness_probe/expectations.json` carries exact
+      per-harness `crew_tool_bytes_ceiling` measurements for the fork: codex
+      141058, opencode 164058, goose 161948 and pi 173305. These are exact
+      measurements with no added slack; `crew_tool_bytes_target` stays 40000
+      and the harnesses still xfail above that target.
+    why: |
+      The fork deliberately adds `session_handoff` to the `kirocrew-core` MCP
+      catalog (88 tools versus upstream's 87). Measured against the same pinned
+      harnesses, pure upstream `a950d39809` fits the old ceilings while the
+      fork's advertised wire cost rises by 2382 bytes on codex, 2422 on
+      opencode, 2392 on goose and 2517 on pi; each harness serializes the same
+      tool spec slightly differently. Lowering the ceilings would hide the real
+      fork surface; leaving upstream's values makes the Real Adapter Contract
+      lane red without any adapter regression.
+    pinned_by: "test/test_real_adapter_harness_probe.py (byte-ceiling probes), test/test_real_adapter_gate.py, test/test_real_adapter_fixture_pins.py"
+    decided: 2026-12-05
+    note: |
+      Re-measure at every upstream sync instead of inheriting either side's
+      number blindly. The upstream control must run with upstream's own
+      `kirocrew` launcher/PYTHONPATH; a fork launcher contaminates the control
+      by advertising `session_handoff` there too.
+
+  - id: wheel-copy-check-sync-base
+    what: |
+      `.github/scripts/code-review-history.sh` emits `upstream_sha` when a fork
+      pull request moves the upstream sync point forward. PR Hygiene's adopted
+      wheel-copy check then uses that commit as the name-status diff base, the
+      first pin-table revision, and the drift/ships probe reference instead of
+      the fork merge-base or base tip. Ordinary pull requests leave the output
+      empty and keep the pre-existing references.
+    why: |
+      A sync pull request's fork merge-base reaches thousands of upstream-gated
+      commits. Judging that aggregate again makes the gate demand app-repo
+      evidence for upstream's own history, while the fork's ancient pre-sync
+      base tip is not an honest drift reference. The upstream sync point is the
+      only reference that isolates the fork-authored delta; on upstream itself
+      the two sync points never differ, so the probe is inert there.
+    pinned_by: "test/test_adopted_wheel_copy_check.py (sync-mode replacement, drift-reference and fail-closed tests; PR Hygiene wiring test); test/test_code_review_history_fetch.py (upstream_sha probe tests)"
+    decided: 2026-12-05
+
+  - id: security-scope-review-sync-base
+    what: |
+      Security Scope Review's credential-less Stage-0 `diff` job stages
+      `.github/scripts/code-review-history.sh` from the base commit and runs its
+      `UPSTREAM_PROBE_ONLY=1` mode, requesting `UPSTREAM_PROBE_MATERIALIZE=1`
+      when the base script is new enough to honor it. Probe-only base scripts
+      remain valid because this job consumes the same object graph it probes.
+      A valid, locally readable `upstream_sha` replaces the current base-branch tip as
+      the left side of the artifact patch built by `diff` and the surface-arming
+      diff re-resolved by `generate`; it never replaces `review_diff.py`'s
+      `--base-commit` trust root. An absent, old, failed, malformed or
+      unreadable probe answer stays empty, so the lane uses the pre-existing
+      wider base. The artifact handoff and 1 MB fail-closed cap are unchanged.
+    why: |
+      A sync pull request aggregates thousands of upstream-gated commits, which
+      produced a 205 MB patch and hit the lane's intentional 1 MB fail-closed
+      cap. Those commits were already reviewed upstream, so the unreviewed
+      surface is the fork's delta on the moved upstream sync point. Keeping the
+      wide base on ordinary pull requests and on every probe failure preserves
+      the conservative review posture; the probe is inert on upstream itself.
+      The probe compares the same current base-branch tip the upstream diff
+      range uses, not a stale event `base.sha`, so an ordinary rebased pull
+      request cannot be misclassified as a sync after main moves.
+    pinned_by: "test/test_ai_review_workflows_scope_isolation.py::TestTheSameRepoUpstreamSyncBase; test/test_code_review_history_fetch.py probe-only/materialize and sync-history tests; test/test_review_diff.py upstream_sha range tests; test/test_workflow_bounded_checkout.py full-history shape"
+    decided: 2026-12-05
+
+  - id: pr-hygiene-commit-count-ordinary-prs
+    what: |
+      `pr-hygiene.yml` keeps the fork's at-most-two-commits gate for ordinary
+      pull requests even though upstream does not carry that gate. An
+      upstream-sync pull request is exempt only when the diff-base probe emits a
+      validated nonempty `upstream_sha`, because its integration branch is
+      merge-not-rebase by design and cannot satisfy a two-commit branch-shape
+      rule. The exemption is part of the gate's shape, not a removal: ordinary
+      pull requests still fail above two commits.
+    why: |
+      The fork added the commit-count discipline to keep review-round noise
+      out of pull requests. The 0.16 sync initially took upstream's workflow
+      wholesale and silently dropped that fork gate. Restoring it preserves the
+      ordinary contributor contract, while the narrow sync exemption recognizes
+      the one integration shape `.fork-sync.yml` itself requires. Judgment
+      spread recorded 2026-12-05: restore with sync exemption 0.66, count the
+      fork delta at max two 0.33, informational count 0.01, leave dropped 0.00.
+    pinned_by: ".github/workflows/pr-hygiene.yml, AGENTS.md (Git rules), tests covering the diffbase upstream_sha wiring and commit-count step"
+    decided: 2026-12-05
+
   - id: client-native-resume-capability-gate
     what: |
       `AcpClient._initialize_session` attempts native resume only when the
@@ -817,36 +905,24 @@ divergences:
     decided: 2026-08-23
 
   - id: copilot-selectable
-    what: "The fork ships copilot as selectable IN ADDITION TO upstream's set."
-    why: |
-      The fork's core resolves and spawns `copilot --acp` directly and it was
-      driven end to end here, so a build that serves it must let an operator
-      select it.
-
-      NARROWED at the 2026-09-15 sync (was `opencode-copilot-selectable`):
-      opencode is upstream's now (divergences/upstream-owned-harnesses), so the
-      remaining divergence is purely additive -- upstream {kiro, kas, claude,
-      codex, opencode} plus the fork's {copilot}. `BASELINE_SELECTABLE_BACKENDS`
-      stays DERIVED as `ACP_BACKENDS_KNOWN - NOT_SHIPPED_SELECTABLE`, and
-      `NOT_SHIPPED_SELECTABLE` is {goose, pi}: each has no install probe in
-      `agent_sdk/backend_install.py`, so its readiness verdict is UNKNOWN with
-      nothing an operator could act on. codex left that set when upstream gave
-      it a probe.
-
-      The fork's `ACP_BACKENDS_MODEL_NAMESPACE` adds copilot beside upstream's
-      {kiro, kas}; every other capability set is upstream's, copilot opts into
-      none of them.
-
-      At the 2026-09-23 sync copilot gained its own install probe
-      (`_probe_copilot` in `agent_sdk/backend_install.py` plus the `copilot`
-      branch in `dashboard/handlers/acp_backends._probe_installed`), so its
-      readiness verdict is `installed`/`missing` rather than UNKNOWN; fork-only,
-      upstream has no copilot.
+    status: retired
+    what: |
+      RETIRED 2026-12-05. Upstream 0.16.0 ships copilot in
+      `ACP_BACKENDS_KNOWN` and `BASELINE_SELECTABLE_BACKENDS`, with its own
+      install probe and `Routing.SESSION_CONFIG` row. The fork no longer carries
+      an additive selectable-backend divergence for copilot.
+    superseded_what: |
+      The fork shipped copilot as selectable in addition to upstream's set, and
+      derived its selectable baseline by removing only the harnesses with no
+      install probe. That premise stopped holding when upstream adopted copilot
+      and gave it the probe/routing evidence required for selection.
     pinned_by: "test/test_harness_parity.py::test_initial_adapter_selection_is_limited_to_reviewed_backends, test/test_agent_backend_editable.py::test_baseline_ships_the_reviewed_backends_only, test/test_agent_sdk_capabilities.py (KNOWN list), test/test_provider_dispatch.py::TestKiroDialectSet"
     decided: 2026-08-31
     revised: 2026-09-23
+    retired: 2026-12-05
 
   - id: copilot-any-release
+    resolved: 2026-12-03 — user elected upstream’s verified-version gate; `client_copilot.py` and `test_acp_copilot_backend.py` restored byte-identical to upstream (206/206 pass). The bypass rationale is kept below for history but no longer applies.
     what: "The fork serves every Copilot CLI release, not only COPILOT_VERIFIED_VERSION."
     why: |
       Upstream refuses a Copilot session at the handshake, and reports the install
@@ -863,13 +939,20 @@ divergences:
     decided: 2026-11-16
 
   - id: copilot-backend-identity
-    what: "is_copilot_backend predicate + 'copilot' in session_pid._MANAGED_AGENT_MARKERS."
-    why: |
-      Any backend the fork admits beyond upstream's set needs BOTH: a positive
-      identity predicate (harness parity H5) and a process marker, or its
-      processes become unreapable orphans. The marker was missed once already.
+    status: retired
+    what: |
+      RETIRED 2026-12-05. Upstream now carries both halves itself:
+      `providers/acp.py::is_copilot_backend` and copilot's process marker through
+      the managed-agent marker projection. The fork has no separate identity
+      predicate or marker list to preserve.
+    superseded_what: |
+      The fork added copilot beyond upstream's backend set and therefore needed
+      its own positive identity predicate plus a process marker so copilot
+      runtimes could not become unreapable orphans. Once upstream adopted the
+      backend, upstream's own predicate and marker derivation became the owner.
     pinned_by: "test/test_acp_backend_kas.py::test_exactly_one_predicate_holds_for_every_known_backend, test/test_acp_backend_labels.py::TestManagedAgentMarkers"
     decided: 2026-08-31
+    retired: 2026-12-05
 
   - id: copilot-permission-request-row
     status: retired
@@ -956,17 +1039,21 @@ divergences:
     decided: 2026-10-29
 
   - id: registry-mirror-projection
+    status: retired
     what: |
-      `providers/mirrors/registry.py` PROJECTIONS carries a `McpProjection` for
-      copilot, goose and pi (`kind=NO_CHANNEL`, tracking
-      `docs/request-for-change/rfc-agent-config-mirror.md#5-migration`).
-    why: |
-      Upstream's registry requires every known id to declare how Crew's MCP
-      servers reach it; a missing entry fails at import. NO_CHANNEL is the
-      truthful answer until one of these adapters grows an MCP channel. Add the
-      row beside the id, never widen the set the registry iterates.
+      RETIRED 2026-12-05. Upstream's `providers/mirrors/registry.py` now owns a
+      projection for copilot, goose and pi. Copilot and goose have measured
+      `MIRROR` projections; pi has upstream's `BROKER_ONLY` projection. The
+      fork's former additive `NO_CHANNEL` rows are gone rather than merged beside
+      upstream's rows.
+    superseded_what: |
+      The fork had to add `McpProjection` rows for copilot, goose and pi because
+      upstream's registry required every known id to declare a projection but
+      did not know those harnesses. Upstream's adoption of the harnesses removed
+      that gap.
     pinned_by: "test/test_provider_mirrors.py"
     decided: 2026-09-15
+    retired: 2026-12-05
 
   - id: registry-adapter-vocabulary
     status: retired
@@ -1346,6 +1433,7 @@ divergences:
       failed to import; only 7 tests failed, with `AcpRateLimit() takes no arguments`.
 
   - id: copilot-verified-version-gate-bypassed
+    resolved: 2026-12-03 — user elected upstream’s verified-version gate; `client_copilot.py` and `test_acp_copilot_backend.py` restored byte-identical to upstream (206/206 pass). The bypass rationale is kept below for history but no longer applies.
     what: |
       Any Copilot CLI release is accepted. `_refuse_unverified_copilot_version`
       returns immediately and `agent_sdk/drivers/acp.py` no longer reports a
@@ -1367,19 +1455,221 @@ divergences:
       read `workflow_policy.forward_ssh_agent()` on every spawn so the operator's
       opt-in applies without a gateway restart (#33153).
     why: "Changing the keystone opt-in must take effect without restarting."
-    pinned_by: "NONE FOUND -- verify before relying on this entry"
+    pinned_by: "test/test_workflow_policy.py (the per-spawn read), test/test_sandbox_refactor_facade.py (both functions forwarded)"
     decided: 2026-11-08
     note: |
-      OPEN, NOT RESOLVED. This file drifted from upstream in the WRONG direction as
-      well: upstream's `sandbox_spawn.py` folds env-var case on Windows
-      (`fold = os.name == "nt"`) in `scrub_env` and `scrub_agent_denied_env`, and
-      keeps the module constant `_SPAWN_SCRUB_ENV_PREFIXES`; this fork has neither.
-      A lower-case spelling of a credential name can therefore survive the scrub on
-      Windows. At the next sync take upstream's file and re-apply only the
-      per-spawn `forward_ssh_agent()` read on top of it; do not pick a side.
-      `test_sandbox_refactor_facade.py` fails 4 cases until then (the moved-name
-      inventory still lists `_SPAWN_SCRUB_ENV_PREFIXES`). Keystone file: read
-      docs/system-specs/modules/security.md first.
+      RESOLVED at the 2026-12-02 sync (upstream 0.16.0): `sandbox_spawn.py` is
+      upstream's file (Windows env-name case folding in `scrub_env` and
+      `scrub_agent_denied_env`, the `_SPAWN_SCRUB_ENV_PREFIXES` constant, the
+      `_log_dropped_aws_keys` once-per-process line) with only the two fork
+      functions and the run-coordinator hidden-dir mask in
+      `sandboxed_spawn_argv` re-applied. The constant is kept as upstream's
+      static, fully-scrubbed set; every scrub path reads the function. Keep it
+      that way: take upstream's file, re-apply the functions, do not pick a side.
+
+  - id: fork-build-stamp
+    what: |
+      `src/kiro_crew/BUILD_VERSION` is a committed `base.N` stamp
+      (`<upstream __version__>.N`) that makes every fork push read as a newer
+      effective version than the upstream release it is based on (fe68bd64cd).
+    why: |
+      `_apply_build_version_file` IGNORES a stamp whose base is not the current
+      `__version__` (it logs "does not name a build of kiro_crew ..."), so a sync
+      that moves `__version__` and leaves the stamp alone silently drops the fork
+      build identity and the fleet's update gate compares bare upstream versions.
+    pinned_by: "test/test_build_version_override.py (the base.N parse); NOTHING pins that the committed stamp names the current base -- check it by hand at every sync"
+    decided: 2026-12-02
+    note: |
+      Every sync that changes `__version__`: rewrite BUILD_VERSION to
+      `<new base>.1`. 2026-12-02: 0.13.0.1 -> 0.16.0.1.
+
+  - id: spec-adapter-client-composes-with-served-class
+    what: |
+      `acp/client_spec_adapter.SpecAdapterAcpClient` (the fork's pre-spawn
+      agent-profile admission + tool-gate floor for public-spec backends)
+      composes with upstream's per-backend client class instead of replacing it:
+      its `__new__` looks the backend up in `AcpClient._client_class_by_backend`
+      and builds `SpecAdapter<Served>` over it, and its overrides call
+      `super(SpecAdapterAcpClient, self)`.
+    why: |
+      Upstream (2026-12 sync) split the client into `serves=`-registered
+      subclasses (claude, goose, opencode, deepseek, mimocode) dispatched by
+      `AcpClient.__new__` only when the class built IS `AcpClient`. The fork's
+      class was built directly, so the merge was textually clean and every spec
+      backend lost its served class -- and claude/goose/opencode were refused at
+      construction (seeds-settings / reads-back-mode / defers-shell-permission).
+    pinned_by: "test/test_spec_adapter_client_dispatch.py"
+
+  - id: opencode-backend-hooks-not-identity
+    what: |
+      OpenCode-specific behaviour NEVER rides a shared `self._is_opencode`
+      identity test. Upstream deletes the identity property for every backend
+      that gains a served per-backend class, and pins
+      `not hasattr(AcpClient, "_is_opencode")`. Backend-specific logic lives in
+      per-backend hooks filled by `client_opencode_session.py` and bound on
+      `OpencodeAcpClient`: `_compose_spec_mcp_servers` (the mirror composes
+      remote transports itself; the shared stdio merger would corrupt them) and
+      `_merge_configured_models` (BYOK model rows from the operator's opencode
+      config).
+    why: |
+      The fork's spec-MCP delivery used `self._is_opencode` in the shared
+      `_gated_session_mcp_servers`, and the BYOK model merge did the same in
+      `_merge_configured_models` — both broke upstream's per-backend
+      architecture pin at the 2026-12 sync. Re-homed into hooks 2026-12-02.
+    pinned_by: "test/test_acp_opencode_backend.py::test_a_resumed_session_is_not_gated_on_a_kiro_transcript, test/test_acp_spec_mcp_delivery.py"
+
+  - id: stub-claim-ordering-test-follows-resume-gate
+    what: |
+      Upstream's `test_acp_client_stub_claim.py` expects `session/load` for
+      goose/pi restores; the fork's `client-native-resume-capability-gate`
+      (fail-closed for both) means those sessions take `session/new` instead.
+      The test is re-anchored at each sync: the restore expectation keys off
+      `acp_backends.supports(backend, CAP_NATIVE_RESUME)`, while the actual
+      invariant — `_claim_stubs_before_session()` lands immediately before
+      whichever request starts the stubs — is architecture-independent and
+      unchanged.
+    why: |
+      The claim-ordering invariant holds for both paths (restore at
+      client_start.py and session/new alike), so the upstream test's VALUE is
+      preserved; only the backend-specific request choice differs, and that is
+      the documented divergence, not a regression.
+    pinned_by: "test/test_acp_client_stub_claim.py::test_the_claim_lands_before_the_request_that_starts_the_stubs"
+
+  - id: sast-scan-base-follows-upstream-on-sync
+    what: |
+      `.github/scripts/code-review-history.sh` emits a second output
+      `upstream_sha`, and the Semgrep step scans against it when present. The
+      probe fetches upstream main (blobless, single-shot, anonymous) and
+      activates only when the pull request moves the upstream sync point
+      forward — a sync merge. Ordinary pull requests and upstream itself never
+      move it, so the output stays empty and the scan keeps the standard
+      merge-base. The probe's failure notices are stderr detail, never
+      `::notice::` annotations.
+    why: |
+      Semgrep's `--baseline-commit` scan scales with the diff. A sync pull
+      request diffs every upstream commit since the last sync (17,722 files
+      for 0.13→0.16) — content upstream's own lane already scanned one PR at
+      a time — and no runner finishes it inside the 30-minute cap. The only
+      unreviewed content is the fork's delta on upstream (682 files), so the
+      scan base follows the upstream merge-base of the head. Verified on the
+      0.16 sync: pinned semgrep 1.78.0 with the lane's six configs over that
+      delta reported 12 findings, every one byte-identical in pre-sync fork
+      main — zero introduced by the sync.
+    pinned_by: test/test_code_review_history_fetch.py (probe activation,
+      inert ordinary case, unreachable upstream) and
+      test/test_mock_pid_gate_wiring.py (fallback order pin).
+  - id: flake-ratchet-base-follows-upstream-on-sync
+    what: fast-gate.yml's Flake Pattern Ratchet job runs the code-review-history.sh probe (pull_request only) and exports FLAKE_RATCHET_BASE=upstream_sha when the pull request moves the upstream sync point forward. Without it the merge commit's first parent is the fork's own main, so every flake shape the upstream merge carries (K20/K22 counts in upstream-written tests) reads as newly added and the lane can never go green on a sync. Ordinary pull requests leave the variable unset and the resolver's first-parent precedence is unchanged. Same class as sast-scan-base-follows-upstream-on-sync.
+    pinned_by: test/test_code_review_history_fetch.py
+  - id: fast-gate-source-timeout-covers-sync-aggregate
+    what: fast-gate.yml's source-gates job cap is 25 minutes, not upstream's 15. The job still runs every gate; the larger cap only lets the sync aggregate scan and the whole-tree documentation lint finish instead of cancelling an unmeasured run.
+    why: The 2026-12 sync diff covers about 17.7k files. The diff-scoped gates completed green but consumed the 15-minute cap before docs-lint could finish, so the lane failed closed without measuring the documentation tree. Ordinary pull requests remain far below the cap.
+    pinned_by: .github/workflows/fast-gate.yml
+  - id: review-lane-fork-guard-every-step
+    what: |
+      Every step of the five AI review lanes (claude/codex/design/
+      first-principles/ux-review.yml) carries the fork guard
+      `github.repository == 'kirodotdev/KiroCrew' &&` in its `if` — including
+      measurement-only steps like `uses: ./.github/actions/gh-rate-limit`.
+      A local action needs the checkout the guard skips, so an unguarded step
+      does not no-op on the fork: it fails the whole lane with
+      "Can't find 'action.yml'".
+    why: |
+      Upstream added measurement/prefetch steps in 0.14-0.16
+      (gh-rate-limit, Count/Report GitHub API calls, codex's prefetch) and the
+      2026-12 union merge brought them in without the fork guard, so the lanes
+      failed on the fork's own same-repo PRs (a fork same-repo PR satisfies
+      `head.repo.full_name == github.repository`, so the unguarded steps ran --
+      prefetch dying on a base tree it never checked out). Guard re-applied to
+      every new step in all five files, across single-line, `>-`-folded and
+      `always() &&` condition shapes alike.
+    pinned_by: "test/test_ai_review_workflows_fork_stage2.py"
+    decided: 2026-12-02
+    note: |
+      Sync rule: when upstream adds ANY step to these five workflows, the
+      guard must be re-applied to it in the same resolution, and
+      test_ai_review_workflows_fork_stage2.py is the pin that checks.
+
+    decided: 2026-12-02
+
+    decided: 2026-12-02
+    note: |
+      Same pattern for the next backend that gains a served class: if upstream
+      deletes `_is_<backend>` from the shared class, grep the fork for it and
+      re-home every use into the class's hooks before resolving anything else.
+
+    decided: 2026-12-02
+    note: |
+      Lesson for the next sync: when upstream changes HOW a base class is
+      selected or constructed, grep the fork for subclasses of it and check
+      each still reaches upstream's selection.
+
+  - id: emoji-ok-comments-in-frontend-pattern-tables
+    what: |
+      Lines in frontend source that carry an emoji or pictograph glyph take an
+      `emoji-ok: <whose text>` trailing comment because the fork's
+      `scripts/check_emoji_icons.py` gate requires it (upstream has no such
+      gate). `website/src/pages/chat/gatewayNotice.ts`'s LEGACY table carries
+      them on the two rows whose patterns match the gateway's own emoji-led
+      notice text (`model_server_error_fallback`, `agent_switch_blocked_*`).
+      A scanner that reads those rows must skip the comment:
+      `test/test_transient_notice_parity.py`'s LEGACY parser does.
+    why: |
+      The merge took upstream's rows verbatim and the fork gate then failed
+      the tree; the comments are the fork's documented way of saying "this
+      glyph is someone else's text we match, not an icon". Removing them is
+      not an option while the gate exists, and upstream will never add them.
+    pinned_by: "scripts/check_emoji_icons.py (the gate), test/test_transient_notice_parity.py (the parser that skips them)"
+    decided: 2026-12-05
+
+  - id: kirocrew-token-rule-text-quote-inert
+    what: |
+      The fork's hardened `credential-exfil-kirocrew-token` pattern writes its
+      quote characters as hex escapes (`\x22`/`\x27`) instead of literal
+      `"`/`'`. Matching semantics are byte-for-byte identical; the difference
+      exists only so the pattern's own TEXT, quoted in a shell command,
+      produces no quote characters for the shell to misalign on.
+    why: |
+      Upstream's 0.14-0.16 ssh/git-tar self-floor hardened glob-host detection
+      (#34056: a glob verb/host still counts as self). The fork's longer
+      pattern text, echoed as a shell argument, mangles through the broken
+      quoting into fragments the floor reads as a scp-like `host:path` whose
+      glob host can match this machine -- a false denial for merely QUOTING
+      the rule, pinned impossible by
+      `test_rule_does_not_fire_on_its_own_pattern_text`. Pure upstream passes
+      vacuously: its shorter pattern text produces no such fragments. The
+      hex-escaped spelling keeps the fork's hardening intact while making the
+      rule text inert to quote-mangling. NOT a spelling-chase: nothing the
+      rule matches or refuses changed.
+    pinned_by: "test/test_denied_commands_security_stdin.py::TestStdinProgramTextScoping::test_rule_does_not_fire_on_its_own_pattern_text"
+    decided: 2026-12-05
+
+  - id: pod-boot-windows-group-fork-fallback
+    what: |
+      ci.yml's `pod-boot-windows` job keeps upstream's
+      `runs-on: {group: kirocrew-runners-windows}` object behind the
+      repository check, as the single line
+      `runs-on: ${{ github.repository == 'kirodotdev/KiroCrew' && fromJSON('{"group":"kirocrew-runners-windows"}') || 'windows-latest' }}`:
+      in the upstream repository the canary still dispatches to the org
+      larger-runner group; anywhere else it takes the hosted Windows image.
+    why: |
+      A runner GROUP resolves only inside the kirodotdev organization, so a
+      fork's copy of the lane would queue until GitHub cancelled it. The
+      canary needs an uncontainerized Windows VM because the fleet container
+      cannot create a scheduled task (the fact the canary exists to
+      establish), and `windows-latest` is an uncontainerized VM on the same
+      image family, so the fork loses nothing by falling back. Same shape as
+      the `_GROUP_FORK_EXPR` hosted exceptions the review lanes already carry
+      in test_ci_fleet_routing_expression_parity.py.
+    pinned_by: "test/test_ci_windows_canary.py::test_shard_selection_and_checks_stay_intact (evaluates pod-boot-windows runs-on to the group object in kirodotdev/KiroCrew and to windows-latest in a fork)"
+    decided: 2026-12-05
+    note: |
+      Sync rule: `.github/workflows/**` is upstream_wins, so every sync
+      re-presents upstream's bare `runs-on: {group: ...}` two-line form here.
+      Re-apply the conditional in the same resolution -- it is the ONE
+      group-object runs-on upstream's ci.yml carries; the other Windows lanes
+      route through `needs.changes.outputs.windows_runner`, whose resolver
+      already falls back to `windows-latest` outside the org.
 
 toolchain:
   python: ".venv/bin/python3"

@@ -30,6 +30,7 @@ from dataclasses import dataclass
 from enum import Enum
 
 from kiro_crew.acp_backends import (
+    ACP_BACKEND_ANTIGRAVITY,
     ACP_BACKEND_CLAUDE,
     ACP_BACKEND_CODEX,
     ACP_BACKEND_COPILOT,
@@ -37,16 +38,19 @@ from kiro_crew.acp_backends import (
     ACP_BACKEND_GOOSE,
     ACP_BACKEND_KAS,
     ACP_BACKEND_KIRO,
+    ACP_BACKEND_MIMOCODE,
     ACP_BACKEND_OPENCODE,
     ACP_BACKEND_PI,
     ACP_BACKEND_STRANDS,
 )
+from kiro_crew.providers.mirrors.antigravity import AntigravityMirror
 from kiro_crew.providers.mirrors.base import AgentConfigMirror
 from kiro_crew.providers.mirrors.claude_code import ClaudeCodeMirror
 from kiro_crew.providers.mirrors.codex import CodexMirror
 from kiro_crew.providers.mirrors.copilot import CopilotMirror
 from kiro_crew.providers.mirrors.deepseek import DeepSeekMirror
 from kiro_crew.providers.mirrors.goose import GooseMirror
+from kiro_crew.providers.mirrors.mimocode import MimoCodeMirror
 from kiro_crew.providers.mirrors.opencode import OpenCodeMirror
 from kiro_crew.providers.mirrors.strands import StrandsMirror
 
@@ -221,6 +225,7 @@ class McpProjection:
 
 #: Backends whose spec projection lives in this folder.
 MIRRORS: dict[str, type[AgentConfigMirror]] = {
+    ACP_BACKEND_ANTIGRAVITY: AntigravityMirror,
     ACP_BACKEND_CLAUDE: ClaudeCodeMirror,
     ACP_BACKEND_CODEX: CodexMirror,
     ACP_BACKEND_OPENCODE: OpenCodeMirror,
@@ -228,6 +233,7 @@ MIRRORS: dict[str, type[AgentConfigMirror]] = {
     ACP_BACKEND_DEEPSEEK: DeepSeekMirror,
     ACP_BACKEND_COPILOT: CopilotMirror,
     ACP_BACKEND_STRANDS: StrandsMirror,
+    ACP_BACKEND_MIMOCODE: MimoCodeMirror,
 }
 
 #: Every backend this build can spell, and how its MCP surface is reached.
@@ -236,6 +242,14 @@ MIRRORS: dict[str, type[AgentConfigMirror]] = {
 #: selectable backend to exactly one entry here, so a new harness cannot reach the
 #: dashboard switch without one of these four answers being written down.
 PROJECTIONS: dict[str, McpProjection] = {
+    ACP_BACKEND_ANTIGRAVITY: McpProjection(
+        kind=ProjectionKind.MIRROR,
+        reason="antigravity.py -- the session/new mcpServers array, with a stdio server "
+        "observed reaching Antigravity 1.4.4 and being asked server/discover and "
+        "tools/list. A completed authenticated tool call was not available on the "
+        "recording host, so no narrower per-call deny claim is made",
+        per_tool_deny=PerToolDeny.WHOLE_SERVER,
+    ),
     ACP_BACKEND_KIRO: McpProjection(
         kind=ProjectionKind.NATIVE,
         reason=(
@@ -294,9 +308,11 @@ PROJECTIONS: dict[str, McpProjection] = {
         "support looks like. Driven against opencode 1.18.30, the element "
         "acp.session_mcp.acp_server_element already emits is accepted, the child "
         "is spawned, its tools are listed and the element's env reaches it. Crew "
-        "writes no opencode "
-        "MCP config: OPENCODE_CONFIG_CONTENT (which Crew does seed, for the "
-        "permission routing alone) MERGES rather than replaces, and declaring one "
+        "declares no opencode MCP server there: OPENCODE_CONFIG_CONTENT (which Crew "
+        "seeds for the permission routing and, on a conductor's or a Bot's own chat "
+        "and a sub-agent, with a switch-off of the servers opencode's own config "
+        "mounts) MERGES rather "
+        "than replaces, and declaring one "
         "server in both that block and the array double-mounts it, so the array is "
         "this backend's whole MCP channel",
         # SETTINGS-FILE, where the "file" is the inline config block Crew already seeds
@@ -317,8 +333,9 @@ PROJECTIONS: dict[str, McpProjection] = {
             "channel. Crew's own gate extension is: the launch writes the session's "
             "composition -- the member mounts, the pooled broker stubs "
             "_pooled_mcp_servers appends for a backend outside MIRRORS, and, for a "
-            "crewmate DM session, the servers the agent spec declares "
-            "(_broker_only_spec_mounts) -- to an "
+            "crewmate DM session or a crewmate's worker session, the servers the "
+            "agent spec declares (_broker_only_spec_mounts), of which any other "
+            "session takes only Crew's control plane -- to an "
             "owner-only handoff file bound to the session nonce and sealed with a key only "
             "that spawn's environment carries "
             "(acp.harness.pi.pi_mcp_handoff_payload), and the extension registers each "
@@ -411,6 +428,20 @@ PROJECTIONS: dict[str, McpProjection] = {
         # No per-call deny path is verified for this harness, so a narrowed server is
         # withheld whole, the direction that cannot leave a switched-off tool reachable.
         per_tool_deny=PerToolDeny.WHOLE_SERVER,
+    ),
+    ACP_BACKEND_MIMOCODE: McpProjection(
+        kind=ProjectionKind.MIRROR,
+        reason="mimocode.py -- MiMo Code's own projection, measured on 0.1.15: the element "
+        "acp.session_mcp.acp_server_element emits was mounted, its server was asked "
+        "initialize, tools/list and tools/call, and the call came back under the "
+        "fused <server>_<tool> title after a permission request. Crew writes no "
+        "MiMo Code MCP config; MIMOCODE_CONFIG_CONTENT carries the permission routing "
+        "alone, so the array is this backend's whole MCP channel",
+        # SETTINGS-FILE on opencode's terms, the "file" being the inline block Crew
+        # seeds for the routing (MIMOCODE_CONFIG_CONTENT): a deny rule under the fused
+        # tool id, after the seed's "*": "ask", hid that tool from the model while its
+        # sibling stayed listed and still asked.
+        per_tool_deny=PerToolDeny.SETTINGS_FILE,
     ),
 }
 

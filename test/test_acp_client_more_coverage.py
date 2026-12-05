@@ -24,6 +24,7 @@ from acp_client_more_coverage_helpers import (  # noqa: F401 -- the autouse fixt
     _notify,
     _pinned_kiro_cli_version,
 )
+from redaction_structured_cases import aws_secret
 
 import kiro_crew.acp.client as acp_client
 import kiro_crew.acp.runtime_process_tree as runtime_process_tree
@@ -340,8 +341,22 @@ class TestProcessTreeHelpers:
             return b"4242 4243\n"
 
         monkeypatch.setattr(acp_client.subprocess_mod, "check_output", _fake_check_output)
+        monkeypatch.setattr(
+            acp_client.platform_compat, "trusted_system_bin", lambda name: f"/usr/bin/{name}"
+        )
         assert _direct_children(2**30) == [4242, 4243]
-        assert calls and calls[0][:2] == ["pgrep", "-P"]
+        assert calls and calls[0][:2] == ["/usr/bin/pgrep", "-P"]
+
+    def test_direct_children_without_a_system_pgrep_spawns_nothing(self, monkeypatch):
+        """No pgrep in the system directories means no answer, never a PATH lookup."""
+        monkeypatch.setattr(runtime_process_tree, "_CHILDREN_INTERFACE", False)
+        calls: list[list[str]] = []
+        monkeypatch.setattr(
+            acp_client.subprocess_mod, "check_output", lambda cmd, **kw: calls.append(cmd)
+        )
+        monkeypatch.setattr(acp_client.platform_compat, "trusted_system_bin", lambda name: None)
+        assert _direct_children(2**30) == []
+        assert calls == []
 
     def test_direct_children_swallows_pgrep_failure(self, monkeypatch):
         monkeypatch.setattr(runtime_process_tree, "_CHILDREN_INTERFACE", False)
@@ -835,6 +850,7 @@ class TestEnsureReady:
         client._kill_process = AsyncMock(side_effect=lambda **kw: order.append(f"kill {kw}"))
         client._reset_state = MagicMock(side_effect=lambda: order.append("reset"))
         client._process_tree_confirmed_dead = True
+        client._process = MagicMock()
 
         await client.shutdown()
 
@@ -845,7 +861,9 @@ class TestEnsureReady:
             f"kill {{'force': True, 'exit_grace': {_EOF_EXIT_GRACE_SECS!r}}}",
             "reset",
         ]
-        # A stale confirmation from an earlier kill does not survive into this one.
+        # A stale confirmation from an earlier kill does not survive into a kill of
+        # a live process. (With no process left, the reaping reset's verdict stands:
+        # test_bot_chat_app_stop_confirmation.)
         assert client._process_tree_confirmed_dead is False
 
 
@@ -928,7 +946,9 @@ class TestTransport:
         proc.stdout = AsyncMock()
         proc.stdout.readline = AsyncMock(return_value=b"")
         client._process = proc
-        client._stderr_lines.append("boom: aws_secret_access_key=AKIAIOSFODNN7EXAMPLE1234")
+        # A synthetic 40-character AWS secret: the shape the plan redacts.
+        secret = aws_secret(seed=91)
+        client._stderr_lines.append(f"boom: aws_secret_access_key={secret}")
 
         async def _fault():
             # Still pending when _read_message checks, so the EOF path awaits it
@@ -942,4 +962,4 @@ class TestTransport:
             await client._read_message(timeout=1.0)
 
         assert "exited (code=42)" in str(caught.value)
-        assert "AKIAIOSFODNN7EXAMPLE1234" not in str(caught.value)
+        assert secret not in str(caught.value)

@@ -22,6 +22,8 @@ import {
 vi.mock('../../api/client', () => ({
   api: {
     members: vi.fn(),
+    // The owner check behind Import from file (`useViewerIsNotOwner`): the owner.
+    viewerOwnerOk: vi.fn(() => Promise.resolve(true)),
     // The roster's team grouping reads the team list; "no teams" keeps the
     // list flat, which is the shape every case here was written against.
     teams: { list: vi.fn(() => Promise.resolve({ teams: [] })), create: vi.fn(), update: vi.fn(), remove: vi.fn() },
@@ -207,8 +209,10 @@ vi.mock('../../components/WebPreviewPanel', () => ({
   ),
 }))
 vi.mock('../../components/McpAppFrame', () => ({ default: () => null }))
-vi.mock('../../components/CliPanel', () => ({
+vi.mock('../../components/LazyCliPanel', () => ({
   default: () => null,
+}))
+vi.mock('../../components/terminalSessions', () => ({
   disposeTerminalSession: vi.fn(),
   useDeleteTerminalSession: () => ({ mutate: vi.fn() }),
 }))
@@ -390,7 +394,17 @@ describe('MembersPage side panel (Dashboard / Work log / Notes / Schedules) and 
       await waitFor(() => expect(sliding()).toBe(false), { timeout: 3000 })
       expect(screen.getByTestId('member-side-panel')).toHaveAttribute('data-placement', 'docked')
       await waitFor(() => expect(dashTab()).toHaveAttribute('aria-selected', 'true'))
-      expect(localStorage.getItem(PANEL_OPEN_KEY)).toBe('1')
+      expect(localStorage.getItem(`${PANEL_OPEN_KEY}:oncall`)).toBe('1')
+    })
+
+    it('does nothing while Settings → Chat → Side panel turns the swipe off', async () => {
+      localStorage.setItem(PANEL_OPEN_KEY, '0')
+      localStorage.setItem('mc-chat-config', JSON.stringify({ sidePanelSwipe: false }))
+      const chat = await openOncall()
+      expect(swipe(chat, 20, 30)).toBe(0)
+      expect(sliding()).toBe(false)
+      expect(screen.queryByTestId('member-side-panel')).toBeNull()
+      expect(localStorage.getItem(`${PANEL_OPEN_KEY}:oncall`)).not.toBe('1')
     })
 
     /** The width the chat gives up for the sheet during a desktop drag, px. */
@@ -576,6 +590,21 @@ describe('MembersPage side panel (Dashboard / Work log / Notes / Schedules) and 
       expect(sliding()).toBe(false)
     })
 
+    it('a scroll over the open panel that drifts left keeps its tab and keeps scrolling', async () => {
+      await openOncall()
+      await screen.findByTestId('side-panel-leading-tabs', undefined, PANE_READY)
+      fireEvent.click(screen.getByRole('tab', { name: 'Workspace' }))
+      await waitFor(() => expect(dashTab()).toHaveAttribute('aria-selected', 'false'))
+      const panel = screen.getByTestId('member-side-panel')
+      // The first step is a little more sideways than down; then the scroll goes
+      // on down with a few px of leftward drift each step, 124px sideways in all.
+      swipe(panel, 4, 1, {}, 2)
+      expect(swipe(panel, 4, 30, {}, 30)).toBe(0)
+      expect(screen.getByRole('tab', { name: 'Workspace' })).toHaveAttribute('aria-selected', 'true')
+      expect(dashTab()).toHaveAttribute('aria-selected', 'false')
+      expect(sliding()).toBe(false)
+    })
+
     it('a rightward run drags the open panel out with the fingers, then settles closed', async () => {
       const chat = await openOncall()
       await screen.findByTestId('member-side-panel', undefined, PANE_READY)
@@ -584,7 +613,7 @@ describe('MembersPage side panel (Dashboard / Work log / Notes / Schedules) and 
       await waitFor(() => expect(slideX()).toBeCloseTo(100, 0))
       swipe(chat, -20, 25)
       await waitFor(() => expect(screen.queryByTestId('member-side-panel')).toBeNull(), { timeout: 3000 })
-      expect(localStorage.getItem(PANEL_OPEN_KEY)).toBe('0')
+      expect(localStorage.getItem(`${PANEL_OPEN_KEY}:oncall`)).toBe('0')
     })
 
     it('a short rightward run lets the open panel settle back in', async () => {
@@ -835,7 +864,7 @@ describe('MembersPage side panel (Dashboard / Work log / Notes / Schedules) and 
       wheelSeq(chat, [...leadIn(per, t0), ...steps(per, 4, t0), ...tailSteps(per, 12, t0 + 3 * 16)])
       await waitFor(() => expect(sliding()).toBe(false), { timeout: 3000 })
       expect(screen.getByTestId('member-side-panel')).toHaveAttribute('data-placement', 'docked')
-      expect(localStorage.getItem(PANEL_OPEN_KEY)).toBe('1')
+      expect(localStorage.getItem(`${PANEL_OPEN_KEY}:oncall`)).toBe('1')
     })
 
     it('a quick flick that only just passes the start distance opens the hidden panel: its speed before 80px counts', async () => {
@@ -847,7 +876,7 @@ describe('MembersPage side panel (Dashboard / Work log / Notes / Schedules) and 
       expect(sliding()).toBe(true)
       await waitFor(() => expect(sliding()).toBe(false), { timeout: 3000 })
       expect(screen.getByTestId('member-side-panel')).toHaveAttribute('data-placement', 'docked')
-      expect(localStorage.getItem(PANEL_OPEN_KEY)).toBe('1')
+      expect(localStorage.getItem(`${PANEL_OPEN_KEY}:oncall`)).toBe('1')
     })
 
     it("a mouse thumb wheel's stray creep never slides the hidden panel out", async () => {
@@ -1013,7 +1042,7 @@ describe('MembersPage side panel (Dashboard / Work log / Notes / Schedules) and 
         Object.defineProperty(ev, 'source', { value: win })
         window.dispatchEvent(ev)
       })
-      expect(said.at(-1)).toEqual({ type: 'mc-frame-wheel-armed', on: true })
+      expect(said.at(-1)).toEqual({ type: 'mc-frame-wheel-armed', on: true, natural: null })
       // Below the desktop width the swipe stops listening: the frame is disarmed,
       // so it no longer cancels the browser's own swipe over it.
       const real = window.matchMedia
@@ -1026,7 +1055,7 @@ describe('MembersPage side panel (Dashboard / Work log / Notes / Schedules) and 
         })) as typeof window.matchMedia
         window.dispatchEvent(new Event('resize'))
       })
-      await waitFor(() => expect(said.at(-1)).toEqual({ type: 'mc-frame-wheel-armed', on: false }))
+      await waitFor(() => expect(said.at(-1)).toEqual({ type: 'mc-frame-wheel-armed', on: false, natural: null }))
       expect(heard).toEqual([])
     })
 

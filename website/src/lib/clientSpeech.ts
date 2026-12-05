@@ -33,6 +33,9 @@ export function stopClientSpeech(): void {
   activeUtterance = null
   try {
     window.speechSynthesis.cancel()
+    // Some engines keep a cancelled-while-paused queue paused, which would
+    // hold the next utterance silent.
+    if (window.speechSynthesis.paused) window.speechSynthesis.resume()
   } catch {
     /* a webview that exposes the API but refuses cancel() is still stopped from
      * our side: we have dropped the utterance reference, so onend/onerror below
@@ -40,14 +43,34 @@ export function stopClientSpeech(): void {
   }
 }
 
+/** Hold the client speech where it is. Does nothing when this module has no
+ * utterance in flight, so a pause aimed at another engine never touches the
+ * browser's shared speech queue. */
+export function pauseClientSpeech(): void {
+  if (!clientSpeechAvailable() || !activeUtterance) return
+  try {
+    window.speechSynthesis.pause()
+  } catch { /* an engine that refuses pause() keeps speaking */ }
+}
+
+/** Continue client speech held by `pauseClientSpeech`. */
+export function resumeClientSpeech(): void {
+  if (!clientSpeechAvailable() || !activeUtterance) return
+  try {
+    window.speechSynthesis.resume()
+  } catch { /* an engine that refuses resume() is stopped from the bar */ }
+}
+
 /** Speak *text* on the client. `onPlaying` brackets the audible span (true at
  * start, false when speech ends, errors, or is cancelled) so the caller can
  * drive the same "playing" state the gateway path uses, and `onError` fires
- * only on a genuine synthesis error (not on a user cancel). Returns whether
- * speech was started at all. */
+ * only on a genuine synthesis error (not on a user cancel). `rate` is the speech
+ * rate multiplier (1 is normal); the engine fixes it once speech has started, so
+ * a later change applies to the next reply. Returns whether speech was started
+ * at all. */
 export function speakOnClient(
   text: string,
-  { onPlaying, onError }: { onPlaying: (playing: boolean) => void; onError: (code: string) => void },
+  { onPlaying, onError, rate }: { onPlaying: (playing: boolean) => void; onError: (code: string) => void; rate?: number },
 ): boolean {
   if (!clientSpeechAvailable()) return false
   const spoken = text.trim()
@@ -61,6 +84,7 @@ export function speakOnClient(
   } catch {
     return false
   }
+  if (rate) utterance.rate = rate
   activeUtterance = utterance
   const settle = (playing: boolean) => {
     if (activeUtterance !== utterance) return

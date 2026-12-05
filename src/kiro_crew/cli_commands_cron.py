@@ -1,4 +1,4 @@
-"""``kirocrew cron``: list, add, update, remove, pause, resume, trigger, adopt and preview.
+"""``kirocrew cron``: list, add, update, remove, pause, resume, trigger, history, adopt, preview.
 
 ``_cron`` runs ``_cron_dispatch`` and turns an unreadable store into one error line.
 ``_cron_add`` vets a new job with the checks the ``cron_add`` tool runs and records
@@ -60,6 +60,13 @@ from kiro_crew.validation import (
     MAX_SHORT_STRING,
 )
 
+# CHANNEL_ID_RE in plain words, for a refusal a person reads.
+_CHANNEL_ID_HINT = (
+    "a Slack channel ID starts with C, D, G or W followed by capital letters or "
+    "digits, like C0123ABC; in Slack, open the channel's details and copy the "
+    "Channel ID at the bottom"
+)
+
 
 def _format_schedule(schedule: object, *, tz_name: str = "") -> str:
     """Human-readable schedule description (CLI shows full date for 'at' jobs)."""
@@ -86,6 +93,49 @@ def _format_schedule(schedule: object, *, tz_name: str = "") -> str:
     if tz_name:
         return format_schedule(schedule, tz_name=tz_name)
     return format_schedule(schedule)
+
+
+def _cron_list_cell(value: str) -> str:
+    """*value* as ONE cell of a ``kirocrew cron list`` row.
+
+    Every field this command prints is written by a surface other than the
+    reader: ``name`` and ``message`` come from ``cron add``, the dashboard
+    editor and an agent's ``cron_add``; the ownership fields come from a
+    session key, an import label or an app manifest. Printed verbatim, a
+    newline in any of them ends the row early and the remainder starts an
+    unprefixed line -- which reads as another job, or as a second job's
+    ownership line. A live escape sequence reaches the terminal as a control
+    code rather than as the text that was stored.
+
+    ``safe_terminal_line`` is the policy every other list surface applies
+    (``agent list``, ``workspace list``, ``artifact list``): controls are
+    stripped or rendered, and a newline becomes the visible ``\\x0a``. The
+    one addition here is the tab, which that function deliberately keeps as
+    content but which is a column break inside a row, so it is rendered as
+    the visible ``\\x09`` for the same reason a newline is.
+    """
+    return safe_terminal_line(value).replace("\t", "\\x09")
+
+
+def _cron_list_clip(text: str, limit: int) -> str:
+    """``text`` cut to *limit* characters, never through an escaped control.
+
+    A cap applied to the CLEANED text is what keeps it a cap on what is
+    actually printed, but the cleaner spends four characters on each
+    ``\\xNN`` escape it renders. Cutting blindly can therefore land between
+    the ``x`` and the code, printing a bare ``\\x0`` that names no byte at
+    all. Backing up to the escape's own backslash costs at most three
+    characters and keeps every printed escape whole.
+    """
+    if len(text) <= limit:
+        return text
+    cut = text[:limit]
+    # A cut can land on, between, or one character into the four-character
+    # escape; every truncated tail below is a prefix of ``\\x0a``/``\\x09``.
+    marker = cut.rfind("\\")
+    if marker != -1 and cut[marker:] in ("\\", "\\x", "\\x0"):
+        cut = cut[:marker]
+    return cut
 
 
 def _cron_add_bounds(field_name: str) -> tuple[int, int]:
@@ -225,7 +275,8 @@ def _cron_add(svc: CronService, args: argparse.Namespace) -> None:
     writes, and a crash between them left a job missing its agent.
 
     Job kind is exactly one of agent (the default), ``--script`` or
-    ``--command``; schedule is exactly one of ``--every``, ``--cron`` or
+    ``--command``; a ``--script`` job may name a Bot with ``--agent``, which binds
+    the job to that Bot; schedule is exactly one of ``--every``, ``--cron`` or
     ``--at``. Schedule/timeout coupling is split by who can see it: when both
     ``--timeout`` and ``--timeout-secs`` are given, ``_build_job`` at the
     persistence owner validates the pair and the CLI surfaces its
@@ -278,8 +329,8 @@ def _cron_add(svc: CronService, args: argparse.Namespace) -> None:
     # ── Job kind: exactly one of agent / script / command ──
     if script and command:
         _cron_add_fail("--script and --command are mutually exclusive")
-    if agent and (script or command):
-        _cron_add_fail("--agent cannot be combined with --script or --command")
+    if agent and command:
+        _cron_add_fail("--agent cannot be combined with --command")
     zero_token = bool(script or command)
     if not message and not zero_token:
         _cron_add_fail("message is required for an agent job (only --script/--command may omit it)")
@@ -297,6 +348,15 @@ def _cron_add(svc: CronService, args: argparse.Namespace) -> None:
     from kiro_crew.cron_service.identity import split_cron_agent_member
 
     agent, member_id = split_cron_agent_member(agent, "")
+    # A script job launches no agent, so with --script the name must be a Bot: the
+    # job is bound to it (``member_id``) and its ``ctx.crew_log_append`` records land
+    # on that Bot's page, as a ``cron_add`` call with ``member_id`` binds one. A name
+    # left in ``agent`` is a template the script would never use.
+    if script and agent:
+        _cron_add_fail(
+            f"--agent {agent!r} is not a Bot; with --script, --agent must name a Bot "
+            "to bind the job to"
+        )
     if timeout is not None:
         if not zero_token:
             _cron_add_fail("--timeout applies only to a --script or --command job")
@@ -375,8 +435,8 @@ def _cron_add(svc: CronService, args: argparse.Namespace) -> None:
             _cron_add_fail("--at is outside the supported timestamp range")
 
     # ── Fields validated up front so an invalid value never strands a job ──
-    if channel and (len(channel) > CHANNEL_MAX_LEN or not CHANNEL_ID_RE.match(channel)):
-        _cron_add_fail(f"invalid channel ID format (expected {CHANNEL_ID_RE.pattern.strip('^$')})")
+    if channel and (len(channel) > CHANNEL_MAX_LEN or not CHANNEL_ID_RE.fullmatch(channel)):
+        _cron_add_fail(f"invalid channel ID format: {_CHANNEL_ID_HINT}")
     try:
         model = _cron_model(model)
     except ValueError as e:
@@ -492,6 +552,16 @@ def _cron_add(svc: CronService, args: argparse.Namespace) -> None:
         project_path = (getattr(args, "project_path", "") or "").strip()
         if project_path:
             fields["project_path"] = project_path
+        # The same for ``--on-tab-close``: only an add that names it carries it.
+        on_tab_close = getattr(args, "on_tab_close", None)
+        if on_tab_close is not None:
+            fields["on_tab_close"] = on_tab_close
+        # The same rule again: ``--no-header`` stores "" (no caption), and an
+        # empty ``--header`` keeps the default caption, as omitting it does.
+        if getattr(args, "no_header", False):
+            fields["header"] = ""
+        elif getattr(args, "header", None):
+            fields["header"] = args.header
         if folder_ref:
             # ── Folder: resolved after every vet and BEFORE add_job, the
             # position cron_add resolves it in. ``build_job`` is the store's
@@ -557,10 +627,12 @@ def _cron_add(svc: CronService, args: argparse.Namespace) -> None:
     print(f"Added job: {job.id} ({job.name}) [{sched_desc}]")
     # Read from its home, not bound here: ``cli_commands`` serves this module's
     # names through a frozen import inventory.
-    from kiro_crew.cron_service.schedule import never_fires_warning
+    from kiro_crew.cron_service.schedule import never_fires_warning, raised_interval_warning
 
     if never_fires := never_fires_warning(job.schedule):
         print(f"Warning: {never_fires}", file=sys.stderr)
+    if raised := raised_interval_warning(every, job.schedule):
+        print(f"Warning: {raised}", file=sys.stderr)
 
 
 def _cron(args: argparse.Namespace) -> None:
@@ -603,6 +675,28 @@ def _cron(args: argparse.Namespace) -> None:
             # A policy refusal (``raise PermissionError("...")``), not the OS:
             # keep it as it was rather than mislabel it an OS refusal.
             raise
+        # Deferred: a module-level name here would be served by the ``cli_commands``
+        # facade, whose name set is pinned.
+        from kiro_crew.cron_script import GrantEpochsMasked
+        from kiro_crew.sandbox_unavailable import agent_confinement_evidence
+
+        # macOS Seatbelt refuses the vault outright, so there the only sign of the
+        # sandbox is the confinement evidence; Linux binds a stand-in instead.
+        vault = os.fspath(config_dir() / ".vault")
+        in_sandbox = isinstance(exc, GrantEpochsMasked) or (
+            exc.filename is not None
+            and os.fsdecode(exc.filename).startswith(vault)
+            and agent_confinement_evidence() is not None
+        )
+        if in_sandbox:
+            print(
+                "Error: this command runs inside the agent sandbox, which hides the "
+                "secret vault, so it cannot retire the job's secret grant and nothing "
+                "was changed. Use the kirocrew-cron cron_remove tool, which the "
+                "gateway runs, the dashboard Schedule page, or your own terminal.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
         where = exc.filename or "a Kiro Crew data file"
         print(
             f"Error: the OS refused this process access to {where} ({exc.strerror or exc}). "
@@ -613,13 +707,60 @@ def _cron(args: argparse.Namespace) -> None:
         sys.exit(1)
 
 
+def _ownerless_hint(job: object) -> str:
+    """Where a job with no owning session is turned on and off.
+
+    The Schedule page leaves out a Bot's goal check-ins, its Heartbeat and the
+    stale-wake job (``GET /api/crons``), so for those the hint names the switch
+    that does control them instead of a page that does not list them.
+    """
+    from kiro_crew import member_goals
+    from kiro_crew.dashboard.goal_reminder import cadence_of
+    from kiro_crew.dashboard.stale_wake import is_stale_wake_job
+
+    cadence = cadence_of(job)
+    if cadence == member_goals.CADENCE_HEARTBEAT:
+        return "turned on and off by the Heartbeat row on the bot's Schedules tab"
+    if cadence is not None:
+        return "turned on and off on the bot's Goals tab"
+    if is_stale_wake_job(job):
+        return (
+            "turned on and off by 'Wake bots to update out-of-date fields' "
+            "in Settings > Developer > Feature Previews"
+        )
+    return "manage from CLI or the dashboard Schedule page"
+
+
+def _running_since() -> dict[str, float]:
+    """Start time of each job whose run is in flight, keyed by job id."""
+    from kiro_crew import cron_inflight
+
+    return cron_inflight.running_since_by_job(config_dir())
+
+
 def _cron_dispatch(args: argparse.Namespace) -> None:
     """Dispatch cron subcommands: list, add, remove, pause, resume."""
     from kiro_crew.cron import job_zone_name
 
+    action = getattr(args, "cron_action", None)
+    if action not in (
+        "list",
+        "adopt",
+        "add",
+        "update",
+        "remove",
+        "pause",
+        "resume",
+        "trigger",
+        "history",
+        "preview",
+    ):
+        # Before the service below, which creates cron-history/ on a fresh data home.
+        print("Usage: kirocrew cron {list|add|update|remove|pause|resume|trigger|history|preview}")
+        return
+
     svc = CronService(base_dir=config_dir())
 
-    action = getattr(args, "cron_action", None)
     if action == "list":
         # Read-only on folders: the filter resolves an EXISTING folder and never
         # creates one, and an unknown or ambiguous reference is an error rather
@@ -645,11 +786,32 @@ def _cron_dispatch(args: argparse.Namespace) -> None:
         if not jobs:
             print("No cron jobs." if want_folder is None else "No cron jobs in that folder.")
             return
+        from kiro_crew.cron_inflight import running_note
+        from kiro_crew.cron_service.schedule import never_fires, never_fires_fix_hint
+
+        running = _running_since()
         for j in jobs:
-            status = "✅" if j.enabled else "⏸️"
+            dateless = never_fires(j.schedule)
+            status = "⏸️" if not j.enabled else "⚠️" if dateless else "✅"
             sched = _format_schedule(j.schedule, tz_name=job_zone_name(j))
             folder = _cron_folder_label(j.folder_id or "", folder_names)
-            print(f"  {status} {j.id}  {j.name}  ({sched})  [folder: {folder}]  {j.message[:60]}")
+            # Every field is written by another surface, like the folder name.
+            # The 60-character cut lands AFTER cleaning, so it cannot stop
+            # inside the ``\x0a`` escape a newline becomes.
+            message = _cron_list_clip(_cron_list_cell(j.message), 60)
+            name = _cron_list_cell(j.name)
+            cell_id = _cron_list_cell(j.id)
+            started = running.get(j.id)
+            run_note = f"  {running_note(started)}" if started else ""
+            print(
+                f"  {status} {cell_id}  {name}  ({sched})  [folder: {folder}]{run_note}  {message}"
+            )
+            if dateless:
+                expr = safe_terminal_line(j.schedule.cron_expr or "")
+                print(
+                    f"      never runs: cron {expr!r} matches no calendar date; "
+                    f"{never_fires_fix_hint(cell_id)}"
+                )
             # Ownership is printed because it decides which surfaces can manage
             # the job at all: a job with no owning session is outside every chat
             # session's scope, so `cron_list` from chat does not list it and the
@@ -658,18 +820,22 @@ def _cron_dispatch(args: argparse.Namespace) -> None:
             # was the only place the state existed and nothing showed it -- which
             # is what made a normal, correct state read as a job that had
             # vanished. `cron adopt` is the way back.
-            owner = j.session_key or ""
-            provenance = j.created_by or ""
+            owner = _cron_list_cell(j.session_key or "")
+            provenance = _cron_list_cell(j.created_by or "")
             if owner:
                 detail = f"owner: {owner}"
             else:
-                detail = "owner: none (manage from CLI or the dashboard Schedule page)"
+                detail = f"owner: none ({_ownerless_hint(j)})"
             if provenance:
                 detail += f"  created by: {provenance}"
             if j.managed_by:
-                detail += f"  managed by: {j.managed_by}"
+                detail += f"  managed by: {_cron_list_cell(j.managed_by)}"
             if j.project_path:
-                detail += f"  project: {j.project_path}"
+                detail += f"  project: {_cron_list_cell(j.project_path)}"
+            if isinstance(j.header, str):
+                detail += f"  caption: {_cron_list_cell(j.header) if j.header else 'none'}"
+            if j.member_id:
+                detail += f"  bot: {_cron_list_cell(j.member_id)}"
             print(f"      {detail}")
 
     elif action == "adopt":
@@ -784,17 +950,22 @@ def _cron_dispatch(args: argparse.Namespace) -> None:
             "minimal_context",
             "hide_in_chat",
             "silent",
+            "on_tab_close",
         ):
             val = getattr(args, field, None)
             if val is not None:
                 if field == "channel":
 
-                    val = val.strip() or None
-                    if val is None:
+                    val = val.strip()
+                    if not val:
+                        # Blank clears the delivery channel, as cron_update does,
+                        # and the thread, which belongs to the channel it was in.
+                        kwargs[field] = ""
+                        kwargs["thread_ts"] = ""
                         continue
-                    if len(val) > CHANNEL_MAX_LEN or not CHANNEL_ID_RE.match(val):
+                    if len(val) > CHANNEL_MAX_LEN or not CHANNEL_ID_RE.fullmatch(val):
                         print(
-                            f"Error: invalid channel ID format (expected {CHANNEL_ID_RE.pattern.strip('^$')})",
+                            f"Error: invalid channel ID format: {_CHANNEL_ID_HINT}",
                             file=sys.stderr,
                         )
                         sys.exit(1)
@@ -813,6 +984,11 @@ def _cron_dispatch(args: argparse.Namespace) -> None:
             kwargs["approval_mode"] = "" if args.approval_mode == "default" else args.approval_mode
         if getattr(args, "project_path", None) is not None:
             kwargs["project_path"] = args.project_path.strip()
+        # "" is no caption; None (``--header=``) is back to the default caption.
+        if getattr(args, "no_header", False):
+            kwargs["header"] = ""
+        elif getattr(args, "header", None) is not None:
+            kwargs["header"] = args.header or None
         if getattr(args, "model", None) is not None:
             try:
                 kwargs["model"] = _cron_model(args.model.strip())
@@ -825,6 +1001,14 @@ def _cron_dispatch(args: argparse.Namespace) -> None:
         # ``--every 0`` and a blank ``--cron`` name no schedule, and the store
         # treats an empty schedule value as "unchanged". Say so instead of
         # reporting an update that did not happen; the other fields still apply.
+        # A blank ``--name`` or ``--message`` is kept as it was by the store too;
+        # warn, and leave the update (and its exit code) as it is.
+        for text_field in ("name", "message"):
+            if text_field in kwargs and not kwargs[text_field]:
+                print(
+                    f"Warning: an empty --{text_field} leaves the {text_field} unchanged",
+                    file=sys.stderr,
+                )
         blank_schedule = False
         if "every_secs" in kwargs and kwargs["every_secs"] == 0:
             del kwargs["every_secs"]
@@ -904,8 +1088,8 @@ def _cron_dispatch(args: argparse.Namespace) -> None:
             print(f"Updated job: {updated.id} ({updated.name})")
             from kiro_crew.cron_service.schedule import never_fires_warning
 
-            if never_fires := never_fires_warning(updated.schedule):
-                print(f"Warning: {never_fires}", file=sys.stderr)
+            if caveat := never_fires_warning(updated.schedule):
+                print(f"Warning: {caveat}", file=sys.stderr)
         else:
             _cron_update_not_found(args.job_id)
 
@@ -983,11 +1167,14 @@ def _cron_dispatch(args: argparse.Namespace) -> None:
             # gets its own code, 75 (EX_TEMPFAIL), a script can test without the text.
             sys.exit(75 if http_status == ALREADY_RUNNING_STATUS else 1)
 
+    elif action == "history":
+        # Local for the same facade reason as ``cron_trigger`` above.
+        from kiro_crew.cli_cron_history import cron_history
+
+        cron_history(svc, args)
+
     elif action == "preview":
         _cron_preview(args)
-
-    else:
-        print("Usage: kirocrew cron {list|add|update|remove|pause|resume|trigger|preview}")
 
 
 def _cron_preview(args: argparse.Namespace) -> None:
@@ -1007,7 +1194,7 @@ def _cron_preview(args: argparse.Namespace) -> None:
     # format, existence, sensitive path, containment under ~/.kiro/crew/crons/)
     try:
         script_path, func_name = resolve_script_path(args.script)
-    except (ValueError, FileNotFoundError, PermissionError) as e:
+    except (ValueError, FileNotFoundError, PermissionError, OSError, RuntimeError) as e:
         sel().log_api_access(
             caller="cli",
             operation="cron.preview",
@@ -1033,7 +1220,23 @@ def _cron_preview(args: argparse.Namespace) -> None:
     # Registered before exec, as the production child does: dataclasses resolves
     # a postponed annotation through sys.modules[cls.__module__].
     sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
+    try:
+        spec.loader.exec_module(module)
+    except Exception as e:
+        # A script that fails to import (a syntax error, a missing module) is the
+        # common case while debugging one: report it like the function-error path
+        # below, not as a traceback through the CLI, and still audit the run.
+        sys.modules.pop(spec.name, None)
+        print(f"Error: cannot load {script_path}: {type(e).__name__}: {e}", file=sys.stderr)
+        traceback.print_exc()
+        sel().log_api_access(
+            caller="cli",
+            operation="cron.preview",
+            outcome="error",
+            source="cli",
+            resources=f"script={script_path}:{func_name}",
+        )
+        sys.exit(1)
     func = getattr(module, func_name, None)
     if func is None:
         print(f"Error: function '{func_name}' not found in {script_path}", file=sys.stderr)
@@ -1119,6 +1322,10 @@ def _cron_preview(args: argparse.Namespace) -> None:
         def set_session_mode(self, slot: str, mode: str) -> dict:
             self._suppressed("set_session_mode", slot=slot, mode=mode)
             return {"ok": True, "mode": mode}
+
+        def close_session(self, slot: str) -> dict:
+            self._suppressed("close_session", slot=slot)
+            return {"ok": True}
 
         def crew_log_append(self, type: str, data: dict, *, max_age_s: int | None = None) -> dict:
             self._suppressed("crew_log_append", type=type, data=data, max_age_s=max_age_s)

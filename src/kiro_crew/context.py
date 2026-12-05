@@ -31,6 +31,7 @@ import asyncio
 import functools
 import hashlib  # noqa: F401 - kept bound on the facade
 import inspect
+import itertools
 import json  # noqa: F401 - kept bound on the facade
 import logging
 import os  # noqa: F401 - kept bound on the facade
@@ -39,7 +40,13 @@ import threading
 import time  # noqa: F401 - kept bound on the facade
 import unicodedata
 from collections import OrderedDict, defaultdict, deque  # noqa: F401 - kept bound
-from collections.abc import Awaitable, Callable, Collection, Iterator  # noqa: F401 - kept bound
+from collections.abc import (  # noqa: F401 - kept bound
+    Awaitable,
+    Callable,
+    Collection,
+    Iterator,
+    Mapping,
+)
 from collections.abc import Set as AbstractSet  # noqa: F401 - kept bound on the facade
 from contextlib import contextmanager  # noqa: F401 - kept bound on the facade
 from dataclasses import dataclass  # noqa: F401 - kept bound on the facade
@@ -52,23 +59,26 @@ import kiro_crew.agent as _agent_module  # noqa: F401
 # Bindings below that only the ``context_assembly`` owners read stay bound here:
 # callers rebind them on this module, and the owners read them through it at call
 # time, so such a patch still reaches the code that moved.
-from kiro_crew import model_registry, resource_status  # noqa: F401
+from kiro_crew import model_registry, redaction_seams, resource_status  # noqa: F401
 from kiro_crew._sqlite_compat import sqlite3
 from kiro_crew.agent import _prompt_path, _shipped_prompt, is_managed_prompt  # noqa: F401
 from kiro_crew.agent_discovery import WHOLE_CATALOG_TEMPLATES, agent_skill_globs
 from kiro_crew.agent_sdk.backends import ACP_BACKEND_CLAUDE
 from kiro_crew.agent_sdk.drivers import acp as acp_driver
-from kiro_crew.agent_sdk.provider_identity import PROVIDER_ACP, is_claude_code
+from kiro_crew.agent_sdk.provider_identity import PROVIDER_ACP, is_claude_code  # noqa: F401
 from kiro_crew.agent_spec_format import iter_agent_spec_files, parse_agent_spec_text  # noqa: F401
 from kiro_crew.board_tag_grammar import is_grantable_tag_id
+from kiro_crew.clear_command import is_clear_command_row
 from kiro_crew.config import live  # noqa: F401
 from kiro_crew.config.loader import KiroCrewConfig, workspace_dir_for
 from kiro_crew.config.paths import kiro_agents_dir  # noqa: F401
 from kiro_crew.context_assembly import agent_spec as _agent_spec
+from kiro_crew.context_assembly import aws_access as _aws_access  # noqa: F401 - loaded eagerly
 from kiro_crew.context_assembly import budget as _budgets  # noqa: F401 - loaded eagerly
 from kiro_crew.context_assembly import delivery_records as _delivery_records
 from kiro_crew.context_assembly import inclusion as _inclusion  # noqa: F401 - loaded eagerly
 from kiro_crew.context_assembly import markers as _markers  # noqa: F401 - loaded eagerly
+from kiro_crew.context_assembly import mcp_servers as _mcp_servers  # noqa: F401 - loaded eagerly
 from kiro_crew.context_assembly import member as _member  # noqa: F401 - loaded eagerly
 from kiro_crew.context_assembly import member_gates as _member_gates
 from kiro_crew.context_assembly import output_contract as _output_contract  # noqa: F401
@@ -79,11 +89,13 @@ from kiro_crew.context_assembly import store_admission as _store_admission  # no
 from kiro_crew.context_assembly import tool_names as _tool_names  # noqa: F401 - loaded eagerly
 from kiro_crew.context_assembly import turn as _turn  # noqa: F401 - loaded eagerly
 from kiro_crew.context_assembly import turn_message as _turn_message  # noqa: F401 - loaded eagerly
+from kiro_crew.context_assembly import worker_mcp as _worker_mcp  # noqa: F401 - loaded eagerly
 from kiro_crew.context_assembly.agent_spec import (  # noqa: F401
     _load_steering_resources,
     _read_include_crew_context,
     _read_prompt_file,
     steering_target_admissible,
+    steering_target_refusal,
 )
 from kiro_crew.context_assembly.budget import (  # noqa: F401
     _COMPRESSED_HISTORY_CAP,
@@ -1049,6 +1061,20 @@ def ui_language_tag(cfg: "KiroCrewConfig") -> str:
     return normalize_ui_language_tag(cfg.dashboard.language, source="dashboard.language")
 
 
+def label_inherits_kiro_defaults(provider_type: str | None) -> bool:
+    """Whether the harness behind the provider label *provider_type* lends kiro-cli's defaults.
+
+    Asked of the backend that carries the label
+    (``SessionCapabilities.inherits_kiro_default_resources``). A label no known
+    backend carries, ``None`` and ``""`` answer False.
+    """
+    from kiro_crew.agent_sdk.capabilities import capabilities_for
+    from kiro_crew.agent_sdk.kas_tool_names import backend_of_provider_label
+
+    backend = backend_of_provider_label(provider_type)
+    return backend is not None and capabilities_for(backend).inherits_kiro_default_resources
+
+
 def _project_steering_delivered(
     provider_type: str | None,
     native_steering: bool,
@@ -1066,13 +1092,13 @@ def _project_steering_delivered(
     workspace that sets ``chat.disableInheritingDefaultResources`` gets only
     the declared resources, so the folder carries the trees minus the
     documents in the launch record); a harness Crew loads the spec's steering
-    for (``acp_driver.crew_loads_spec_steering``: the Claude Code seam and
-    Codex) receives the explicit ``[Steering resources]`` load in
+    for (``acp_driver.crew_loads_spec_steering``: the Claude Code seam,
+    Codex, OpenCode and Pi) receives the explicit ``[Steering resources]`` load in
     ``build_message``, but only for the Kiro Crew default agent: that load
     sends nothing for a custom *agent*, so there the folder still carries the
     trees (``None`` is the default agent); KAS reports ``native_steering`` on
-    its session provider. Every other harness -- OpenCode, Pi, Goose,
-    DeepSeek -- has NO path for those trees today, so a folder that declares one
+    its session provider. Every other harness -- Goose, DeepSeek and
+    the rest -- has NO path for those trees today, so a folder that declares one
     of them must deliver its documents itself rather than skip them as "already
     delivered" with nothing arriving in their place. A harness that is not
     named (``None``) is not assumed to be kiro-cli: it matches no path here, so
@@ -1084,7 +1110,10 @@ def _project_steering_delivered(
     from kiro_crew.agent_files import is_kirocrew_default_agent
 
     return (
-        (provider_type == PROVIDER_ACP and acp_driver.inherits_default_resources(project))
+        (
+            label_inherits_kiro_defaults(provider_type)
+            and acp_driver.inherits_default_resources(project)
+        )
         or (
             acp_driver.crew_loads_spec_steering(provider_type)
             and (not agent or is_kirocrew_default_agent(agent))
@@ -1147,6 +1176,7 @@ def build_cancelled_turn_preamble(
     user_cap: int = 2000,
     assist_cap: int = 2000,
     newest_request: bool = False,
+    replay: str | None = None,
 ) -> str:
     """Build a preamble describing the most recent cancelled turn, if any.
 
@@ -1157,18 +1187,26 @@ def build_cancelled_turn_preamble(
     immediately before it plus any assistant text in between. Return a
     short bracketed preamble. Returns "" if nothing to inject.
 
+    *replay* is the ``build_session_replay`` text the same prompt carries. When
+    it already holds the stopped request, the stopped turn reaches the model
+    through it and the preamble is ``""``.
+
     Called by the dashboard, Slack and the shared channel pipeline after
     ``prev_turn_cancelled`` is observed on the session.
     """
     try:
         # Whole rows: ``recent()`` keeps only role and content, and the walk reads
         # ``meta`` to step past a steer the person took back. Every caller runs this
-        # in a worker thread, since it reads the whole transcript.
-        rows = _without_warm_task_brief_messages(conversation_log.read_messages(session_key))
+        # in a worker thread, since it may read the whole transcript.
+        rows = conversation_log.read_newest_first(session_key, _newest_turn_rows)
     except Exception:
         return ""
     return _replay.cancelled_turn_preamble(
-        rows[-20:], user_cap=user_cap, assist_cap=assist_cap, newest_request=newest_request
+        rows,
+        user_cap=user_cap,
+        assist_cap=assist_cap,
+        newest_request=newest_request,
+        replay=replay or "",
     )
 
 
@@ -1177,6 +1215,23 @@ def build_cancelled_turn_preamble(
 
 def _without_warm_task_brief_messages(messages: list[dict]) -> list[dict]:
     return [row for row in messages if not is_warm_task_brief_message(row)]
+
+
+def _newest_turn_rows(rows: Iterator[dict]) -> list[dict]:
+    """The newest 20 rows that are not warm task briefs, oldest first, from *rows* newest first."""
+    kept = list(itertools.islice((r for r in rows if not is_warm_task_brief_message(r)), 20))
+    kept.reverse()
+    return kept
+
+
+def _rows_since_clear(rows: Iterator[dict]) -> Iterator[dict]:
+    """*rows* (newest first) a replay may carry, up to the newest ``/clear`` row."""
+    for row in rows:
+        if is_warm_task_brief_message(row) or _replay.is_context_cap_notice(row):
+            continue
+        if is_clear_command_row(row):
+            return
+        yield row
 
 
 def _replay_rows(
@@ -1192,16 +1247,52 @@ def _replay_rows(
 
     Conversation rows get the full quota whatever the inject volume, which a
     single bounded query cannot guarantee.
+
+    Only rows after the newest ``/clear`` row are replayed: the clear kept the
+    transcript but not the agent's memory of it, so a later replay must not
+    hand the earlier turns back.
     """
-    messages = conversation_log.read_messages_chained(session_key) if conversation_log else []
-    if pending_messages is not None or current_message is not None:
-        messages = _merge_replay_rows(
-            messages, pending_messages or [], current_message, exclude_messages
+    if pending_messages is None and current_message is None:
+        if conversation_log is None:
+            return []
+
+        # Only the newest rows survive the quotas, so a long transcript is read
+        # from its end rather than parsed whole.
+        def _newest(rows: Iterator[dict]) -> list[dict]:
+            rows = itertools.islice(rows, max(0, exclude_last_n), None)
+            return _replay._quota_tail_newest_first(
+                _rows_since_clear(rows),
+                conv_max=_REPLAY_CONVERSATION_MAX_ROWS,
+                inject_max=_REPLAY_INJECT_MAX_ROWS,
+            )
+
+        return conversation_log.read_newest_first(session_key, _newest, chained=True)
+    pending = pending_messages or []
+    live_rows = [*pending, *([current_message] if current_message is not None else [])]
+    live_rows += exclude_messages or []
+
+    # The merge may reorder rows by timestamp, so every disk row is read, in one
+    # pass, but only the rows that can decide the result are held.
+    def _candidates(rows: Iterator[dict]) -> list[dict]:
+        return _replay._merge_candidates(
+            rows,
+            live_rows,
+            conv_max=_REPLAY_CONVERSATION_MAX_ROWS,
+            inject_max=_REPLAY_INJECT_MAX_ROWS,
         )
-    elif exclude_last_n > 0:
-        messages = messages[:-exclude_last_n]
+
+    disk = (
+        conversation_log.read_oldest_first(session_key, _candidates, chained=True)
+        if conversation_log is not None
+        else []
+    )
+    messages = _merge_replay_rows(disk, pending, current_message, exclude_messages)
     messages = _without_warm_task_brief_messages(messages)
     messages = [row for row in messages if not _replay.is_context_cap_notice(row)]
+    for i in range(len(messages) - 1, -1, -1):
+        if is_clear_command_row(messages[i]):
+            messages = messages[i + 1 :]
+            break
     return _replay._quota_tail(
         messages, conv_max=_REPLAY_CONVERSATION_MAX_ROWS, inject_max=_REPLAY_INJECT_MAX_ROWS
     )
@@ -1234,11 +1325,16 @@ def _recall_rows(
     Stripping HERE is what makes the guarantee hold for its consumer, the
     thread-history fallback in ``build_session_context``.
     """
-    messages = conversation_log.read_messages(session_key)
-    if exclude_last_n > 0:
-        messages = messages[:-exclude_last_n]
-    messages = _without_warm_task_brief_messages(messages)
-    return _replay._quota_tail(messages, conv_max=conv_max, inject_max=inject_max)
+
+    def _newest(rows: Iterator[dict]) -> list[dict]:
+        rows = itertools.islice(rows, max(0, exclude_last_n), None)
+        return _replay._quota_tail_newest_first(
+            (row for row in rows if not is_warm_task_brief_message(row)),
+            conv_max=conv_max,
+            inject_max=inject_max,
+        )
+
+    return conversation_log.read_newest_first(session_key, _newest)
 
 
 def build_session_replay(
@@ -1286,9 +1382,34 @@ def build_session_replay(
         return None
 
     replay = _replay.replay_text(messages, model_window, budget_chars=budget_chars)
-    replay, _ = redact_exfiltration_urls(replay)
-    replay, _ = redact_credentials(replay)
+    # An output seam: the owner's redaction setting may stand the credential pass down here.
+    # The credential pass masks a credential inside a URL as well; no URL is replaced whole.
+    with redaction_seams.output_seam(redaction_seams.ACP_PROMPT):
+        replay, _ = redact_credentials(replay)
     return replay.translate(_MULTIBYTE_TABLE)
+
+
+def build_tool_pointers(conversation_log: "ConversationLog | None", session_key: str) -> str:
+    """The tool-result pointer list a context-cap trim's seed carries, redacted, or ``""``.
+
+    Read through the guarded derivation seam with each key's rotated archive, so an id
+    listed before a rotation stays fetchable, and a private or busy transcript lists
+    nothing; see ``context_assembly.replay.tool_pointer_text``.
+    """
+    from kiro_crew.history import TranscriptBusy, TranscriptWithheld
+
+    if conversation_log is None:
+        return ""
+    try:
+        rows, _keys = conversation_log.derive_messages_chained_full_with_keys(session_key)
+    except (TranscriptBusy, TranscriptWithheld):
+        return ""
+    text = _replay.tool_pointer_text(rows, session_key)
+    if not text:
+        return ""
+    text, _ = redact_exfiltration_urls(text)
+    text, _ = redact_credentials(text)
+    return text.translate(_MULTIBYTE_TABLE)
 
 
 def _skills_injection_plan(
@@ -1317,7 +1438,7 @@ def _skills_injection_plan(
     hand-copied second gate is exactly what let the re-injection path ship
     without scoping, handing a mapped agent the catalog its mapping excludes.
     """
-    inherit = provider_type == PROVIDER_ACP
+    inherit = label_inherits_kiro_defaults(provider_type)
     pinned = pinned_skill_globs(session_key, project_dir=project_dir, inherit_defaults=inherit)
     if pinned is not None:
         globs = pinned
@@ -1527,6 +1648,9 @@ class ContextBuilder:
         # `context_assembly.agent_spec._resolve_agent_prompt`.
         self._browser_gates: dict[str, bool] = {}
         self._browser_gates_lock = threading.Lock()
+        # The same, for how the contract names KAS's own sub-agent tool.
+        self._engine_subagent_gates: dict[str, str] = {}
+        self._engine_subagent_gates_lock = threading.Lock()
         # Captured for the Jev decision point at `skills.select`. Production
         # reaches `build_message` only through `run_in_embed_pool`, a thread
         # executor with no running loop, so the point cannot obtain one where it
@@ -1549,11 +1673,32 @@ class ContextBuilder:
         self.tab_notices_for_session: (
             Callable[[str], tuple[list[str], Callable[[bool], None]] | None] | None
         ) = None
+        # Installed by the gateway: the MCP servers a session cannot use right now,
+        # by state, for the turn's `[MCP SERVERS]` block (`context_assembly.mcp_servers`),
+        # and what each session was last told of them. In memory and bounded.
+        self.mcp_states_for_session: (
+            Callable[[str], Mapping[str, tuple[str, ...]] | None] | None
+        ) = None
+        self._mcp_states_told: OrderedDict[str, dict[str, tuple[str, ...]]] = OrderedDict()
+        self._mcp_states_told_lock = threading.Lock()
+        # Sessions sent the `[AWS ACCESS]` note in their current context window
+        # (`context_assembly.aws_access`): False until the turn that built it
+        # settles as landed. In memory and bounded.
+        self._aws_access_told: OrderedDict[str, bool] = OrderedDict()
+        self._aws_access_lock = threading.Lock()
+        # A digest of the worker MCP rows each conductor session was sent in its
+        # current context window (`context_assembly.worker_mcp`), with whether
+        # the turn that built them landed. In memory and bounded.
+        self._worker_mcp_told: OrderedDict[str, tuple[str, bool]] = OrderedDict()
+        self._worker_mcp_lock = threading.Lock()
         # Lessons each session has already been shown, keyed by the fixed-size
         # digest of its session key: its session-start block plus every per-message
         # block since, so `memory.inject_lessons_per_turn` skips them. In memory
         # and bounded; see `_ShownLessons`.
         self._lessons_shown: OrderedDict[str, _ShownLessons] = OrderedDict()
+        # The same, for `shadow` mode: what `enforce` would have sent, never
+        # what was sent, so turning `enforce` on later skips nothing unsent.
+        self._lessons_shadow_shown: OrderedDict[str, _ShownLessons] = OrderedDict()
         self._lessons_shown_lock = threading.Lock()
         # Per-session record of triggered-skill BODIES injected, so a later match
         # in the same provider window sends the cheap pointer line instead of the

@@ -4,8 +4,19 @@
 
 The primary ACP session transport path spans **five** entry modules: the legacy per-session client (`acp/client.py`, one subprocess per session), the multiplexed runtime (`acp/runtime.py`, one subprocess fanned out to N sessions), the per-session handle (`acp/session_handle.py`, one `sessionId` + queue + prompt/approve/reject loop), a shared dispatch parser (`acp/_dispatch.py`, pure frame-shaping/redaction helpers all paths route through), and the session provider (`acp/session_provider.py`, `AcpSessionProvider` adapting an `AcpSessionHandle` to the `LLMProvider` ABC so runtime-backed sessions are interchangeable with `AcpClient`). All are JSON-RPC 2.0 over stdio for a registry-selected ACP harness, managing subprocess lifecycle, session initialization, prompt streaming, and tool permissions. Protocol constants live in `acp/types.py`; the complete backend and host-capability matrix is in [agent-host-contract.md](agent-host-contract.md#column-meaning).
 
+The package itself (`acp/__init__.py`) imports none of these modules. Each name in its
+`__all__` is read from `acp/client.py`, `acp/runtime.py` or `acp/types.py` on first
+access, through a module `__getattr__`, and nothing is cached, so importing one ACP
+module loads only what that module imports. `test/test_package_import_ratchet.py` holds
+`import kiro_crew.acp` to the `kiro_crew` and `kiro_crew.acp` modules in a fresh
+interpreter, so an eager import put back fails. It also fails when a fresh
+`import kiro_crew.dashboard.state` loads `acp/client.py` or `acp/session_handle.py`: the
+agent SDK's vocabulary modules (`agent_sdk/drivers/acp_vocab.py`, `acp_turn_vocab.py`)
+read each name they re-export from the owner module that defines it, not through those
+two.
+
 Module-level code moved out of the two transports lives in the owner modules
-below: `acp/runtime_start.py` serves the runtime alone, the five host adapters
+below: `acp/runtime_start.py` serves the runtime alone, the six host adapters
 serve the client alone, and the rest serve both.
 `acp/client.py` and `acp/runtime.py` keep every moved name readable and patchable
 under its old path: a moved name their own code reads and nothing patches is an
@@ -23,13 +34,29 @@ error chains and tracebacks still name the path callers import it from.
 | `acp/transport_framing.py` | stdio JSON-RPC framing: the oversize-line drain, the no-progress bound on request, response and notification writes, and the failure-path stderr settle (`settle_drain`) |
 | `acp/transport_errors.py` | the `AcpError` family and the reading of a harness failure: the stderr, auth, throttle and sandbox classifiers, `classify_provider_error`, and the text and retry verdict `_format_acp_error` / `_raise_acp_error` produce, with the `auth_error_code` tag (the AWS exception name of a credential rejection, read from the raw frame through `classify_provider_error`, so a caller compares a code instead of the prose) |
 | `acp/oversized_request_errors.py` | the three refusals of a request too large to send (`_RE_OVERSIZED_REQUEST`, `_RE_ADAPTER_INPUT_TOO_LONG`, `_RE_REQUEST_SIZE_EXCEEDED`), read by `transport_errors` |
+| `acp/malformed_request_errors.py` | the two refusals of a request the model service could not parse (`_RE_MALFORMED_REQUEST`, and the claude adapter's `is_adapter_invalid_json_body` with its user text), read by `transport_errors` |
 | `acp/model_registry_errors.py` | the engine's model-list refusal (`ModelRegistryUnavailableError`) and its wording, read by `transport_errors` so it is never worded as an HTTP 5xx |
+| `acp/user_rate_limit_errors.py` | Kiro's per-user request-rate limit (`USER_REQUEST_RATE_EXCEEDED`) and its wording, read by `transport_errors` so it carries no switch-model advice; the retry verdict stays the throttle's. It also records the time of the last per-user frame on Kiro CLI or KAS (`note_user_rate_limit`, written by `_raise_acp_error`), and `user_rate_limit_in_force` answers for the minute after it, which `agent_sdk/user_rate_limit_pause.py` reads to pause the dashboard's background title, tips and suggestions |
+| `acp/thinking_binding_errors.py` | the preserved-thinking signature refusal (`_is_thinking_binding_mismatch`) and its changed-`tools`-list reason (`_is_tools_list_refusal`), read by `transport_errors` |
 | `acp/error_frames.py` | `raw_error_detail`, the redacted, bounded one-line rendering of the raw error frame kept on `AcpError.raw_detail` |
 | `acp/runtime_models.py` | the advertised model catalog: `DEFAULT_MODEL`, `model_is_unusable`, `resolve_usable_model`, `resolve_pin_spelling`, `resolve_pin_spelling_on`, `pick_served_default`, the model-substitution advisory |
 | `acp/runtime_process_tree.py` | descendant enumeration, child identity capture, the escaped-child sweep and RSS-tree measurement |
 | `acp/runtime_start.py` | cold-start admission, `SessionStartGate` / `StartPermit`, `StartCollector` and the session-start timeouts |
 | `acp/launch.py` | the launch tail both drivers hand their plan to (`launch`): pod bundle swap, scratch window, sandbox wrap with the host's credential mask, cgroup scope, the child's environment and the suspended spawn; plus what several per-process hosts share before it -- the Node-adapter and self-served binary ladders, the resolution-cache generation fence, the enforced-host preflight and the read-back child plumbing |
-| `acp/harness/{claude,opencode,goose,pi,deepseek}.py` | one `ProcessAdapter` per host the client starts one process per session for (`process_adapter_for`): its binary resolution and caches, argv and labels, credential mask, gate sealing and routing read-back, and its additions to the child's environment |
+| `acp/harness/{antigravity,claude,opencode,mimocode,goose,pi,deepseek,copilot,strands}.py` | one `ProcessAdapter` per host the client starts one process per session for (`process_adapter_for`): its binary resolution and caches, argv and labels, credential mask, gate sealing and routing read-back, and its additions to the child's environment. The client keeps the instance for the life of the process (`_process_adapter`, dropped by `_reset_state`), reads what its read-back found through `_harness_read_back` (a `HarnessReadBack`, empty when no adapter is kept), and asks it for the host's own `session/new` / `session/load` entries through `session_mcp_servers` (`_adapter_session_mcp_servers`) |
+| `acp/harness/kas_spec_projection.py` | the spec a KAS session is handed (`resolve_projected_spec`, `mate_worker_projection`), the skill scope that spec gives it (`_skill_scope`) and the broker stubs it withdraws (`withdrawn_worker_stubs`, `muted_stubs`); `acp/harness/kas.py` binds each by import, and callers import them from there |
+
+The shared launch tail also passes a centrally installed policy ceiling to ACP
+harnesses that boot their own platform context, including KAS managed MCP
+children. It sets `KIROCREW_POLICY_CACHE_ONLY=1` and the effective cache age
+bound after the agent environment scrub, so the child resolves the gateway's
+verified cache without inheriting the policy URL or request headers. The
+sandbox shows that cache read-only on such a host
+(`sandbox_tiers.enterprise_policy_cache_view`). A cache
+that is missing, stale or invalid still fails closed in the child.
+Kiro Crew's managed MCP declarations carry the same cache-only markers in their
+server `env`, because some harnesses construct managed-server environments from
+the declaration rather than forwarding the ACP process environment.
 
 `AcpClient`'s own behaviour lives in `acp/client_*.py` owner modules, one
 responsibility each. A member's body is a module-level function there whose first
@@ -50,26 +77,57 @@ namespaces: `acp/client.py` keeps binding every name it bound before, and a writ
 through it reaches every owner binding the same object (`kiro_crew._facade_mirror`).
 `test/test_client_bindings.py` pins the member inventory, the binding and the reach.
 
+A backend whose session contract differs gets a client class of its own:
+`ClaudeAcpClient`, `GooseAcpClient`, `OpencodeAcpClient`, `DeepseekAcpClient` and
+`MimocodeAcpClient` (`acp/client_{claude,goose,opencode,deepseek,mimocode}.py`) subclass `AcpClient` with
+`serves=<backend>`, which `__init_subclass__` records in
+`_client_class_by_backend`; `AcpClient.__new__` then builds that class for the
+backend, so no caller names it. `AcpClient` declares each hook with the behaviour
+every other backend keeps (`_harness_session_mcp_servers`,
+`_refuse_harness_default_model`, `_defers_shell_permission` /
+`_defer_shell_permission`, `_gate_tripwire_remedy`), the subclass fills it from its
+`acp/client_<backend>_session.py` owner, and `__new__` refuses to build a class that
+lacks a hook its backend needs (settings seeding, session-mode read-back, shell
+permission deferral).
+
 | Client owner | Owns |
 |---|---|
 | `acp/client_timeouts.py` | every protocol timeout and turn budget of the direct client, the respawn backoff, and the resolution of a prompt's timeout from its ceiling or deadline |
-| `acp/client_spawn_env.py` | a spawn before the process exists: kiro-cli and codex-acp binary resolution, the child's environment repair (pod HOME remap, bundle swap, session identity), `finish_suspended_spawn` and the `_exit_origin` reading of how a child exited, the launch tools, and the workspace, `agent.env` and `--agent` argv staging |
-| `acp/client_claude_session.py` | the claude-agent-acp session contract: adapter version floors, leaving a project-owned settings file out of the setting sources, the `_meta` envelope, Side Chat read-deny rules and the starting-mode pin |
-| `acp/client_claude_seed.py` | the session's `settings.local.json` seed: render, create, adopt, re-seed, share and retract |
-| `acp/client_seed_ownership.py` | proving and handing back Crew's ownership of the seed on disk: bounded no-follow reads, move-aside and restore, settle, discard and release |
+| `acp/client_spawn_env.py` | a spawn before the process exists: kiro-cli and codex-acp binary resolution, the child's environment repair (the `SSH_AUTH_SOCK` and `KRB5CCNAME` pointers through `_resolve_spawn_env`, pod HOME remap, bundle swap, session identity), `finish_suspended_spawn` and the `_exit_origin` reading of how a child exited, the launch tools, and the workspace, `agent.env` and `--agent` argv staging |
+| `acp/client_claude.py` | `ClaudeAcpClient`, the `AcpClient` subclass a claude-agent-acp session is built as (see above): its constructor fields, the three seed static methods, and the bindings of the claude owners below |
+| `acp/client_claude_turn.py` | what only a claude prompt turn reads, bound on `ClaudeAcpClient`: its compaction notices and native `compaction_update`, the `_session/steering` floor, a turn whose only unfinished calls are background agents', and the debug line for an unhandled session update |
+| `acp/client_claude_session.py` | the claude-agent-acp session contract `ClaudeAcpClient` binds: adapter version floors and the tested release with its install command, leaving a project-owned settings file out of the setting sources, the `_meta` envelope, Side Chat read-deny rules and the starting-mode pin |
+| `acp/client_claude_mode.py` | a claude session's requested `auto`: applying it after the pin and the startup model, following its mode reports, restoring an approving report read during start, stopping a settled session that reports a mode it may not hold, stopping a live approving process when an installed ceiling denies Trust, recording unsettled unasked calls, and naming what approved an unasked call |
+| `acp/client_claude_mode_seams.py` | the `ClaudeAcpClient` overrides of the existing initialize-params, drain, frame-read, model-push and readiness seams that place those requested-mode steps while leaving the shared `AcpClient` paths unchanged |
+| `acp/client_opencode_session.py` | the opencode session contract (`OpencodeAcpClient`): holding a shell permission back until its command reaches the security cache, refusing a session left on opencode's hosted fall-back model, and its MCP array |
+| `acp/client_deepseek_session.py` | the DeepSeek Harness session contract (`DeepseekAcpClient`, whose constructor holds the gate nonce and READ_ONLY proof the launch records): its MCP array and its gate tripwire remedy (`DEEPSEEK_GATE_TRIPWIRE_REMEDY`) |
+| `acp/client_opencode.py`, `acp/client_deepseek.py`, `acp/client_mimocode.py` | `OpencodeAcpClient`, `DeepseekAcpClient` and `MimocodeAcpClient`, the `AcpClient` subclasses those sessions are built as, binding their session owners |
+| `acp/client_mimocode_session.py` | the MiMo Code session contract (`MimocodeAcpClient`): refusing a session left on Xiaomi's hosted model with no sign-in before its first prompt (`acp/no_model_provider.py`) |
+| `acp/client_antigravity.py` | Google Antigravity checks on an `AcpClient` session: the verified-release pin at the handshake and its permission-mode checks |
+| `acp/client_copilot.py` | GitHub Copilot CLI permission handling: the edit-target seed and its restore, the MCP-identity confirmation against the permission frame, and the handshake refusal of an unverified release |
+| `acp/client_native_children.py` | Claude Code's native subagents on an `AcpClient` session (H16): the `subagent_update` announcements and the child session's re-addressed frames |
+| `acp/client_claude_seed.py` | the `ClaudeAcpClient` session's `settings.local.json` seed: render, create, adopt, re-seed, share and retract |
+| `acp/client_seed_ownership.py` | proving and handing back Crew's ownership of the seed on disk, bound on `ClaudeAcpClient`: bounded no-follow reads, move-aside and restore, settle, discard and release |
 | `acp/client_model_selection.py` | the session's model: advertised list and entitlement re-probe, served-default correction, `set_model`, the config-option push ladder (`_push_model_via_effort_split`, `_is_config_value_rejection`) and effort levels |
-| `acp/client_permissions.py` | permission requests and in-band tool restrictions: the session-id ownership check, refusal of requests this client cannot answer, the permission event, approve and reject, the auto-approve identity gate, zero-tool and spec-disabled refusals, identity-drift refusals, the pi, DeepSeek and goose-mode tripwires and the routing read-back |
+| `acp/client_permissions.py` | permission requests and in-band tool restrictions: the session-id ownership check, refusal of requests this client cannot answer, the permission event, approve and reject, the auto-approve identity gate, zero-tool and spec-disabled refusals, identity-drift refusals, the pi and DeepSeek tripwires and the dispatch to a client class's own mode tripwire, the unasked-call tripwire MiMo Code and Antigravity arm at spawn and the routing read-back |
+| `acp/client_goose.py` | `GooseAcpClient`, the `AcpClient` subclass a goose session is built as, binding the owner below |
+| `acp/client_goose_session.py` | the goose session contract `GooseAcpClient` binds: the permission-mode read-back off the `session/new` and `session/load` answers, the mid-session mode tripwire, the note of a goose release outside the verified range, and the session's MCP array |
 | `acp/client_elicitation.py` | an MCP server's elicitation on this client: the parse-or-decline of a request on either wire, the decline without a consumer or on a text-only prompt API, `answer_elicitation` with its form validation, and the cancel of what is still pending at a turn boundary (see *MCP elicitation*) |
 | `acp/client_mcp_array.py` | the session's `mcpServers` array: member mounts, pooled broker stubs, per-harness translations, the pi handoff, the tool-gate verdict that withholds Crew control-plane servers from unrouted sessions, the roster retained for spec-title identity, pruning of servers that cannot start, the MCP registration report and the spec's zero-tools answer |
 | `acp/client_transport.py` | JSON-RPC over the child's stdio: request ids, bounded request and response writes, frame reads, waiting for a response while deferring other frames, draining notifications, and the idle reader between turns with its stdout claims |
 | `acp/client_tool_events.py` | tool-call frames: text chunk, tool call, update and refinement extraction with their provenance caches, the ACP-layer SEL audit record, the Pre/PostToolUse hook fires and the tool results read back from kiro-cli's session JSONL |
-| `acp/client_usage.py` | usage, metadata and compaction frames: usage and prompt-token updates, Claude plan rate-limit state, context-window metadata, claude and codex inline compaction and `wait_for_compaction` |
+| `acp/client_usage.py` | usage, metadata and compaction frames: usage and prompt-token updates, Claude plan rate-limit state, context-window metadata, codex inline compaction and `wait_for_compaction` (claude's is in `acp/client_claude_turn.py`) |
 | `acp/client_turn_control.py` | a turn controlled from outside it: kiro, claude, goose and opencode steers, cancel, slash commands and the turn-state queries callers poll |
-| `acp/client_start.py` | the session start: the spawn (kiro-cli's own arm, and every other host's plan through the launch tail both drivers share), the `initialize` handshake and its params, new, loaded, forked and substituted sessions, and `ensure_ready` |
-| `acp/client_turn.py` | the turn loop: sending the prompt, `_prompt_loop`, reading the prompt response, dispatching and processing frames, `send_message`, `send_message_stream`, `stream_events` and `stream_unsolicited`, the tool-interrupted marker, OpenCode's deferred shell permission, the parked-permission argument race and its terminal flushes, and the liveness consult |
+| `acp/client_start.py` | the session start: the spawn (kiro-cli's own arm, and every other host's plan through the launch tail both drivers share) and the name of its systemd scope, the scope admission wait before `initialize` (`_admit_scope`, with its helpers in `acp/scope_admission.py`), the `initialize` handshake and its params, new, loaded, forked and substituted sessions, and `ensure_ready` |
+| `acp/client_turn.py` | the turn loop: sending the prompt, `_prompt_loop`, reading the prompt response, dispatching and processing frames, `send_message`, `send_message_stream`, `stream_events` and `stream_unsolicited`, the tool-interrupted marker, OpenCode's and MiMo Code's deferred shell permission and the liveness consult |
 | `acp/client_new_conversation.py` | a fresh conversation on the live process: `new_conversation` for a member of `ACP_BACKENDS_CLIENT_NEW_CONVERSATION` (claude) closes the old session and sets a new one up as a cold start does (see claude-code-provider, *A fresh conversation on the live adapter*) |
 | `acp/disposed_session.py` | not a member owner: the per-harness texts that mean a session's backend was disposed in a live process, and the two answers `_prompt_loop` takes from it (see *A session the harness disposed*) |
 | `acp/claude_background_calls.py` | not a member owner: on the claude backend, the `incomplete_tool_call` prompt error that names only background agents' calls, found in the session's subagent transcripts, which `_prompt_loop` ends as `end_turn` (see claude-code-provider, *A turn that ends while background agents' calls run*) |
+| `acp/plan_checklist.py` | not a member owner: on a backend in `ACP_BACKENDS_PLAN_CHECKLIST` (claude), the `plan` update read as a read-only checklist (see *Claude's checklist, notices and mode changes*) |
+| `acp/compaction_summary.py` | not a member owner: on a backend in `ACP_BACKENDS_COMPACTION_SUMMARY` (claude), a native compaction's summary, the `completed` event's title (see *Native adapter compaction lifecycle*) |
+| `acp/raw_sdk_tasks.py` | not a member owner: on a backend in `ACP_BACKENDS_RAW_SDK_TASKS` (claude), Claude Code's `_claude/sdkMessage` task and retry messages, which `_read_message` reads into `AcpClient._raw_sdk` (`take`) and returns to no caller, so they move no activity clock or deadline; only a dashboard chat turn draws what they made, Workflow cards through `acp/raw_sdk_workflow_cards.py` (see claude-code-provider, *Claude Code's background tasks, Workflow agents and retries*) |
+| `acp/harness_notices.py` | not a member owner: on a backend in `ACP_BACKENDS_HARNESS_NOTICES` (claude), a `notice` and a mode-changing `current_mode_update` read as notices (see *Claude's checklist, notices and mode changes*) |
+| `acp/read_path_arg.py` | not a member owner: on a backend in `ACP_BACKENDS_READ_PATH_ARG` (claude), the argument a `read` call names its file in (`file_path`, set as `AcpEvent.read_path_arg`), for the row's image thumbnails (see claude-code-provider, *Images Claude reads*) |
 | `acp/relaunch_reload.py` | not a member owner: relaunching a live client's process and loading the same session in it, and the MCP mark a relaunch-reload harness applies at its next turn boundary (see *An MCP change applied by relaunch*) |
 | `acp/client_class.py` | the class statement: the constructor, the properties, the class defaults, the member table that binds every owner's members, and the members that stay class-resident |
 | `acp/client_lifecycle.py` | the child after it is spawned: the stderr drain, process-tree tracking, kill, failed-start classification, state reset, the workspace and sandbox discards, re-binding a live process, and shutdown |
@@ -77,16 +135,17 @@ through it reaches every owner binding the same object (`kiro_crew._facade_mirro
 The class statement sets `__module__ = "kiro_crew.acp.client"`, so reprs, pickles and
 `typing.get_type_hints` name the facade, and `acp/client.py` re-exports it:
 `kiro_crew.acp.client.AcpClient` is the same class object, and a patch of it reaches
-the class's own code. The class keeps the three seed static methods that read the
-`AcpClient` global (`_settings_path_holds`, `_claim_pathname_if_ours`,
-`_restore_aside_without_clobber`) and `is_process_alive` (the pid-reader ratchet counts
-its name). The class homes of `AcpRuntime` and `AcpSessionHandle` are below. `acp/client.py`
-keeps `_mise_which`, `_resolve_ssh_auth_sock` and `_resolve_spawn_env` (the spawn audit,
-the subprocess-encoding baseline and the cross-platform gate key them on this path) and
-the compatibility facade. The session start reads `_resolve_spawn_env` as a global of
-its own module, which `acp/client.py` fills in right after defining it, because an
-owner never imports the facade; a patch through `kiro_crew.acp.client` reaches it
-through the mirror.
+the class's own code. The class keeps `is_process_alive` (the pid-reader ratchet counts
+its name). `ClaudeAcpClient` keeps the three seed static methods that read the `ClaudeAcpClient`
+global (`_settings_path_holds`, `_claim_pathname_if_ours`,
+`_restore_aside_without_clobber`). The class homes of `AcpRuntime` and `AcpSessionHandle` are below. `acp/client.py`
+keeps `_mise_which` (the spawn audit keys it on this path) and the compatibility facade.
+`_resolve_ssh_auth_sock` and `_resolve_spawn_env` live in `acp/client_spawn_env.py`, and
+`acp/client.py` re-exports both. The session start imports `_resolve_spawn_env` from that
+owner, so it is bound in a process that never imports the facade, and an owner still
+never imports the facade; a patch through `kiro_crew.acp.client` reaches both readers
+through the mirror. No owner declares a name for the facade to fill, and the facade
+assigns no attribute of another module (`test_client_bindings.py` scans for both).
 
 `AcpSessionHandle`'s behaviour lives in `acp/session_handle_*.py` owner modules the
 same way, one responsibility each. A member's body is a module-level function there whose
@@ -113,17 +172,20 @@ inventory, the binding, the reach and the import inventory.
 
 | Session-handle owner | Owns |
 |---|---|
+| `acp/session_handle_agent_turns.py` | turns the agent starts on its own after the dashboard's turn ended (a background command's task notification, a background agent's permission request), told to the handle by its queue (`AgentTurnQueue`) |
+| `acp/session_handle_harness_surfaces.py` | the claude-agent-acp surfaces a shared-runtime session shows: adapter notices, mode changes and the `plan` checklist, read through the same readers `AcpClient` uses |
 | `acp/session_handle_runtime_contract.py` | the contract between a handle and its runtime: the `AcpRuntimeError` family (`AcpRuntimeDead`, `AcpRequestTimeout`, ...) and `AcpRuntimeProtocol`, the interface the handle needs from `AcpRuntime` |
 | `acp/session_handle_watchdog.py` | the per-session stale/stall watchdog: `WatchdogSettings` and `_load_watchdog_settings`, the turn park clocks, the liveness-oracle consult, the WORKING deferral log and metric, the stalled-tool end and the input-wait status |
 | `acp/session_handle_tool_silence.py` | the per-call silence timer: each dispatched call's class, the frames and heartbeats that restart it, the calls a native sub-agent has open, which hold its parent's sub-agent call, the model's next step that retires a call's timer, a sub-agent call whose sub-agent the session cannot see, a Kiro Crew call on a handle no keepalive reaches, and the call past its bound |
 | `acp/session_handle_mcp.py` | the session's MCP servers: the launch roster the liveness oracle attributes a tool by (`mcp_launch_roster`, `record_mcp_launches`), the init drain, the readiness wait, OAuth and sign-in offers, and the failed-server reattempt |
 | `acp/session_handle_kas.py` | what KAS speaks beyond ACP on a session: its hooks requests (list, session start, execute), the checkpoint rewind of an unanswered prompt (`discard_unanswered_prompt`), and its own session-update discriminants (mode, session info) |
 | `acp/session_handle_native_children.py` | harness-native child sessions (H16): the KAS sub-agent roster and child chunks, child-session bookkeeping, the resume refusal and the uncharged report |
-| `acp/session_handle_model_selection.py` | the session's model: the advertised list and its parsers (`parse_advertised_models`, `models_from_config_options`, ...), its storage with the session config and read-path revalidation, mode, model and effort selection through the backend's own verbs, and the served-default backfill |
+| `acp/session_handle_claude_children.py` | Claude Code's Agent-tool children on a shared-runtime session: the child frames the runtime's reader routes to the announcing session (`runtime_frame_accounting._note_announced_child`), read on the handle |
+| `acp/session_handle_model_selection.py` | the session's model: the advertised list and its parsers (`parse_advertised_models`, `models_from_config_options`, ...), its storage with the session config and read-path revalidation, mode, model and effort selection through the backend's own verbs, the served-default backfill, and `apply_configured_model`, the one function that puts a starting session on its configured model (a runtime's own first session and a sub-agent's session on its parent's runtime both call it) |
 | `acp/session_handle_steering.py` | steering a live turn: `steer`, the codex steering-request protocol, settling abandoned answers, and the injected, proven and denied steer bookkeeping the dispatch loop reads |
 | `acp/session_handle_lifecycle.py` | the session outside its turn loop: awaited control requests and slash commands, cancel, death attribution, `destroy` and transcript cleanup |
 | `acp/session_handle_compaction.py` | compaction on every backend (`compact`, the KAS compaction verb, codex and claude inline compaction, `wait_for_compaction`) and the usage and metadata frames it is measured by |
-| `acp/session_handle_permissions.py` | permission requests and in-band refusals: session-id ownership checks, refusal of frames this handle cannot answer, the permission event, approve and reject, the spec-disabled deny and tripwire, the unidentifiable, unreadable and unretained MCP identity refusals, the reject audit (`_audit_handle_reject`) and session permission routing |
+| `acp/session_handle_permissions.py` | permission requests and in-band refusals: session-id ownership checks, refusal of frames this handle cannot answer, the permission event, approve and reject, the zero-tool deny and its session-start notice, the spec-disabled deny and tripwire, the unidentifiable, unreadable and unretained MCP identity refusals, the reject audit (`_audit_handle_reject`) and session permission routing |
 | `acp/session_handle_elicitation.py` | an MCP server's elicitation on the multiplexed handle: the same parse-or-decline, consumer gate, `answer_elicitation` and pending cancel as `client_elicitation.py`, over the shared runtime's `send_response` |
 | `acp/session_handle_updates.py` | `session/update` frames as `AcpEvent` values: tool calls and the per-tool-call caches they keep, child-tool frames, structured status frames, usage and Claude plan rate-limit state |
 | `acp/session_handle_turn.py` | one turn end to end: `prompt`, `stream_command`, the per-turn reset and pre-turn drain in `_run_turn`, the abandoned-turn close and `wait_turn_done` |
@@ -184,7 +246,7 @@ names its responsibility, bound in the class under that owner's header.
 | Runtime owner | Owns |
 |---|---|
 | `acp/runtime_tree_kill.py` | the runtime's process tree and its teardown: proving the root is still the process it spawned, recording its descendants, signalling the tree, and `kill` with its reap and the release of what the process held, the root's stdin pipe included |
-| `acp/runtime_spawn_launch.py` | launching the child and making it a runtime: the harness spawn plan and the spawn agent's projected spec, the sandboxed launch tail (`_launch_tools`, the retrying spawn factory, the private-state seed), the `initialize` handshake with the client capabilities it declares, and the failed-start guard that reaps what a broken start left |
+| `acp/runtime_spawn_launch.py` | launching the child and making it a runtime: the harness spawn plan and the spawn agent's projected spec, the sandboxed launch tail (`_launch_tools`, the retrying spawn factory, the private-state seed), the systemd scope admission wait before `initialize` (`_admit_scope`, with its helpers in `acp/scope_admission.py`), the `initialize` handshake with the client capabilities it declares, and the failed-start guard that reaps what a broken start left |
 | `acp/runtime_spawn_entry.py` | `spawn` under the cold-start admission, the one re-derive retry after a stale spawn spec, and the revive of a runtime whose start failed |
 | `acp/runtime_session_setup.py` | what `session/new` and `session/load` are built from and checked against: the working directory, the MCP server array (the mirrored projection, the stub session, the pooled and unpooled control planes, the member panel), KAS custom agents, the derived-spec and member-projection checks, the unresolved-reference guard, the session-open mount check, the start budget and the copy of the native launch sources |
 | `acp/runtime_session_create.py` | `session/new` end to end: `create_session`, the collector hand-off of a start that outlives its budget and the late-session teardown, the finish every answered start shares, and the entitlement probe session |
@@ -196,6 +258,8 @@ names its responsibility, bound in the class under that owner's header.
 | `acp/runtime_host_requests.py` | requests the agent sends this host that no session turn answers: permission requests for unregistered sessions (bounded off-loop answers and their audit), the host credential callback, MCP sign-in and re-attempt, the consent URL, the engine's MCP secret store (`_kiro/secret/*`), and ownerless requests |
 | `acp/runtime_frame_accounting.py` | what the reader drops or truncates, counted instead of logged per frame: the backend subagent roster and its overflow episodes, whether a roster child's frames reach a session (`routes_roster_children_to`) and how many frames naming a session reached none (`unrouted_child_frames`), and the unroutable-frame drop summaries |
 | `acp/runtime_reader_loop.py` | the single stdout reader: routing every frame by id and sessionId, the host's notification aliases, oversize-frame recovery, and the error an awaited request fails with |
+| `acp/frame_payload_sharing.py` | `RepeatedPayloads`: before a frame is queued for a session, the tool, prompt and resource lists of a `_kiro/mcp/status` entry and the `configOptions` of a `config_option_update` are pointed at an equal list the runtime already holds |
+| `acp/runtime_remote_workspace.py` | a remote session's workspace: built-in file and shell tools giving way to its server, the cloud sandbox (`set_cloud_sandbox`) and the cloud resume hold (`hold_cloud_resume`) |
 | `acp/runtime_class.py` | the class statement: the constructor, the properties, the class constants, the field declarations, the binding block and the `_MEMBER_OWNERS` set it passes to `own_methods`; `acp/runtime.py` re-exports the class, which keeps that module as its `__module__` |
 
 `acp/_dispatch.py`, the dispatch parser both transports share, is a mirror facade over
@@ -424,8 +488,9 @@ off (a marker the rebuild has not yet removed, or a line someone wrote) and in a
 settings file in any state keeps the declaration native like any other non-stdio
 type, and the predicate reads the mode itself rather than trusting the
 declaration's place -- the `x-kirocrew` provenance
-marker the global-file sync stamps and the `x-kirocrew-derived` record the
-rebuild writes -- kiro-cli reads none of them as a setting. The way back the
+marker the global-file sync stamps, and the `x-kirocrew-derived` record and the
+`x-kirocrew-copied` stamp the rebuild writes -- kiro-cli reads none of them as a
+setting. The way back the
 verdict names is the dashboard's MCP tab only for a mute or a `disabledTools` in
 the global settings, the one file that tab writes; a restriction in the spec or
 the project's file is offered the edit that removes it there. The message repeats at most eight
@@ -524,8 +589,19 @@ covered), so neither file shows in the user's `git status`. A subfolder or a
 Crew run dir inside a repository is left alone, so per-run dirs never grow a
 repository's exclude list. Only missing lines are appended, the
 user's own lines are never rewritten, and a failed exclude write never blocks
-the overlay. A repository that already tracks `.kiro/settings/cli.json` still
-sees it modified: git's exclude list does not hide tracked files (known limit).
+the overlay. The append never leaves the git dir through a link: a linked
+`info` (a symlink, or a Windows junction, which `pathlib` does not report as a
+symlink; `platform_compat.is_link_or_junction`) is refused. On POSIX, `exclude`
+is opened with `platform_compat.open_create_or_existing`, `O_NOFOLLOW`, and
+`O_APPEND`, so concurrent external appends cannot be overwritten. On Windows,
+`platform_compat.win_open_no_reparse(..., append=True)` opens `exclude` with
+append-only access and refuses a reparse point at the name, so both platforms
+append atomically. On both platforms, the lines are written only when
+what was opened is a regular file with a single name, so a hardlinked `exclude`
+is left alone too. A user who links their own `exclude` on purpose therefore
+sees the overlay in `git status` instead. A repository that already tracks
+`.kiro/settings/cli.json` still sees it modified: git's exclude list does not
+hide tracked files (known limit).
 Crew records the original local inheritance key's presence and value in
 `kirocrew.skillDiscovery.previousInheritance`. Rollback restores that snapshot
 only while the native key still equals Crew's asserted `true`, removes Crew's
@@ -541,7 +617,14 @@ and the view content, so every spawn from that home that derives the same view
 an existing alias that already SAYS the same spec with this home's sidecar: the
 two are compared parsed, so a launcher that re-serializes every file in the
 agents directory does not force a rewrite of every alias under the shared lock,
-while every value, env values included, still counts. Each MCP server env value is in that
+while every value, env values included, still counts. A view this process already
+proved current is not read again while the stat fingerprints of the alias and its
+sidecar are unchanged and both files are older than 2 s (`_PROVED_CURRENT`, cleared
+whole at 4,096 entries). The fingerprint is device, inode, size, mtime and ctime;
+on Windows, where `st_ctime_ns` is creation time, it is device, file index, size
+and mtime. There a same-size in-place edit that puts the mtime back is seen only at
+the next ordinary change or gateway restart; Kiro Crew's own writes replace the file.
+Each MCP server env value is in that
 digest as a digest of its own, except the values of `volatile_env_keys()`: keys a
 launcher re-stamps with a per-launch nonce (default `AIM_CREDS_AGENT_INJECTION`,
 extended by `KIROCREW_SKILL_VIEW_VOLATILE_ENV`). Leaving those in would name a new
@@ -573,7 +656,7 @@ generated one-run key -- `subagent:<16 hex>` from `SubagentManager._mint_agent_i
 (eight hex on the shipped builds whose directories the sweep also recognises),
 `cron:<8 hex job>:<8 hex run>` from `build_cron_session_context`,
 `memory-consolidation:<store>:<32 hex>` from `llm_helpers.background_turn` (discards
-the key when the call ends), `judge:<uuid4 hex>` from `decisions/impl_llm.py`
+the key when the call, or the consolidation pass that reuses it, ends), `judge:<uuid4 hex>` from `decisions/impl_llm.py`
 (destroyed on return), `taskrunner:refine:<epoch ms>` from
 `dashboard/handlers/taskrunner.py`, `hook:default:<epoch s>-<token_hex(6)>` from
 `dashboard/handlers/hooks.py` (per-request default webhook key), or
@@ -616,6 +699,21 @@ that pid is not running), and never touches another home's or an unreadable one
 bounded discipline as agent scratch: links are refused, the no-follow descriptor
 must name a regular file no larger than 4 KiB, the home id must be 24 hex digits
 and the pid in the kernel range; any other shape keeps the directory.
+
+On the unbound (non-macOS) path, `_session_work_dir` re-checks a cwd whose name
+has a one-run shape just before `session/new` and `session/load`; any other cwd
+is passed through with no check and no thread hop. The provider marks its directory once,
+in `start()`, and its shutdown reclaim removes it, so a runtime started or
+resumed again for the same session after that reclaim (a failed resume that
+starts fresh, a killed runtime that respawns) would hand the peer a deleted cwd.
+A process spawn reports a missing cwd as `spawn <command> ENOENT`, so every
+managed MCP server would then fail naming a binary that exists. A missing
+directory whose name has a one-run shape and whose parent is the workspace root
+is re-created through `mark_run_dir`, with the same provenance `start()` writes,
+so the shutdown reclaim and the sweep treat it as before. A missing one-run-shaped
+cwd anywhere else is never created; it is logged. When managed MCP readiness
+still fails with ENOENT and the session's bound cwd is gone, the error names that
+cwd (`session_handle_mcp._missing_cwd_hint`).
 `AcpProvider.shutdown` removes a marked-by-flag directory only after its client
 positively confirms the root and every tracked child exited (`process_tree_confirmed_dead`),
 and when it holds only Crew's own residue (`.kiro/settings/` with `cli.json` and
@@ -903,8 +1001,14 @@ entry would pick the agent a resumed conversation runs as) and the file-tool
 write floor refuses. Only the views themselves go into the agents directory, because
 kiro-cli resolves `--agent <name>` there by name and knows no other directory;
 everything else there is a row in the IDE's drop-down. Builds before `v0.10.0` kept
-these side files in the agents directory; nothing reads, moves or removes them there,
-so such a build sharing the directory is unsupported. Each sidecar records the alias's
+these side files in the agents directory; nothing reads or moves them there, so such a
+build sharing the directory is unsupported. kiro-cli 3.1.0 loads every `.json` under
+the agents directory as an agent, dot-prefixed subdirectories included, so the boot
+drain removes the ledger and sidecars such a build left in
+`.kirocrew-skill-projection-metadata/` (`_remove_legacy_metadata_dir`): only regular
+files whose name and content prove Crew wrote them (a ledger of view names only, or a
+view-named sidecar carrying the managed marker), never through a link, and the
+directory once it is empty. Any other file there stays, and with it the directory. Each sidecar records the alias's
 exact byte digest AND the digest of its identity (the view the alias is named by,
 env values out), so a stale or replaced sidecar cannot authorize deletion of a
 different spec, while an alias another program merely re-serialized or
@@ -1150,9 +1254,10 @@ existing death summary is amended without changing its reason or stderr tail.
 `AcpSessionHandle.active_agent` records the mode named by session configuration,
 a completed mode handshake or an observed agent-switch event. A queued mode
 request clears that observation until confirmation. `AcpSessionProvider` exposes
-`loaded_capability_template` only for a live dedicated Kiro runtime whose active
-mode matches its launch template; shared handles provide no full-spec loading
-claim. Member generation and MCP-readiness checks belong to
+`loaded_capability_template` only for a live dedicated runtime: on Kiro or KAS
+when its active mode matches its launch template, on another backend the
+template its projection confirmed (`confirmed_projection_template`); shared
+handles provide no full-spec loading claim. Member generation and MCP-readiness checks belong to
 [session](session.md#member-capability-generations).
 
 The `member_context` flag captures native instruction sources so essential
@@ -1196,18 +1301,45 @@ auto-memory off (`CLAUDE_CODE_DISABLE_AUTO_MEMORY=1` in
 does not add a sandbox or promise control over every external provider's own
 on-disk session format or crash recovery.
 
+In the recorder's dict-key redaction, field-name keys such as `value` skip
+only authorization-type ancestors, including `Proxy-Authorization`; password
+and other credential ancestors still supply context, even alongside an
+authorization ancestor. Non-field-name keys keep the credential-context check.
+
 `AcpClient(acp_backend=...)` stores the id without validating it; the id is
 validated at config load (`_normalize_acp_backend`, harness-parity H3), and an
 unknown id fails later at the harness or launch lookup. The launch record comes
 from `agent_sdk/backends_launch.py`. Current ids are `""`
 (kiro-cli), `"kas"`, `"claude"`, `"codex"`, `"opencode"`, `"pi"`, `"goose"`,
-and `"deepseek"`; public-build selectability is a separate registry. The complete
-launch and host-capability table is in
-[agent-host-contract.md](agent-host-contract.md#column-meaning). Two launch paths
-need additional detail here:
+`"deepseek"`, `"copilot"`, `"antigravity"`, `"strands"` and `"mimocode"`; public-build selectability is a
+separate registry. The complete launch and host-capability table is in
+[agent-host-contract.md](agent-host-contract.md#column-meaning). The Kiro,
+Claude and Antigravity launches need additional detail here:
 
-- `""` (Kiro CLI): `kiro-cli acp --agent-engine v2 --agent <name>` (resolved by `_resolve_kiro_bin`). The engine is pinned, never left to kiro-cli's default, whenever the binary is the pinned install (`pin_kiro_cli`) and its `acp --help` lists `v2` for `--agent-engine` (`kiro_cli.kiro_acp_engine_args`, reusing `kas_relay_help`, cached per binary identity once a probe ran). An older kiro-cli without the flag, and a kiro-cli reached only through `PATH`, get the bare argv: the probe runs outside the sandbox, so it never runs a binary an agent could have planted in a `PATH` directory. Measured with `initialize`: 2.37.1 answers a bare `acp` on v2, 3.0.0 answers it on v3 (the `_meta.kiro.extensionMethods` block) although its help still says "v2 when neither is set", and `--agent-engine v2` gets v2 on both. A stored Kiro CLI pick leaves this launch only once this process confirmed the host's kiro-cli offers its v3 engine (`confirm_kiro_cli_offers_kas`) and while KAS is selectable — the gateway's KAS floor at boot, or a non-gateway spawn entry's `ensure_kiro_cli_kas_verdict` before its first spawn; then config load reads it as `"kas"` and it takes the launch below, because kiro-cli is retiring v2 and this launch's v2 projections (skill-view aliases, the `cli.json` overlay, re-filtered specs) are not read there ([harness-parity](harness-parity.md) H1). Per-session kiro settings are layered in via the workspace overlay `<work_dir>/.kiro/settings/cli.json` (written by `AcpProvider`, not the client): reasoning **effort** (`chat.modelDefaults`) and **MCP Tool Search** (`toolSearch.enabled` + activation thresholds from `agent.tool_search_min_pct` / `tool_search_min_tokens`, gated by `agent.tool_search`, default on) — see providers.md.
-- `"claude"` (`ACP_BACKEND_CLAUDE`): `claude-agent-acp` (resolved by `_resolve_claude_acp_bin` → `(list[str] | None, str)` (argv plus the augmented PATH actually searched)). Resolution order: `CLAUDE_AGENT_ACP_BIN` env var, then a **project-local copy** (`_resolve_vendored_claude_acp` — `<node_modules>/@agentclientprotocol/claude-agent-acp/dist/index.js` found under the roots `_vendored_acp_roots` returns: the package's optional `_vendor/node_modules` copy and `$KIROCREW_PROJECT_DIR/node_modules`; needs no global npm install or network), then `mise which claude-agent-acp` (respects MISE_DATA_DIR and all mise config), then a direct glob under mise's Node installs dir (`_mise_node_installs_dir` — `<mise-data>/installs/node`, root from `env.mise_data_dir` so MISE_DATA_DIR / XDG_DATA_HOME are honoured), then augmented PATH (`env.augmented_path` — mise shims, `~/.npm-packages/bin`, `~/.volta/bin`, n's `~/n/bin` and `~/.n/bin` (every `env._NODE_MANAGER_DIRS` shim dir, where `npm i -g` under that manager lands), `/opt/homebrew/bin`, plus EVERY per-version manager bin dir via `env.node_all_bin_dirs` (mise/asdf/nvm/fnm, all installed versions — a global npm binary can live under any of them), so a non-login launchd/systemd gateway also finds globally-installed binaries; an operator's `KIROCREW_NODE_BIN_DIR` leads every one of these, so an adapter installed under that Node runs on it ([mcp](../../architecture/mcp.md))). Nothing vendors the adapter into a build; `install.sh` provisions it with `npm install -g @agentclientprotocol/claude-agent-acp`. `_resolve_vendored_claude_acp` is the claude spelling of the ONE project-local check shared by the three Node adapter resolvers (`_vendored_adapter_entry`; codex-acp and pi-acp call it with their own entry and marker): a copy is accepted only when the adapter's dependency marker `@agentclientprotocol/sdk` is reachable the way Node resolves a bare import from the entry script's **real path** (`os.path.realpath`, then `node_modules` directories walked upward from there -- `_node_module_search_dirs`). An ordinary `npm install` satisfies that at the hoisted root; a `file:` / `npm link` install is a symlink whose dependencies sit under the link target's own `node_modules`, which the real-path walk reaches, so a linked adapter is accepted rather than falling through to the global copy on PATH. An entry whose dependency is reachable nowhere is still skipped in favour of the next candidate instead of being spawned and crashed, and the skip is logged once with the entry, the dependency and the real location, so the fall-through is never silent. For scripts under mise installs, returns `[node_binary, script_path]` to bypass `#!/usr/bin/env node` shebang resolution which fails in non-interactive daemon contexts. For standalone binaries, returns `[binary_path]`. Pre-spawn the client writes `<work_dir>/.claude/settings.local.json` (with `permissions.defaultMode` only when the session requested a mode), so a session that requested none starts in the mode the user's own settings name. In `default` the adapter routes every tool decision its own rules and defaults do not settle back to Kiro Crew via `session/request_permission`. `_pin_claude_starting_mode` moves an `auto` or `bypassPermissions` start to `default` before the first prompt on the exclusion path and on a Side Chat session; with `KIROCREW_CC_PIN_INHERITED_MODE` on (off by default) it does the same on every session that carries Crew's MCP array and requested no mode, on an adapter at or above `CLAUDE_ACP_SETTING_SOURCES_MIN_VERSION`. This makes claude-agent-acp participate in the same approve / trust_reads / trust / yolo protocol as kiro-cli — dashboard, subagents, channel agents, cron, and heartbeat all share the path. Kiro Crew still enforces per-tool security via `HooksConfig.auto_deny_tools` (evaluated by `HookManager.on_tool_call` in `hooks.py`) on every `session/request_permission` event. `CLAUDE_CONFIG_DIR` (an isolated config root, distinct from the project-scope `<work_dir>/.claude/settings.local.json` the client writes itself) is **not** set by this core: the launch tail (`launch.launch`) merges a caller's `extra_env` into the child environment, so an edition can point the adapter's `SettingsManager` and the SDK at a seeded root, but with nothing supplied they read the user's global `~/.claude` — which is a live gate-bypass hazard for inherited `permissions.allow` entries, recorded as a known gap in claude-code-provider.md. The env also carries `CLAUDE_CODE_EXECUTABLE` (claude backend only, set by the Claude adapter's `apply_spawn_env` when unset): the adapter delegates the model turn to `@anthropic-ai/claude-agent-sdk`, which needs a per-platform native Claude binary (~250 MB each) shipped as npm `optionalDependencies` that the website install omits — so the vendored closure does **not** include it and the SDK fails `session/new` with `Claude native binary not found for <platform>`. The SDK does **not** search PATH for `claude` itself (so the host merely having the external agent CLI installed is not enough), and bundling a quarter-GB binary per platform is not viable; instead `_resolve_claude_code_executable` finds an existing `claude` (`CLAUDE_CODE_EXECUTABLE` override → `mise which claude` → augmented PATH incl. `~/.toolbox/bin`, where a managed distribution may ship the external agent CLI) and the adapter forwards it to the SDK as `pathToClaudeCodeExecutable` (no version check). If none is found the var is left unset (with a warning) so the adapter's native-binary error surfaces rather than a guessed bad path; an explicit operator-set value always wins.
+- `""` (Kiro CLI): `kiro-cli acp --agent-engine v2 --agent <name>` (resolved by `_resolve_kiro_bin`). The engine is pinned, never left to kiro-cli's default, whenever the binary is the pinned install (`pin_kiro_cli`) and its `acp --help` lists `v2` for `--agent-engine` (`kiro_cli.kiro_acp_engine_args`, reusing `kas_relay_help`, cached per binary identity once a probe ran). An older kiro-cli without the flag, and a kiro-cli reached only through `PATH`, get the bare argv: the `acp --help` probe is made only of the pinned install (inside the sandbox at the configured tier, `kiro_cli._sandboxed_probe`), so a `PATH` file an agent could have planted is never run for it. The Tool Search gate's read of a `PATH`-only kiro-cli is its `--version`, and that runs inside the strict sandbox or not at all (`kiro_cli_path_probe`, through `kiro_prerequisite._run_process` in strict mode with `require_crew_sandbox`), so it has no more reach than the session's own launch of the file. Measured with `initialize`: 2.37.1 answers a bare `acp` on v2, 3.0.0 answers it on v3 (the `_meta.kiro.extensionMethods` block) although its help still says "v2 when neither is set", and `--agent-engine v2` gets v2 on both. A stored Kiro CLI pick leaves this launch only once this process confirmed the host's kiro-cli offers its v3 engine (`confirm_kiro_cli_offers_kas`) and while KAS is selectable — the gateway's KAS floor at boot, or a non-gateway spawn entry's `ensure_kiro_cli_kas_verdict` before its first spawn; then config load reads it as `"kas"` and it takes the launch below, because kiro-cli is retiring v2 and this launch's v2 projections (skill-view aliases, the `cli.json` overlay, re-filtered specs) are not read there ([harness-parity](harness-parity.md) H1). Per-session kiro settings are layered in via the workspace overlay `<work_dir>/.kiro/settings/cli.json` (written by `AcpProvider`, not the client): reasoning **effort** (`chat.modelDefaults`) and **MCP Tool Search** (`toolSearch.enabled` + activation thresholds from `agent.tool_search_min_pct` / `tool_search_min_tokens`, gated by `agent.tool_search`, default on) — see providers.md.
+- `"claude"` (`ACP_BACKEND_CLAUDE`): `claude-agent-acp` (resolved by `_resolve_claude_acp_bin` → `(list[str] | None, str)` (argv plus the augmented PATH actually searched)). Resolution order: `CLAUDE_AGENT_ACP_BIN` env var, then a **project-local copy** (`_resolve_vendored_claude_acp` — `<node_modules>/@agentclientprotocol/claude-agent-acp/dist/index.js` found under the roots `_vendored_acp_roots` returns: the package's optional `_vendor/node_modules` copy and `$KIROCREW_PROJECT_DIR/node_modules`; needs no global npm install or network), then `mise which claude-agent-acp` (respects MISE_DATA_DIR and all mise config), then a direct glob under mise's Node installs dir (`_mise_node_installs_dir` — `<mise-data>/installs/node`, root from `env.mise_data_dir` so MISE_DATA_DIR / XDG_DATA_HOME are honoured), then augmented PATH (`env.augmented_path` — mise shims, `~/.npm-packages/bin`, `~/.volta/bin`, n's `~/n/bin` and `~/.n/bin` (every `env._NODE_MANAGER_DIRS` shim dir, where `npm i -g` under that manager lands), `/opt/homebrew/bin`, plus EVERY per-version manager bin dir via `env.node_all_bin_dirs` (mise/asdf/nvm/fnm, all installed versions — a global npm binary can live under any of them), so a non-login launchd/systemd gateway also finds globally-installed binaries; an operator's `KIROCREW_NODE_BIN_DIR` leads every one of these, so an adapter installed under that Node runs on it ([mcp](../../architecture/mcp.md))). Nothing vendors the adapter into a build; `install.sh` provisions it with `npm install -g @agentclientprotocol/claude-agent-acp`. `_resolve_vendored_claude_acp` is the claude spelling of the ONE project-local check shared by the three Node adapter resolvers (`_vendored_adapter_entry`; codex-acp and pi-acp call it with their own entry and marker): a copy is accepted only when the adapter's dependency marker `@agentclientprotocol/sdk` is reachable the way Node resolves a bare import from the entry script's **real path** (`os.path.realpath`, then `node_modules` directories walked upward from there -- `_node_module_search_dirs`). An ordinary `npm install` satisfies that at the hoisted root; a `file:` / `npm link` install is a symlink whose dependencies sit under the link target's own `node_modules`, which the real-path walk reaches, so a linked adapter is accepted rather than falling through to the global copy on PATH. An entry whose dependency is reachable nowhere is still skipped in favour of the next candidate instead of being spawned and crashed, and the skip is logged once with the entry, the dependency and the real location, so the fall-through is never silent. For scripts under mise installs, returns `[node, script]` (the interpreter from `_resolve_node_for_script`) to bypass `#!/usr/bin/env node` shebang resolution which fails in non-interactive daemon contexts. For standalone binaries, returns a one-element list holding the binary's path; an executable npm bin is returned alone too and runs as-is, its `#!/usr/bin/env node` picking the Node, and when that shebang finds no `node` on the child's PATH the spawn refuses the launch with a message naming Node.js (`_refuse_claude_without_node`, [claude-code-provider](claude-code-provider.md)). Pre-spawn the client writes `<work_dir>/.claude/settings.local.json` (with `permissions.defaultMode` only when the session requested a mode), so a session that requested none starts in the mode the user's own settings name. In `default` the adapter routes every tool decision its own rules and defaults do not settle back to Kiro Crew via `session/request_permission`. `_pin_claude_starting_mode` moves an `auto` or `bypassPermissions` start to `default` before the first prompt on the exclusion path and on a Side Chat session; with `KIROCREW_CC_PIN_INHERITED_MODE` on (off by default) it does the same on every session that carries Crew's MCP array and requested no mode, on an adapter at or above `CLAUDE_ACP_SETTING_SOURCES_MIN_VERSION`. This makes claude-agent-acp participate in the same approve / trust_reads / trust / yolo protocol as kiro-cli — dashboard, subagents, channel agents, cron, and heartbeat all share the path. Kiro Crew still enforces per-tool security via `HooksConfig.auto_deny_tools` (evaluated by `HookManager.on_tool_call` in `hook_runtime/hook_manager.py`) on every `session/request_permission` event. `CLAUDE_CONFIG_DIR` (an isolated config root, distinct from the project-scope `<work_dir>/.claude/settings.local.json` the client writes itself) is **not** set by this core: the launch tail (`launch.launch`) merges a caller's `extra_env` into the child environment, so an edition can point the adapter's `SettingsManager` and the SDK at a seeded root, but with nothing supplied they read the user's global `~/.claude` — which is a live gate-bypass hazard for inherited `permissions.allow` entries, recorded as a known gap in claude-code-provider.md. The env also carries `CLAUDE_CODE_EXECUTABLE` (claude backend only, set by the Claude adapter's `apply_spawn_env` when unset): the adapter delegates the model turn to `@anthropic-ai/claude-agent-sdk`, which needs a per-platform native Claude binary (~250 MB each) shipped as npm `optionalDependencies` that the website install omits — so the vendored closure does **not** include it and the SDK fails `session/new` with `Claude native binary not found for <platform>`. The SDK does **not** search PATH for `claude` itself (so the host merely having the external agent CLI installed is not enough), and bundling a quarter-GB binary per platform is not viable; instead `_resolve_claude_code_executable` finds an existing `claude` (`CLAUDE_CODE_EXECUTABLE` override → `mise which claude` → augmented PATH incl. `~/.toolbox/bin`, where a managed distribution may ship the external agent CLI) and the adapter forwards it to the SDK as `pathToClaudeCodeExecutable` (no version check). If none is found the var is left unset so the adapter's native-binary error surfaces rather than a guessed bad path. The warning is skipped when the SDK's own per-platform package (`@anthropic-ai/claude-agent-sdk-<platform>-<arch>[-musl]`) holds a `claude` file (`_sdk_bundles_native_binary`, which walks up from the adapter's entry script the way Node resolves it, starting from the script an npm Windows shim launches when the cached argv is that shim); otherwise it names the coming failure. An explicit operator-set value always wins.
+- `"antigravity"` (`ACP_BACKEND_ANTIGRAVITY`): the ACP Registry's standalone
+  `agy_acp_server` runtime, launched with its sibling `localharness_external`
+  helper. `ANTIGRAVITY_ACP_BIN` may name the main executable and
+  `ANTIGRAVITY_HARNESS_PATH` the helper; otherwise Crew resolves them through
+  mise, PATH and the sibling directory, treating the pair as one install. The
+  server is pinned to the verified `1.4.4` release: the handshake refuses any other
+  version. The refusal text and the backend card's install command both carry
+  `ANTIGRAVITY_INSTALL_HINT`, which says that Kiro Crew verifies `1.4.4` only and
+  refuses other versions; the card's sign-in caveat (`sign_in_remedy` in
+  `agent_sdk/host_auth.py`) says it too, so an installed card shows it. The child always receives the resolved helper in
+  `ANTIGRAVITY_HARNESS_PATH`. Crew writes
+  `mode=default` before the first prompt and refuses `auto_edit` or `yolo`. The
+  spawn arms the completed-unasked tripwire (`_unasked_shell_tripwire`,
+  `AcpClient._tripwire_pi_gate`): a call that completes with no permission request
+  stops the harness unless it is one of the read-only built-ins in Antigravity's
+  `HARNESS_UNASKED_TOOL_IDS` row, named from the `Running <name>` title 1.4.4 gives
+  an unasked read. It is fail-closed, so any other unasked call, a read whose name
+  was not recorded included, ends the session after that call ran. Its
+  `configOptions` `model` select is the canonical id vocabulary; the separate
+  `thinking_level` select carries effort. The response's `models` rows combine the
+  two (for example `gemini-3.8-flash-high`), and that combined value is not a model
+  switch the runtime applies.
 
 When the Claude adapter is not found, the spawn error reports the augmented PATH
 captured by that resolution attempt. The failed result and its PATH are cached
@@ -1280,7 +1412,7 @@ cancelled caller still lets the worker settle).
 
 **Unknown server→client requests are answered, never dropped.** `session/request_permission` and the elicitation request (`elicitation/create`, and on KAS `_kiro/mcp/elicitation`; see *MCP elicitation*) are the inbound *requests* `AcpClient` implements. `AcpSessionHandle` serves three more, all KAS-specific: `_kiro/hooks/list`, `_kiro/hooks/sessionStart` and `_kiro/hooks/executeHook`, answered from `acp/kas_wire.py` (see agent-host-contract.md, which states the four gates `executeHook` passes before anything spawns). `_kiro/hooks/executeHook` is routed there only while hooks are announced in the handshake (`kas_wire.hooks_announced()`); `KAS_CLIENT_CAPABILITIES` announces none today, so it is answered `-32601`. They are matched in that handle's own dispatch loop, ahead of the shared classifier, precisely so the classifier keeps reporting them as unknown on the `AcpClient` path — which serves no hooks surface, and where naming an action no branch handles would leave the request unanswered instead of refused. Any other server→client request (method **and** id — e.g. `fs/read_text_file`, `terminal/create`) is classified by `_process_message` as `"server_request_unknown"`. Every prompt dispatch site (`send_message_stream`, `_dispatch_events`, `_read_prompt_response`) handles that action by calling `_reject_unknown_server_request`, which replies with a JSON-RPC `-32601` (`JSONRPC_METHOD_NOT_FOUND`, "Method not found") error via `_send_error`. Without this, JSON-RPC semantics leave the agent blocked forever on an unanswered request — the turn hangs. Notifications (method, no id) are unaffected and still classified `"skip"`.
 
-`PermissionOption` field names differ between backends — kiro-cli uses `id`/`label`, claude-agent-acp uses `optionId`/`name` (per the public ACP spec). `_build_permission_event` reads both and remembers the optionIds keyed by `kind` (`allow_once`/`allow_always`/`reject_once`/`reject_always`) on the request id — recording an entry when **either** an allow option (for `approve_tool`) **or** a reject option (for a clean `reject_tool`) was advertised. `approve_tool(request_id, *, always=False)` echoes the matching allow id back, so the host doesn't need to know whether it's talking to kiro (`"allow_once"`/`"allow_always"`) or claude-agent-acp (`"allow"`/`"allow_always"`). `reject_tool` prefers a **clean reject**: if a reject optionId was advertised it sends `outcome: "selected"` with that id. Both backends advertise one — claude-agent-acp as `{kind:"reject_once", optionId:"reject"}` (→ `behavior:"deny"`), kiro-cli as `{kind:"reject_once", optionId:"reject_once"}` — and the fallback to `outcome: "cancelled"` therefore only applies to a backend that advertises no reject option at all. The distinction is load-bearing, not cosmetic: a clean reject resolves the tool call to `status:"failed"` with kiro-cli's fixed content `"User denied tool execution"` and the turn continues to the next model-inference boundary (`stopReason: "end_turn"`), whereas `cancelled` ends the turn immediately with `stopReason: "refusal"` and no text — and drops any queued `_session/steer` as `AgentExecutionUserMessageCleared`. That is why the host's in-band deny notice (`_steer_policy_notice`) can only be folded in on the clean-reject path, and why `stopReason: "refusal"` is NOT by itself evidence of a model-side content refusal.
+`PermissionOption` field names differ between backends — kiro-cli uses `id`/`label`, claude-agent-acp uses `optionId`/`name` (per the public ACP spec). `_build_permission_event` reads both and remembers the optionIds keyed by `kind` (`allow_once`/`allow_always`/`reject_once`/`reject_always`) on the request id — recording an entry when **either** an allow option (for `approve_tool`) **or** a reject option (for a clean `reject_tool`) was advertised. `approve_tool(request_id, *, always=False)` echoes the matching allow id back, so the host doesn't need to know whether it's talking to kiro (`"allow_once"`/`"allow_always"`) or claude-agent-acp (`"allow-once"`/`"allow-with-updates"`). When no recorded id replaced the canonical `allow_once` / `allow_always` (nothing recorded for the request, or an allow-always downgraded to once), both transports' `approve_tool` answer with the id the request's own event says the frame offered for that kind instead (`offered_allow_id`, reading `AcpEvent.offered_allow`: an option's explicit `kind` first, a well-known id only when it has none): claude-agent-acp refuses any id it did not offer ("Permission option was not offered"). The kind asked for is the caller's decision after any downgrade to a one-call answer, never the literal's spelling (an explicit id the frame offered is read by the kind it was offered as, `asks_allow_always`, and a one-call reading of either wins), so a one-call option offered under the id `allow_always` is sent as the one-call answer, never re-read as the frame's allow-always. A literal is matched by its kind, never by its spelling, even when the frame offers an option under that exact id: an allow-always the frame did not offer goes out as its one-call allow, a one-call allow is never answered with an allow-always, and when the frame offers no allow of the kind asked for while the literal names one of its options of another kind (an `allow_once` id offered as allow-always), the request is refused with the frame's reject option and `approve_tool` returns `False`. A frame that classified no allow keeps the literal. `reject_tool` prefers a **clean reject**: if a reject optionId was advertised it sends `outcome: "selected"` with that id. Both backends advertise one — claude-agent-acp as `{kind:"reject_once", optionId:"reject"}` (→ `behavior:"deny"`), kiro-cli as `{kind:"reject_once", optionId:"reject_once"}` — and the fallback to `outcome: "cancelled"` therefore only applies to a backend that advertises no reject option at all. The distinction is load-bearing, not cosmetic: a clean reject resolves the tool call to `status:"failed"` with kiro-cli's fixed content `"User denied tool execution"` and the turn continues to the next model-inference boundary (`stopReason: "end_turn"`), whereas `cancelled` ends the turn immediately with `stopReason: "refusal"` and no text — and drops any queued `_session/steer` as `AgentExecutionUserMessageCleared`. That is why the host's in-band deny notice (`_steer_policy_notice`) can only be folded in on the clean-reject path, and why `stopReason: "refusal"` is NOT by itself evidence of a model-side content refusal.
 
 **Strands: classified from the gate envelope's owner, never from the card.**
 The Strands CLI asks only for Strands interrupts, so every tool call asks
@@ -1316,6 +1448,29 @@ shell-cache hit whose value is `False` sets `shell_classified=True` — it is a
 resolved non-shell call, not a cache miss — and a structured-params cache hit
 sets `raw_params_trusted=True`.
 
+**A reused `toolCallId` whose arguments contradict the cache is refused.** The id
+is model-authored, so a cached entry is evidence about the call that wrote it. When
+a permission request states its own arguments (`rawInput`, `input` or `params`,
+the first non-empty one) and they contradict the structured params cached for the
+same origin-scoped id (`_dispatch._args_name_another_call`: a non-dict on either
+side that is not equal, or a key both dicts carry with two different string
+values), neither side wins. `build_permission_event` builds the event from the
+request's own arguments with every cache read as a miss, so it carries no trust,
+and marks it `AcpEvent.tool_call_id_reused`. Every site that answers a permission
+request refuses that event before any other refusal, consumer, card or rule sees
+it: `AcpClient._refuse_reused_call_id` on the turn loop and on `_handle_permission`
+(whatever the session judges; SEL reason `tool_call_id_reused`, no host notice,
+like the identity-drift refusals beside it) and
+`AcpSessionHandle._refuse_reused_call_id` on the handle (SEL error
+`tool_call_id_reused`, host notice cause `reused_call_id`). Arguments that equal the
+cached ones, extend them with keys the cache lacks, or are absent keep the cached
+provenance, and so does a `command` that shell-splits to exactly one word, the
+cached command: codex-acp strips `bash -lc` off an approval's command but leaves a
+script that needed mixed quoting (an apostrophe in a double-quoted title, a heredoc
+body) quoted, and refusing it answered every such command `cancel` with no card,
+YOLO included (#44389). Not caught: arguments sharing no key with the cache, and a non-string
+value (a seeded path list); closing those needs a gateway-minted call id.
+
 Both transports use `_dispatch.select_tool_title`; the direct client imports
 it as `_select_tool_title`. A confirmed shell call prefers `rawInput.description`,
 then its command, then the SDK title. A sub-agent call identified by a non-blank
@@ -1340,7 +1495,7 @@ verified. The transport signal instead feeds the identity-only lane: the
 The same identity is what an identity-keyed grant matches for such a child —
 the hook gate's `auto_approve_tools` pattern (matched against
 `@server/tool` rendered from the identity, never the title, for an
-MCP-identified call) and app-own-server grant, reported as
+MCP-identified call) and the app-own-server and app-own-tools grants, reported as
 `ToolHookResult.identity_grant`, and the TrustDropdown's `approval_command`
 key — so the user's narrow allowance covers the child's call to that tool
 without a session-wide trust grant (`security.md` § Child-fidelity split).
@@ -1359,7 +1514,10 @@ One exception fills a shell-cache MISS from the permission request itself, and
 only on KAS (`build_permission_event(kas_consent_meta=True)`, set by both
 transports when the backend is KAS). A KAS sub-agent spawn's `tool_call` frame
 (`_meta.kiro.kind: "agent-subtask"`) is taken by
-`AcpSessionHandle._handle_kas_subagent` for the sub-agent roster and never
+`AcpSessionHandle._handle_kas_subagent` for the sub-agent roster (which also
+notes, for the gate, which sub-agent that tool call starts:
+`kas_engine_child_grants.note_start_frame`, security.md § KAS native sub-agent
+ceiling) and never
 reaches the shared parser, and its toolCallId is synthetic
 (`invoke_subagent_<id>`), so every cache misses and the request would reach
 `_unverifiable_shell` unclassified and be refused. The request carries the
@@ -1390,7 +1548,7 @@ alias mounts, grants and excludes what `use_subagent` does, and the ceiling neve
 sees a second spelling.
 
 **Crew-answered built-ins on KAS.** `kas_agents.to_client_custom_agent` records the
-shell/filesystem built-ins the spec grants (which the KAS policy keeps at `ask`) under
+shell/filesystem built-ins the spec grants (which the KAS policy keeps at `ask`), `code` aside, under
 `kas_permissions.CREW_ANSWERED_BUILTINS_KEY` on the projected entry.
 `_dispatch.attach_kas_custom_agents` drops every key in `CREW_ONLY_ENTRY_KEYS` from
 the wire copy, so the engine never sees it. `KasHarness.record_session_projection`
@@ -1398,10 +1556,20 @@ stores the active agent's set on `AcpSessionHandle.kas_crew_answered`
 (`kas_agents.projected_crew_answered`, exact id, no first-entry fallback), and a KAS
 mode switch replaces it by wire id (`switched_crew_answered`; a mode the batch does
 not carry answers empty). `session_handle_permissions._build_permission_event` copies
-it onto `AcpEvent.spec_granted_builtins` for a request on the handle's own session
-only; a child-routed request (`sub_session_id` set), a native KAS sub-agent's tool
+it onto `AcpEvent.spec_granted_builtins` for a request on the handle's own session,
+and for the tool call of a native KAS sub-agent that is the shipped
+`kirocrew-helper`, in a session whose registration mounted it
+(`_shipped_helper_mounted`): the only child the session's agent can start, or the
+one the engine names on that request as the helper at depth 1
+(`_child_is_the_shipped_helper`, `kas_wire.requesting_subagent`,
+`_stamp_parent_grants`, security.md § KAS native sub-agent
+ceiling), or one of the person's own agents the mount registered, named by the
+engine the same way, less the refs of MCP servers it does not share and of
+built-ins its own rules ask about (`_stamp_own_agent_grants`); a child-routed request (`sub_session_id` set), any other native KAS sub-agent's tool
 call (its scoped id is in `_native_child_tool_call_ids`, recorded from the
-`agentSubtaskId` frame, though it carries the parent's sessionId), a request naming
+`agentSubtaskId` frame, though it carries the parent's sessionId; or the engine
+names a sub-agent on the request, which is how a sub-agent's own dispatch of
+another is told), a request naming
 no tool call, and every other backend carry the empty set. The legacy per-session `AcpClient` sets nothing, so a KAS call there
 still prompts. The gate's `spec-builtin-grant` row is what reads it (security.md
 § KAS spec built-in grant). It never sets `is_shell` True, never overrides a
@@ -1414,7 +1582,12 @@ For a CHILD event, the identity lane only helps a consumer the handle actually
 delivers to: the session handle fail-closes every low-fidelity child permission
 request whose consumer never set `child_fidelity_aware`
 (`child_low_fidelity_unaware_consumer`), steering the `surface_policy` host
-notice before the reject. The dashboard runner and `kirocrew
+notice before the reject. That reject, like a child request the pre-turn drain
+rejects as stranded between turns, yields a `Blocked:` `EVENT_SUBAGENT_ACTIVITY` notice
+whose `auto_reject_reason` (`AUTO_REJECT_MISSING_SECURITY_CONTEXT` /
+`AUTO_REJECT_STRANDED_BETWEEN_TURNS`) and `title` (the bounded, redacted tool
+title) ride beside its unchanged English `text`; the dashboard turns them into a
+localized notice token, and every other consumer keeps reading `text`. The dashboard runner and `kirocrew
 chat` both opt in — the CLI qualifies because its approval path runs no
 content-matching auto-approve: hook gate, then the `_unverifiable_shell`
 fail-close, then an interactive prompt that shows only non-model-authored
@@ -1436,13 +1609,82 @@ false and consumers that need trusted arguments fail closed.
 
 OpenCode can send a shell permission request before the `tool_call_update` that
 contains its command. If the trusted cache identifies a shell call but has no
-command, the prompt loop selects OpenCode explicitly before calling
-`_defer_opencode_shell_permission` to wait at most two seconds for the next frame.
+command, the prompt loop asks the session's client class (`_defers_shell_permission`,
+set on `OpencodeAcpClient`) before calling its `_defer_shell_permission`
+to wait at most two seconds for the next frame.
 The method reorders only a same-session, same-call,
 in-progress `tool_call_update` with a nonempty command and no output, so the
 normal update handler fills the trusted cache before the permission is built.
 An unrelated or missing frame leaves the permission unchanged; the shell gate
 then denies it. The permission frame's inline `rawInput` never fills the cache.
+
+MiMo Code differs at the request itself: on 0.1.15 its shell tool asks
+`external_directory` and then `bash` with empty metadata, and the running
+`tool_call_update` that carries the command arrives separately, in either order
+(both in `mimocode/session-live.jsonl`).
+`_defer_mimocode_shell_permission` therefore keys on the request's category
+(`_MIMOCODE_COMMANDLESS_SHELL_ASKS`, read off `toolCall.title`) as well as on the
+trusted shell flag, waits at most `_MIMOCODE_PERMISSION_REFINEMENT_TIMEOUT` for the
+running update (`_is_mimocode_running_input`), and leaves `bash_delete`, which asks
+with `{command, deletes}` after `bash` was answered, to the dispatcher. When both
+categories ask for one call, the first reorders and the second finds the command
+cached. It shares no code with the OpenCode method.
+
+MiMo Code's sessions also carry an unasked-call tripwire. The launch seeds
+`permission: "ask"` and reads it back, but the harness's loopback listener can change
+the outcome from outside the read-back's sight: `POST /permission/skip-all` switches
+the instance to auto-allow, and `POST /permission/:id/reply` answers a pending
+request before Crew does. Neither route needs a credential. The launch therefore arms
+`_unasked_shell_tripwire`, and `_tripwire_pi_gate`
+stops the harness on two kinds of terminal frame. The first is a call that completed
+with no ask, unless the harness runs it without asking by design: a tool in the
+backend's `HARNESS_UNASKED_TOOL_IDS` row (`acp/harness_tool_names.py`; `actor`
+passes only when `mimocode_actor_asks_nothing` finds it starts no subagent). Its edit
+tools skip the ask under its memory tree (`askEditUnlessMemory`), where no governance
+rule sees the write, so the seed also sets `memory.disable_write` and the read-back
+refuses a session where it is not `true`; the harness's write guard then refuses that
+tree, and an unasked write anywhere trips. Under the seeded posture every other tool,
+MCP tools included, asks first. The second is any call that completed while Crew's
+answer to its ask was still outstanding. Crew's own answer leaves
+`_pi_gate_request_tool` before it is written, so it never trails the completion. On the same sessions an `always` answer is sent as
+`once`: a stored `always` would stop the harness asking, and the tripwire could not
+tell that from a switched-off posture. The tripwire acts after the call ran; what it
+guarantees is that the call is the last one.
+
+MiMo Code names an MCP call only by its fused `<server>_<tool>` title, on the
+`tool_call` and the permission frame alike, with no `_meta` identity, each half's
+characters outside `[A-Za-z0-9_-]` written as `_` (two outside the BMP). As on
+opencode, Crew names no `(server, tool)` pair and recovers no real name: the gate
+judges the fused title, `qualified_harness_tool_id` splits it into candidate
+`@server/tool` names for harness-id hooks (`_mimocode_mcp_splits`), governance's
+`mcp` scope is not asked, and a rule for `@ops/repo.delete` does not meet
+`ops_repo_delete`. A spec's per-tool denies are written into the harness's config
+under the fused id (`mimocode_tool_id`) and read back. A server switched off whole
+that the harness mounts from its own config (`HarnessReadBack.disabled_servers`) refuses
+the session at the read-back. On a host whose ceiling or any configured profile
+constrains `mcp` at all (`governance.mcp_scope_governed_now`), a session that would
+mount any server, Crew's array or the harness's own config, is refused after the
+read-back with a remedy naming the servers (`_mimocode_governed_mcp_issue`), and a
+running session asks again at every permission request and before every approval,
+because a ceiling can be installed mid-process (`_tripwire_mimocode_governed_mcp`,
+`approve_tool`). That config (`mimocode.json`, `.mimocode/`) is the only source of
+servers besides Crew's array: `MIMOCODE_DISABLE_CLAUDE_CODE_MCP` is pinned on every
+child (`_MIMOCODE_PINNED_ENV`), so Claude Code's `~/.claude.json` or a checkout's
+`.claude.json` cannot start a server the read-back never named.
+
+Two shared surfaces carry a MiMo Code row of their own. `agent.env` refuses the
+whole `MIMOCODE_*` namespace with the opencode one (`AGENT_ENV_DENIED_PREFIXES`,
+`config/sections_agent_env.py`): Crew hands the harness its config in
+`MIMOCODE_CONFIG_CONTENT`, and the namespace also holds the asking-posture
+switches, the credential relocation and a whole credential store
+(`MIMOCODE_AUTH_CONTENT`). And `build_permission_event` adds the canonical argument
+spelling beside the harness's own on this backend's permission events only
+(`harness_tool_names.HARNESS_PARAM_ALIASES`, 0.1.15: `notebook_path` as
+`file_path`, `patch_text` as `patchText`), so the security gates' path and patch
+readers stay unaware of the backend; the harness's key is kept, a canonical key
+already holding another value is given both as a list, and a non-string patch
+envelope is refused as unverifiable. Pinned by `test_acp_mimocode_backend.py` on the
+live `notebook_edit` capture.
 
 The host always sends one-shot approvals (`always=False`, the default). Kiro Crew — not the agent — owns the trust scope (`slot._trust`, `slot._trust_reads`, `slot._trusted_patterns`, `safety_override`, `channel.trusted`, parent session `approval_policy`). Per-call `session/request_permission` is required so Kiro Crew's PreToolUse hooks (`auto_deny_tools`, sensitive-path checks, credential redaction) fire on every tool invocation. The `always=True` path is reserved for a future "skip Kiro Crew hooks for this exact tool" feature; no caller passes it today.
 
@@ -1457,7 +1699,12 @@ unverifiable-shell refusal) or an id with no recorded event is answered with
 `reject_tool` and a `rejected_transport_floor` SEL row; a gate that cannot be
 built or consulted refuses (fail closed). Refusal reasons keep their original text
 for the in-band result, while operator logs and SEL metadata use the shared
-fail-closed redaction helper. Both methods return `True` only after they send an
+fail-closed redaction helper. A refusal of a recorded event steers the host notice
+(`_steer_host_deny`, cause `DENY_CAUSE_POLICY`) into the turn after the
+audit row and before the `reject_tool`, while the request is still unanswered; KAS and
+kiro-cli otherwise hand the model their fixed "rejected" text and the model reports a
+denial nobody made. A backend without refusal steer, and an id with no
+recorded event (no title to name), send the reject alone. Both methods return `True` only after they send an
 allow answer and `False` when this floor sends a rejection instead.
 Every production caller consumes that result before it records approved state or
 activity. This transport consultation is uncounted and writes no
@@ -1528,8 +1775,24 @@ until a result prints it. Native
 set is fed from every prompt and steer text the transport sends (`note_prompt`),
 every member's arguments and result (`printed(call_id, output)` for each update
 that carries output, `settled` for the terminal one, which alone ends the call)
-and the model's streamed text (`note_text`); any of these texts longer than
-256 KiB, a call's arguments included, marks the set incomplete; arguments, results and text join the set when their
+and the model's streamed text (`note_text`). A non-terminal update's text is
+cumulative, so `printed` reads only the part after what it already read, with a
+64-character overlap (and the two characters before it, a separator's or an
+escape's context) so a token split there is read whole. Times are read from
+there, a `:` in front refusing one at its first character, whose left neighbour
+the cut lost, since a time can be glued to a word (`..._at_12:34:56`). Word
+tokens are read from past a word cut at the overlap's front, so its tail is not
+read as a token: a word running from before the overlap past it is longer than
+any token on every read. Every other detector matches inside a window no longer
+than the overlap and its two characters of context; the one
+that does not, the JSON `"pr"` field parse (`json_pr_numbers`), runs on the whole
+text on every update, gated as `tokens_of` gates it, and never on the cut, so a
+`"pr"` nested in a JSON string is learned even when the terminal update carries
+no output. `printed` reads the whole text when the update does not continue the
+text read (a delta, a rewritten result), which a hash of the read prefix
+decides, and the terminal update is always read whole. Any of these texts longer than
+256 KiB, a call's arguments included, marks the set incomplete, a result by its
+full length whatever part of it is read; arguments, results and text join the set when their
 batch ends, so a value the model writes while composing a batch does not count
 for it. A member's arguments are read from the frame's raw arguments
 (`raw_tool_params`), not from `tool_input`, which can be a rendered edit diff
@@ -1556,11 +1819,14 @@ creator too, so a `session_send` or a ledger `bind` of its batch that names a
 session key nobody has seen is refused. A to-the-second time (`07:30:45Z`) is never a token
 but counts as such proof. A token in a non-write peer's own arguments (the PR a
 read views) is not unseen; one only another write of the batch carries is.
+A batched write the guard fails to judge (an error inside `BatchWindow.refusal_for`,
+or a `tool_call` or permission request the window could not record) is refused
+with `UNJUDGED_REFUSAL`, which tells the model to send it again alone.
 Known gaps: a review id written as a letter prefix, a dash and digits is not a
 token (no such system is named here); a token glued to a word by `_` is not read;
 and `git merge`/`git tag`, `curl -X POST` and `bash -c '...'` are not
 write-class; a tool stamped only with its qualified KAS id (no server field) is
-not classified, as on main. MCP tools of servers Kiro Crew does not ship are never classified:
+not classified. MCP tools of servers Kiro Crew does not ship are never classified:
 an operator entry names shell prefixes only. Text the model writes while no call
 is open composes the NEXT batch, so it joins the set only when that batch ends.
 Each transport keeps a `BatchWindow` of the
@@ -1592,7 +1858,8 @@ folded, split into commands by the shared reader the security floor uses,
 `NAME=value` by `security.argv_rules._program_args`; the guard keeps no shell
 reader of its own; each command judged by its program and subcommand words,
 never by argument text) is a write only for `gh pr|issue
-merge/create/review/comment/...`, `git push|commit`, a non-read `aws`
+merge/create/review/comment/...`, `gh release create|edit|delete|upload`,
+`git push|commit`, a non-read `aws`
 operation, and a command starting with one of the operator's own prefixes in
 `hooks.batch_write_guard_commands` (empty by default; matched whole words and
 read at approval time, where it applies to the call being approved and to its
@@ -1614,24 +1881,29 @@ refusal with cause `DENY_CAUSE_BATCH_READ_WRITE` rather than a bare
 turn's refusal recovery carries it. A consumer that writes its OWN audit row when
 `approve_tool` returns `False` (the dashboard chat path in
 `dashboard/chat_turn/tool_approval.py` and `permission_prompt.py`, the Slack
-ladder in `slack/handler_runtime/permission_ladder.py`) reads the kept reason
+ladder in `slack/handler_runtime/permission_ladder.py`, and the LLM-helpers
+transport in `llm_helpers_parts/tool_approval.py`) reads the kept reason
 back and maps it through `batch_guard.refusal_outcome`, so that row records
 `rejected_batch_guard` (with `mechanism=batch_write_guard`) when the guard
 refused and keeps `rejected_transport_floor` only when the security floor did.
+For the LLM-helpers transport the mechanism also reaches `stream_and_collect`'s
+`on_tool_gate`, so a cron run's verdict counts a guard refusal as unresolved,
+never as a security block: a call the guard deferred and the model retried does
+not produce the cron's "blocked by the security gate" line.
 `batch_guard.take_client_refusal(client, request_id)` is the one place the kept
 reason is asked of a client — the audit consumers and `tool_permission` all call
 it rather than repeat the getattr/take-once/string-check steps — and it takes the
-reason once, so each refused request reads it at exactly one site. Only the
-dashboard and Slack rows are routed this way. Every OTHER consumer that writes its
+reason once, so each refused request reads it at exactly one site. Only these
+rows are routed this way. Every OTHER consumer that writes its
 own row when `approve_tool` returns `False` still labels a batch-guard refusal
 `rejected_transport_floor`, the same as a security-floor one: the CLI
-(`cli_chat.py`), the LLM-helpers transport (`llm_helpers_parts/tool_approval.py`),
-the eval runner (`eval/runner.py`), the dashboard hooks handler
+(`cli_chat.py`), the eval runner (`eval/runner.py`), the dashboard hooks handler
 (`dashboard/handlers/hooks.py`), the channel and messaging transports
-(`channel.py`, `messaging/driver.py`) and the task planner (`task_planner.py`).
-The guard's own `source=batch_guard` row for the same `request_id` is still the
-one that names the cause there; relabelling those consumer rows is not part of this
-change.
+(`channel.py`, `messaging/driver.py`), the task planner (`task_planner.py`), the
+auto-improvement loop (`apps/builtins/auto_improvement/spine/agent_runner.py`) and
+the code-review pool (`apps/builtins/code_review_sage/sage_lib/review_pool.py`).
+The guard's own `source=batch_guard` row for the same `request_id` is the
+one that names the cause there.
 
 Coverage: the tables name kiro-cli and KAS built-ins and Kiro Crew's own MCP
 tools, so the guard is expected to work on the kiro-cli and KAS harnesses. On a
@@ -1644,7 +1916,10 @@ write table's MCP tools (`batch_guard.withhold_write_auto_approval`, called by
 hook asks): each write-class MCP tool the policy auto-approves (an `allow`
 matches it and no `ask` or `deny` does, read as KAS reads them: an empty `match`
 covers every resource, `**` crosses path segments, `*` and `?` stay in one, and a
-glob it cannot read counts as covered by an `ask` or `deny` and not by an `allow`)
+glob it cannot read counts as covered by an `ask` or `deny` and not by an `allow`;
+the match of a readable glob against one resource is a pure function of the two
+strings, so `batch_guard._read_glob_matches` memoizes it, bounded, and every
+decision built on it is still made fresh)
 gets an
 exact `ask` on its `<server>/<tool>` resource, which outranks the derived `allow`
 and any relayed from the spec's own block, so a server-wide grant such as
@@ -1679,6 +1954,24 @@ control that judges such a call regardless). It has been tested only at the
 transport level; do one live run on the target harness before turning it on.
 Pinned by `test_batch_write_guard.py` and `test_batch_guard_tokens.py`.
 
+On KAS only, the same screen refuses a SHELL command whose batch holds a file
+write (`batch_guard.is_file_edit`: `fs_write`, `fs_append`, `str_replace`, by
+kiro-cli or KAS name, or kind `edit`) announced before it and still open
+(`BatchWindow.open_edit_before`: not yet approved, or approved and not yet
+terminal), when the command names that file: a word of the command (split on
+whitespace and shell operators) is the write's `path`, or ends in its basename.
+A write whose frames name no path counts for any command; a command that names
+no open write's file (`git status` next to a write of `notes.md`) runs as before.
+KAS starts a batch's calls in no fixed order, so the command could
+run before the file exists (a 9 KB write lost the race 4 times in 5). Holding
+the command until the write lands does not work: KAS asks one permission at a
+time, so the write's own request only arrives after the command's is answered,
+and a hold waits out its whole cap. The refusal steers cause
+`DENY_CAUSE_BATCH_WRITE_RUN` ("the file write in this same step has not
+finished; run this command again in your next step"), and its SEL row and
+`tool_permission` settlement carry that cause (`batch_guard.cause_for`). It rides
+`hooks.batch_write_guard`. Pinned by `test_batch_guard_write_run.py`.
+
 The rendered tool-input cache is consumed by the first permission event, but
 structured raw params remain keyed by `toolCallId` for the whole turn. A repeated
 permission for the same call therefore retains the fact that a non-shell MCP tool
@@ -1706,7 +1999,7 @@ The handshake also branches on the backend:
 
 Sending the wrong shape yields `-32602 Invalid params` or `-32601 Method not found`.
 
-**`clientCapabilities` in the `initialize` request.** Both transports (`AcpClient._initialize_session` and `AcpRuntime`) send the shared `ACP_CLIENT_CAPABILITIES` dict from `acp/types.py`. Without the key the agent would assume the all-false default. `AcpClient` reads its dict from the per-backend table `client_native_children.CLIENT_CAPABILITIES_BY_BACKEND`; a backend with no row sends the shared dict unchanged, while the Claude row adds `subagents` and `session.compaction`, and the Codex row adds `session.compaction` (below). The codex harness (on `AcpRuntime`) sends `CODEX_CLIENT_CAPABILITIES` from `acp/codex_subagent_wire.py`, the same dict plus `subagents: {}` and `session.compaction`; `subagents` is what makes codex-acp give a native subagent its own session; its handlers are described under "Harness-native subtasks" below.
+**`clientCapabilities` in the `initialize` request.** Both transports (`AcpClient._initialize_session` and `AcpRuntime`) send the shared `ACP_CLIENT_CAPABILITIES` dict from `acp/types.py`. Without the key the agent would assume the all-false default. `AcpClient` reads its dict from the per-backend table `client_native_children.CLIENT_CAPABILITIES_BY_BACKEND`; a backend with no row sends the shared dict unchanged, while the Claude row adds `subagents`, `session.compaction` and `session.notices`, and the Codex row adds `session.compaction` (below). The codex harness (on `AcpRuntime`) sends `CODEX_CLIENT_CAPABILITIES` from `acp/codex_subagent_wire.py`, the same dict plus `subagents: {}` and `session.compaction`; `subagents` is what makes codex-acp give a native subagent its own session; its handlers are described under "Harness-native subtasks" below.
 
 **`agentInfo.version` from the `initialize` response.** Both transports retain it (`AcpClient.agent_version`, `AcpRuntime.agent_version`, surfaced through `AcpSessionHandle` → `AcpSessionProvider` → `AcpProvider.agent_version`; `""` until the handshake completes). It is the version the spawned process RUNS, which after an in-place kiro-cli upgrade differs from the binary on disk — the MCP hot-reload gate reads it for that reason. Parsed with the shared `agent_version_from_init` in `acp/_dispatch.py`; a missing or non-string value reads as unknown rather than failing the handshake.
 
@@ -1715,7 +2008,7 @@ Sending the wrong shape yields `-32602 Invalid params` or `-32601 Method not fou
 | `fs.readTextFile` / `fs.writeTextFile` | `false` | We serve no `fs/*` handler; advertising them would invite requests that hit `_reject_unknown_server_request`. |
 | `terminal` | `false` | Same — the agent uses its own tools. |
 | `subagents` | `{}` on the claude backend only (`CLAUDE_CLIENT_CAPABILITIES`) | claude-agent-acp then announces each subagent it starts and sends the child's frames under the child's own sessionId. `client_native_children` reads that form, so the declaration ships with its handler. Every other backend leaves it out: kiro-cli has its own roster, and an adapter that has not been measured gets nothing it might route around. JetBrains AIR's `_meta` opt-in is never sent. |
-| `elicitation` | `{"form": {}, "url": {}}` | **Declared together with its handler, never ahead of it.** The ACP schema gates `elicitation/create` on this capability, so a standard harness forwards an MCP server's elicitation only when the client declares it; an advertised-but-unserved key would turn that ask into a `-32601` the harness reports as a cancelled tool call. Both drivers classify and answer the method (*MCP elicitation* below); `test_acp_client_capabilities.py` pins the declaration to that classification so the two cannot drift apart. The key does not move tool approvals: codex-acp (`@agentclientprotocol/codex-acp`, its `CodexElicitationHandler.ts` module: `createMcpElicitationContext`, `shouldUseAcpElicitation`, `canUsePermissionFallback`) recognises a tool approval as a message-only form and routes it through `session/request_permission` whatever the client declared; only a form WITH fields and a URL ask consult `clientCapabilities.elicitation.form` / `.url`, and the same gate decides whether codex's own `tool/requestUserInput` reaches the client at all. Measured live, not only read off the source: `test_codex_session_mcp_approval.py` drives the pinned codex-acp with this dict declared and the command approval arrives as `session/request_permission` (fixture `codex/command-approval-elicitation-declared-live.jsonl`); codex's own command approvals never pass through its elicitation handler (`handleCommandExecution` → `requestPermission`). Without the key codex answers a URL ask through `session/request_permission` (where a trust tier could approve it) and cancels a form with fields — with it, a URL ask on a consumer that cannot put it to a person (a channel, a cron) is declined, which is the intended answer: no trust tier answers an elicitation. opencode's ACP server routes tool permissions through `requestPermission` and never calls the SDK's `unstable_createElicitation`; pi's gated `bash` call is measured in `test_pi_real_adapter.py` under Crew's own handshake and arrives as `session/request_permission`; kiro-cli, KAS, claude-agent-acp and goose never send `elicitation/create`. Both modes are declared because both are rendered: a form from the requested schema, and a URL the person is sent to. |
+| `elicitation` | `{"form": {}, "url": {}}` | **Declared together with its handler, never ahead of it.** The ACP schema gates `elicitation/create` on this capability, so a standard harness forwards an MCP server's elicitation only when the client declares it; an advertised-but-unserved key would turn that ask into a `-32601` the harness reports as a cancelled tool call. Both drivers classify and answer the method (*MCP elicitation* below); `test_acp_client_capabilities.py` pins the declaration to that classification so the two cannot drift apart. The key does not move tool approvals: codex-acp (`@agentclientprotocol/codex-acp`, its `CodexElicitationHandler.ts` module: `createMcpElicitationContext`, `shouldUseAcpElicitation`, `canUsePermissionFallback`) recognises a tool approval as a message-only form and routes it through `session/request_permission` whatever the client declared; only a form WITH fields and a URL ask consult `clientCapabilities.elicitation.form` / `.url`, and the same gate decides whether codex's own `tool/requestUserInput` reaches the client at all. Measured live, not only read off the source: `test_codex_session_mcp_approval.py` drives the pinned codex-acp with this dict declared and the command approval arrives as `session/request_permission` (fixture `codex/command-approval-elicitation-declared-live.jsonl`); codex's own command approvals never pass through its elicitation handler (`handleCommandExecution` → `requestPermission`). Without the key codex answers a URL ask through `session/request_permission` (where a trust tier could approve it) and cancels a form with fields — with it, a URL ask on a consumer that cannot put it to a person (a channel, a cron) is declined, which is the intended answer: no trust tier answers an elicitation. opencode's ACP server routes tool permissions through `requestPermission` and never calls the SDK's `unstable_createElicitation`; pi's gated `bash` call is measured in `test_pi_real_adapter.py` under Crew's own handshake and arrives as `session/request_permission`; kiro-cli, KAS and goose never send `elicitation/create`, and claude-agent-acp sends it for AskUserQuestion (a tool it turns off for a client that declares no `form`), an MCP server's ask and a model-refusal retry. Both modes are declared because both are rendered: a form from the requested schema, and a URL the person is sent to. |
 
 **Request-id namespaces are independent.** Our outbound requests (prompt, initialize, set_model, ...) use `_next_req_id()`; the agent's inbound server→client requests (`session/request_permission`) carry their own id counter. The two collide on small integers, so `JsonRpcMessage.is_response_for(req_id)` requires both `id == req_id` **and** `method is None` — a response never has a `method`. Without the `method is None` guard, a permission request whose id equals the in-flight prompt's `req_id` was misclassified as that prompt's completion in `_process_message`, ending the turn early and leaving the tool's permission unanswered → the agent turn hangs on follow-up messages (the agent waits forever for a `session/request_permission` response that never comes).
 
@@ -1740,6 +2033,10 @@ server `-32601` itself — so on that harness nothing reaches Crew. The standard
 prefix and carries no id; the classifiers leave it to `skip`.
 
 **KAS user input (`_kiro/userInput`, `METHOD_KAS_USER_INPUT`)** is the MODEL's own question (KAS's `user_input` tool), sent only because `KAS_CLIENT_CAPABILITIES` declares `_meta.kiro.userInput`. Params are `{sessionId, toolCallId, question, options}`, each option `{title, description?, recommended?, subOptions?}`. Undeclared, KAS asks through `session/request_permission`, and a Deny with no reject option reaches the model as "move on", which the tool tells it to read as yes. The request rides the elicitation path above (same classifier action, card, pending registry, cancel and stranded-drain paths) as a form: an optional `choice` enum of the option titles, and an `answer` text field that is required only when no option is offered. Sub-options are not drawn; the answer is the chosen title. The request's `method` alone decides the reply's shape, built by `elicitation_reply` / `user_input_response`; a driver deciding without a person passes `person=False` (also through `answer_elicitation`). The reply and is ALWAYS `{"action": "answered", "answer": <non-empty text>}`, because KAS hands the model only an `answered` with a non-empty answer and reads `dismissed` or an error as "move on". An accept sends the chosen title, the typed text, or `choice: text`; a person's Deny (or an empty accept) sends `USER_INPUT_DECLINED_ANSWER`; every exit where no person answered (no consumer can ask, unrenderable, a dashboard card refused for a tainted value, text-only prompt path, turn boundary, stranded request, trust/yolo sweep, window expired, Stop) sends `USER_INPUT_NO_PERSON_ANSWER`. Both texts say plainly that the reply is not agreement. KAS persists a pending question and replays it on `session/load` only as a `session_info_update` history row, which Crew does not read as a live ask; KAS does not re-send `_kiro/userInput` after a restart, so there is nothing for Crew to re-answer.
+
+**KAS shared model picker (`acp/kas_shared_model_picker.py`).** On the KAS harness the handshake also declares `_meta.kiro.sharedModelPicker` and `_meta.kiro.configurationState` (`with_shared_model_picker`, added in `_handshake_client_capabilities`). With the first, the engine keeps the `model` select the account's whole served list, in the account's order, instead of filtering out the models the account hid from its Kiro model picker; with the second, it pushes its configuration views. An engine whose `agentCapabilities._meta.kiro` carries `sharedModelPicker` and lists `_kiro/configuration/getState` in `extensionMethods` (`serves_shared_picker`) is asked once for the connection view (`{"observer": "connection"}`) as a task beside the start, never in it (`_start_shared_model_picker_read`), and every pushed `_kiro/configuration/state` of the connection view is read in the reader loop as a task (`_follow_shared_model_picker`); a session view (one naming a `sessionId`) is dropped there. The `krn:::setting/modelPickerHidden` row's value is the hidden ids; a view without the row records nothing. The ids are recorded beside the KAS catalog under the vault identity read before the request went out (`kas_model_catalog.record_hidden_models`), and the bundle-route `/api/models` marks each such row `hidden_by_account`. Nothing is written back.
+
+**KAS code intelligence** is turned on in the handshake unless kiro-cli's `chat.enableCodeIntelligence` is `false`, read from the global `<kiro home>/settings/cli.json` then the workspace's `.kiro/settings/cli.json`, the workspace file winning when it holds the key (`kas_cli_settings.kiro_cli_code_intelligence_enabled`; a value that is not a boolean, or a file that cannot be read, says nothing). `KAS_CLIENT_CAPABILITIES` declares `_meta.kiro.settings.codeIntelligence = {"enabled": true}`, and `runtime_spawn_launch._handshake_client_capabilities` sends the setting's value in its place through `with_client_meta_settings`, beside `toolSearch` and `telemetryEnabled`. It is read when the KAS process starts, so a changed setting applies to the next process. KAS creates a session's `code` tool, and answers `_kiro/codeIntelligence` (`/code status|init`), only when the client enables it; without it a KAS session has no `code` tool and `/code` answers "not enabled". Turning it on starts no process by itself, but no `/code init` is needed for one to start: the first LSP-backed `code` call (`goto_definition`, `hover`, `diagnostics`, ...) starts the language server for the file's language, read from the workspace's `.kiro/settings/lsp.json` (any command it names) or, without that file, from the engine's built-in defaults. Which agent sees `code` is its spec's `tools` list, which the engine applies to the injected agent: it is offered when `tools` names `code`, `*` or `@builtin`, and also when it names kiro-cli's short `read` or `write`, which reach KAS unchanged and which KAS reads as tags its `code` tool carries (`fs_read` alone is not offered it). Crew does not answer a KAS `code` call itself even when the spec grants `code` in `allowedTools` (`kas_permissions.crew_answered_builtins` never returns it): each call reaches the same tiers as on kiro-cli, so a proven tree-sitter lookup can pass and anything that may start a language server or edit a file asks. One residual: KAS asks a `code` call as `fs_read` on the file it names (`fs_write` for an edit), and Crew's projection gives those two capabilities no rule of its own (`kas_permissions.WITHHELD_CAPABILITIES`). So an `allow` in KAS's own permission files (the user scope's `~/.kiro/settings/permissions.yaml` or `.json`, under `KIRO_HOME` when that is set, and the workspace's file under `~/.kiro/workspace-roots/`) decides a matching `code` call with no request, as it does `read_file`, `grep` and `glob`, and an LSP-backed call can then start the language server. Crew's own approvals save no such rule: each picks KAS's once option (`accept`), never "Always allow". A PreToolUse hook that covers reads makes the projection add an explicit `ask` on `fs_read` (`kas_hook_coverage.withhold_hook_gated_auto_approval`), which KAS ranks above an `allow`.
 
 `acp/elicitation.py` owns the shape on both wires. `parse_elicitation_request`
 reads either into one `ElicitationRequest` **fail-closed**: a shape this client
@@ -1914,7 +2211,7 @@ authoritative. The normal prompt's browser instructions keep approval groups,
 borrowed-browser ownership and subagent session isolation inline rather than
 relying on a skill pointer for those controls.
 
-Default model: `auto`. Default tools: `execute_bash`, `fs_read`, `fs_write`, `code`, `grep`, `glob`, `web_fetch`, `web_search`, `introspect`, `session`, `report`, `tool_search`, `@kirocrew-cron`, `@kirocrew-core`, `@kirocrew-computer`, `@kirocrew-guide`.
+Default model: `auto`. Default tools: `execute_bash`, `fs_read`, `fs_write`, `code`, `grep`, `glob`, `web_fetch`, `web_search`, `introspect`, `session`, `report`, `tool_search`, `@kirocrew-cron`, `@kirocrew-core`, `@kirocrew-computer`, `@kirocrew-guide`, `@kirocrew-mate`.
 
 **Agent compatibility repair** (`agent_parts/spec_upgrades.py`): `repair_agent_configs()` is the single
 entry point. It runs as the last step of every `rebuild_agent_config()`, which is
@@ -1970,12 +2267,18 @@ tree past the file or directory cap is refused, and so is a link that leads to a
 untrusted share or a protected location, without following it.
 A cwd whose
 `.kiro/agents` is the installed directory itself, the home directory for example,
-is not a shadow. The fork gate refuses a shadowed fork the same way. `kirocrew-worker` and `kirocrew-heartbeat`
-are reserved here too: the derived-spec gate refuses a project copy of either on
-that agent's own spawn (`_DERIVED_AGENTS`; the heartbeat spec is checked by
+is not a shadow (`agent.is_installed_agents_dir`, compared by file identity so a
+second spelling of the home directory answers the same). The fork gate refuses a
+shadowed fork the same way. `kirocrew-worker` and `kirocrew-heartbeat` are reserved
+here too: the derived-spec gate refuses a project copy of either on that agent's own
+spawn (`_DERIVED_AGENTS`; the heartbeat spec is checked by
 `_require_fresh_heartbeat_spec`), but it scans the top level only and matches the
-name exactly. A project spec
-under any other name is still the documented discovery feature.
+name exactly. That gate, the fork gate and the MCP-gateway overlay all ask
+`agent._project_shadow_of`, which applies the installed-directory exemption itself
+after the scan's protected-root fence, so a conductor session whose project is the
+home directory dispatches its worker on the derived spec instead of refusing it as a
+checkout's copy. A project spec under any other name is still the documented
+discovery feature.
 
 App command bindings scan no checkout: an app-owned turn runs the app's registered
 file on both backends that allow it (see app-kit-platform). `agents_dir_competing_claim`
@@ -2032,7 +2335,20 @@ The details below describe the Kiro and Claude paths implemented directly here:
     file's content. Off the event loop a read may pause for a
     retry, so `session_mcp.native_settings_sources` brackets each pass with every
     file's identity and keeps a pass only when no file was replaced or rewritten
-    while it ran; after `_NATIVE_SOURCES_BRACKETED_PASSES` (4) voided passes the
+    while it ran. On POSIX the descriptor each first identity was read from stays
+    open until the second is taken (`safe_file_identity(hold=...)`), because a
+    filesystem may give a freed inode's number to the next file it creates, and a
+    swap and swap-back in one timestamp tick would otherwise sample equal to the
+    file the pass started on. An in-place same-size rewrite inside the tick of
+    the file's last change moves no identity field, so when a file's mtime is
+    under `_NATIVE_SETTLE_NS` (2 s) old by the wall clock the pass is read once
+    more after the second sample, every identity is sampled a third time after
+    that re-read (the first samples still held), and the pass is kept only when
+    the re-read returns the same servers and the third sample still matches; a
+    settled file costs no extra read. The age compares the host clock with a
+    filesystem-stamped mtime, so a network share whose clock runs behind the
+    host can make a fresh file look settled; that file then gets the
+    identity-only check main had before. After `_NATIVE_SOURCES_BRACKETED_PASSES` (4) voided passes the
     set is treated as unreadable, the same as a refused read. When the settings
     are unreadable every identity element is withheld and a WARNING names the
     agent: its unpooled Kiro Crew servers mounted from the spec then refuse calls
@@ -2050,6 +2366,15 @@ The details below describe the Kiro and Claude paths implemented directly here:
     [mcp.md](../../architecture/mcp.md#live-reconcile-when-no-restart-is-needed-at-all).
   - **KAS**: reads the same global and project settings files through
     `session_mcp.native_settings_sources`, called from `acp/kas_settings_mcp.py`.
+    KAS itself reads its global file under `KIRO_HOME`, which Crew's global path
+    does not follow, so when `KIRO_HOME` names another folder the servers of
+    `$KIRO_HOME/settings/mcp.json` are named too (`_kiro_home_servers`), only
+    to exclude them or carry their `disabledTools`. If Crew's global path cannot
+    be resolved, it is treated as distinct and the Kiro home file still goes
+    through the guarded settings reader. A server that both global
+    files name keeps the union of both files' glob `disabledTools`, so a tool the
+    dashboard turned off in Crew's file stays off; whether it is muted follows
+    the `KIRO_HOME` entry, the one KAS reads.
     Each file it cannot read adds one line naming the file and that fixed reason
     to the session-start notice, and the session still starts. A `disabledTools`
     glob KAS cannot match (`kas_tool_limits.kas_globs` answers `None`: a `[...]`
@@ -2109,9 +2434,12 @@ not by path, so re-creating the directory does not restore it.
 
 Steps 1–2 (`initialize`, `session/load` or `session/new`) block until a JSON-RPC
 response arrives (base 240s) because the session ID is required before proceeding.
+Before step 1, a spawn wrapped in a systemd scope waits for the user manager to admit
+the scope, and that wait comes out of the 240 s window of `initialize` (see
+[scope admission](#scope-admission)).
 If the first attempt times out, `ensure_ready()` kills the process and retries once
 with a fresh spawn — this handles slow kiro-cli first launches where MCP servers are
-still initializing.  `_wait_for_response()` checks `shutdown_event` each iteration
+still initializing. A scope admission timeout is not retried.  `_wait_for_response()` checks `shutdown_event` each iteration
 so init aborts promptly on Ctrl+C instead of blocking for the full timeout.
 
 **Activity-based deadline.** `_wait_for_response()`'s deadline is *not* a fixed
@@ -2128,8 +2456,9 @@ hard cap still bounds a truly stuck handshake.
 
 The prompt transport is the outer budget shared by dashboard turns, subagents,
 and review callers. `resolve_prompt_timeout()` never returns less than the 4-hour
-historical floor. Above that floor it follows the larger of the configured
-chat-turn ceiling and `agent.subagent_timeout_secs`, adding 60 seconds so the
+historical floor. Above that floor it follows the largest of the configured
+chat-turn ceiling, `agent.subagent_timeout_secs` and the running chat turn's own
+limit (`turn_limit.current_turn_limit_secs`), adding 60 seconds so the
 owning outer layer reports its specific timeout before ACP can return a raw
 transport failure. At or below the floor it returns the floor unchanged, with no
 margin.
@@ -2186,10 +2515,12 @@ that load is in flight, the reader loop counts the `session/update` frames for
 its id that carry `_meta.kiro.replay: true`, which KAS puts on every turn it
 replays (`test/fixtures/acp_frames/kas/mcp-live-apply-live.jsonl`). A load with
 none evicts the session (`evict_session`, which keeps the stored record, so a
-wrong refusal cannot delete a real conversation) and raises, and
-the provider then takes the fresh-session path with `_history_replay_needed`, the
-same one a failed load takes. The MCP re-injection load and every other backend
-pass `False`.
+wrong refusal cannot delete a real conversation) and raises `AcpResumeNotRestored`
+(an `AcpRuntimeError` subclass), and the provider then takes the fresh-session
+path with `_history_replay_needed`, the same one a failed load takes. The MCP
+re-injection load and every other backend pass `False`. The provider also records
+the refused id (`_resume_refused_sid`); when a resume prefetch saw the refusal, the
+next prefetch of that id is refused before it starts a process ([session](session.md)).
 
 `AcpRuntime.load_session` has a second caller on KAS: applying a dashboard MCP
 config change to a LIVE session (`acp/session_provider_mcp_reinject.py`,
@@ -2200,7 +2531,15 @@ membership `ACP_BACKENDS_MCP_WIRE_REINJECT`). The engine registers a session's
 plus the local unregister, which frees the resident copy and KEEPS the stored
 record (KAS's teardown verb, `_kiro/session/delete`, removes it) -- and then
 `load_session` on the same id with no transcript path, inside
-`AcpRuntime.keep_record_on_teardown(sid)`: the load's failure arms end the
+`AcpRuntime.keep_record_on_teardown(sid)`. The provider carries the memory mode
+that SID actually stated (recorded on its handle, `""` when it stated none) into
+the load, so the refreshed custom-agent frame retains the matching memory-tool
+mount without trying to change KAS's stored policy, whatever
+`agent.orchestrator_memory` reads now. A local KAS load that states a policy
+does so for a missing record and validates the response's native memory
+acknowledgement before returning a handle; a SID that stated none is reloaded
+with none and checked for none. The
+load's failure arms end the
 session through `terminate_session`, whose KAS verb deletes the stored record,
 and inside that scope the call evicts instead. The engine replays the
 conversation, the load re-projects the batch from the spec as it now is, and the
@@ -2229,9 +2568,23 @@ and has no spec file, the refusal names the setting and
 (`side_readonly_spec.missing_default_agent_explanation`, read off the event
 loop). Guard (B) and the KAS route's missing-definition refusal
 (`apps.manager_lookup.missing_agent_reason`, for an agent no app declares) give
-that remedy too. A published `<agent>--readonly` side spec is the exception: its refusal
+that remedy too. A Bot's agent (the mate conductor or worker, or a Bot's own
+file, all in `~/.kiro/mates/agents/`, which kiro-cli does not list and setup does
+not write) gets a refusal that says so and points at the dashboard's Bots page
+(`side_readonly_spec.bot_agent_explanation`). A published `<agent>--readonly` side spec is the exception: its refusal
 explains the derived spec and names the base agent
-(`side_readonly_spec.unavailable_mode_explanation`; see [side.md](side.md)). Guard (C): the shared runtime asks its harness
+(`side_readonly_spec.unavailable_mode_explanation`; see [side.md](side.md)).
+On the Kiro CLI harness (the three raise sites pass `kiro_cli_engine`, true only
+there: `runtime_session_create`, `runtime_session_load` with
+`self._harness.backend == ACP_BACKEND_KIRO`, and `client_start`'s Kiro arm), a
+present file that sets `permissions`, `excludedTools` or `includePowers` and
+neither `allowedTools` nor `toolsSettings` gets a different answer: if
+`kiro-cli agent list` marks it `(v3 format)`, it is an agent for kiro-cli's v3
+engine, and the remedy is to spawn it with backend `kas` when a spawn naming
+`kas` would be admitted here (`kiro_on_kas_notice.kas_backend_offered`), else
+the remedy says that no backend offered on this host runs kiro-cli's v3 engine.
+`kiro-cli agent validate` passes such a file, so it is not offered there. The fields only decide
+when that sentence shows; the cause it names is what kiro-cli itself reports. Guard (C): the shared runtime asks its harness
 `activation_refusal(agent, resp)` (harness-parity H13: a seam, not a backend
 test); the spawn-time hosts answer `None`, and the KAS harness reads the
 advertised entry's `_meta.kiro.resource.source.origin`
@@ -2270,7 +2623,8 @@ On KAS, `session/new` already names a mode as `_meta.kiro.modeId`
 `vibe` mode, which would first start every `~/.kiro/settings/mcp.json` server.
 The mode named is the batch's first entry, the session's own agent ahead of any
 sub-agent target (so a session on the runtime default gets it too), unless that
-agent declares MCP servers of its own. Then the request also registers
+agent's block still declares MCP servers of its own (one the hoist moved onto the
+session does not count). Then the request also registers
 `kirocrew-session-start` (`acp/kas_start_agent.py`), an agent with no server, no
 tool and no `mcp.json` reach, and names it instead: the engine queues the running
 agent's servers ahead of the session-level array, so a session that started in
@@ -2290,8 +2644,75 @@ ends it through `terminate_session` before any prompt, so no prompt runs in the
 start agent. An id the engine cannot
 resolve falls back to `vibe` with a `_kiro/customAgent/not_found` notification
 (measured on the 0.66.33 bundle), so (A) still refuses a dropped entry.
-`session/load` names no mode and registers no start agent: a resumed session
-already has a mode, its own agent, so its servers queue as before.
+`session/load` names no mode: the engine resumes a session in the mode it
+stored, its own agent, and ignores `_meta.kiro.modeId` on a load, so that
+agent's servers queue first again. It does take the agent definitions re-sent
+with a load over the ones it kept. A re-open a person is waiting on
+(`mcp_start_wait.person_waits`, see "Which servers the first prompt waits for"
+below) uses both facts, on a host that can free a session and keep its record
+(`can_release`) and for a batch that ends in the start agent `with_start_agent`
+appended. An entry that only carries the id (a sub-agent target the user named
+that way) is not it: it declares what its author gave it, servers included.
+`runtime_session_load._park_in_start_agent` runs before the load and sends up to
+three requests, none of which starts a server of the session's own agent:
+`session/load` with
+`kas_start_agent.parking_load` (the session's own agent without `mcpServers` and
+with `includeMcpJson: false`, an empty session-level array), `session/set_mode`
+to the start agent, which makes it the stored mode, and the release verb. That
+`set_mode` is the one the runtime sends outside
+`runtime_mode_activation._activate_mode_bracketed`: the start agent is Kiro
+Crew's own entry, built in code with no spec file, tool or server, so it loads
+no spec to bracket, and a switch that fails here must leave the re-open its
+fallback, where the helper would end the session
+(`test_every_set_mode_send_goes_through_the_one_bracketed_helper` holds it to
+that one id). Only
+a session that load brings back in its own agent is parked. One the engine
+brings back in another agent of the batch (a session can be switched to one
+while it runs; that load starts that agent's servers) is freed and left in it,
+because the switch after the load would
+put its own agent in that one's place; its re-open takes the order it always
+took. The
+load that follows then resumes in the start agent, queues the session-level
+array alone, and the `set_mode` after it queues the agent's servers behind and
+puts the session's own agent back as the stored mode. Measured on kiro-cli
+3.2.0 with six slow agent servers, Kiro Crew's server connected 3.0 s after a
+plain load and 1.2 s after a parked one; the three requests took 0.2 s, and the
+earlier turns were replayed and the session's tools answered as after a plain
+load.
+
+Every other resume sends one load, as it always did. Three things keep a
+session whose re-open was cut off between those steps (stored mode: the start
+agent) whole, whoever resumes it next. Every KAS `session/load` registers the
+start agent, under the refusals `session/new` applies, because a stored mode the
+batch does not carry resumes in `vibe`. `load_session` activates the runtime's
+own agent when the caller named no agent and the session came back in the start
+agent, or in a mode the load sent no definition for, as `create_session`
+activates an injected default. And frames staged in
+the start agent count toward readiness on a load as they do on a new session
+(`start_mode_ran_servers`). A session stored in the start agent whose agent has
+since lost its servers or gained the engine's sub-agent tool, or whose batch is
+full, resumes in `vibe`: no definition was sent for that mode, so the same
+activation puts the session's own agent back, and a mode the batch did carry
+(the session's own, a sub-agent target) is left as the engine resumed it. A
+session the engine or another client left in one of the engine's own built-in
+agents (`vibe`, `spec`, `plan` and the like) is put back in its own agent the
+same way, because the engine answers that load exactly as it answers one whose
+start agent fell back to `vibe` (measured, kiro-cli 3.2.1); Kiro Crew itself
+has no way to put a session in a built-in (its agent picker starts a new
+session, and nothing calls a running session's `set_mode`:
+`test_no_kiro_crew_entry_point_switches_a_running_session`). One more
+limit: the start agent is known by its id, so a session that was switched to
+another agent carrying that id is put back in its own agent as well. When
+the engine does not advertise the session's own agent, guard (A) refuses the
+load and the provider starts a fresh session and replays
+Kiro Crew's own transcript. A parked copy the engine did not confirm freeing is
+recorded (`_parked_copies`): the parking step raises, and a later load of that
+id on the same process is refused, because the engine ignores the batch of a
+load for a session it still holds and the held copy's agent declares no server.
+A parking load the engine answered with an error loaded nothing, so the id is
+not recorded and the provider's retry past a stale session lock loads it again;
+a load with no answer, or an answer too large to read, may still be held.
+Pinned by `test_kas_reopen_parking.py`.
 
 Step 4 (`set_model`) is **conditional**: only sent when `model` is explicitly
 set (i.e., for the default kirocrew agent).  Custom agents skip this so
@@ -2340,8 +2761,9 @@ it has no runtime probe to borrow. It stamps its own `session/new` capture
 `AcpClient` built by `_entitlement_probe_client` from this client's own launch
 inputs (work dir, agent, env, backend, sandbox mode, gateway overlay, session key),
 so `_spawn` starts it exactly as it started this session. On its own process it
+waits for scope admission (`_admit_scope`), then
 sends `initialize` (the same `_initialize_params` this session's handshake sends)
-and, before `session/new`, re-verifies the derived spec with
+with the budget admission left, and, before `session/new`, re-verifies the derived spec with
 `require_unchanged_derived_spec` -- the same verify→create bracket every other
 spawn path closes between initialize and session creation, so a spec revoked
 during probe init aborts (raising `DerivedSpecStale`, absorbed as an empty answer)
@@ -2366,11 +2788,23 @@ does not depend on which servers the probe process happens to start.
 Step 5 drains MCP server init notifications (both after `session/load` and
 `session/new` — loading a session triggers MCP re-initialization).
 
+A harness in `ACP_BACKENDS_NO_MCP_INIT_FRAMES` (claude-agent-acp) sends no MCP init
+frame over ACP. Claude Code connects the servers inside its own process and waits
+for them in the first prompt, and it offers a server that needs sign-in as a URL
+elicitation, a request the turn reader answers. So on that harness step 5, and the
+same drain after a fresh conversation's `session/new`, pass `idle_exit=0.0`. The
+drain folds what was buffered while the start's own requests were answered, then
+returns without waiting the 0.5 s `_DRAIN_IDLE_EXIT` on a quiet pipe. A frame that
+arrives later stays unread on the pipe: the idle reader holds it and the first
+turn's reader reads it. Pinned by `test/test_acp_post_session_new_drain.py`.
+
 ### Notification Buffering
 
 `AcpClient._wait_for_response()` buffers all JSON-RPC notifications in
 `_mcp_notifications` instead of discarding them. `_drain_notifications()`
 processes buffered notifications first, then reads any remaining from stdout.
+A `_claude/sdkMessage` (claude) reaches neither: `_read_message` reads it into the
+task state (`raw_sdk_tasks.take`), and it extends no request's deadline.
 
 The multiplexed `AcpRuntime` has the same guarantee for session-scoped init
 frames even though it cannot register the session queue until `session/new`
@@ -2395,12 +2829,63 @@ and the drain keeps waiting, bounded by `_MCP_DRAIN_NO_REPORT_CEILING`. Once a
 report has been seen it allows up to `_MCP_DRAIN_DURATION` more and exits
 after `_MCP_DRAIN_IDLE_EXIT` of silence, so warm sessions (whose registration
 frames were staged during `session/new`) arm immediately and pay no extra
-latency. A session with no MCP servers at all is the one case that pays the
+latency. The session's MCP report (`McpSessionReport`) arms the shortcut too:
+once no server it declares is still starting (`McpSessionReport.still_starting`),
+whether a `_kiro.dev/mcp/*` frame or a `_kiro/mcp/status` snapshot carried the
+report. That is the way a KAS session normally arms it, because KAS reports
+readiness in `_kiro/mcp/status` snapshots; without it every KAS session whose
+agent declares only external servers would wait out the whole ceiling. A
+declared list cut at its cap skips the check. On a host with no readiness
+barrier (kiro-cli), the start then also holds for Kiro Crew's own declared
+servers that are still starting (`acp/crew_servers_wait.wait_crew_servers`), at
+most `MCP_SERVER_WAIT_SECS`: the drain can end while `kirocrew-core`, where
+`mcp_server_wait` lives, has not reported, and that turn would have no tool to
+wait with. It holds only once the host has reported some declared server this
+session, and not under a declared registry mode. A mode-switched session gets the
+same check: the switch has already dropped what reported before it was
+requested (`McpSessionReport.forget_reported`). A session with no MCP servers
+at all is the one case that pays the
 full no-report ceiling; a runtime whose agent is KNOWN to be MCP-free — the
 `kirocrew-lite` background runtime, whose config Kiro Crew itself writes with
 an empty `mcpServers` map — opts out via
 `AcpRuntime(expect_mcp_reports=False)`, which passes a zero ceiling and keeps
-the idle shortcut active from the start (the pre-ceiling behavior).
+the idle shortcut active from the start (the pre-ceiling behavior). A KAS
+process spawned for a tool-less agent has MCP switched off
+(`_kiro/mcp/toggle {enabled: false}`, `runtime_spawn_launch._send_mcp_off_if_toolless`,
+which sets `AcpRuntime._mcp_switched_off` for that spawn; the spec it judges is the
+one that spawn's handshake read, `AcpRuntime._spawn_spec`, cleared at the start of
+each spawn, and it reads the spec itself only when the handshake read none), so no
+server of any
+session on it can report: `_wait_managed_mcp` passes it a zero ceiling as well,
+and a tool-less agent such as `kirocrew-lite` no longer waits out the 6 s
+ceiling on every cold start. A host that names no MCP-init frame is the third
+zero-ceiling case: only the kiro family (kiro-cli and KAS) declares
+`notification_aliases.mcp_init`, so on codex-acp, claude-agent-acp and goose no
+report can ever end the wait early. `AcpRuntime._host_sends_mcp_init` is False
+for such a host, and all three drain sites (the readiness drain in
+`runtime_session_create` and `runtime_session_load`, and the external-only drain
+in `runtime_session_load`) then pass a zero ceiling. An unknown backend keeps the
+wait; its spawn refuses it later with the harness's own error. The spec's
+switched-off servers are still recorded from `_expect_mcp_reports` alone, so
+they keep their `disabled` row on these hosts too. Every other agent keeps the
+ceiling.
+
+Every one of these drains, and `wait_mcp_ready`, reads the session queue and
+discards the responses on it. So `AcpSessionHandle.set_config_option` never
+reads its answer there: it sends through `AcpRuntime.send_request_for_answer`
+and waits on that future, with the shared error mapping
+(`session_handle_model_selection.raise_answer_error`, which `_wait_for_response`
+also uses) and a timeout of `_CONFIG_OPTION_REPLY_TIMEOUT` (10 s) from the send.
+A caller can send writes while the start's MCP wait runs: `create_session`'s
+`on_mode_set(handle)` is called once the mode is set, right before that wait,
+and the tasks it starts copy `START_WAIT_END`, an event `create_session` sets
+when the wait ends. A config-option write one of them sends waits for its answer
+until the later of its timeout and that event. A write the wait sends itself (the
+served-default switch) keeps its plain timeout, since it could never outlast a
+wait that is waiting for it. A late adoption never calls `on_mode_set`. KAS answers late while it connects a new session's
+MCP servers, so the provider sends a start's configured model this way, once the
+drain has stored the session's `model` select
+([model-selection](../common/model-selection.md#one-function-applies-a-starting-sessions-model)).
 
 **An unattended run waits longer, for named servers.** The drain above gives a
 server about a second after the first report, which a slow `node` server can
@@ -2413,14 +2898,18 @@ it (`AcpSessionHandle.wait_for_declared_mcp`, and `AcpClient` through
 handled exactly as the drain handles them, until every enabled `mcpServers`
 name of the agent spec, and on kiro-cli every enabled `mcp.json` server the
 spec's opt-in mounts, has reported initialized, failed or awaiting
-authorization, or the bound passes. The names come from the spec snapshot the
+authorization, or the host said it will not start it (disabled, or dropped by
+its MCP registry: `McpSessionReport.still_starting`), or the bound passes. The
+run's warning names the servers it lacks and how long it waited, measured,
+since a failed or dropped server ends the wait early. The names come from the
+spec snapshot the
 unresolved-ref guard already reads (`McpSessionReport.record_declared`, which
 skips a muted entry by the launch's own `mcp_entry_is_muted` rule), and only on
 kiro-cli and KAS (and, on the runtime, with `expect_mcp_reports`): kiro-cli
 launches the spec's own servers via `--agent` and reports each one. KAS on the
 runtime declares only the spec's enabled servers that the session's wire array
 carries or the active custom agent's projected `mcpServers` keeps (a
-third-party server is not hoisted on `session/new`): it starts those and
+third-party server is in one or the other): it starts those and
 reports each in `_kiro/mcp/status`, while a spec server Crew held back from
 both would never report. On another host a spec server may be
 held back or never report, and every run would pay the whole bound. The
@@ -2445,10 +2934,21 @@ key is not settled. The same names satisfy a `tools` ref on
 notice names, because `problem_summary()` already names a failed or
 awaiting-authorization server with its reason. A cron run, which prints no
 problem summary, names every not-ready declared server at the top of its
-result. A task-runner step, a workflow agent step (cold, pooled after each reset,
+result when that set changes from the job's last run
+(`declared_mcp_not_ready_note` passed to `declared_mcp_note_change`, keyed on
+the job, so a stateless job's fresh session per fire does not reset it). A single-agent run's
+duplicate-result check hashes the result with the run's full missing-server
+note in front, printed or not, so the same answer with the same missing set is
+still a duplicate and a changed set is posted. An agent sequence keeps one combined note
+per run, naming each step's missing servers, under the job's key and records it
+only once the run's result is stored; its duplicate-result check hashes the result
+with that combined note in front, as a single-agent run's does. A task-runner step, a workflow agent step
+(cold, pooled after each reset,
 or unpooled) and a heartbeat turn wait the same way on a new session. A task-runner
 step adds `missing_mcp_notice()` to the MCP notice it already sends; a heartbeat names every
-not-ready declared server at the top of its result, as cron does; a workflow
+not-ready declared server at the top of its result when the set changes, as
+cron does, and a `HEARTBEAT_KEEP` result, which is not delivered, does not count
+as printed; a workflow
 step's value is data the script computes with (parsed under `schema=`), so only
 the wait's own warning log names the server there. Left out: a sub-agent, whose
 first turn already carries the servers it cannot use (`_spawn_mcp_notice`) and
@@ -2477,12 +2977,287 @@ none of which disarms a plain-English instruction. A log a person reads takes th
 reasons; a sink that feeds a MODEL asks without them, and fences the names it does
 pass.
 
+### The session MCP report follows its servers (`acp/mcp_session_report.py`)
+
+A session's report is current for as long as its transport reads, during a turn
+and between turns. A report filled only while the session starts would show a
+server that connects eight seconds later as "no report" for the life of the
+session, in the chat's MCP panel and for every other reader.
+
+- **One fold, at arrival.** A frame a session owns is folded in once, by
+  `McpSessionReport.fold_frame`, where it first reaches the session. On the shared
+  runtime that is the reader loop, before it routes the frame
+  (`AcpRuntime._fold_mcp_frame`, beside `mcp_connect_progress.observe`), and the
+  copy of the frames staged while the session id was unknown
+  (`_finish_create_session`, `load_session`). The start drain, the pre-turn drain
+  and a turn's dispatch loop take frames off the session's queue and fold nothing.
+  A frame must name the session (`params.sessionId`): a sessionless one is
+  broadcast and is never credited. The fold never raises into the reader, which
+  serves every session on the runtime: a frame it cannot read is left out. A
+  frame the runtime makes itself (the consent request of a sign-in,
+  `_answer_open_external_url`) is folded the same way before it is queued. A
+  server awaiting sign-in stays that while the host's snapshots list it as
+  connecting: its consent link is still open.
+- **The report is opened with the queue.** `_open_mcp_report` begins the report
+  and registers it under the session id with no `await` before the queue is
+  registered, so no frame can reach the session ahead of its report and nothing a
+  frame reported is wiped by a later reset. The handle holds the same object.
+- **A real mode switch forgets the previous agent's servers.** The session-start
+  paths take `fold_mark()` just before they send `set_mode` and, when the mode
+  really changed, call `forget_reported(mark)`: what frames reported up to the mark
+  described the agent the host started the session on. A frame that arrived after
+  the mark is the new agent's (the host can report it before it answers the
+  switch) and stays, and so does everything Kiro Crew recorded itself (a server it
+  left out, a governed drop, a mount-check finding). The registry-dropped list
+  goes the same way: it is forgotten when the snapshot that set it came before
+  the mark. The marks are kept only for names the report tracks, so the bucket
+  caps bound them too.
+- **One vocabulary for a server's state.** `not_ready()` sorts every server the
+  session cannot use into exactly one of `disabled`, `registry_dropped`,
+  `needs_sign_in`, `failed`, `connecting` (tested in that order); `ready` is
+  the connected list. `connecting` is every server the session
+  expects and has not heard a settled state from (`still_starting`): one the spec
+  declares, one Kiro Crew sent on the wire (a Connection's bridge, a routed
+  stub), one the start left to its first turn, or one the host's latest snapshot
+  lists as not settled. It is claimed only once the HOST has
+  reported something (a status snapshot, or any server's start), never from
+  what Kiro Crew records itself (a server it pruned, a mount-check finding): a
+  host that never reports its servers, such as a cloud sandbox or a harness
+  with no status frames, would otherwise have every server read as starting
+  for ever. A status frame is the host's whole list,
+  so what the host calls disabled or pending is replaced by each snapshot, never
+  added to. The sources are each bounded, so they are joined whole and a name
+  is placed by what is true of it; `not_ready()` cuts nothing, so servers that
+  are ready never crowd a connecting one out and no server leaves every state
+  without a word. Empty states are left out. Each source holds at most
+  `MCP_STATUS_CAP`, 256 names (one name for the bound, in
+  `agent_sdk/mcp_problems.py`, read by the report as `STATUS_CAP` and by the
+  block's still-starting row): the `ready`, `failed` and `awaiting_auth`
+  buckets, a snapshot read, the wire roster, and the declared, muted and
+  registry-dropped lists. It is four times the largest set measured, so a
+  session with 64 of the user's servers beside Kiro Crew's own is described
+  whole.
+- **One cut, always counted.** Every list of the report is cut by one helper,
+  `mcp_report_bound.keep`, which answers what the list keeps and how many names
+  it left out, and holds nothing past the bound. No list is sliced anywhere
+  else (`test_mcp_report_bound.py` reads the syntax tree for a slice, a length
+  or bound comparison and a counted or early-ending loop, and runs every
+  bounded list under, at and over its bound). A host status snapshot is read in
+  one place too, `mcp_report_bound.read_status_snapshot`, which hands the report
+  only bounded fields of an entry (a cleaned name, a status, a cleaned error),
+  one row a server: its last entry, wherever in the list that is, so a server
+  it reads never keeps a state the host replaced further on.
+  The report records each list's count (`_keep`), the latest snapshot's, and
+  each report a full bucket refused or pushed out; `left_out` is their sum. A
+  list of findings about servers (no tools, header and env references) keeps
+  its own count instead (`no_tools_omitted` and the like).
+- **A report that left a name out is partial, and says so.** While `left_out`
+  is not zero: `connecting` is only what the host's latest snapshot lists as
+  not settled, never a server that merely has no report (it may be one the
+  report left out, and a report a full bucket refused takes the host's earlier
+  "starting" for that server with it); such a server is in no state, and
+  `mcp_server_wait` answers at once that it cannot tell, with the count
+  (`mcp_reports_left_out`), not as if the host reported nothing; no first
+  prompt counts as told, so it holds as any untold prompt does; the `[MCP
+  SERVERS]` block says once how many servers are not tracked; each status
+  snapshot past the bound logs its count, and the change is announced
+  (`on_change`). A report that became partial stays partial until its
+  session starts again: a later value of a list that fits does not bring back
+  the report that was left out.
+- **Readers.** A turn's `[MCP SERVERS]` block and `mcp_server_wait`;
+  `payload()` carries it as `states`, with `states_omitted` (`left_out`), for the
+  chat's loading display. Not zero means the report is partial; it totals what
+  each list left out, so it is not a number of servers. Names only: a
+  failure reason stays in `failures`.
+- **A change is announced, not polled for.** `fold_frame` calls the report's
+  `on_change` when the fold changed it, and `forget_reported` when it dropped
+  something. A reader sets it through
+  `LLMProvider.set_mcp_report_changed_hook(hook)`. The hook follows the session:
+  where a transport re-opens a session and so gets a new report (a fresh
+  conversation, a re-sent server set, a respawned dedicated client), the old
+  report hands its reader to the new one and calls it (`hand_over`). A reader
+  handed another provider sets the hook there. The chat does, at turn admission
+  (`_watch_session_mcp_report`): the hook republishes the slot's copy while the
+  slot still shows that session's report, so a server that connects between
+  turns reaches the MCP panel with no turn event to carry it.
+- **The report has one writer per transport.** The runtime's report is marked
+  `folded_on_arrival`. A turn's MCP event on such a report only republishes it
+  (`_record_session_mcp_event`): the frame behind the event is already in, and
+  writing a queued older event would put its state over a newer frame's. The
+  dedicated client's report is not marked, and its turn events are still
+  written. The readiness barrier (`wait_mcp_ready`) reads the queue behind the
+  fold, so it writes no server it saw connect; it records only a governed drop,
+  and only for a server with no report of its own (`_record_drops`), the same
+  rule the mount check follows.
+- **The dedicated client** (the non-runtime harnesses) reads on demand into a
+  buffer whose indices carry which session attempt a frame belongs to, so its fold
+  stays in its drain (`AcpClient._drain_notifications`), through the same
+  `fold_frame`. Its report moves at each drain and through the turn's MCP events,
+  not between turns.
+
+Pinned by `test_mcp_report_arrival_fold.py` and, against a real engine stub,
+`test_kas_session_start_queue.py::test_a_late_server_reaches_the_report_with_nothing_reading_the_session`.
+
+### Which servers the first prompt waits for (`acp/mcp_start_wait.py`)
+
+One rule, stated in `first_prompt_brief_wait` and applied where a session start
+ends (`runtime_session_load._wait_managed_mcp`, for `session/new` and
+`session/load` alike):
+
+| Servers | A person is waiting (`person_waits`) | Nobody is waiting |
+|---|---|---|
+| Kiro Crew's own managed servers | required: the whole start budget, the start fails without them | the same |
+| An app agent's own app servers (`own_app_servers`: `<app>:<server>`, where `<app>` is the installed app that declares the agent, looked up off the loop by `owning_app_for_start` through `apps.manager.owning_app_for_agent`; on the session or in the agent's block, shared stub included) | best effort, at most `APP_SERVER_WAIT_SECS` (10 s), waited first (`session_handle_mcp.wait_own_app_servers`) and not again by the 5 s wait or the first-turn hold; it ends once each name has settled, a host-disabled or registry-dropped server included; still late, the session's report names it as still starting | the same |
+| Sent on the session by Kiro Crew (a Connection's bridge) | best effort, at most `MOUNTED_MCP_WAIT_SECS` (5 s) | the same |
+| One of the agent's own the gateway shares (a session element that runs `-m kiro_crew.mcp_gateway.stub`) | not waited for by the start; left to the first turn, like the row below | best effort, at most 5 s |
+| One of the agent's own the KAS hoist moved onto the session (`kas_agents_session_hoist.is_moved_user_element`) | not waited for by the start; left to the first turn, like the row below | best effort, at most 5 s |
+| The agent's own (the user's), which stay in the agent's block | not waited for by the start; left to the first turn (below) | best effort, at most 5 s; never for `kirocrew-lite` |
+
+The 5 s wait (`session_handle_mcp.wait_mounted_mcp`) ends for a server once it
+has settled, a host-disabled or registry-dropped server included, as the app
+server wait and the first-turn hold do.
+
+`kirocrew-lite` mounts nothing. A server in its block was written into the spec
+by another tool, and a background turn on it is closed right after such a start
+(`llm_helpers_parts/background_turns.py`), so its start does not wait for that
+server first. On KAS, a block whose only change is an injection an edition-registered
+filter removes exactly is sent as the template instead
+(`service_agents.lite_view_without_registered_injection`), and the turn runs.
+
+Every one of these waits reads the session's own `_kiro/mcp/status`.
+`KAS_CLIENT_CAPABILITIES` declares `_meta.kiro.sessionScopedMcpStatus`, so on a
+KAS process hosting several sessions (a chat's sub-agents on its runtime) each
+status lists only the servers its session declares. Undeclared, KAS sends every
+session the merged status of all of them, the newest session winning a name
+clash: siblings declare the same Crew servers, so an older child was held until
+its newest sibling's servers connected, and could read a sibling's `connected`
+as its own. KAS takes the mode from the process's first `initialize`, which is
+Crew's on a process it spawns; the kiro-cli relay forwards the `_meta.kiro`
+block. Pinned by `test_kas_capabilities_open_only_settings_external_urls_and_user_input`.
+
+`person_waits` is the one predicate, and WHO IS WAITING decides it, not the
+queue the start waited in. A person is waiting when the start claimed
+`FOREGROUND` (`kiro_crew.start_priority`: the claim the session manager puts on
+the provider it starts, threaded from `create_session` and
+`_load_session_with_retry`), or when it is the dashboard owner's focus resume
+prefetch (`focus_resume`, set only by `ws._handle_slot_focused` and threaded
+through `schedule_eager_spawn`, `get_or_create` and `LLMProvider.focus_resume`
+to `load_session`). That prefetch stays `BACKGROUND` in every start queue (see
+"Start priority" below), yet the person it is for is about to type, and a
+message they send joins it. The same predicate decides whether a re-open parks
+the session in the start agent first (above). A caller that passes neither is a
+start nobody waits on: a sub-agent child, an unattended run (which also holds
+its first prompt up to `UNATTENDED_MCP_WAIT_SECS` for its declared servers), a
+warm start, a late collected start, a bulk Resume, every reload other than the
+owner's own, and a re-sent server set (`session_provider_mcp_reinject`), so each
+waits exactly as before.
+
+Kiro CLI does not wait for a user's servers either. Not waiting is safe because
+the host reads its server list when a tool is loaded, so a server that connects
+during the turn serves it; the session's report follows the server (above), the
+turn is told which servers are still starting (`[MCP SERVERS]`,
+`context_assembly/mcp_servers.py`), and the model can wait for the one it needs
+(`mcp_server_wait`). Codex is the exception: it fixes a turn's tools when the turn
+starts, after waiting about a second for its servers, so a server still starting
+then serves no tool of that turn. Its harness therefore has codex-acp hold
+`session/new`, and the `session/resume` a re-opened chat is restored with, until
+every server in the array is ready or failed, up to
+`CodexHarness.MCP_STARTUP_AWAIT_MS` ([providers](providers.md)). codex-acp
+ignores that request on `session/load`, so codex restores with `session/resume`
+(`ACP_BACKENDS_RESUME_WITHOUT_LOAD`). The wait is the adapter's, so it holds every
+Codex start and re-open alike, whoever waits on it.
+
+**The first turn of a start that skipped them.** Being told is what makes not
+waiting safe, and not every turn is told. So the start records the servers it
+skipped on the session's report (`left_to_turn`, from `left_to_first_turn`), and
+what the first turn does turns on one fact, never on the start priority alone:
+whether the prompt being sent carries a block that spells out every one of
+those servers that has not reported. A re-opened chat is no different: its
+`load_session` records `left_to_turn` through the same call, for a `FOREGROUND`
+load and for the owner's focus resume prefetch alike (`left_to_first_turn` reads
+`person_waits`), so the first prompt after a re-open is told or holds. Each block hands the session the names its
+still-starting row spells out, under its own mark (the block's fence opener,
+whose nonce is made per block), through the reader the gateway installs on its
+context builder (`agent_sdk.mcp_problems.TurnMcpStatesReader.told`). The report
+keeps the last block's mark and names (`turn_told`) and decides nothing then.
+The decision is made once, when the prompt is about to go out
+(`session_handle_mcp.turn_is_told`): the prompt holds that mark, and those names
+cover every server the start skipped that is still starting at that moment.
+
+**One function answers "still starting".** `McpSessionReport.still_starting(names)`
+keeps the names in no settled state: not connected, failed or waiting for a
+sign-in, and not switched off, disabled by the host or dropped by the host's
+registry. `not_ready()` makes its `connecting` row with it (over everything the
+session expects, which includes `left_to_turn`), and
+`session_handle_mcp.still_waited_for` is the same function over `left_to_turn`.
+The block's still-starting row, the decision and the hold all read it, so there
+is no second list and no second bound: a settled server never holds a prompt,
+and one still starting is in the row or the prompt holds. The row is only made
+on a host that has reported; on one that has reported nothing the row claims
+nothing and every skipped server is still waited for, as the start waited
+before. A partial report (`left_out`, above) tells no turn at all: nothing can
+say its block names every server still starting, so the prompt holds. Pinned
+over every state, for a server the start skipped and for one it did not, by
+`test_mcp_start_wait.py::TestOneAnswerForEveryState`.
+
+A server that
+went back to connecting after the block was built is not covered. Reading the
+report records nothing. A row does not spell a server out when it leaves it out
+or prints it changed: a name screened as an instruction, one that held a context
+marker, one past the row's cap.
+
+One bound holds here too. The still-starting row spells out as many names as the
+report keeps a status for (`STATUS_CAP`, 256; a settled row spells out twelve and
+counts the rest), and `left_to_turn` holds as many, so a person with 100 servers
+still starting is told of each and the first prompt goes out. An agent with more
+servers of its own than that has the surplus counted (`left_omitted`): nothing
+can say those are named or have reported, so no turn of it is told and its first
+prompt holds to the cap, as its start did before. The block costs a turn, in the
+engine's count of four characters a token and with 13-character names, 413
+tokens at 64 servers still starting, 548 at 100 and 1,133 at 256, and only
+while they are starting.
+
+- **Told**: it goes out at once.
+- **Not told**: the prompt holds for those servers as the start did before, at
+  most `MOUNTED_MCP_WAIT_SECS` (`session_handle_mcp.hold_untold_first_turn`,
+  called by `prompt` and `stream_command` before any turn state is touched). It
+  never fails the turn, and a cancelled hold keeps the names, so the next turn
+  holds. It takes NO frame off the session's queue: what sits there between
+  turns (a command's awaited response, a stranded permission request, the
+  runtime's death notice) is the turn's own drain to keep, answer or drop. The
+  report is folded where a frame arrives, so the hold waits on the report's own
+  signal (`moved`).
+
+No entry declares which kind it is: a prompt without the block for any reason
+(a new entry, a minimal context, a prompt built before its session existed, a
+command, a block that was built for a turn that was then stopped) holds. What
+the entries that claim a person is waiting
+(§ Session-start gate) do today:
+
+| Entry | First turn carries `[MCP SERVERS]` | First prompt holds for the user's servers |
+|---|---|---|
+| A dashboard chat turn (typed, Resume or Continue, the requeue of a failed turn), also the first one after an eager spawn | yes: `chat_turn/prompt_assembly.py` builds with the gateway's builder | no |
+| A message a person sent on a messaging channel | yes: the dispatchers build with the same builder | no |
+| `kirocrew chat`, interactive | no: KAS is sent the typed text, and the CLI's own builder has no reader | yes, at most 5 s |
+| `kirocrew chat -m` | no, likewise; it has one turn only | yes, at most 5 s |
+| Side Chat and Bot reply threads | no: `build_side_message` and `build_thread_message` build their own prompt | yes, at most 5 s |
+| Task Runner Refine and Plan, workflow authoring | only when the build reads the report of the session the step runs on | yes, unless it did |
+| The one-shots (composer optimizer, Issue Radar's AI routes, member export, STT endpointing, the poisoned-conversation canary, a Connection's mint) | no | yes, at most 5 s, when the agent they run declares servers of its own |
+
+Pinned by `test_mcp_start_wait.py` (the rule, the start, the first turn),
+`test_kas_session_start_queue.py::TestTheFirstPromptOfAStartAPersonWaitedOn`
+(a real prompt against the engine stub), `test_mcp_servers_block.py::TestATurnThatIsTold`
+(which blocks are recorded) and `test_cli_chat_context.py` (both CLI rows).
+
 ### KAS managed MCP readiness
 
 KAS opts into a readiness barrier through its harness notification declaration.
 Its `_kiro/mcp/status` and `_kiro/tools/didChange` notifications carry an explicit
 `params.sessionId` and full `servers` / `tags` snapshots. The reader stages both
 methods before the create/load response and transfers only that session's frames.
+The KAS `mcp_init` declaration also stages `_kiro/mcp/governance_disabled`
+(`{sessionId, reason}`): the host emits it in the same window when its governance
+verdict fail-closes the session's MCP, and the wait reads it below.
 Status entries carry `name`, `status`, `failedAuthorization`, `errorMessage`,
 `tools` (the connected server's catalog) and `_meta.kiro.resource.source.origin`;
 the required Crew declarations have origin `client`. Exposure -- the model can
@@ -2550,7 +3325,7 @@ collision behaviour was not probed. The entries moved are the
 already projected ones (credential fields withheld, `autoApprove` dropped,
 `KIROCREW_PORT` / `KIROCREW_SESSION_KEY` applied), converted with
 `session_mcp.acp_server_element`; no spec is re-read and the derived-spec
-snapshot is unchanged. Each hoisted entry also receives this session's
+snapshot is unchanged. Each hoisted Kiro Crew entry also receives this session's
 `KIROCREW_STUB_SESSION_TOKEN`: the runtime stamps the token onto the
 session-level array before the hoist runs, so without it the hoisted
 `kirocrew-core` would be the one managed server launched unattested and refuse
@@ -2565,11 +3340,11 @@ managed invocation does not resolve is hoisted as projected with no token.
 Resolving that invocation probes the filesystem and `PATH` for the `kirocrew`
 launcher, so the KAS harness does it in its `session_extras` thread
 (`kas_agents.resolve_managed_entries`) and carries the result on
-`SessionExtras.managed_entries`; the hoist itself does no I/O on the event loop
-(#15282). The builtin app servers that run Kiro Crew's own code (`mochi:mochi`)
-are hoisted and tokened the same way, because KAS never reaches
+`SessionExtras.managed_entries`; the hoist itself does no I/O on the event loop.
+The builtin app servers that run Kiro Crew's own code (none ships one
+today; `mochi:mochi` was the shape) are hoisted and tokened the same way, because KAS never reaches
 `kiro_control_plane_servers` and without the element every call refuses as
-`identity_unattestable` (#19798 on kiro-cli, the same defect on KAS). The same
+`identity_unattestable` (on kiro-cli and on KAS alike). The same
 thread resolves them (`kas_app_identity.resolve_app_identity_launches`, carried
 on `SessionExtras.app_launches`): the launch comes from the shipped manifest via
 `session_mcp.builtin_app_identity_launches`, never the spec, and a server a
@@ -2579,41 +3354,105 @@ A tokened app element's env is the projected `KIROCREW_PORT` /
 `KIROCREW_SESSION_KEY`, the gateway's bound port, then the pinned `PYTHONPATH` /
 `KIROCREW_HOME`, built by `kas_app_identity.tokened_app_element`.
 On `session/new` and `session/load` alike the move covers the active agent's
-managed names and those app servers only. User-declared servers stay in the
-agent block on load too: KAS launches block servers on `session/load`, a server
-first declared at load included (probed on the 0.66.33 bundle with a stdio
-probe server, and on 0.66.91 from a cold process), and only a block entry
-carries `timeout`. KAS's session-level element has no `timeout` slot, so a
-user server hoisted there got KAS's 60 s instead of the default
-`kas_settings_mcp.finish_settings_mcp` gives the block (120 s, 300 s for a remote one). The earlier load-only
-user hoist rested on a kiro-cli 2.31.0 probe (#17781). On both paths: a name
+managed names and those app servers, and, when the engine the harness spawned is
+known to read a session-level element's `_meta.kiro.timeout`
+(`kas_engine_features.engine_reads_session_mcp_timeout`, 0.66.111 on) and the
+session has no remote workspace, the active agent's own stdio servers
+(`SessionExtras.hoist_user_servers`, set by `runtime_session_setup._kas_custom_agents`;
+a remote workspace's `"*"` grant becomes the array's servers, so a moved server
+would gain it). KAS ignores `versionNegotiation` in the agent block and probes
+every block server with `server/discover` first, so a server that speaks only the
+classic `initialize` is started, killed and started again. A moved user server
+carries `_meta.kiro.versionNegotiation` `legacy` (or `auto` when its entry names
+that), so KAS starts it once with `initialize`, as kiro-cli does, and the
+`_meta.kiro.timeout` the block would give it (its own `timeout` or `timeoutMs`,
+else the stamped default `kas_settings_mcp.finish_settings_mcp` applies). It gets
+no session token. A user server keeps the block when the active entry carries no
+settings stamp, when a global, Kiro home or workspace `mcp.json` names it (the
+stamp's `fileServers`: a session-level element would outrank that entry, where
+the block entry does not), when another agent of the batch declares it, when the
+active agent does not reach it whole (its `tools` is not `"*"` and names neither
+`"*"` nor `@<server>`, or an `excludedTools` entry could cover one of its tools:
+`@<server>`, `@<server>/<tool>` as a `disabledTools` entry lands, `@mcp`, `@powers`
+or any glob), when its entry has a key outside
+`command`, `args`, `env`, `type`, `timeout`, `timeoutMs`, `versionNegotiation` (a
+no-op `disabled: false` or `disabledTools: []` aside) or a `versionNegotiation`
+KAS does not know, or when an `env` value holds `${` (KAS expands a reference only
+in the block and passes a session-level element's env verbatim, measured on the
+0.66.33 bundle). No user server moves for an agent whose block keeps one of its
+own that sets `waitForReady` (`kas_agents_session_hoist.hoist_servers_for_session`).
+That key keeps its entry in the block, KAS queues the block behind the
+session-level array when the session starts in the start agent
+(`kas_start_agent`), and each prompt waits for that server only for its own
+`timeout`. Every moved server would connect ahead of it, and with enough of them
+KAS refuses the first prompt with `Required MCP server <name> did not become
+ready in time`. Such an agent's block is sent with its waited servers first and
+the rest in map order, because a session that starts in the agent itself (one
+that mounts the sub-agent tool, a full batch, a `session/load`) queues the block
+ahead of the array, in the order it is sent. Each classic server of such an
+agent is started twice. The
+session-level array reaches every agent of the batch, so
+each other entry gets `@<server>` in its `excludedTools` for every user server
+moved, as it never saw the server in the active agent's block. A sub-agent the
+engine runs from its own roster is no entry of the batch and reaches the array
+with its own tool list; the whole-reach rule is what keeps a tool the agent holds
+back away from it. A start a person waits on leaves a moved server to the first
+turn as it leaves the block's (`mcp_start_wait`, which reads the
+`versionNegotiation` key through `kas_agents_session_hoist.is_moved_user_element`).
+Where user servers do not move, they stay in the block: KAS launches block
+servers on `session/load`, a server first declared at load included (probed on
+the 0.66.33 bundle with a stdio probe server, and on 0.66.91 from a cold
+process), and on an engine that ignores `_meta.kiro.timeout` a session-level
+element would get KAS's 60 s instead of the default
+`kas_settings_mcp.finish_settings_mcp` gives the block
+(120 s, 300 s for a remote one). On both paths: a name
 the caller's array already carries is skipped (a broker stub or member dispatch
-entry stays authoritative and a name appears once), and only a stdio entry whose
-keys are drawn only from `command`, `args`, `env`, `type` — a `disabled`,
-`disabledTools` or `timeout` customization, a registry marker, a remote URL or a
-command-less entry keeps the agent-block path where that field is honoured.
-A managed stdio entry kept there (a `timeout`, a registry marker) still
+entry stays authoritative and a name appears once), and only a stdio entry with a
+command moves — a registry marker, a remote URL or a command-less entry keeps
+the agent-block path where that field is honoured. A managed stdio entry with a
+key outside `command`, `args`, `env`, `type` (a `timeout`, a `cwd`) moves anyway
+when the session has a token:
+those keys are dropped and named in one info log line, since the hoisted
+element does not reproduce them (a user `timeout` gives way to the 120 s
+`_meta.kiro.timeout` below). Left
+in the block it would carry no session token and refuse every call as
+`identity_unattested`. An app server entry with such a key, or any entry with
+one on a session without a token, still keeps the block.
+A managed stdio entry kept there (a registry marker, an extra key with no token) still
 launches the managed invocation: its `command` and `args` are replaced from
 `SessionExtras.managed_entries` (`agent.with_managed_launch`), every other key
 stays as projected, and it carries no session token. KAS starts a block entry
 as declared, so without this a user spec copied from `kirocrew.json` keeps the
 launcher of a payload an upgrade has since removed and the server fails with
 ENOENT. A name the caller's array carries keeps its block entry as declared.
-The agent's `tools`, `excludedTools` and `permissions` are
+The active agent's `tools`, `excludedTools` and `permissions` are
 untouched: refs resolve wherever the server was declared, and on 2.18.0 an
 allowlist-only or `excludedTools` restriction on the hoisted server still
 yields readiness with only the permitted tag advertised. Exact legacy
 limitation: on a release that stamps no provenance, a managed entry left in the
-block by one of those extra fields is still refused as
+block by a registry marker is still refused as
 `connected without provenance`; it works on a release that stamps `origin:
 client`.
 
 Every managed stdio element in the returned array, caller entries included,
 carries `_meta.kiro.versionNegotiation: "legacy"`, so KAS starts each of Crew's
-own servers once instead of twice. A non-managed or command-less entry keeps the
-host default, and the agent-block path carries no pin.
+own servers once instead of twice, and `_meta.kiro.timeout: 120000`
+(`kas_settings_mcp.KIRO_CLI_MCP_TIMEOUT_MS`, kiro-cli's default), so KAS gives
+each of them 120 s to connect instead of 60 s. A server waiting in the gateway's
+spawn queue after a restart can take longer than 60 s. The engine
+copies every `_meta.kiro` key of a session-level entry into the server's config
+from 0.66.111 on; 0.66.102 and older read only `disabledTools`, `waitForReady`
+and `versionNegotiation` there and ignore the timeout. A pooled broker stub of
+any other server (`mcp_mount_check.stub_server`) carries `_meta.kiro.timeout`
+only: the `timeout` (or `timeoutMs`) it copies from its declaration, which KAS
+does not read on a session-level element, else the active agent's block default
+(`_crewSettingsMcp`, `kas_settings_mcp.stamp_settings_mcp`; 120 s for an agent
+that carries no stamp), so the server gets
+the budget `finish_settings_mcp` would give it in the block instead of 60 s. Any
+other caller entry, non-managed or command-less, keeps the host defaults (a moved
+user server carries its own, above), and the agent-block path carries no pin.
 
-**v2 parity of the projected entry (#25320).** The projection answers the same
+**v2 parity of the projected entry.** The projection answers the same
 spec the same way kiro-cli v2 does where the wire allows it:
 
 - A spec with no `prompt` (missing or blank) is sent as `"prompt": ""`
@@ -2633,7 +3472,8 @@ spec the same way kiro-cli v2 does where the wire allows it:
   a project checkout is untrusted, and its relative ref must stay inside that
   checkout's `.kiro/agents` (`acp.harness.kas.resolve_projected_spec`); a leading
   `$` counts as rooted there. A relative ref expands `$VAR` and `~` first
-  (`acp/kas_prompt.py` `prompt_file_path`), and `systemPrompt` is read when
+  (`acp/kas_prompt.py` `prompt_file_path`; on Windows a missing `HOME` is read
+  as `USERPROFILE`, `expand_ref_vars`), and `systemPrompt` is read when
   `prompt` is absent (`spec_prompt`), as on kiro-cli. A file that is missing,
   unreadable or empty (`KasPromptFileUnreadable`) is sent as `"prompt": ""` by
   `build_kas_custom_agents`, as kiro-cli runs it with no prompt, and the
@@ -2659,14 +3499,156 @@ spec the same way kiro-cli v2 does where the wire allows it:
 - The agent's `availableAgents` names are registered in the same batch
   (`acp/kas_subagent_targets.py`, appended by `KasHarness.session_extras`, so
   `session/load` re-sends them too). KAS's `invoke_sub_agent` looks a name up only
-  in the session's registry, the batch plus the on-disk profiles it keeps, and it
-  keeps no profile written for kiro-cli (`allowedTools` or `toolsSettings` and no
+  in the session's registry, the batch plus the on-disk profiles it keeps. It keeps
+  no profile written for kiro-cli (`allowedTools` or `toolsSettings` and no
   `permissions`), so a name the batch lacks is answered `Agent '<name>' not found
-  in registry`. Only when the agent's projected entry mounts `invoke_sub_agent`,
+  in registry`; it does keep a profile that carries a `permissions` block, which is
+  why every entry of the batch carries a `subagent` deny over Kiro Crew's own
+  agent names (`kas_subagent_targets.deny_own_agents`, applied last by
+  `acp/kas_native_batch.native_batch`), listed or not, and whether or not it
+  selects `invoke_sub_agent`: the engine's per-agent `subagent_<id>` tool hands its
+  call to the same `invoke_sub_agent` handler, whose approval names the agent.
+  A parent that selects only per-agent tools still has its refused targets denied
+  (`project_subagent_targets` classifies them and registers nothing). The engine
+  has two kinds of sub-agent tool, `invoke_sub_agent` and one `subagent_<id>` per
+  agent its registry holds; a `tools` of `"*"` or `@builtin` mounts them without
+  naming them, both are the `subagent` capability, and both ask through one
+  permission check. With the `kas_subagents` feature preview on or off, an
+  entry whose `excludedTools` withhold the sub-agent tool
+  (`kas_subagent_targets.excludes_subagent_tool`: `invoke_sub_agent`, which the
+  projection also writes for kiro-cli's `use_subagent`, or a tag or pattern that
+  covers it) gains the rule `{"capability": "subagent", "effect": "deny"}`
+  (`deny_excluded_subagent_tool` through `kas_subagent_targets.deny_every_subagent`,
+  the shape `availableAgents: []` already projects; recorded as
+  `kas_subagent_tool_excluded`): the engine's tool filter applies that exclusion
+  to `invoke_sub_agent` alone, and the per-agent `subagent_<id>` tools carry
+  neither its id nor `@builtin`, so the file's "no sub-agent tool" would otherwise
+  leave them mounted and callable. With the preview on, one entry is read as
+  kiro-cli reads it and gains no such rule
+  (`kas_excluded_tool_cli.hold_excluded_as_cli`): the session's own agent, in a
+  chat `engine_subagents_on` would name for the default agent, when it is a
+  person's own file (`default_crew_servers.is_custom_agent`, read from the user's
+  or the project's agents folder) in one of the two shapes run on kiro-cli 3.5.0
+  (`cli_run_shape`). `tools: ["*"]` excluding `use_subagent` and
+  `invoke_sub_agent` keeps its per-agent tools; `tools: ["*"]` excluding
+  `subagent` has its exclusion put back to that tag, which the engine's per-agent
+  tools carry, so `invoke_sub_agent` stays. Beside those names the file may
+  exclude only an MCP server, one of its tools or another tool named outright,
+  and may say nothing else about sub-agents (no sub-agent `toolsSettings`, no
+  `permissions` rule on a capability that covers `subagent`). The reading is
+  recorded as `kas_subagent_exclusion_read_as_cli` and named in a session-start
+  line. Every other file (`subagent_*` beside `invoke_sub_agent` among them),
+  every agent Kiro Crew writes, a file in the crewmate folder, every registered
+  target and a remote workspace keep the rule. No other `subagent` rule is added with the
+  preview off or never set (the default): each entry is projected for the engine's
+  sub-agent tools as before the preview existed. Before the own-agents deny,
+  `native_batch` reads the `kas_subagents` feature preview
+  (`dashboard.feature_previews.kas_subagents`, Settings > Developer > Feature
+  previews, read through `edition_locks.feature_previews` by
+  `kas_engine_subagents.kas_subagents_preview_on`): only when it is on and
+  `kas_engine_subagents.engine_subagents_on` holds and the session agent is not a
+  person's own file (`default_crew_servers.is_custom_agent`; that one is read as
+  kiro-cli reads it, below) (a chat of any agent Kiro Crew wrote but a conductor: a
+  `dashboard:` / `dashboard_` key, a crew member's, a member dispatch and
+  a Crew panel included, a `cron:` / `cron_` run, or a messaging channel's chat;
+  never a conductor's chat (`hands_work_to_sessions`: a Bot's own conductor
+  `kirocrew-mate-conductor`, whose chat starts no sub-agent, and every agent
+  `crew_mode.conductor_agents` names, which dispatches each work item to a
+  session), never a Kiro Crew sub-agent run, a workflow, a task runner or a heartbeat; and
+  the chat-runtime-sharing preview off, because the sharing check
+  `chat_runtime_sharing.spec_grants_native_subagents` reads the spec on disk and
+  not this mount), the session agent's entry gains `invoke_sub_agent` in `tools`
+  and a `subagent` deny on every name but `kirocrew-helper`, and
+  `@kirocrew-core/spawn_run` and `@kirocrew-core/spawn_sub_agents` join its
+  `excludedTools`: in every mounted chat the engine's tool replaces them, a
+  dispatched worker's and a Bot worker chat's included, and the mount registers the
+  person's own agents as children (`own_agents`). Outside the two chats that
+  registered them before (a person's own dashboard chat on the default agent, and
+  the crew member named `default`'s own chat on it:
+  `own_agents_keep_their_servers`), each child keeps only the MCP servers it
+  declares exactly as the session agent does, every other one dropped and excluded
+  whole and its `mcp.json` stamp not opted in (`_only_shared_servers`): in a cron
+  run on `auto`, a trusted channel or a dispatched worker, no person may answer the
+  ask that would otherwise hold such a server. In those same chats, under a
+  session agent, each child's tool selection is cut to the session agent's
+  (`_only_parents_builtins`): the built-ins it mounts, for a server it mounts only
+  in part its own per-tool refs in place of a whole-server ref, a server it
+  mounts none of excluded whole, and all of its `excludedTools`; a child that
+  selects tools by a wildcard, a pattern or an engine tag is not registered there. Every child, like the helper,
+  starts no sub-agent of its own (`deny_every_subagent` on each registered
+  entry). Built-in flows that pin a model,
+  a backend or a folder on a `spawn_run` (the local review lanes, llm-council) lose
+  that pin there: an engine sub-agent takes no per-run option. The contract's
+  sub-agent bullet follows the same decision (`contract_engine_subagent_mode`):
+  `replace` names the engine's tool first and `spawn_run` / `spawn_sub_agents` only
+  for a chat whose mount was refused, and a person's own agent file, which the mount
+  skips, reads the contract of before. Nothing is written to an agent file: the mount goes only into the batch
+  handed to KAS (`test_kas_engine_subagents_every_chat.py`). The in-memory helper entry (`acp/kas_engine_subagent_target.py`) is appended:
+  a copy of the session agent's projected entry, the agent an unnamed `spawn_run`
+  runs (its built-in tools, `allowedTools`, `permissions`, `excludedTools`, prompt
+  and resources), under the helper's id and description, with
+  `kas_engine_subagent_target.CHILD_NOTE` after the prompt saying it has no Kiro
+  Crew tool, cannot start sub-agents and takes no model, folder or turn limit. It
+  leaves out Kiro Crew's own records of the parent (`CREW_ONLY_ENTRY_KEYS`: the
+  gate stamps the parent's on its requests) and the sub-agent tool
+  (`invoke_sub_agent` excluded, every engine sub-agent denied), and withholds
+  auto-approval for what that agent's own spec PreToolUse hooks cover, as a
+  registered target's entry does. The helper holds the session agent's MCP servers
+  (`shared_servers`), never Kiro Crew's own: those are launched with the parent
+  session's key, and an engine sub-agent has no session of its own, so its call
+  there would be the parent's. The engine hands a sub-agent the session-level array
+  and the servers its own entry declares, never its parent's block, so the helper
+  keeps the parent's `tools` entry for each shared server, repeats the parent's
+  projected block entry unchanged (the same declaration is the same running server,
+  measured on engine 0.66.119), and keeps the parent's `excludedTools` entries for it
+  ([security](security.md), KAS native sub-agent ceiling). The helper's ceiling is never
+  wider than its parent's: a session-agent spec carrying a restriction the helper
+  cannot mirror (`kas_engine_subagents.unmirrored_restriction`: an unreadable spec,
+  an `excludedTools` entry that withdraws a built-in or names no known MCP server,
+  `toolsSettings` of any tool but the shell (`_only_held_tools_settings`: the
+  shell's deny rules travel on every sub-agent's entry, and the gate stamps its
+  allowlist, read-only flag and the denies only it refuses on every native
+  sub-agent's request, `test_kas_engine_child_parent_settings.py`))
+  refuses the mount, and that chat keeps Kiro Crew's own sub-agents exactly as on
+  main. A mount records one `kas_engine_subagent_mounted` security event (source
+  `kas_agent_projection`) naming the agent and how many of its MCP servers the
+  helper holds
+  (`kas_subagent_targets.audit_subagent_policy`). An accepted mount also
+  registers the person's own agents: `KasHarness.session_extras` hands
+  `native_batch` the same `project_subagent_targets` call with `every_agent=True`
+  (`own_agents`), `with_engine_subagents` calls it only after its refusals, each
+  entry it returns joins the batch before the helper is built (so the helper
+  excludes its servers) carrying the default agent's `deny` and `ask` rules, and
+  the mount's deny spares their ids beside the helper's
+  (`kas_engine_subagents._held_children`, `_also_reaching`; security.md § KAS
+  native sub-agent ceiling). `every_agent` reads neither the parent's tool list
+  nor an `availableAgents` list: the names are the spawn gate's roster less Kiro
+  Crew's own, the first `MAX_SUBAGENT_TARGETS` in name order, and each target
+  holds no Kiro Crew server and asks for every MCP call but those to a server
+  it declares exactly as the default agent does (one its file sets up as the
+  default agent's file does is first given the default agent's own declaration,
+  `kas_engine_child_grants.holding_parents_servers`), and carries its spec's `model`
+  (`_on_its_own_model`: the session's own entry never does, its model is set by
+  `session/set_model`; the engine runs a sub-agent on its entry's model and
+  falls back to the session's for an id it does not serve). What is left out is
+  logged at INFO. With the preview off or never set, and
+  in every session `engine_subagents_on` does not name, the call is never made.
+  A batch that already holds that id, or an agent file of that name in the user's
+  or the project's agents folder, refuses the mount with a session-start notice.
+  The config is read in the projection thread; an unreadable config mounts
+  nothing. The spec on disk is never written, and the process-sharing check
+  (`chat_runtime_sharing.agent_spawns_native_subagents`) reads that spec, so it is
+  unchanged by the mount, which the preview keeps off anyway. The Tool Search
+  never-defer list stays the agent's (`tool_search.JOB_TOOLS`): it is sent at the
+  runtime's handshake, before any session is known, and an excluded tool it names
+  is not on the entry's surface. Only when the agent's projected entry mounts `invoke_sub_agent`,
   read as the engine's tool filter reads it: `tools` is `"*"` or holds an entry
   equal to the tool's id or one of its tags (`@builtin`, `@subagent`), or a `*` or
   `?` pattern matching one, and no `excludedTools` entry does the same. An
-  omitted list leaves the engine's own roster. A literal name is resolved like the
+  omitted list leaves the engine's own roster, and the session-start notice names
+  each agent file that roster skips for the kiro-cli shape above
+  (`_skipped_by_engine`), with the fix: name it in
+  `toolsSettings.subagent.availableAgents`. A literal name is resolved like the
   session's agent (fork governance, nearest-first with a checkout's spec trusted
   for nothing) and projected by the same
   `build_kas_custom_agents`, with its own switched-off tools, its own `mcp.json`
@@ -2691,35 +3673,73 @@ spec the same way kiro-cli v2 does where the wire allows it:
   own declaration of a stubbed name is dropped by name like the session agent's.
   The stub launches the session's own agent's declaration, so a target that
   declares a pooled server alike (the same entry, less `autoApprove`, `disabled`,
-  `disabledTools`, `poolable`, and `timeout` or its `timeoutMs` alias, an empty
+  `disabledTools`, `poolable`, `x-kirocrew-copied`, and `timeout` or its `timeoutMs` alias, an empty
   value or an explicit `type: "stdio"` read as unset) shares it, and one that
   declares it otherwise is refused below. A
   server the target's own spec switches off (`disabled`, read with
   `mcp_entry_is_muted`, so a non-boolean mutes too) is excluded as `@server` in
-  that target's entry (`_excluding_switched_off`) and is not counted as declared
-  in its stamp: the projection drops the declaration, which stops only the
-  target's own copy, while a pooled stub, a Crew server the session's own entry
-  declares, or an `mcp.json` server of the name would still reach it. Crew's
+  that target's entry (`_excluding_switched_off`): the projection drops the
+  declaration, which stops only the target's own copy, while a pooled stub, a
+  Crew server the session's own entry declares, or an `mcp.json` server of the
+  name would still reach it. Crew's
   servers and the mandatory ones are not exempt here as they are in
-  `excluded_whole`, which spares servers an agent never named. For the same
+  `excluded_whole`, which spares servers an agent never named. Neither the
+  target's stamp nor the session agent's counts a switched-off server as declared
+  (`kas_settings_mcp.declared_servers`, read with `mcp_server_muted_in_any_store`,
+  so a config scope's switch-off counts too; one session projection reads the
+  scopes once, `mcp_cleanup.mcp_scope_muted_aliases` in `KasHarness.session_extras`,
+  and hands that reading to the worker-stub withdrawal, the agent block, these
+  declared names and each sub-agent target's projection, so all of them answer
+  from the same files), so `excluded_whole` also excludes
+  the `mcp.json` server of that name, with its usual exemptions. For the same
   reason a Crew server (a managed one, or a builtin app server running Crew's
   code) the session's own entry declares too is left out of the target's entry:
   only the session's own copy is launched with the session's identity, hoisted
   into that array (`hoist_servers_for_session`), and a second declaration of the
-  name in the target's entry would launch without it.
-  A `*` pattern is matched against the agents the spawn gate offers, and at most
-  `MAX_SUBAGENT_TARGETS` (8) are registered. Not registered, and named in the
+  name in the target's entry would launch without it. A server only a config
+  scope switches off, which the agent's own `tools` names
+  (`rewriter_spec._named_in_tools`), is recorded as `NOT_RUN_SCOPE_MUTED` for the
+  session-start notice (`kas_withheld_notice`), the session agent's and each
+  target's alike, so the chat names it instead of leaving its tools to go
+  missing unexplained.
+  A `*` pattern is matched against the agents the spawn gate offers. Of the
+  entries the spawn gate keeps (`spawn_allowlist`), an agent named by one with
+  no `*` never counts toward `MAX_SUBAGENT_TARGETS` (8), which bounds only the
+  agents found through a pattern alone. When the session's own entry carries
+  the unconditional `subagent` deny (`_SPAWNS_NOTHING`), none is registered:
+  the `availableAgents` translation
+  (`kas_subagent_rules._available_agents_rules`) writes that rule for a list it
+  cannot carry as one rule, and an author may write it in `permissions`.
+  Registration stops once the batch holds `KAS_MAX_CUSTOM_AGENTS` entries, the
+  session's own included, because KAS refuses the whole `_meta.kiro` past it. The
+  notice names the agents either limit leaves out. One session start reads each file
+  its targets share once: inside `build_reuse.one_build`, opened around
+  `KasHarness.session_extras`'s `_build`, the agent-spec name scan
+  (`agent._scanned_name`, which keeps only each file's declared name, keyed on
+  the file's identity, so a spec written meanwhile is read again), each in-scope
+  skill file and its matched globs
+  (`kas_skill_scope._kept_skill_read`, `_kept_files`; a skill copy one start
+  writes twice under one name and text is written once) and each installed app's
+  manifest, of which only its label, state and agent names are kept
+  (`manager_lookup._declared_agents`), answer every target
+  from the first read. Nothing is kept past the start, a read that raises keeps
+  nothing, what one start keeps is bounded (`build_reuse.MAX_KEPT` answers,
+  `MAX_KEPT_WEIGHT` characters; past either an answer is read again each time),
+  and every target's entry is the one a start without that reuse
+  projects. Not registered, and named in the
   session-start notice with the reason: a name no spec declares; a pattern that
   matches nothing; an agent whose spec cannot be used; a reserved id
   (`KAS_RESERVED_AGENT_IDS`, sent under another id the rule denies); a mate
   service agent; a derived one (`kirocrew-worker`, `kirocrew-heartbeat`), even when
   its freshness gate passes, because the post-load check
   (`runtime_mode_activation._activate_mode_bracketed`) re-checks only the
-  session's own snapshot; the overflow past the cap; an agent whose limits Crew
-  applies only at its own gate (`denyByDefault`, `fallbackAction: "deny"`, a
-  `_crewSpecDenies` record holding a `deniedCommands` or write `deniedPaths` list,
-  its own `preToolUse` hooks), because the gate reads those only on the session's
-  own agent's requests and a native sub-agent's request carries none of them
+  session's own snapshot; the pattern matches past the cap; an agent whose limits
+  Crew applies only at its own gate (`denyByDefault`, `fallbackAction: "deny"`, a
+  `_crewSpecDenies` record holding a `deniedCommands` or write `deniedPaths` list
+  or a `webFetchBlocked` entry KAS cannot carry as a host deny
+  (`kas_spec_denies.gate_refused_blocked`; an entry KAS carries itself binds the
+  target and leaves it registered), its own `preToolUse` hooks), because a native sub-agent's request carries the
+  session's own agent's gate limits, never the target's
   (`session_handle_permissions._build_permission_event`); an agent that
   declares a Crew server the session's own entry does not, whose copy would
   refuse every call as `identity_unattested`; and an agent that declares a pooled
@@ -2732,6 +3752,34 @@ spec the same way kiro-cli v2 does where the wire allows it:
   `kirocrew-panel`) reaches the target as the session's copy. A record holding
   only `web_fetch` lists does not keep a target out: the gate never refuses a
   fetch by it, it only grants a `trusted` one, so the sub-agent's fetch asks.
+  Leaving a refused target out of the batch does not stop the engine: its own
+  loader still finds the target's on-disk profile when that file carries a
+  `permissions` block, and would run it without the hooks Crew fires. So each
+  named target Crew found and refused (`project_subagent_targets(refused_out=)`;
+  not a name no spec declares, an unmatched pattern or a reserved id, which the
+  parent's rule already denies) is denied to the sub-agent tool on the parent's
+  entry (`deny_refused_targets`: `{"capability": "subagent", "match": [names],
+  "effect": "deny"}`); KAS applies the most restrictive matching rule, so the
+  deny holds over the `availableAgents` exclude. Each such deny records one
+  `kas_subagent_target_denied` security event (source `kas_agent_projection`)
+  naming the parent and the denied targets. The session-start notice names
+  the targets past either limit and points to `spawn_run`, which runs an agent with
+  its own limits. A target past either limit is not denied.
+  With no `availableAgents` nothing is registered and the engine's own roster
+  answers. When the session's own entry leaves out a built-in tool
+  (`_narrows_tools`: its `tools` is neither `"*"` nor a list holding `@builtin`,
+  or an `excludedTools` entry names a built-in), the engine's bundled agents
+  whose own tool list reaches further (`ENGINE_WIDE_AGENTS`:
+  `general-task-execution`, `custom-agent-creator`) are denied the same way and
+  named in the notice: KAS runs a sub-agent inside its parent's permission rules
+  but with its own tool list. A parent that sets `availableAgents`, or mounts
+  every built-in, keeps them.
+  A native KAS sub-agent's request carries the session's own agent's gate limits
+  (`_build_permission_event`: the shell and write allowlists, the deny record with
+  its grants emptied, the unjudged denies), as a native claude sub-agent's does,
+  so `spec-shell-allowlist`, `spec-write-allowlist`, `spec-denies` and
+  `spec-unjudged-denies` refuse its calls on every approval policy; it carries
+  none of that agent's grants.
   Everything that reads the batch for the session's own agent matches it by id.
   A sub-agent's call the session cannot tell from its own is answered with the
   session agent's gate grants (`allowedTools` built-ins, `allowedCommands`, write
@@ -2760,12 +3808,21 @@ spec the same way kiro-cli v2 does where the wire allows it:
   PostToolUse spec hook's tool matcher is matched on the id the call's permission
   request stated, or for a call the frame classified as a shell command, KAS's
   shell tool (`spec_hooks.post_tool_hook_tool_id`), with the call's trusted MCP server and tool name kept beside it, because KAS's `tool_call`
-  frame names no built-in tool and titles the call in prose. Pinned through a real
+  frame names no built-in tool and titles the call in prose. One call can raise
+  several requests: the engine asks once per consent round
+  (`_meta.kiro.consentRound`), each under the call's `toolCallId`, and a later
+  round's `toolId` is the tool that round asks about (a shell command that also
+  reads its directory: `run_command`, then `list_directory`). The first request
+  that states an id names the call; a later one renames nothing
+  (`spec_hooks.post_tool_identity`). Pinned through a real
   `chat_runner._run_chat` turn by `test_kas_spec_hooks_turn_loop.py`. A command
   over its form's limit (20,480 characters in the object form, 4,096 in a hook
   document) does not run; a new session gets one `notice` row naming the hook,
   its length, that limit and the script-file fix
-  (`test_kas_spec_hook_command_length.py`).
+  (`test_kas_spec_hook_command_length.py`). On Windows an object-form command
+  longer than cmd.exe runs (`spec_hooks._windows_command_limit`) stays in the
+  conversion, so every reader of it sees it as before, but never starts: it gets
+  a load warning and the same row, which names the limit cmd.exe's line leaves.
 
 For a derived worker, the projected payload carries both its checked specification
 snapshot and its runtime session key through create and load. Activation checks
@@ -2800,8 +3857,8 @@ deadline (see "KAS managed MCP start re-attempt" below).
 A server still `connecting` may be queued rather than stuck. KAS connects one
 process's MCP servers through a single FIFO queue of four slots
 (`MAX_CONCURRENT_CONNECTIONS` in the engine's `connection-lifecycle.ts`), shows a
-queued server as `connecting`, and starts its 60 s connect timeout only once it
-holds a slot. It queues the running agent's servers ahead of the session-level
+queued server as `connecting`, and starts its connect timeout (60 s unless the
+entry names one the engine reads) only once it holds a slot. It queues the running agent's servers ahead of the session-level
 `mcpServers` tier, so in a session that started in its own agent Crew's
 managed servers wait behind every server that agent declares. A new session whose
 agent declares servers therefore starts in the server-less start agent
@@ -2810,8 +3867,11 @@ Resume via `session/load`" above): only the session-level tier is
 queued by `session/new`, and the `set_mode` switch queues the agent's servers
 behind it. Measured on kiro-cli 3.2.0 with twelve slow agent servers, Crew's
 servers connected 13.5 s after `session/new` in the session's own agent and
-1.3 s after it through the start agent. Crew's servers still wait behind the
-agent's on `session/load` (the engine resumes in the stored mode), in a session
+1.3 s after it through the start agent. A `session/load` a person waits on
+gets the same order by parking the stored session in the start agent first (see
+the same section). Crew's servers still wait behind the agent's on every other
+`session/load` that resumes in the session's own agent (the engine resumes in
+the stored mode), in a session
 whose agent mounts the engine's sub-agent tool, and behind any other session's
 servers queued earlier in that process. The runtime reader feeds
 every `_kiro/mcp/status` frame, for any session and before routing, to
@@ -2822,12 +3882,59 @@ same session id over still counts), keyed by a fixed-size digest of the session
 id and bounded to 1,024 sessions. At the deadline, if every pending required
 server is `connecting` and the epoch moved since the last grant, the barrier
 waits one more budget window (`session_handle_mcp._QueueWait`), never past the
-budget plus `QUEUE_EXTENSION_SECS` (240 s). No movement, a pending server in any
+budget plus `QUEUE_EXTENSION_SECS` (240 s). A required server that launches as a
+broker stub (its recorded launch carries `-m kiro_crew.mcp_gateway.stub`) can
+instead wait in the MCP gateway daemon's spawn gate, behind starts of other
+host processes that this runtime never sees settle, so its epoch does not move.
+For such a session the barrier also reads the gate's `granted` and `queued`
+counts off the daemon's existing `stats` reply (`admission.spawn_gate`), through
+the broker manager that the gateway's broker publishes in
+`mcp_gateway/live_manager.py` when its start succeeds and clears when it stops
+(`slack/gateway_runtime/mcp_broker.py`), on every gateway that runs a broker,
+with or without Slack. Each read is bounded by that call's own 2 s timeout. The
+gate is read when the wait begins, in the background so the start does not wait
+on it, and tried once more at once when that first read answers nothing, since a
+wait with no baseline can never see movement; then once at each deadline where
+the epoch did not move. A `granted` count that rose since the last read (a lower
+count is a restarted daemon, not a grant), with starts still queued, extends the
+wait the same way under the same ceiling (`acp/mcp_spawn_gate_read.py`,
+`_QueueWait._gate_moved`). No manager in the process, an empty, malformed or late
+reply, or any error reads as no movement. No movement, a pending server in any
 other state, or a runtime without the tracker fails at the deadline exactly as
-before. A timeout after an extension names `agent.session_start_timeout_secs`.
+before. A timeout after an extension names `agent.session_start_timeout_secs`;
+when the last gate read still had starts queued, it says the MCP gateway was
+still starting servers a few at a time and how many starts were waiting,
+instead of naming the host's queue.
 The allowance is bounded so the subagent startup watchdog still outlives a
 start that spends its whole `session/new` budget and this wait, at the default
 and the 900 s maximum budget.
+The barrier's deadlines, the extension and the governed checkpoints are all on
+`platform_compat.awake_now()`, so time the host spent asleep is not budget the
+servers had: on Windows the event loop's timer counts a sleep and fires at wake,
+and the barrier then waits out the awake time still left instead of failing.
+The watchdog measures a start on `time.monotonic()`, which counts a Windows
+sleep, so the ordering above holds for a host that stayed awake: a subagent start
+that slept can be ended by the watchdog before this wait ends.
+With registry mode off, a `_kiro/mcp/governance_disabled` for this session
+with `reason: "api_failure"` arms a checkpoint `GOVERNED_SETTLE_SECS` (6s)
+later. The host sends it when its governance read failed and it fail-closed
+MCP: it then lists no servers for the session. If by the checkpoint the host
+has named none of the required servers for this session in any status entry or
+MCP tag, startup terminates with `KasGovernanceOffError` instead of waiting out
+the budget. The chat shows its text (`_governance_off_message`) as is, so it is
+in plain words with no internal names, and it names the Kiro sign-in and the
+organization's MCP settings as what to check when sending again fails the same
+way; the gateway log names the session at info. If the host names a required
+server before then (a re-read turned MCP back on), the ordinary wait continues
+and a server that connects still starts the session. The failed start evicts
+the session, and the next start re-reads governance. With registry mode on, the
+registry checkpoint below still decides, as it does for a registry drop.
+`admin_disabled`, other reasons, another session's frame and no frame keep the
+ordinary wait. Read from the KAS 3.4.0 engine: it emits the frame at
+session start as `{sessionId, reason}` while its governance setting turns MCP
+off, `reason` being `api_failure` when the read failed and `admin_disabled`
+otherwise; a later governance change re-mounts the session's MCP and sends a
+fresh status.
 
 While `agent.mcp_registry_mode` is on, the wait has a settle checkpoint (6s,
 the init drain's first-report bound) inside the full start budget. The KAS
@@ -2857,6 +3964,13 @@ account's identity before advising the setting. A server the host did report
 (still connecting, or a same-named entry that is not `client` origin) gets the
 plain timeout.
 
+Every readiness-barrier timeout (`_readiness_timeout`, whichever message it
+carries) has `mcp_readiness_timeout = True` (declared `False` on
+`AcpRequestTimeout`). The dashboard chat's terminal row reads that tag, never the
+message, and carries the `tools_not_ready` gateway notice, which the dashboard
+words in the reader's language. The message stays the row's English content and
+the gateway log line.
+
 A governed host is not always silent. KAS 0.66.62 under an enterprise registry
 sends a `_kiro/mcp/status` snapshot for the session with `servers` empty and the
 dropped name in `accessModeFilteredServers`. (`unresolvedRegistryServers` is
@@ -2882,52 +3996,212 @@ history; that history remains available to a later resume. No first prompt is
 sent on these paths. Harnesses without this opt-in retain their existing
 initialization drain.
 
+### Crew's own servers under an MCP registry (`kas_registry_loopback.py`)
+
+`KasHarness.session_mcp_servers` marks each of Crew's own stdio elements
+`_meta.kiro.type: "registry"` (`mark_control_plane_pointers`) only when
+`marks_pointers` says the pointer would reach this gateway, and returns the array
+unchanged otherwise. All three must hold: the engine is at or above
+`POINTER_MIN_ENGINE_VERSION` (0.66.117, the bundle pin; read from
+`KasHarness.bundle_engine_version`, else `relay_engine_version`; a version gate
+because no engine announces `mcpRegistryPointers`, though both 0.66.117 and 0.66.145
+read the mark); this gateway holds the loopback listener (`set_listening`, so a port
+another process holds is never handed the calls); and the route is not the kiro-cli
+relay on Windows, where the engine below kiro-cli is not looked for. The listener is
+bound only where `agent.mcp_registry_mode` is declared, so a host that does not
+declare it sends what it sent before the mark existed. Read from the pinned engine
+(`resolveRegistryEntries`, `clientPointerOutsideRegistryMode`): in registry access
+mode it runs the catalog entry of that name and strips the client's `env` and
+`headers`. The catalog entry is a loopback `streamable-http` remote served by
+`dashboard/registry_loopback_site.py` on `127.0.0.1:LOOPBACK_PORT` (5470), outside the
+dashboard app and its middlewares. Both gateway entrypoints, `start_dashboard` and
+the headless `start_api_server`, bind it after their own port through
+`dashboard/registry_loopback_boot.py` (`start_if_declared`), which imports
+the site only where the mode is declared, and stop it with the app
+(`register_shutdown`).
+
+Those elements have to be at the session level to be marked and recorded, and under
+registry mode they would not be: the agent spec's Crew servers then carry the registry
+marker, and `hoist_servers_for_session` leaves a marked entry in the agent's block.
+The engine resolves a marked block entry against the catalog all the same and calls
+the site, which holds no record and refuses it; the chat then fails to start on its
+failed managed servers. So where `harness_marks_pointers` holds, the runtime sets
+`SessionExtras.hoist_registry_pointers` and the hoist moves Crew's own local launches
+even when marked, without the block's marker. They travel as session-level elements
+with the session token like any other managed server, and take the path above. Seen
+in a run of 2026-11-29 with engine 0.66.117 against a stand-in registry on loopback,
+not a real account: before, 403 for the engine on all four servers; after, all four
+connected and a tool call on each served.
+
+A pointer whose name the account's catalog does not hold is not started: the engine
+lists it in `unresolvedRegistryServers`. `mcp_session_report._registry_filtered` reads
+that list as a registry drop only from a status snapshot that also carries the catalog
+(`registryServers`) without the name, since before the catalog has loaded every
+pointer is listed there. A declared host whose catalog lacks the entries therefore
+starts at once without Crew's servers, as it did when they went out unmarked.
+
+`create_session` and `load_session` record the marked elements per started pid and
+session token (`register`) before the request goes out, since the engine connects
+while it serves it; handle teardown drops them by token (`forget`, beside
+`forget_agent_binding`). A session with no handle leaves a record too, so
+`unregister_session` drops that runtime's record of the session id (every evict,
+release and terminate ends there), and `load_session` drops it when its request
+restored nothing. Otherwise a refused load would leave a named record beside the fresh
+session that replaces it on the same runtime, and both would be refused. For the same
+reason `load_session` records after the park, whose release unregisters the id. One
+window is left as it was: a cancel after the load answered and before its handle
+exists leaves the resident session, its queue and this record; the next load of that
+chat replaces the record.
+`register` is bookkeeping with no I/O and no await, so it
+adds nothing to a session start on any host. A record carries the runtime's start id
+from spawn, so a record left by another process that had the same pid is dropped. It
+also carries the ACP session id: `session/load` passes the id it restores and
+`create_session` names the record once `session/new` answers (`name_session`), so a
+reload of the same chat, which mints a new token, replaces its record, and so does a
+start that never finished; any other second record makes the engine host two
+sessions.
+
+The process table is read in one place, `candidate_pids`, which the site runs in the
+subprocess executor. It prunes a started pid whose process ended or that now names
+another process, and for each one left finds the engine (`loopback_peer.engine_pid`):
+the one `node` process at or below the started pid, found by a walk that stops at
+every `node` process and kept for as long as that process lives. That passes Crew's
+Linux sandbox launcher, kiro-cli on the relay and a host's kiro-cli shims, and never
+names a process the engine started. Where the walk finds none or several, or the host
+lists neither another process's children nor its executable (Windows, a kernel
+without the per-task `children` files), the started pid stands and only it is served.
+The site attests every request by its TCP peer through
+`platform_compat.get_tcp_peer_pid` and serves it only when that pid is one of those
+engines (an exact match) and hosts exactly one recorded session (`resolve`). It
+relays each MCP session to a child running that session's own recorded launch. That
+child is the gateway's, not the engine's: it runs outside the sandbox the engine
+would have started it in, and gatewayd does not place it under the runtime the
+session's claim named, so it refuses the child's session token. Before each call the
+site therefore sends gatewayd a claim for the child's own pid, with no token, the
+session key the token's signed mapping names and the session's channel (`_Bridge.claim`;
+the socket comes from the launch's stub flags), which names that one connection and
+leaves the token's binding alone. The channel goes along because a claim replaces the
+caller whole, and cron's thread inheritance compares it. A shared runtime's launch
+carries no channel flag, so the record holds the channel, and holds it from
+`register` on (`create_session` and `load_session` pass their `channel_id`): gatewayd
+keeps the caller a session key was first claimed with and skips a later claim for
+the same key, so a channel learned on a later turn would never reach the child's
+connection. Only a re-key moves a session to another chat; it changes the key and
+names the new channel (`name_channel`), and gatewayd then takes the site's next
+claim whole. The site reads the record per call (`channel_of`). The record holds
+what the session's own start was given: a start that names no channel (the
+dashboard's eager start of a tab) records none, as the claim the provider pushes for
+that session carries none. A child whose reader has ended is dropped with a 404. Anything else
+is 403. `host_is_registry_governed` is true while the listener is held. On a KAS
+host it refuses every placement of a second session on a process, so the
+one-session rule holds: chat runtime sharing (`mcp_registry_governed`); a sub-agent
+or a workflow step on its chat's process (`kas_subagent_sharing.runtime_hosts_subagents`,
+which both ask); a task run's step on the run's runtime (`open_task_session`,
+beside the engine floor); and a fresh conversation on the live process
+(`swaps_conversation_in_place` is false and `new_conversation` refuses before it
+opens anything, so the caller's discard and cold start runs). Each takes the
+dedicated process it already had as its fallback. Where the harness marks
+pointers (`harness_marks_pointers`), the session-start notice leaves Crew's own
+servers out of its registry-mode part (`withheld_credentials_notice(...,
+own_registry=False)`), since they run wherever the catalog lists them or no
+registry governs. `AcpProvider.withheld_credentials_notice` then adds
+`started_without_own_notice` from the session report's failures: the servers the
+start recorded dropped (`GOVERNED_DROP_REASON`), or, where the host said its
+governance read failed before the drop (`GOVERNANCE_UNREAD_DROP_REASON`, a
+governed start still goes on), that the settings could not be read. While it is held,
+`apply_spawn_env` adds the loopback names to the engine's `NO_PROXY` with the
+browser harness's `add_loopback_bypass`; on any other host the engine's
+environment is untouched. The user guide's KAS section names the catalog entries and what
+the peer rule does and does not admit.
+
+#### The organization's sandbox rule: web entries on the same site
+
+An engine from 0.66.135 refuses every stdio server it would start itself while the
+organization requires Kiro's sandbox and that sandbox is not running. It sends two
+frames that name the starting session, after the request goes out:
+`_kiro/governance/state` (`policyState` is `in-force` when the rules were read) and
+`_kiro/sandbox/status` (`status` is `unavailable` when the sandbox is wanted and not
+running). The reader loop keeps their latest value per session (`note_sandbox_frame`).
+
+When the readiness barrier fails, `_wait_managed_mcp` asks `sandbox_rule_refused`: the
+frames say `in-force` and `unavailable`, and of Crew's stdio servers in the sent array
+at least one is `failed` and none has started (the engine fails them over several
+status frames). Only then it raises `SandboxRuleRefusal`, with the same text. The
+error's wording is never read, so a start whose rules the engine could not read keeps
+its ordinary error. The frames do not say "required": a start whose sandbox is only
+wanted, and where one of Crew's servers fails by itself first, is run once more too.
+
+`acp/mcp_reattempt.retried_over_loopback` wraps `create_session` and `load_session`.
+The refused session is deleted, or for a load closed with its record kept. The wrapper
+asks the site for `web_port()`, a second listener on `127.0.0.1` at a port the kernel
+picks, logs one line, and runs the start once more. `web_entries` records each of
+Crew's stdio elements as `register` does and sends it as an `http` entry carrying
+`TOKEN_HEADER`; every other element goes out unchanged. With no port to bind, and on
+Windows (the engine below kiro-cli is not looked for), the refusal stands.
+
+The site attests the TCP peer as above, then serves the launch of the session the
+token names under that engine pid (`resolve_token`), so one engine process may host
+several such sessions.
+
 ### KAS engine features (`acp/kas_engine_features.py`)
 
-Two `initialize` flags under `agentCapabilities._meta.kiro` are read; only `mcpRegistryPointers` turns on a change to what the KAS projection sends. Only a literal `true` counts, and with the flag absent the request is byte-identical to one built without the module. `runtime_session_setup` hands `kas_engine_features.advertised(self._agent_capabilities)` to every harness's `session_extras` as `engine_features`; only `KasHarness` reads it, down to `kas_agents._project_mcp_servers`.
+Three `initialize` flags under `agentCapabilities._meta.kiro` are read; `mcpRegistryPointers` and `mcpOAuthClientSecret` each turn on a change to what the KAS projection sends. Only a literal `true` counts, and with the flag absent the request is byte-identical to one built without the module. `runtime_session_setup` hands `kas_engine_features.advertised(self._agent_capabilities)` to every harness's `session_extras` as `engine_features`; only `KasHarness` reads it, down to `kas_agents._project_mcp_servers`.
 
-- `mcpServerOAuth`: read, gates nothing. KAS 0.66.104 (kiro-agent #4599) keeps a `customAgents` entry's `oauth` block and announces no flag; engines before it drop the block and still start the server and the agent (measured on 0.66.33 and 0.66.91). So every remote entry's block is narrowed to `clientId` and `redirectUri` (`carry_oauth`, through `mcp_oauth_projection.wire_oauth`) and sent, whatever the engine announces, and a nested `oauth.oauthScopes` moves to the entry's own `oauthScopes`. `clientMetadataUrl` is not sent: without a `clientId` the engine would key that grant `<url>||cimd:<metadata url>`, and `mcp_grant_kas` reads only `<url>|`. `clientSecret` is never sent: no engine accepts it over ACP, and engines before 0.66.104 write the raw `customAgents` payload into their session file, so a block that carries one names a confidential client the engine cannot complete (it exchanges with PKCE and no secret), and that block is withheld whole, with one log line naming the field; its `clientId` would otherwise stop the engine's own registration for a server that offers it. The session-start "oauth discarded" notice (`turn_spec_hooks`, `discards_mcp_oauth`) is on only where Crew knows the engine is older than 0.66.104 (`kas_engine_features.engine_discards_oauth`): the bundle route, whose engine version the harness records on the session handle (`KasHarness.bundle_engine_version` -> `kas_bundle_engine_version`). The relay's `initialize` carries no `agentInfo`, so its engine version is unknown and the notice stays off there, except for a block Crew sends nothing from (`mcp_oauth_projection.oauth_withheld`: it names a `clientSecret`, or keeps no `clientId`, `redirectUri` or nested `oauthScopes`, such as a `clientMetadataUrl`-only block): that one is withheld on every engine, so every KAS session names its server (`withholds_oauth_secret`). The projection and the notice read the same `mcp_oauth_projection.wire_oauth`. The dashboard reads it through `agent_sdk.kas_engine.discards_mcp_oauth`, its side of the agent-SDK boundary. No session-level element needs `_meta.kiro.oauth`: on KAS the session array carries only stdio servers (`hoist_servers_for_session`), never a remote one.
+- `mcpServerOAuth`: read, gates nothing. KAS 0.66.104 (kiro-agent #4599) keeps a `customAgents` entry's `oauth` block and announces no flag; engines before it drop the block and still start the server and the agent (measured on 0.66.33 and 0.66.91). So every remote entry's block is narrowed to `clientId` and `redirectUri` (`carry_oauth`, through `mcp_oauth_projection.wire_oauth`) and sent, whatever the engine announces, and a nested `oauth.oauthScopes` moves to the entry's own `oauthScopes`. `clientMetadataUrl` is not sent: without a `clientId` the engine would key that grant `<url>||cimd:<metadata url>`, and `mcp_grant_kas` reads only `<url>|`. `clientSecret` is never sent in the block: KAS strips it from config on purpose (kiro-agent's client wire rules), and engines before 0.66.104 write the raw `customAgents` payload into their session file. On an engine without `mcpOAuthClientSecret` a block that carries one names a confidential client the engine cannot complete (it exchanges with PKCE and no secret), and that block is withheld whole, with one log line naming the field; its `clientId` would otherwise stop the engine's own registration for a server that offers it. The session-start "oauth discarded" notice (`turn_spec_hooks`, `discards_mcp_oauth`) is on only where Crew knows the engine is older than 0.66.104 (`kas_engine_features.engine_discards_oauth`): the bundle route, whose engine version the harness records on the session handle (`KasHarness.bundle_engine_version` -> `kas_bundle_engine_version`). The relay's `initialize` carries no `agentInfo`, so there the spawn reads the engine version from kiro-cli's unpacked engine extract (`chat_runtime_sharing.relay_engine_version`, off the loop; a failed read is unknown and never fails the spawn) and records it the same way (`KasHarness.relay_engine_version` -> `kas_relay_engine_version`), judged by the same `engine_discards_oauth`; the bundle version wins when both are set. With the relay's engine version unread the notice stays off, except for a block Crew sends nothing from (`mcp_oauth_projection.oauth_withheld`: it names a `clientSecret`, or keeps no `clientId`, `redirectUri` or nested `oauthScopes`, such as a `clientMetadataUrl`-only block): that one is withheld on every engine, so every KAS session names its server (`withholds_oauth_secret`). The projection and the notice read the same `mcp_oauth_projection.wire_oauth`. The dashboard reads it through `agent_sdk.kas_engine.discards_mcp_oauth`, its side of the agent-SDK boundary. No session-level element needs `_meta.kiro.oauth`: on KAS the session array carries only stdio servers (`hoist_servers_for_session`), never a remote one.
 - `mcpRegistryPointers`: a user entry carrying the registry marker is sent to `customAgents` as a pointer instead of withheld, with `agent.mcp_registry_mode` on or off. The pointer (`kas_engine_features.registry_pointer`) is `{"type": "registry"}` plus the entry's launch `command` and `args`, because an engine that drops a marker with no command would drop the server; its `env`, `headers` and other fields stay out, and carrying `env` is a follow-up. Crew's own servers are never pointers, in either mode: they stay `stdio` so `hoist_servers_for_session` moves them to the session-level array and stamps the session token, which a pointer has no slot for. In registry mode they therefore keep the "no slot for the marker" warning and the session notice exactly as without the flag. Carrying the session token on a pointer is a follow-up.
+- `mcpOAuthClientSecret`: KAS 0.66.135 (kiro-agent #5160) announces it, and serves `_kiro/mcp/oauth/setClientSecret`, only to a client that declared `secretStorage` (`agent.kas_persist_mcp_sign_in`). Then the session's own agent gets each confidential block that keeps a `clientId` without its `clientSecret` (`carry_oauth` with `prereg_out`; `mcp_oauth_projection.sends_with_secret`), the harness hands the secrets out as `SessionExtras.mcp_prereg_clients` (only servers the final entry still declares with a url and `oauth.clientId`; never in `repr`), and `kas_client_secret.deliver_prereg_clients` sends `{sessionId, serverName, clientSecret}` per server after `session/new` or `session/load`, once the session's queue exists and before anything holds the session: `_finish_create_session` sends them before it claims the session, on a late-start adoption too, and `load_session` sends them after `set_mode` activates the session's own agent (a re-open parked in the server-less start agent declares none of its servers before that) and evicts a resumed session whose send is cancelled, keeping its stored record. Both run after the mode is activated (`TestDeliveryOrder`). The engine stores the secret in Crew's vault (`kiro.mcp.client-secret.<hash>`) and reconnects the servers that use it, so a client's secret is not sent again while it is the last one that engine process took (`_mcp_prereg_sent` keeps one digest per url and client id, never a value, and is reset at each handshake); a secret restored after a change is sent again. A refused or failed send logs the server name and the error class or JSON-RPC code, never a message or value, and the session goes on. A sub-agent target's confidential block stays withheld: the request names a server of the session. The session notice reads the same flag (`agent_sdk.kas_engine.sends_mcp_client_secret` -> `sends_oauth_secret`), so a block the engine now receives is not named. The Connections page and `ACP_BACKENDS_REMOTE_MCP_OAUTH` do not change: they are read before any engine runs, so they cannot tell whether a chat's engine announces the flag.
 
 ### KAS MCP OAuth sign-in
 
 A remote OAuth MCP server that KAS cannot reach without a token reports a `failed` status entry with `failedAuthorization: true`. Its `authorizationUrl` comes from a passive connect whose loopback callback listener is already closed, so Crew never renders it. A sign-in that can complete is started by the client: `_kiro/mcp/resetServer` with `{sessionId, serverName, startOAuth: true}` makes the engine keep its callback listener open for the whole connect attempt (the server's connect timeout: KAS's default is 60 s, and a block server KAS reaches by url with no `timeout` of its own is sent 300 s, `kas_settings_mcp.KAS_REMOTE_MCP_TIMEOUT_MS`, the engine's own lazy sign-in wait, so the user has time to consent) and send the consent URL as a `_kiro/openExternalUrl` request. The engine sends that request only because `KAS_CLIENT_CAPABILITIES` declares `_meta.kiro.openExternalUrl`.
 
-The session handle tracks, from its own status snapshots, which servers need a sign-in: added on `failedAuthorization`, removed once the server connects, is disabled, or leaves the snapshot. A timed-out attempt reports `failedAuthorization: false` with a timeout error, so the server stays tracked. The tracker reads at most the report's `BUCKET_CAP` entries and skips a name over `NAME_CAP`.
+The session handle tracks, from its own status snapshots, which servers need a sign-in: added on `failedAuthorization`, removed once the server connects, is disabled, or leaves the snapshot. A `failed` entry without `failedAuthorization` is added too when its `errorMessage` says the OAuth server refused the saved sign-in (`acp/mcp_reattempt.is_refused_sign_in`). KAS deletes a server's saved tokens, and reports `failedAuthorization`, only when the token endpoint refuses a refresh with `invalid_grant`, `invalid_client` or `unauthorized_client`. Any other refusal keeps the tokens and reports one of two texts, read against a KAS 3.2.1 engine: `Sign-in for <name> could not be refreshed (token endpoint answered <4xx>)` when the answer carries no OAuth error code, and the bare code (`invalid_token`, `unknown_error`) when it carries one. A 408, 425, 429, any 5xx, `server_error`, `temporarily_unavailable` and an unreachable token endpoint stay ordinary failures and are not added: a later attempt may succeed with the same tokens, and a sign-in reset deletes them. The session MCP report reads the same entry the same way (`acp/mcp_report_bound.read_status_snapshot`) and lists the server under `awaiting_auth`, not `failed`. shortcut: a refusal whose answer also carries an `error_description` was not captured, so its text is not read here; add its shape when one is reported. A timed-out attempt reports `failedAuthorization: false` with a timeout error, so the server stays tracked. The tracker reads at most the report's `STATUS_CAP` entries, as far into a snapshot as the report itself reads, and skips a name over `NAME_CAP`.
 
-Needing a sign-in never starts one. An unsigned KAS server's tools are invisible to the model (exposure needs the catalog of a `connected` entry, above), so the agent can never call one, and a tool call cannot be the trigger. The trigger is the user's own message: before each user turn, the dashboard runner hands what the person asked (`user_typed_message`: captured before `@prompt`/`$skill` expansion, with no cancelled-turn preamble, sub-agent failure text or app context, any of which could name a server the message did not; only a turn with `_directive_user_origin` from a person's dashboard/channel send or human app-chat hands text over; a generated app dispatch, an OpenAI-compatible request (its prompt is the flattened conversation), a Spec Builder decision answer (composed from the agent's title and options), or a Regenerate replay of a stored row, all `_message_is_typed=False`, a turn restored from the on-disk queue (`_turn_provenance_restored`), synthetic turn, self-wake, slash command, `/prompts get` re-entry, or turn with a `_turn_actor` hands nothing) to the provider's declared `LLMProvider.note_user_message` (a no-op by default; the direct kiro-cli client has no trigger). `AcpProvider.note_user_message` holds the text only until that provider's next `stream()` or `stream_command()`, which takes and clears it at entry before anything can fail; `stream_command()` discards it. For `stream()`, the text then travels as an argument into that one attempt's handle `prompt`/`_run_turn`, after any pending MCP re-injection, so it never outlives the attempt or reaches a later automated turn. After the pre-turn drain, `_run_turn` calls `want_mcp_sign_in_named` with that attempt's text to mark each tracked server it names as wanted. The handle holds the text for that one turn and matches it on each mid-turn status snapshot, each server at most once, so a server whose `failedAuthorization` status was still queued or arrives mid-turn is found; the turn's end clears it, so a later cron or sub-agent turn never matches an old message. A server is named by its configured name or an obvious alias (`mcp_server_aliases`: the words split at separators, the part after a `namespace:` prefix (a one-word part only when it repeats the namespace), a Kiro Power's name without its `power-` prefix with repeated words collapsed (`power-figma-figma` gives `figma`, but a multi-word name's last word alone, such as `search` from `power-aws-docs-search`, never counts), each without a trailing `mcp` or `server` word, repeated words collapsed, derived aliases under three characters or only `mcp`/`server` dropped, while the configured name itself always counts, so a server named `gh` or `mcp` can still be named), or by a registry provider's `sign_in_words` when its slug is the server name (`atlassian`: `jira`, `confluence`), case-insensitive and as whole words only. So a chat that never names an unsigned server shows no Authorize card for it, at session start or later. An accepted start removes the server from the wanted set, so one ask starts at most one sign-in. A message that names a server whose sign-in this session already holds in the runtime asks for nothing, which keeps one live card per server. Once an attempt ends (signed in, timed out, or left by the user), only a later message naming the server offers it again; unrelated messages and status snapshots never do.
+KAS can also report a remote OAuth server it holds no grant for with the error of its legacy SSE fallback (`SSE error: Non-200 status code (405)`) and no `failedAuthorization`. A `failed` entry without `failedAuthorization` whose error is that fallback's non-200 answer, with any status code (`mcp_reattempt.is_sse_fallback_failure`), is therefore checked once per server per session, in the background and only on a host that runs sign-ins (`session_handle_mcp._probe_mcp_sign_in`, at most `BUCKET_CAP` servers), with the MCP Servers page's tokenless `initialize` probe: `mcp_discovery.probe_server` on the `list_servers` row of that name, so its SSRF vet, consent gate, header handling, probe-cache write and grant-presence audit apply. Any other failure, a credential failure included (the re-attempt below), is never probed. Only a name the session declared with a `url` (the spec's `mcpServers` or the wire array, the wire entry winning: `mcp_network_urls`, which leaves out a name declared as a local command and keeps a url entry with a placeholder `command`) is probed, and only when the `list_servers` row of that name has that url. A name KAS mounts from an `mcp.json` file alone, under the spec's opt-in, is never probed and reads as failed, as before: `list_servers` ranks Crew's own `mcp.json` first and does not read the checkout's `.kiro/settings/mcp.json`, so its row of that name need not be the server KAS mounts. A name with no remote row is never probed, so no local server is spawned; nor is a row with headers (KAS withholds them, so it reaches that server through Crew's local bridge or without them, never as the probe asks), or a Crew-owned Connection this session runs as Crew's bridge (`crew_oauth_proxy.is_connection_server`), which the engine's sign-in cannot serve. A `needs_auth` answer (a 401, or a 403 carrying a `WWW-Authenticate` header, with no static `Authorization` header) for a url the KAS grant vault holds no grant for (`mcp_grant_kas.kas_grant_observed`, read for that answer only) tracks the server like a `failedAuthorization` entry while its entries read `failed`, and the session MCP report lists it under `awaiting_auth` (`McpSessionReport.set_unauthorized`), announcing that move through the report's `on_change` when the answer lands, so a dashboard following the session shows it waiting for sign-in without another frame. The answer usually lands after the turn-start match, so it is matched against the turn's held ask when it lands and offered at once while a turn is reading. A tokenless probe answers the same with or without a grant, so the answer is spent once the server connects or is disabled this session (at most `BUCKET_CAP` names): a probe in flight is cancelled, one that lands later is ignored, none starts again, and its later failure reads as it is. Any other answer leaves the failure as it reads. The fallback itself, and which error KAS reports after it, are the engine's.
 
-A task that needs an unsigned server without naming it ("check my design files") gets no card: the user names the server to be offered its sign-in. A start the runtime refuses (its one slot is held) leaves the server wanted for the next offer point, in name order. The wanted set holds at most `BUCKET_CAP` names, and a refused name is logged. With `agent.kas_persist_mcp_sign_in` on, a sign-in from Settings > MCP or a Connections card made while chats run on KAS runs on a KAS engine process of its own (`connections/mint_kas.py`): the same `resetServer` and `openExternalUrl` exchange, with the engine's tokens kept in the `kas/mcp-grants` vault below, so every later KAS chat finds them at its first `_kiro/secret/get` without naming the server ([connections](connections.md#while-chats-run-on-kas-the-sign-in-runs-on-the-kas-engine)). With persistence off that sign-in runs on kiro-cli and lands in its own OAuth cache, which no KAS engine reads; the chat card is then the only sign-in path on KAS, and its grant lasts as long as that chat's KAS process. On kiro-cli, `begin_mcp_sign_in` refuses every start (the host opens no external URLs) and the engine sends its own `_kiro.dev/mcp/oauth_request` frames, so none of this changes it.
+Needing a sign-in never starts one. An unsigned KAS server's tools are invisible to the model (exposure needs the catalog of a `connected` entry, above), so the agent can never call one, and a tool call cannot be the trigger. The trigger is the user's own message: before each user turn, the dashboard runner hands what the person asked (`user_typed_message`: captured before `@prompt`/`$skill` expansion, with no cancelled-turn preamble, sub-agent failure text or app context, any of which could name a server the message did not; only a turn with `_directive_user_origin` from a person's dashboard/channel send or human app-chat hands text over; a generated app dispatch, an OpenAI-compatible request (its prompt is the flattened conversation), a Spec Builder decision answer (composed from the agent's title and options), or a Regenerate replay of a stored row, all `_message_is_typed=False`, a turn restored from the on-disk queue (`_turn_provenance_restored`), synthetic turn, self-wake, slash command, `/prompts get` re-entry, or turn with a `_turn_actor` hands nothing) to the provider's declared `LLMProvider.note_user_message` (a no-op by default; the direct kiro-cli client has no trigger). `AcpProvider.note_user_message` holds the text only until that provider's next `stream()` or `stream_command()`, which takes and clears it at entry before anything can fail; `stream_command()` discards it. For `stream()`, the text then travels as an argument into that one attempt's handle `prompt`/`_run_turn`, after any pending MCP re-injection, so it never outlives the attempt or reaches a later automated turn. After the pre-turn drain, `_run_turn` calls `want_mcp_sign_in_named` with that attempt's text to mark each tracked server it names as wanted. The handle holds the text for that one turn and matches it on each mid-turn status snapshot, each server at most once, so a server whose `failedAuthorization` status was still queued or arrives mid-turn is found; the turn's end clears it, so a later cron or sub-agent turn never matches an old message. A server is named by its configured name or an obvious alias (`mcp_server_aliases`: the words split at separators, the part after a `namespace:` prefix (a one-word part only when it repeats the namespace), a Kiro Power's name without its `power-` prefix with repeated words collapsed (`power-figma-figma` gives `figma`, but a multi-word name's last word alone, such as `search` from `power-aws-docs-search`, never counts), each without a trailing `mcp` or `server` word, repeated words collapsed, derived aliases under three characters or only `mcp`/`server` dropped, while the configured name itself always counts, so a server named `gh` or `mcp` can still be named), or by a registry provider's `sign_in_words` when its slug is the server name (`atlassian`: `jira`, `confluence`), case-insensitive and as whole words only. An alias's words may be separated by any run of separators or written together, so `acmedocs` and `AcmeDocs` name `acme-docs`; a configured name that splits a compound word (`work-flow`, `e-mail`, `on-call`) is therefore also named by the glued word, an accepted false positive because only a server already waiting for a sign-in and named in the person's own message is offered. So a chat that never names an unsigned server shows no Authorize card for it, at session start or later. An accepted start removes the server from the wanted set, so one ask starts at most one sign-in. A start accepted at turn start puts an `[MCP SIGN-IN]` block first in that turn's prompt (`session_handle_turn._tell_sign_in_started`, text from `context_assembly/mcp_servers.sign_in_started_block`), so the model points the user at the card in the session's dashboard chat, which appears once the server sends its link, instead of saying it cannot sign in; a start accepted mid-turn comes after the prompt was written and is not told. A message that names a server whose sign-in this session already holds in the runtime asks for nothing, which keeps one live card per server. Once an attempt ends (signed in, timed out, or left by the user), only a later message naming the server offers it again; unrelated messages and status snapshots never do.
 
-A sign-in is offered only where a turn is reading the queue, because the consent URL comes back on that queue: at turn start, after the pre-turn stale drain, and mid-turn when the dispatch loop reads a status snapshot. Session start (the managed-readiness barrier and the init drain) reads status without offering: a start that fails there is torn down, and a link it started would land between turns. The pre-turn drain reads every between-turns status snapshot before dropping it, so a server that connected while no turn was reading leaves the set and the turn-start offer never resets a connected server (a reset with `startOAuth` invalidates its credentials). The pre-turn drain keeps an owned `_kiro.dev/mcp/oauth_request` frame only while the runtime holds the sign-in slot for that session and `serverName`; otherwise it drops the stale link.
+A task that needs an unsigned server without naming it ("check my design files") gets no card: the user names the server to be offered its sign-in. The chat still says so once: when the session MCP report is published with a server under `awaiting_auth` that has no open sign-in card in the chat, the dashboard adds one `notice` row (`meta.kind` `mcp_sign_in_needed`, `chat_turn/mcp_session._notice_mcp_sign_in_needed`) naming up to five such servers (`meta.servers`, the rest counted in `meta.more`), and an example message that signs in from the chat; the chat page draws that sentence in the reader's language from the meta. A card counts as open only while it has its link, none of `completed`, `failed`, `superseded` or `expired` is set (a finished card keeps its `oauth_url`), and the read gate `_expire_dead_child_oauth_meta` still judges it live against `_live_child_instance`: a card whose child is gone (a gateway restart, an exited child) is expired only at read time and never saved so. A server with a rejected-link banner (`meta.rejected_url`) counts as covered too: that banner already says why its sign-in did not start. The row starts no sign-in. A chat shows at most one such row per gateway run (`_ChatSlot._mcp_sign_in_notice_shown`, in memory). A server is named once per gateway run across chats: when a person's own plain dashboard chat (origin `user`, no `_app`, no `mode`, no `_created_by`) shows the row, `DashboardState._mcp_sign_in_notice_servers` keeps the names it named and no later chat names them again; a cron's, an app's, a channel's or a mode chat (an app page's worker slot, a Bot's thread), or a session an agent opened (`session_create`) or forked (`session_fork`), which carries origin `user` and a `_created_by`, still gets its row but uses up nothing: such a chat may go unread, so a later chat may name the server again, and none hides it. A server an earlier `notice` row of kind `mcp_sign_in_needed` in the chat's rows in memory names (a chat reopened after a restart; a restored chat holds its newest 500 rows, so a row older than those is not seen) is not named again, and a server that starts waiting in a chat that already showed its row is named in the next chat that reports it. Nothing is saved, so after a restart a server still waiting is named once more, in one new chat, and a server seen ready is not dropped from that set: a sign-in lost again in the same run is named after the next restart. It is shown only on a backend where naming a server starts its sign-in: the chat provider's backend is in `ACP_BACKENDS_OPEN_EXTERNAL_URL`, the same set `begin_mcp_sign_in` checks first. kiro-cli is not in it, so a kiro-cli chat never gets this row. A start the runtime refuses (its one slot is held) leaves the server wanted for the next offer point, in name order. The wanted set holds at most `BUCKET_CAP` names, and a refused name is logged. With `agent.kas_persist_mcp_sign_in` on, a sign-in from Settings > MCP or a Connections card made while chats run on KAS runs on a KAS engine process of its own (`connections/mint_kas.py`): the same `resetServer` and `openExternalUrl` exchange, with the engine's tokens kept in the `kas/mcp-grants` vault below, so every later KAS chat finds them at its first `_kiro/secret/get` without naming the server ([connections](connections.md#while-chats-run-on-kas-the-sign-in-runs-on-the-kas-engine)). With persistence off that sign-in runs on kiro-cli and lands in its own OAuth cache, which no KAS engine reads; the chat card is then the only sign-in path on KAS, and its grant lasts as long as that chat's KAS process. On kiro-cli, `begin_mcp_sign_in` refuses every start (the host opens no external URLs) and the engine sends its own `_kiro.dev/mcp/oauth_request` frames, so none of this changes it.
 
-`_kiro/openExternalUrl` names neither the session nor the server, so the runtime runs at most one sign-in per process (`AcpRuntime.begin_mcp_sign_in`), gated on `ACP_BACKENDS_OPEN_EXTERNAL_URL` and refused while a credential re-attempt (below) is unanswered. The slot is held until the reset is answered, even after its session unregisters, so a departed session's late link is refused rather than handed to a newer sign-in; the slot's own timeout sits past the engine's 600 s connect ceiling. The engine answers the reset when the attempt ends or 60 s in, whichever is first, so the slot is freed while a longer attempt's listener still runs. shortcut: the slot follows the answer, not the attempt's end, which would need a status signal from the session. Until then a row first drawn after the answer is retired early, and a later message naming the server can send a second `startOAuth` reset, which the engine queues behind the first attempt; when it runs it clears the stored credentials and its consent URL goes to whichever sign-in holds the slot then. A long connect timeout also holds one of the engine's four concurrent connect permits, and for a `waitForReady` server that session's prompts, for as long while the server connects. The URL is put on the owning session's queue as an ordinary `_kiro.dev/mcp/oauth_request` frame and answered `{success: true}`; it therefore takes the same URL checks and the same Authorize banner as the kiro-cli engine's own request. It is refused with a JSON-RPC error when no sign-in is in flight, when the owning session is gone, or when the URL is not http(s); the engine raises on that error, so the attempt ends at once instead of waiting for a callback no user was shown. The engine closes an attempt's callback listener when the attempt ends, so a reset answered `success: false`, refused with an error, or never answered, on a live process is reported to the owning session's ended-attempt hook (`AcpRuntime.set_mcp_sign_in_ended_hook`, removed by `unregister_session`) with the server name, after the slot is freed and whether or not a turn is reading the session; a process that died leaves the banner to the dashboard's dead-child gate. Any other answer reports nothing, so an answer shape Crew does not know leaves an already drawn card as it was. The dashboard's mid-turn arm installs the hook through `LLMProvider.set_mcp_sign_in_ended_hook` before it draws a link, and the hook withdraws that server's open Authorize links in the chat, marking each row `expired` with `expired_reason: "attempt_ended"`; the card then says the sign-in timed out and that naming the server in a message offers a fresh link. An attempt can end before its row exists (the link waited in the queue behind a prompt the dispatch loop was answering, or endpoint discovery outlasted the connect timeout), so once the arm appends a row it asks `LLMProvider.mcp_sign_in_ended`, which on a live host that opens external URLs is true when the runtime no longer holds that session and server's slot, whatever the answer was, and retires the row the same way. A later success still turns such a row green. By default `secretStorage` is not declared, so the engine keeps the resulting grant in its own memory: Crew stores no MCP token, and a new KAS process needs a new sign-in.
+The chat's own MCP view (the session header menu's MCP servers submenu, `pages/chat/McpToolsPanel.tsx`) gives each server the session report lists under `awaiting_auth` a **Sign in** menu item (a menu item so the menu's keyboard navigation reaches it), for as long as the report lists it, so a chat that did not get the once-per-run row still has a way in. A waiting server the configured list does not hold (one the session got at spawn) gets its own row with the item, outside the header count. It shows only when the published report carries `sign_in_by_name: true`, which `_publish_session_mcp_report` sets when the provider answers `starts_mcp_sign_in_when_named()` (an `AcpSessionProvider` on a live host that runs sign-ins, the `reattempts_mcp_servers` test `begin_mcp_sign_in` makes; every other provider answers False and the key is absent). The item sends `pages.chatPage.mcp_sign_in_message` (`Sign in to <name>`, in the reader's language; the trigger matches only the server's name) through the ordinary send (`chat-core/transport/sendTurn`), so the sign-in starts through `want_mcp_sign_in_named` exactly as a typed message does, and the Authorize card arrives in the chat. A refused send or a lost connection is named in place with the agent hand-off, in `receiptCopy.sendFailureCopy`'s words (the server's reason when it gave one), and the item stays for another try: a second ask while the first sign-in is live starts nothing (`mcp_sign_in_holds`). An accepted send, or one whose answer came back unreadable or late, closes the menu.
 
-`agent.kas_persist_mcp_sign_in` is on by default (owner decision: `docs/decisions/2026-11-03-kas-sign-ins-stay-stored-when-the-setting-is-off.md`). The loader keeps a present key only as a real `true`, and `kas_secret_storage.persistence_enabled` reads it fail-closed: a load that raised, an unreadable `config.json` or `config.local.json`, or a degraded `agent` section (or whole config) is off, because those builds carry the field default rather than the owner's value. A stored `false` from before the change is auto-adopted once (`superseded_defaults`). The vault is gateway-wide, the same scope as the `kiro` backend's host-wide sign-in cache and Shared Crew's access model; a governance ceiling does not gate it, an accepted scope limit recorded in the decision. With it on, the spawn declares `_meta.kiro.secretStorage` on a copy of `KAS_CLIENT_CAPABILITIES` (`runtime_spawn_launch._with_mcp_sign_in_storage`, only for a harness that `opens_external_urls`) and holds a per-process `kas_secret_storage.SecretStorageServer` on the runtime. The engine then sends `_kiro/secret/get {key}`, `_kiro/secret/store {key, value}` and `_kiro/secret/delete {key}`, which name no session; the reader loop answers them off-loop only on a process whose handshake declared the capability, and `-32601` otherwise. Only keys `kiro.mcp.<sha256 hex>.(client|tokens|verifier|discovery)` and values up to 64 KiB are accepted; anything else gets a JSON-RPC error. `client` and `tokens` persist in a dedicated vault at `<data_home>/kas/mcp-grants/.vault/` (own key; not the Secrets vault, so not listed there and not grantable to a cron; under the `kas` keystone leaf), each written with `set_with_revision`. `verifier` and `discovery` stay in the server's memory and die with the process. These frames are never handed to the raw-frame recorder, and no value is logged or put in an error message. For the `tokens` entry gateway.log gets one info line per outcome, naming the server by the first 12 hex characters of the engine's connection hash: `saved sign-in found`, `no saved sign-in, the server will ask to sign in` or `saved sign-in not read (store error)` on a get (a repeat get with the same outcome adds no line), and `sign-in saved` on a store. A fail-closed `persistence_enabled` warns at most once per gateway run that sign-ins are not being saved. Concurrent sessions share one grant; each write is atomic under the vault's cross-process lock and the last writer wins. A delete removes only the entry revision this process last read or wrote (`delete_if_revision`), so a process whose refresh fails cannot erase a grant another process stored since; a key the process never read or wrote is deleted outright.
+opencode is on neither the Crew OAuth bridge nor `ACP_BACKENDS_REMOTE_MCP_OAUTH`, and it sends no ACP frame when a remote server answers `401`, so its session report would never list such a server as waiting. When an opencode session opens, `AcpClient._start_mount_check` also starts `acp/mcp_sign_in_probe.schedule_sign_in_probe` in the background over the array the session consumed: each `http` or `sse` element that sends no header of its own (at most `MAX_PROBED_SERVERS`; any header may be its credential) gets one MCP `initialize`, SSRF-vetted with `link_unfurl.vet_unfurl_url` (any port, private hosts allowed), pinned to the vetted address, no redirects, bounded by `PROBE_TIMEOUT_SECS`. A `401` whose `WWW-Authenticate` is a Bearer challenge (`mcp_discovery_remote._is_bearer_challenge`, the remote MCP row probe's reader), or a bare `401` from a server whose well-known protected-resource metadata names it (`mcp_discovery_remote.advertises_protected_resource`, that probe's fallback), notes the server in the payload's advisory `sign_in_suspected` (`McpSessionReport.record_sign_in_asked`, skipped for a server that already reported and dropped once the host reports it), never in a bucket or `not_ready()`: opencode may hold its sign-in already, so no reader (the `[MCP SERVERS]` block, `problem_summary`, a sub-agent's MCP line, a crewmate's capability state) may call it unusable; any other answer, an error or a timeout records nothing, and an answer for a replaced or closed session is dropped. The server stays in the array, since opencode may already hold a sign-in of its own. When the report is published the chat gets one `notice` row (`chat_turn/mcp_session._notice_mcp_may_need_sign_in`, opencode only, once per chat) saying the server may need a sign-in that this harness cannot do through Kiro Crew yet, and that nothing is wrong if its tools work.
+
+A sign-in is offered at turn start, after the pre-turn stale drain, and mid-turn when the dispatch loop reads a status snapshot. Its consent URL comes back once the engine has done discovery and client registration, seconds later and often after that turn ended, when no turn reads the session queue. A dashboard chat therefore installs a consent hook at each turn admission (`LLMProvider.set_mcp_consent_hook`; `AcpSessionProvider` installs it on the runtime as `AcpRuntime.set_mcp_consent_hook` for its current session, again after the MCP re-injection reload, and `unregister_session` removes it; a fresh conversation runs between turns, and the next turn's admission installs it). `_answer_open_external_url` offers each consent frame to that hook before queueing it. While the handle's `is_turn_active` holds, the hook declines and the frame goes on the queue for the running turn. Otherwise the frame takes the dispatch loop's own checks (`_accept_oauth_request`: the Google offline-access rewrite, the safe-URL check and the emitted-server dedupe; a frame they drop is handled and not queued), and the chat draws it at once through the helper the mid-turn arm runs (`chat_turn/mcp_session._show_mcp_oauth_request`: endpoint approval, `card_owned`, `minted_by`, the ended-attempt hook, the post-append `mcp_sign_in_ended` check, the report event), in a task the gateway holds, which draws and publishes nothing when, once its awaits return, the chat is closed or the session key no longer resolves to that provider (a reset meanwhile); the appended row reaches the open tab as a live `chat_message`. With no hook (a channel thread no dashboard chat runs, and the CLI; a Slack thread linked to a dashboard chat runs its turns there and gets that chat's hook), or a hook that declines or raises (logged), the frame is queued exactly as without one. Only a host that `opens_external_urls` sends this request, so no other harness reaches the hook. shortcut: between a turn's last event and its `_turn_done` the handle still reads as in a turn, so a link landing in that window is queued and shown by the next turn only while the runtime holds the slot; closing it would need the dispatch loop to hand that frame over as it ends. Session start (the managed-readiness barrier and the init drain) reads status without offering: a start that fails there is torn down, and a link it started would land between turns. The pre-turn drain reads every between-turns status snapshot before dropping it, so a server that connected while no turn was reading leaves the set and the turn-start offer never resets a connected server (a reset with `startOAuth` invalidates its credentials). The pre-turn drain keeps an owned `_kiro.dev/mcp/oauth_request` frame only while the runtime holds the sign-in slot for that session and `serverName`; otherwise it drops the stale link.
+
+`_kiro/openExternalUrl` names neither the session nor the server, so the runtime runs at most one sign-in per process (`AcpRuntime.begin_mcp_sign_in`), gated on `ACP_BACKENDS_OPEN_EXTERNAL_URL` and refused while a re-attempt (below) is unanswered. The slot is held until the reset is answered, even after its session unregisters, so a departed session's late link is refused rather than handed to a newer sign-in; the slot's own timeout sits past the engine's 600 s connect ceiling. The engine answers the reset when the attempt ends or 60 s in, whichever is first, so the slot is freed while a longer attempt's listener still runs. shortcut: the slot follows the answer, not the attempt's end, which would need a status signal from the session. Until then a row first drawn after the answer is retired early, and a later message naming the server can send a second `startOAuth` reset, which the engine queues behind the first attempt; when it runs it clears the stored credentials and its consent URL goes to whichever sign-in holds the slot then. A long connect timeout also holds one of the engine's four concurrent connect permits, and for a `waitForReady` server that session's prompts, for as long while the server connects. The URL becomes an ordinary `_kiro.dev/mcp/oauth_request` frame for the owning session, delivered through the chat's consent hook or the session's queue as above, and is answered `{success: true}`; it therefore takes the same URL checks and the same Authorize banner as the kiro-cli engine's own request. It is refused with a JSON-RPC error when no sign-in is in flight, when the owning session is gone, or when the URL is not http(s); the engine raises on that error, so the attempt ends at once instead of waiting for a callback no user was shown. The engine closes an attempt's callback listener when the attempt ends, so a reset answered `success: false`, refused with an error, or never answered, on a live process is reported to the owning session's ended-attempt hook (`AcpRuntime.set_mcp_sign_in_ended_hook`, removed by `unregister_session`) with the server name, after the slot is freed and whether or not a turn is reading the session; a process that died leaves the banner to the dashboard's dead-child gate. Any other answer reports nothing, so an answer shape Crew does not know leaves an already drawn card as it was. The dashboard installs the hook through `LLMProvider.set_mcp_sign_in_ended_hook` before it draws a link, mid-turn or between turns, and the hook withdraws that server's open Authorize links in the chat, marking each row `expired` with `expired_reason: "attempt_ended"`; the card then says the sign-in timed out and that naming the server in a message offers a fresh link. An attempt can end before its row exists (the link waited in the queue behind a prompt the dispatch loop was answering, or endpoint discovery outlasted the connect timeout), so once a row is appended the draw asks `LLMProvider.mcp_sign_in_ended`, which on a live host that opens external URLs is true when the runtime no longer holds that session and server's slot, whatever the answer was, and retires the row the same way. A later success still turns such a row green. By default `secretStorage` is not declared, so the engine keeps the resulting grant in its own memory: Crew stores no MCP token, and a new KAS process needs a new sign-in.
+
+A mid-session sign-in is the exception to the slot (`acp/kas_mcp_lazy_sign_in.py`). When a connected server answers 401, the engine opens the link itself with `serverName`, `oauthCompletion: 'notification'` and an `oauthFlowId`, and later sends one `_kiro/mcp/oauthCompleted {serverName, success, oauthFlowId}`; neither names a session. Such a link goes by its server name, but only to the one registered session whose MCP report has a host frame for that server (`McpSessionReport.server_claim` `held`), and only when nothing else might hold it unseen: `session_tenancy` proves the holder the runtime's only kind of tenant (no `session/new` or `session/load` in flight, no start collector, no unconfirmed teardown, no native subagent roster), no child session is announced to another owner, no other session's report is missing, partial, not yet heard from the host, or names the server only from Crew's own records (the wire roster, a pruned server), and the name is shorter than the report's 128-character cut and unchanged by its cleaner. A link that comes while an explicit sign-in of the same server holds the slot (the engine tags a link opened after the handshake `notification` even then) may be that attempt's, so it is also refused when the slot belongs to a session other than that holder. Anything else is refused with a JSON-RPC error and an INFO line, because two sessions (possibly two people) can hold servers of the same name and a link handed to the wrong one would bind that person's sign-in to another's connection. A delivered link is the same `_kiro.dev/mcp/oauth_request` frame as above. The runtime keeps the owner, queue and a sha256 of the link for each flow (at most 32; the oldest is dropped with an INFO line). While a flow is open, `mcp_sign_in_holds` answers true for its session and server, so the chat does not read the link as an ended attempt and the pre-turn drain keeps it. The same link again in one flow is answered `{success: true}` and queues nothing, while a new link in that flow is delivered with `replacesLink: true`, since the engine made a new code verifier for it; the session handle then lets it past its one-link-per-server dedupe and the chat retires the older card when it draws the new one. `_kiro/mcp/oauthCompleted` is matched by `oauthFlowId`, or by server name only when it has no id and exactly one open flow without an id names that server, and is put only on the queue the link went to (a session that left, or one registered since under the same id, gets nothing). The engine shares one connection among sessions with the same server config, so each later link in a flow is checked again: a flow whose owner changed goes to the new owner (the old card stays until its own end), and a link already delivered still completes the shared connection's sign-in as `_kiro.dev/mcp/server_initialized` (folded into the report, so the server reads as ready) or `_kiro.dev/mcp/server_init_failure` with `error` `sign-in did not finish` (not folded, so the server keeps reading as awaiting a sign-in); one that matches no flow is dropped. A link with no `serverName` (an identity-provider sign-in) keeps the slot rule.
+
+`agent.kas_persist_mcp_sign_in` is on by default (owner decision: `docs/decisions/2026-11-03-kas-sign-ins-stay-stored-when-the-setting-is-off.md`). The loader keeps a present key only as a real `true`, and `kas_secret_storage.persistence_enabled` reads it fail-closed: a load that raised, an unreadable `config.json` or `config.local.json`, or a degraded `agent` section (or whole config) is off, because those builds carry the field default rather than the owner's value. A stored `false` from before the change is auto-adopted once (`superseded_defaults`). The vault is gateway-wide, the same scope as the `kiro` backend's host-wide sign-in cache and Shared Crew's access model; a governance ceiling does not gate it, an accepted scope limit recorded in the decision. With it on, the spawn declares `_meta.kiro.secretStorage` on a copy of `KAS_CLIENT_CAPABILITIES` (`runtime_spawn_launch._with_mcp_sign_in_storage`, only for a harness that `opens_external_urls`) and holds a per-process `kas_secret_storage.SecretStorageServer` on the runtime. The engine then sends `_kiro/secret/get {key}`, `_kiro/secret/store {key, value}` and `_kiro/secret/delete {key}`, which name no session; the reader loop answers them off-loop only on a process whose handshake declared the capability, and `-32601` otherwise. Only keys `kiro.mcp.<sha256 hex>.<kind>`, the organization (identity provider) sign-in key `kiro.mcp.idp.<sha256 hex>.session`, the stored client secret `kiro.mcp.client-secret.<sha256 hex>` and its issuer `kiro.mcp.client-secret-issuer.<sha256 hex>` (KAS 0.66.135, `client-secret-store.ts`), and values up to 64 KiB are accepted; anything else gets a JSON-RPC error, and gateway.log gets a WARNING `MCP grant store request refused: <reason>`, since a refusal fails the engine's sign-in. For a refused `kiro.mcp.` key whose last segment is a plain lower-case label of at most 32 characters, the reason names that kind (`key kind 'client' is outside the MCP sign-in namespace`); any other key is never echoed. A `<kind>` Crew does not know must be such a label; it is served from the server's memory, not refused, and gateway.log gets one WARNING per kind per gateway process naming only the kind, so a kind a newer engine adds neither fails the connection nor goes unseen. `client`, `kiro-path-client`, `tokens`, `kiro-path-tokens` (KAS 0.66.121: the sign-in of a server on the Kiro callback path, same connection hash as `tokens`; presence and Disconnect check both names), both client-secret keys and the organization `session` persist in a dedicated vault at `<data_home>/kas/mcp-grants/.vault/` (own key; not the Secrets vault, so not listed there and not grantable to a cron; under the `kas` keystone leaf), each written with `set_with_revision` (a sign-in re-save of the same token pair, below, is not written). `verifier`, `discovery` and `first-party-document-refused` (KAS 0.66.123; losing it costs one retry) stay in the server's memory and die with the process. These frames are never handed to the raw-frame recorder, and no value is logged or put in an error message. For the `tokens` and `kiro-path-tokens` entries gateway.log gets one info line per outcome, naming the server by the first 12 hex characters of the engine's connection hash (a client-secret key gets the same lines as `MCP client secret <first 12 hex of its key hash>`, with `found`, `none saved`, `not read (store error)` and `saved`, and the clear lines say `saved secret` for `saved sign-in`): `saved sign-in found`, `no saved sign-in, the server will ask to sign in` or `saved sign-in not read (store error)` on a get (a repeat get with the same outcome adds no line), `sign-in saved` on a store, `sign-in not saved again: same tokens as this engine last read or saved` on a re-save that is not written, and on a clear the branch it took: `cleared without a check: this engine never read or saved it`, `cleared: it was the entry this engine last read or saved`, `clear skipped: the saved sign-in is no longer the one this engine last read or saved (replaced or already cleared)` or `clear skipped: this engine holds no saved sign-in (read none, or already cleared)`. A fail-closed `persistence_enabled` warns at most once per gateway run that sign-ins are not being saved. Concurrent sessions share one grant; each write is atomic under the vault's cross-process lock and the last writer wins, with one exception. When it next authorizes after a read (before it refreshes), the engine re-saves the `tokens` or `kiro-path-tokens` value it read: the same `access_token` and `refresh_token`, new `created_at` and `expires_at`. If another process refreshed in between, writing that re-save would put a spent refresh token back over the live one. So the server remembers, per sign-in key, a sha256 of the token pair in the entry this process last read or wrote, and answers a store of that same pair `{}` without writing it: the saved entry (or its absence) and its timestamps stay as they are, and so does the revision a delete checks, the one this process last read or wrote. Where a refresh token is taken once, the engine's refresh with the spent token is then refused, and its `invalidateTokens` reads the saved sign-in and, once the other process's refresh is saved, takes it. Any other store, a refresh result included, is written, so two refreshes from one token both land and the last wins. On a server that revokes the whole grant when a used refresh token comes back, the sign-in is still lost: that needs the engine to re-read or lease before it refreshes, which KAS 0.66.117 does not. A delete removes only the entry revision this process last read or wrote (`delete_if_revision`), so a process whose refresh fails cannot erase a grant another process stored since; a key the process never read or wrote is deleted outright.
 
 KAS sends no `_kiro.dev/mcp/server_initialized` frame when a sign-in completes; the server's next status entry reports `connected`, and status snapshots are classified `skip`. The tracker therefore records a tracked server that connects as a completed sign-in, and the dispatch loop yields one `EVENT_MCP_SERVER_INITIALIZED` (`runtime_global: false`) for each such server right after it reads a status snapshot, clearing the server's banner dedupe as the frame-driven branch does. A completion read by the session-start or pre-turn drain is yielded with the next turn's first frame. Only a server that was being tracked for a sign-in qualifies; an ordinary connected server yields nothing. The dashboard handles the event as it handles the engine's own frame: the Authorize banner is marked completed and its dead consent URL is withdrawn.
 
 ### kiro-cli telemetry opt-out on KAS (`acp/kas_cli_settings.py`)
 
-KAS reads no `cli.json`, so Crew reads kiro-cli's opt-out from `<kiro home>/settings/cli.json` and the workspace's `.kiro/settings/cli.json` and sends it itself. Every KAS spawn's handshake carries `_meta.kiro.telemetryEnabled` on a copy of `KAS_CLIENT_CAPABILITIES` (`runtime_spawn_launch._handshake_client_capabilities`); KAS applies it at `initialize`. It is `false` when `KIRO_DISABLE_TELEMETRY` or `Q_DISABLE_TELEMETRY` is set in the child's environment (the gateway's, then `agent.env`, then the spawn's `extra_env`; the `agent.env` snapshot read here is the one `launch` applies), when either file's `telemetry.enabled` is anything but `true`, or when a file that exists cannot be read through the credential gate (`inheritance_overlay._settings`: refused, too large, blank, not JSON, or not an object); a workspace `true` does not undo a global `false`. The process records what it sent (`AcpRuntime._kas_telemetry_sent`), and each session it creates or loads carries one notice (`telemetry_unconfirmed_notice`, from `session_telemetry_notice`). A dashboard chat shows that notice as a row once, however many sessions it goes through: `_notice_steer_upgrade` keeps a mark of the last notice text the chat showed (`_ChatSlot._telemetry_notice_shown`, saved as `telemetry_notice_shown` on the chat's metadata line, so a restart keeps it) and adds a row only when the text differs from it. After an opt-out the row says KAS does not confirm it, so Crew cannot check that it took effect; the first opt-out in a gateway run also logs it. KAS takes the setting once per process, so a session whose own folder opts out, on a process started with telemetry on, is told its opt-out was not applied. Crew's own `telemetry.enabled` is a separate switch and is not mapped: it defaults off and would turn KAS telemetry off on every install.
+KAS reads no `cli.json`, so Crew reads kiro-cli's opt-out from `<kiro home>/settings/cli.json` and the workspace's `.kiro/settings/cli.json` and sends it itself. Every KAS spawn's handshake carries `_meta.kiro.telemetryEnabled` on a copy of `KAS_CLIENT_CAPABILITIES` (`runtime_spawn_launch._handshake_client_capabilities`); KAS applies it at `initialize`. It is `false` when `KIRO_DISABLE_TELEMETRY` or `Q_DISABLE_TELEMETRY` is set in the child's environment (the gateway's, then `agent.env`, then the spawn's `extra_env`; the `agent.env` snapshot read here is the one `launch` applies), when either file's `telemetry.enabled` is anything but `true`, or when a file that exists cannot be read through the credential gate (`inheritance_overlay._settings`: refused, too large, blank, not JSON, or not an object); a workspace `true` does not undo a global `false`. The process records what it sent (`AcpRuntime._kas_telemetry_sent`), and each session it creates or loads carries one notice (`telemetry_unconfirmed_notice`, from `session_telemetry_notice`). After an opt-out the notice says KAS does not confirm it, so Crew cannot check that it took effect; the first opt-out in a gateway run also logs it. That unconfirmed notice is the same sentence on every session, so it reaches the person as one dashboard bell note per data home (`agent_sdk/kas_telemetry_notice.deliver`, awaited in a new session's admission): the first session that carries it claims the `announced-kas-telemetry-unconfirmed` marker under the data home with `O_EXCL`, off the event loop, before the note goes out, and a marker that exists or cannot be written posts nothing. In the chat, `_notice_steer_upgrade` keeps a mark of the last telemetry notice text the chat took (`_ChatSlot._telemetry_notice_shown`, saved as `telemetry_notice_shown` on the chat's metadata line, so a restart keeps it) and `kas_telemetry_notice.notice_gets_row` adds a row only when the text differs from it, except that a chat's first telemetry notice gets no row when it is the unconfirmed one: the not-applied notice is a row once per chat, and a chat that showed one telemetry row still gets the other as a row when its answer changes. KAS takes the setting once per process, so a session whose own folder opts out, on a process started with telemetry on, is told its opt-out was not applied. Crew's own `telemetry.enabled` is a separate switch and is not mapped: it defaults off and would turn KAS telemetry off on every install.
 
 ### kiro-cli `chat.defaultModel` on KAS (`acp/kas_cli_settings.py`)
 
-kiro-cli starts a chat on its `cli.json` `chat.defaultModel` when nothing pins a model; KAS reads no `cli.json`, so Crew applies the setting itself. A KAS cold start whose configured model is empty or `auto` reads the setting off the loop (workspace file first, then global; a value that is not a plain model id, `auto`, or an unreadable file, is skipped) and, when it names a model, applies it with `AcpSessionHandle.set_model(model, inherit=True)`. An inherited model is not a pin: the switch goes through the same KAS spelling fold and served-list resolution as any substitute, then lands in `_resolved_model_id` (so `served_model` reports it) and in `AcpSessionHandle.inherited_model` (the applied spelling, never the raw setting), while `_model` keeps its unpinned value. Every reader that asks whether a session is pinned (`_bind_unbound_effort`, `_effort_model`, the engine-fallback promotion) therefore still reads it as unpinned, so a reasoning effort asked for with no pin binds to the inherited model, and nothing persists it into the slot's model. The mark lives on the handle: any other `set_model` call (an explicit pick, a pool post-claim switch, a served-default move) clears it, so a pick away and back is a real pin across a restart; an engine-fallback promotion clears it; `new_conversation` re-applies it with `inherit=True` (a failure there leaves KAS's default and is not fatal), and the MCP re-injection swap carries it to the reloaded handle. A cold restart re-reads `cli.json`, since nothing pinned it. When the inherited model does not land (the account does not serve it, or KAS refused it) the session provider records a notice (`kas_default_model_notice`), which the new session's notice rows (`_notice_steer_upgrade`, via `AcpProvider.kiro_cli_model_notice`) show once: it names the model and says to pick it in the model picker or set it as Crew's default model. shortcut: a warm-pool process started in another folder and a subagent session on a shared runtime do not read their own folder's `cli.json`; they keep KAS's default until a start path for them reads it.
+kiro-cli starts a chat on its `cli.json` `chat.defaultModel` when nothing pins a model; KAS reads no `cli.json`, so Crew applies the setting itself. A KAS cold start whose configured model is empty or `auto` reads the setting off the loop (workspace file first, then global; a value that is not a plain model id, `auto`, or an unreadable file, is skipped) and, when it names a model, applies it with `AcpSessionHandle.set_model(model, inherit=True)`. An inherited model is not a pin: the switch goes through the same KAS spelling fold and served-list resolution as any substitute, then lands in `_resolved_model_id` (so `served_model` reports it) and in `AcpSessionHandle.inherited_model` (the applied spelling, never the raw setting), while `_model` keeps its unpinned value. Every reader that asks whether a session is pinned (`_bind_unbound_effort`, `_effort_model`, the engine-fallback promotion) therefore still reads it as unpinned, so a reasoning effort asked for with no pin binds to the inherited model, and nothing persists it into the slot's model. The mark lives on the handle: any other `set_model` call (an explicit pick, a pool post-claim switch, a served-default move) clears it, so a pick away and back is a real pin across a restart; an engine-fallback promotion clears it; `new_conversation` re-applies it with `inherit=True` (a failure there leaves KAS's default and is not fatal), and the MCP re-injection swap carries it to the reloaded handle. A cold restart re-reads `cli.json`, since nothing pinned it. A chat a person set to Auto (the picker's literal `auto`, where a chat that never picked, or one set to Inherited, holds `""`) is then moved to `auto` by the turn's settle step: at once for a pick made since the session last ran a turn, and for an `auto` the session already ran under only when the session's full select or its account's recorded catalog lists `auto` ([model-selection](../common/model-selection.md), the KAS Auto paragraphs). When the inherited model does not land (the account does not serve it, or KAS refused it) the session provider records a notice (`kas_default_model_notice`), which the new session's notice rows (`_notice_steer_upgrade`, via `AcpProvider.kiro_cli_model_notice`) show once: it names the model and says to pick it in the model picker or set it as Crew's default model. A sub-agent session on its parent's shared runtime (`subagent_manager/run_start.py`, after the bind, on the direct and the late-adopted start alike) and a workflow run's planner, step or review session on the run's runtime (`SessionManager.open_task_session`, once the session holds its turn semaphore, so no turn runs before it) read the setting for the folder they run in (the runtime's own when they name none) the same way, through `agent_sdk/kas_default_model.serve_kiro_cli_default_model`: on a KAS runtime only, only when Crew pins the starting agent no model (`KiroCrewConfig.acp_effective_model(agent, None)` answers empty: no model in the agent's spec and no Crew default model, the chat start's `configured_model` test), inherited rather than pinned, and a refusal is logged and leaves KAS's default; they show no notice. A session Crew does pin a model for is left on KAS's default at these two sites. Any other runtime sends nothing there. shortcut: a warm-pool process started in another folder does not read its own folder's `cli.json`; it keeps KAS's default until a start path for it reads it.
 
-### KAS MCP credential re-attempt
+### KAS MCP turn-start re-attempt
 
-A stdio server whose signer resolves credentials lazily fails its first `initialize` when the session starts before a credential exists, and the engine never initializes it again on its own. The session handle tracks, from the same status snapshots, servers whose entry is `failed` without `failedAuthorization` and whose `errorMessage` reads as a missing or rejected credential (`acp/mcp_reattempt.is_recoverable_auth_failure`). The word "credential" counts only next to wording that says it is absent or bad ("No AWS credentials available", "Unable to locate credentials", "credentials have expired"); a refused or expired login is read with the shared auth vocabulary (`acp/transport_errors.is_auth_failure_output`), not a second one. A start failure that merely mentions a credential or a number is not re-attempted. At turn start, after the sign-in offer, each such server is re-attempted with `_kiro/mcp/resetServer` and `{startOAuth: false}` (`AcpRuntime.begin_mcp_reattempt`), at most `MAX_ATTEMPTS` (3) times per server per session and for at most `BUCKET_CAP` distinct servers. A refused start spends no attempt.
+A stdio server whose signer resolves credentials lazily fails its first `initialize` when the session starts before a credential exists, and the engine never initializes it again on its own. The session handle tracks, from the same status snapshots, servers whose entry is `failed` without `failedAuthorization` and whose `errorMessage` reads as a missing or rejected credential (`acp/mcp_reattempt.is_recoverable_auth_failure`). The word "credential" counts only next to wording that says it is absent or bad ("No AWS credentials available", "Unable to locate credentials", "credentials have expired"); a refused or expired login is read with the shared auth vocabulary (`acp/transport_errors.is_auth_failure_output`), not a second one. A start failure that merely mentions a credential or a number is not re-attempted. A server whose start ran out of time qualifies too, with the same reading the managed start re-attempt below uses (`acp/mcp_reattempt.is_start_timeout_failure`: the gateway's first-`initialize` deadline or a host connect timeout, `MCP server 'x' connection timed out after 20000ms`): a server that warms a credential or a cache on its first start can miss its `timeout` once and start in time later, and KAS does not start a failed server again on its own. So does a failure the session never saw start: a server whose first status entry in this session is already `failed`, before any `connecting` or `connected` one (`session_handle_mcp._mcp_seen_starting`, at most `BUCKET_CAP` names; once full, no further name qualifies this way, and each one skipped is counted in the sign-in tracking warning), whatever its error. KAS keeps one binding per identical declaration on a process and never starts a failed one again, and a launcher entry is the same declaration in every chat of its agent (`kas_env_launch.SHARED_SESSION`), so one failed start on a shared engine reaches every later chat of that agent already `failed`: no process, no new `mcp.log` line, while the launch snapshot that chat references starts fine by hand (measured on the bundled 0.66.117 engine). A server the engine starts for this session is listed `connecting` first, so a bad command of this session's own start still does not qualify. An SSE fallback failure keeps its sign-in probe instead. At turn start, after the sign-in offer, each such server is re-attempted with `_kiro/mcp/resetServer` and `{startOAuth: false}` (`AcpRuntime.begin_mcp_reattempt`), at most `MAX_ATTEMPTS` (3) times per server per session and for at most `BUCKET_CAP` distinct servers. A refused start spends no attempt.
 
 A re-attempt opens no consent URL, but the engine might still send one, so a re-attempt and a sign-in never overlap: `begin_mcp_sign_in` refuses while any re-attempt is unanswered, and `begin_mcp_reattempt` refuses while the sign-in slot is held. Re-attempts of different servers may run together. A re-attempt holds off sign-ins for at most `_MCP_REATTEMPT_TIMEOUT` (75 s, past the engine's default 60 s connect timeout); a URL that still arrives later is refused because no sign-in is in flight, or reaches a sign-in started since. A re-attempted server that connects is yielded as `EVENT_MCP_SERVER_INITIALIZED`, like a completed sign-in.
 
-The session MCP report carries `restart_to_load`: failed servers whose reason reads as a missing or rejected credential and that the session does not re-attempt itself (kiro-cli, which has no per-server reset, or KAS once the budget is spent). The handle decides which applies from `AcpRuntime.reattempts_mcp_servers`, the same capability `begin_mcp_reattempt` checks, not from whether the method exists. The MCP panel shows a "start a new session" hint under each, and `problem_summary` names them without their reason.
+A server that loses its connection mid-session qualifies too, the reported case being a stdio server whose process exited. KAS sends no status frame for it and keeps listing it `connected`, and each later call fails with the MCP SDK's own error, which KAS reports as the call's `rawOutput.message` (`"MCP tool call failed: Not connected"`, `mcp_reattempt.MCP_NOT_CONNECTED`, compared exactly). A tool's own error result with that text reads `MCP tool error: Not connected` and does not qualify. Such a failed `tool_call_update` queues the server its `_meta.kiro` names (`session_handle_mcp._note_mcp_call_disconnected`, never the title) for the same turn-start re-attempt, from the same `MAX_ATTEMPTS` budget and `BUCKET_CAP`: a reset that reconnects the server still counts, so a server that drops more than `MAX_ATTEMPTS` times in one session stays down until a new session. Until that reset is started, a snapshot still listing it `connected` does not end the wait; a `connected` after the reset completes it as above, and a `failed` that is not a sign-in failure keeps it waiting for the next turn. The failed call itself is not retried, and a kiro-cli session is unchanged: only a KAS update reaches this check.
+
+The session MCP report carries `restart_to_load`: failed servers whose reason reads as a missing or rejected credential and that the session does not re-attempt itself (kiro-cli, which has no per-server reset, or KAS once the budget is spent). The handle decides which applies from `AcpRuntime.reattempts_mcp_servers`, the same capability `begin_mcp_reattempt` checks, not from whether the method exists. The MCP panel shows a "start a new session" hint under each, and `problem_summary` names them without their reason. `restart_to_load` also lists each server a dashboard config write (`POST`/`PUT /api/mcp/custom`) added or changed after the session started, on a backend that applies no such change to a running session (`McpSessionReport.mark_restart_to_load`); `begin_session` clears them, and `problem_summary` leaves them out because they are not a server fault. The payload also lists them as `reload_pending`, so the chat MCP panel does not show its credential hint for them.
 
 ### KAS managed MCP start re-attempt
 
-Right after a restart every session cold-starts its private managed backends at once, behind the gateway's spawn gate, so on a small or busy host `kirocrew-core` or `kirocrew-cron` can miss a start deadline: the gateway's first-`initialize` deadline (the 30 s cold-start floor; the stub reports `backend init failed: initialize did not complete within 30s`) or KAS's own per-server connect timeout (60 s by default, `connection timed out after 60000ms`). Either one leaves a `failed` status entry, and the readiness barrier would end the start on it. Before it does, `session_handle_mcp._reattempt_timed_out_start` re-attempts that server once with the same `_kiro/mcp/resetServer` and `{startOAuth: false}` request (`AcpRuntime.begin_mcp_reattempt`), and the barrier keeps waiting on the same deadline. It qualifies only when the entry is `failed` without `failedAuthorization` and its `errorMessage` reads as a start timeout (`acp/mcp_reattempt.is_start_timeout_failure`: the gateway's reason, spelled from `backend_handshake.INITIALIZE_DEADLINE_REASON` so the two cannot drift, or a word-bounded `timed out`). A bad command, a crash or a protocol error is not re-attempted. Each required server gets at most one such re-attempt per barrier, and each of several servers that timed out in one snapshot gets its own. This spends nothing from the turn-start credential budget above.
+Right after a restart every session cold-starts its private managed backends at once, behind the gateway's spawn gate, so on a small or busy host `kirocrew-core` or `kirocrew-cron` can miss a start deadline: the gateway's first-`initialize` deadline (the 30 s cold-start floor; the stub reports `backend init failed: initialize did not complete within 30s`) or KAS's own per-server connect timeout: 60 s on an engine that ignores the timeout Crew sends (`connection timed out after 60000ms`), otherwise 120 s, which ends a start inside the barrier only once the barrier has been extended or when `agent.session_start_timeout_secs` is above 120 (the engine's timer can start a few seconds before the barrier's). Either one leaves a `failed` status entry, and the readiness barrier would end the start on it. Before it does, `session_handle_mcp._reattempt_timed_out_start` re-attempts that server once with the same `_kiro/mcp/resetServer` and `{startOAuth: false}` request (`AcpRuntime.begin_mcp_reattempt`), and the barrier keeps waiting on the same deadline. It qualifies only when the entry is `failed` without `failedAuthorization` and its `errorMessage` reads as a start timeout (`acp/mcp_reattempt.is_start_timeout_failure`: the gateway's reason, spelled from `backend_handshake.INITIALIZE_DEADLINE_REASON` so the two cannot drift, or a word-bounded `timed out`). A bad command, a crash or a protocol error is not re-attempted. Each required server gets at most one such re-attempt per barrier, and each of several servers that timed out in one snapshot gets its own. This spends nothing from the turn-start budget above.
 
 The reset goes out in the background, so a snapshot the host sent before processing it still lists the old failure. Until a snapshot shows the server in another state (`connecting`, as the reset starts it), a `failed` entry for it, or a snapshot that does not list it, keeps it pending as `re-attempting`; from then on a `failed` entry is the re-attempt's own result and ends the start with `AcpRuntimeError`. A host that never acts on the reset leaves the server `re-attempting` until `AcpRequestTimeout`, which names it so. With no reset request on the host (`reattempts_mcp_servers` false), a refused re-attempt (a sign-in holds the slot, the session is not registered), or a second failure, the start fails exactly as it does without the re-attempt.
+
+A host can refuse every server it would start itself under an organization's sandbox rule. Each refused server is then `failed` with the `errorMessage` `Your organization requires the sandbox for MCP servers, and it is not running.`, and the start error names only the first required one. For exactly that state and text, the error adds (`acp/mcp_reattempt.sandbox_refusal_hint`, through `KasMcpReadiness.failure`) that this is the organization's sandbox rule, that every Crew tool server is refused and not only the one named, and that turning the named server off will not help. It points at the organization's admin and advises no step that drops the rule. Any other wording adds nothing.
 
 ### Idle reader and agent-started turns (`AcpClient`)
 
@@ -2954,9 +4228,10 @@ stdout while no request waits. Design record:
   turn (below). The kiro-cli
   arm of `_spawn` reaches no adapter, so a Kiro client's constructor and read
   methods behave as on main and it never reads between turns (harness-parity
-  H13). The one shared change on that path is `_read_message`'s keyword-only
+  H13). The shared changes on that path are `_read_message`'s keyword-only
   `check_cancel`, which defaults to main's check and only the idle reader
-  passes.
+  passes, and its `raw_sdk_tasks.take` call, which takes no frame outside
+  `ACP_BACKENDS_RAW_SDK_TASKS`.
 - **Instance bindings hide class patches.** The wrappers are set on the
   instance with `setattr`, and each holds the method it wraps, so after the
   spawn a patch of `AcpClient.<method>` on the class does not reach a claude
@@ -2975,7 +4250,13 @@ stdout while no request waits. Design record:
   `_cancel_idle_reader` dropped it on a kill or reset. It reads with the
   cancel-grace check off, since `_cancelled` belongs to the turn that ended,
   and it stops once `_buffer` is full (its `maxlen`, 100), leaving the rest in
-  the pipe.
+  the pipe. A prompt entry (`send_message`, `send_message_stream`,
+  `stream_events`) clears `_turn_done` before it sends, and the turn's read
+  (`_prompt_loop`) sets it again, so an entry that ends before its prompt is sent
+  (a raise or a cancel in `ensure_ready` or `_send_prompt`) sets it itself and
+  offers the reader a restart (`_release_unsent_turn`). Otherwise the reader
+  stays off until the next prompt, and a reply the agent sends meanwhile shows
+  under that prompt.
 - **Only the latest snapshot is held.** A frame that only reports state waits
   for the next turn, so when the reader reads a frame that supersedes one it
   holds, it drops the held one; the newer frame keeps its arrival position and
@@ -3000,8 +4281,11 @@ stdout while no request waits. Design record:
 - **Hand-off.** A request from the agent, or a `session/update` of kind
   `agent_message_chunk`, `agent_thought_chunk`, `tool_call`, `tool_call_update`
   or `plan`, ends the reader: it records that frame as the turn's start and
-  calls `on_agent_turn(client)`. A frame that only reports state
-  (`usage_update`, `session_info_update`) starts nothing. The hand-off stays
+  calls `on_agent_turn(client)`. On a backend in `ACP_BACKENDS_HARNESS_NOTICES`
+  a `notice` does too (`_starts_agent_turn`). A frame that only reports state
+  (`usage_update`, `session_info_update`) starts nothing, and a `_claude/sdkMessage`
+  never reaches the reader (`raw_sdk_tasks.take`): a stopped task's end is followed
+  by no cycle, so a turn started on it would never close. The hand-off stays
   pending while the start frame is still in `_buffer`, and a turn that takes it
   ends the hand-off by reading it as its own.
 - **Other readers keep the turn's frames.** A wrapped reader other than a turn
@@ -3018,7 +4302,11 @@ stdout while no request waits. Design record:
   `_mcp_notifications`. A frame that would not fit in `_buffer` beside the held
   ones gets that handling too, so putting them back pushes none out. A kill or
   reset drops what is held. `_agent_turn_pending()` reads False while the
-  frames are held, so `stream_unsolicited()` does not read beside that reader.
+  frames are held, but `has_pending_agent_turn()`, which the provider's
+  `agent_turn_pending()` reads, counts the held start frame, so a dashboard turn
+  started in that window still opens. `stream_unsolicited()` waits until that
+  reader has put the frames back, or a kill or reset has dropped them
+  (`_agent_turn_hold_end`), so it never reads beside that reader.
 - **Reading the turn.** `stream_unsolicited()` reads the pending turn through
   `_dispatch_events` under request id `-1` and sends nothing. After the turn's
   first activity frame, the bound `_prompt_loop` ends it on the `usage_update`
@@ -3035,7 +4323,13 @@ stdout while no request waits. Design record:
   request until its answer is read, a steer that still waits is handed its
   answer before this rule runs, and an answer that arrives after its steer
   stopped waiting passes as a stray response, as in a user turn. Process
-  death, the stale-turn gate and the prompt timeout end it too. A prompt that
+  death, the stale-turn gate and the prompt timeout end it too. The stale-turn
+  gate arms from the turn's first activity frame, not only after text as on a
+  user turn: the adapter sends no closing `usage_update` for a cycle no
+  assistant message set usage for, so a cycle that goes quiet after a thought,
+  a plan or an answered permission request would otherwise hold the read until
+  the prompt timeout. While a tool call is open the tool-stall watchdog governs,
+  as on a user turn. A prompt that
   starts first reads the frames as its own, which ends the hand-off, and
   `stream_unsolicited()` then yields nothing, as it does while any prompt is in
   flight.
@@ -3081,7 +4375,7 @@ own session, a sub-agent) leaves `on_agent_turn` unset, so its reader never star
 | `command_result(cmd)` | Kiro-only native command result including structured `data`; internal callers must reduce it before external use |
 | `cancel_session()` | Cancel in-flight operation |
 | `wait_turn_done(timeout)` | Wait for the current prompt to finish; returns `stop_reason` or raises `asyncio.TimeoutError` |
-| `has_active_turn()` | Returns `True` while a prompt is in flight and not yet complete |
+| `has_active_turn()` | Returns `True` while a prompt is in flight, not yet complete and not cancelled |
 | `shutdown()` | Kill kiro-cli process |
 
 The Connections authenticated Test action is the only application consumer of
@@ -3121,7 +4415,7 @@ When kiro-cli needs OAuth authentication for an MCP server, `AcpClient` surfaces
 
 **Rejected-banner dedupe** (`dashboard/mcp_banner_dedupe.py`): a rejected-URL banner (unsafe scheme, or a URL the credential gate refuses) is posted once per server per sign-in state in a chat, not on every user turn and auto-nudge cycle. `_emit_mcp_oauth_request` skips one whose text and error match the last rejected banner shown for that server in the same chat, in the same ACP session and the same sign-in round. It is shown again when the rejection changes, the ACP session changes (a new chat), the server signs in (a mid-turn event, or the session MCP report listing it as connected when the report is published) or gets an Authorize banner in between, or the user starts that server's sign-in from the MCP Servers page or a Connections card (`POST /api/connections/mint` bumps a process-wide round for the name and its kiro-safe alias). A gateway restart shows it once more: the record lives in memory only. No dedupe applies without a session id or to a name redaction rewrote. The per-chat record holds at most 64 servers and the round table 256 names, oldest evicted first, and keeps only digests of the session id and the banner text. Retry rounds come from one growing counter, so an evicted name never reads as an older round. Authorize banners are never suppressed, because each one carries a fresh link. The MCP Servers page's "Sign-in required" status is not affected.
 
-**Card-owned requests**: a request for a server that a rendered Connections card owns (`_connections_managed_mcp_names`) is tagged `card_owned` on both paths, the init drain and the mid-session `_on_mcp_oauth_request`. The tag rides through every later state of the banner (completed, failed, superseded, expired), and the chat hides tagged banners while `connections_ui` is on, because the card shows the same Authorize action. The KAS sign-in offer re-requests every unauthorized server at each turn start, so an untagged mid-session request would repeat the prompt on every turn of every session.
+**Card-owned requests**: a request for a server that a rendered Connections card owns (`_connections_managed_mcp_names`) is tagged `card_owned` on both paths, the init drain and the mid-session `_on_mcp_oauth_request` (`_card_owns_sign_in`). A KAS session reads Crew's grant vault, so its request is tagged only when `mint_kas.kas_sign_in_entry` also says that Connect signs in on KAS; otherwise the card's grant is one the chat cannot use, and the chat's banner is its only way to sign in. Any other session is tagged on membership alone. The tag rides through every later state of the banner (completed, failed, superseded, expired), and the chat hides tagged banners while `connections_ui` is on, because the card shows the same Authorize action. kiro-cli retries a signed-out server's sign-in on each turn, so an untagged mid-session request would repeat the prompt on every turn of every session.
 
 **URL validation**: `_is_safe_oauth_url()` rejects non-http(s) schemes before dedupe — an unsafe URL doesn't consume the dedupe slot.
 
@@ -3132,13 +4426,13 @@ When kiro-cli needs OAuth authentication for an MCP server, `AcpClient` surfaces
 **API**: `pop_pending_oauth_requests()` drains requests captured during init on
 both `AcpClient` and `AcpSessionProvider` (called after `ensure_ready()`).
 
-**Remote-gateway callback relay**: The Connections waiting card and the chat `mcp_oauth` banner both accept the failed browser return address when the browser and gateway run on different machines (the banner surfaces it behind a one-line disclosure, so any server the banner names — including user-added / self-hosted ones — can recover). `POST /api/mcp/oauth/relay` sends that address from the gateway host to kiro-cli's local callback listener. The `server` field is validated with the same `_is_valid_mcp_name` rule that governs which servers can be added at all (128-char bound); it is a bounded audit label, not a registry-membership gate. The handler is intentionally not a generic proxy: it accepts only plain-HTTP URLs whose host is in the fixed loopback set the runtime callback can produce — `127.0.0.1`, `::1`, or `localhost` (the network host is later selected from fixed literals, never from request data) — with an explicit port ≥1024 and exactly one non-empty `code` value; it rejects userinfo, fragments, other hostnames, non-loopback addresses, oversized input, and does not follow redirects. Only the query keys in `_ALLOWED_CALLBACK_QUERY_KEYS` (the OAuth callback set) are forwarded: a key a provider adds of its own (Coda's `client_id`) is left out of the forwarded request instead of refusing the paste. The callback URL and authorization code are never logged or returned; SEL records only the validated server name and completed/failed outcome. Minting an approval URL is bounded by configuration, never by request data: a registry provider mints against its registry URL, and an owner-added remote server (`POST /api/connections/mint` with `server`) mints against the `url` of its entry in the owner's main agent spec, and only while that URL equals the one recorded for the name under `connections.owner_mcp_servers` in the sealed `config.json` (`connections/owner_servers.py`). Only the owner-only custom add and edit routes write that record, and removal drops it, so a server an agent or a session added, or an owner entry re-pointed outside the dashboard, is refused. That second path is owner-only, refuses a name that is a registry slug, a name `mcp_server_alias` rewrites, and any entry without an http(s) `url`, and skips the registry-only OAuth-app check and premint adoption.
+**Remote-gateway callback relay**: The Connections waiting card and the chat `mcp_oauth` banner both accept the failed browser return address when the browser and gateway run on different machines (the banner surfaces it behind a one-line disclosure, so any server the banner names — including user-added / self-hosted ones — can recover). `POST /api/mcp/oauth/relay` sends that address from the gateway host to kiro-cli's local callback listener. The `server` field is validated with the same `_is_valid_mcp_name` rule that governs which servers can be added at all (128-char bound); it is a bounded audit label, not a registry-membership gate. The handler is intentionally not a generic proxy: it accepts only plain-HTTP URLs whose host is in the fixed loopback set the runtime callback can produce — `127.0.0.1`, `::1`, or `localhost` (the network host is later selected from fixed literals, never from request data) — with an explicit port ≥1024 and exactly one non-empty `code` value; it rejects userinfo, fragments, other hostnames, non-loopback addresses, oversized input, and does not follow redirects. Both surfaces share one paste box copy that names the forms people actually paste: the placeholder shows `http://localhost:PORT/…?code=…`, where a KAS sign-in returns, and the invalid-address hint names `http://localhost` and `http://127.0.0.1`, where Crew's own sign-ins return by default (`loopbackReturnAddressCopy.test.ts` pins both in every catalog). Only the query keys in `_ALLOWED_CALLBACK_QUERY_KEYS` (the OAuth callback set) are forwarded: a key a provider adds of its own (Coda's `client_id`) is left out of the forwarded request instead of refusing the paste. The callback URL and authorization code are never logged or returned; SEL records only the validated server name and completed/failed outcome. Minting an approval URL is bounded by configuration, never by request data: a registry provider mints against its registry URL, and an owner-added remote server (`POST /api/connections/mint` with `server`) mints against the `url` of its entry in the owner's main agent spec, and only while that URL equals the one recorded for the name under `connections.owner_mcp_servers` in the sealed `config.json` (`connections/owner_servers.py`). Only the owner-only custom add and edit routes write that record, and removal drops it, so a server an agent or a session added, or an owner entry re-pointed outside the dashboard, is refused. That second path is owner-only, refuses a name that is a registry slug, a name `mcp_server_alias` rewrites, and any entry without an http(s) `url`, and skips the registry-only OAuth-app check and premint adoption.
 
 ## Cancellation
 
 `cancel_session()` sends a `session/cancel` JSON-RPC notification to the agent's stdin. It is fire-and-forget — no response ID is awaited.
 
-After the notification it answers every permission request still open (`_permission_options`) with the `cancelled` outcome, as ACP requires. goose and pi do not acknowledge a cancel while a permission request is unanswered, so without this a Stop from a surface that had not rejected the open approval first waited out the ack budget and hard-killed the harness. Each answered request gets one SEL record (`tool_name=approval_cancel`, `outcome=rejected_on_cancel`) before the answers go out: one off-loop hop for all of them, bounded by `_SEL_AUDIT_TIMEOUT_SECONDS`. The answers are ordinary response frames through `_send_response`, so each carries the response-write no-progress bound. Both costs fall inside the cancel grace window. A cancelled pi gate dialog is recorded as denied, the same as a rejection.
+After the notification it answers every MCP elicitation still waiting on a person with `cancel` (`cancel_pending_elicitations`), then every permission request still open (`_permission_options`) with the `cancelled` outcome, as ACP requires. goose and pi do not acknowledge a cancel while a permission request is unanswered, so without this a Stop from a surface that had not rejected the open approval first waited out the ack budget and hard-killed the harness. Each answered request gets one SEL record (`tool_name=approval_cancel`, `outcome=rejected_on_cancel`) before the answers go out: one off-loop hop for all of them, bounded by `_SEL_AUDIT_TIMEOUT_SECONDS`. The answers are ordinary response frames through `_send_response`, so each carries the response-write no-progress bound. Both costs fall inside the cancel grace window. A cancelled pi gate dialog is recorded as denied, the same as a rejection.
 
 ### A session the harness disposed (`acp/disposed_session.py`)
 
@@ -3154,7 +4448,7 @@ For a member, `_prompt_loop` asks the module about every prompt error and every 
 
 The next `ensure_ready` replaces it through the stalled-child path it already has: it kills the process (force), refuses to spawn beside one it could not confirm dead, and resets state, which clears the flag. The start path itself is unchanged. `_resume_session_id` survives the reset, so the spawn that follows sends `session/load` for the same id and the conversation comes back before the next prompt goes out. Any other error text on the same code stays an ordinary turn failure.
 
-An open approval is a different case, and the client does not handle it. A cancel that finds a Strands approval OPEN ends cleanly as `cancelled`. But Strands CLI 0.2.3 leaves the agent in its interrupt state and saves it, so a bare CLI then fails every later prompt with "must resume from interrupt", and so does a reload (`cancel-approval-open-live.jsonl`). That text is not a disposal, because a fresh process loads the same saved state. Crew's gate module clears it instead: before any prompt that is not itself an interrupt answer, it resumes each open interrupt with a deny (`agent_sdk/gate_extensions/strands/kiro_crew_strands_gate.py`, `_gated_stream_async`).
+An open approval is a different case, and the client does not handle it. A cancel that finds a Strands approval OPEN ends cleanly as `cancelled`. But the Strands CLI (0.2.3 through 0.6.0) leaves the agent in its interrupt state and saves it, so a bare CLI then fails every later prompt with "must resume from interrupt", and so does a reload (`cancel-approval-open-live.jsonl`). That text is not a disposal, because a fresh process loads the same saved state. Crew's gate module clears it instead: before any prompt that is not itself an interrupt answer, it resumes each open interrupt with a deny (`agent_sdk/gate_extensions/strands/kiro_crew_strands_gate.py`, `_gated_stream_async`).
 
 ### An MCP change applied by relaunch (`acp/relaunch_reload.py`)
 
@@ -3204,7 +4498,7 @@ when a bash command contains sensitive keywords).  When this happens kiro-cli em
 `agent_message_chunk` with the exact text
 `Tool uses were interrupted, waiting for the next user prompt` **and then goes idle
 without sending a `session/prompt` response**.  Without special handling the caller
-would wait for the full 2-hour prompt timeout.
+would wait for the full prompt timeout (4 hours by default).
 
 All three prompt paths (`send_message_stream`, `_dispatch_events`, `_read_prompt_response`)
 detect this marker (exact stripped match, not substring, to avoid false positives when
@@ -3214,9 +4508,45 @@ also synthesizes a final `EVENT_COMPLETE` so dashboard and CLI callers using
 happened, and a `tool_interrupted`-tagged SEL audit event is written for the security
 log since kiro-cli's cancellation is a permission decision outside Kiro Crew's control.
 
+### Quiet-end token drop (`acp/end_token.py`)
+
+After `nothing_to_do` the model replies with exactly
+`session_directive.QUIET_END_TOKEN`, so the backend's history ends on an
+assistant message instead of a tool result (the gap a backend fills with its own
+placeholder). Every caller of the two turn loops, `AcpClient._dispatch_events`
+(`stream_events` through `_dispatch_prompt_events`, `stream_unsolicited`,
+`stream_command`) and `AcpSessionHandle._dispatch_events` (`_run_turn`), reads
+it through `drop_end_token`, so every prompt, agent-started and command turn on
+every backend passes through it before any consumer sees it. A text segment is
+the run of text chunks between two other events, or before the end of the
+stream. Its chunks are held only while their whitespace-stripped text is still a
+prefix of the token and their text is at most 64 characters long; once either
+fails, they go out unchanged, in order and with their message ids. A segment
+that equals the token when it ends is dropped.
+A quiet turn that also folded a mid-turn steer writes the token and then
+kiro-cli's `[STEERING steer-…]` ack in the same segment. Once the token is
+complete the segment stays held while what follows it can still be only steer
+acks and whitespace (judged by `messaging.driver._SteeringMarkerFilter`, at most
+16,384 more characters). A segment that ends that way goes out as one chunk
+holding only the text after the token, so the steer is still recorded and the
+chat draws what it draws for an ack-only reply (a Bot chat hides that row).
+Anything else after the token releases the whole segment unchanged. The turn's
+`quiet_end` and the worker-report check (`mate_thread_wakes.note_turn_end`)
+ignore steer acks, so such a turn still counts as quiet.
+There is no tool-name check and no per-backend branch: a model or injected text
+that writes the token can only turn that one reply into the empty reply a turn
+has today, never end a turn, apply a directive or hide other text. A native
+child's text is not the turn's own: it becomes `EVENT_SUBAGENT_ACTIVITY` before
+the drop, so a native child that writes the token shows it on its card, as it
+would show any other text (the consumer refuses a native child's directive).
+`send_message` (`_read_prompt_response`) is not wrapped: its one caller, the
+Knowledge Library's extraction worker, runs a spec meant to declare no tools
+(`knowledge/llm_pool.py` warns when it does not), so its turns do not end on
+`nothing_to_do`.
+
 ### Stale-turn gate (`AcpClient`)
 
-After text has streamed (`_stale_eligible`), a turn whose stdout+stderr fall silent for `_STALE_TURN_TIMEOUT` (90s) is a candidate for "treat as complete". A bare wall-clock reap would false-positive on a genuinely-working-but-quiet backend (a long model generation, or a spawned build emitting nothing to the pipe), ending the turn and losing all subsequent output — the *capture*-side analogue of the same blunt-timeout defect the runtime path guards against for tool-stall. `AcpClient` **oracle-gates** the reap, converging onto the same `LivenessOracle` (`acp/liveness.py`) contract the shared-runtime path uses: on every silent read while `_stale_eligible`, `_consult_liveness_model_wait()` calls `oracle.check_model_wait(self._pid)` (offloaded to `subprocess_executor()` under a 10s `wait_for`; degrades to `VERDICT_UNKNOWN` on any error — fail toward reaping). Consulting on **every** silent read, not only at the 90s mark, is required: the oracle needs a prior sample to compute a CPU/IO movement delta, so with readable counters a fresh oracle's first *submitted* consult returns `UNKNOWN`/`"sampling"` and a single consult at the cutoff would always reap. A missing runtime PID or unreadable counters also return `UNKNOWN`, each with its own evidence string.
+After text has streamed (`_stale_eligible`; on an agent-started turn, after its first activity frame, see "Idle reader and agent-started turns"), a turn whose stdout+stderr fall silent for `_STALE_TURN_TIMEOUT` (90s) is a candidate for "treat as complete". A bare wall-clock reap would false-positive on a genuinely-working-but-quiet backend (a long model generation, or a spawned build emitting nothing to the pipe), ending the turn and losing all subsequent output — the *capture*-side analogue of the same blunt-timeout defect the runtime path guards against for tool-stall. `AcpClient` **oracle-gates** the reap, converging onto the same `LivenessOracle` (`acp/liveness.py`) contract the shared-runtime path uses: on every silent read while `_stale_eligible`, `_consult_liveness_model_wait()` calls `oracle.check_model_wait(self._pid)` (offloaded to `subprocess_executor()` under a 10s `wait_for`; degrades to `VERDICT_UNKNOWN` on any error — fail toward reaping). Consulting on **every** silent read, not only at the 90s mark, is required: the oracle needs a prior sample to compute a CPU/IO movement delta, so with readable counters a fresh oracle's first *submitted* consult returns `UNKNOWN`/`"sampling"` and a single consult at the cutoff would always reap. A missing runtime PID or unreadable counters also return `UNKNOWN`, each with its own evidence string.
 
 The submitted future is tracked on the client, and polls while it is unfinished return `UNKNOWN` without submitting another job — so a wedged walk does not submit a fresh worker on every silent read. It stays tracked until it finishes **or the next liveness-state boundary retires it**, whichever comes first; a still-pending walk is deliberately detached at a boundary rather than waited on. The residual executor-occupancy bound is therefore at most one abandoned worker per boundary — turn start or process reset — rather than one per silent read: a pathological loop of turns against a permanently wedged `/proc` read can still occupy `subprocess_executor()` workers, which teardown (`_get_child_pids`) also uses. Eliminating that entirely needs a killable per-walk process or a dedicated liveness bulkhead, neither of which this gate attempts.
 
@@ -3251,7 +4581,7 @@ tool watchdog armed; the final result disarms it and re-arms stale recovery.
 
 While a turn is dispatching, both ACP transports run a watchdog over a turn gone silent after a tool was dispatched — and both **recover** rather than just `return` on a dead turn (`AcpClient` keeps the blanket `_TOOL_STALL_TIMEOUT` window; the session handle is verdict-driven, below):
 
-- **`AcpClient`** (process-per-session, `_TOOL_STALL_TIMEOUT = 600s`): the stall clock is measured against `_tool_last_seen = max(last_data_ts, self._last_activity)`, so tools that keepalive-ping without emitting stdout frames (`wait`, `spawn_sub_agents`) don't trip a false stall (`_last_activity` is refreshed out of band by the stderr drain / keepalive). On a real stall it `_kill_process(force=True)` and raises `AcpProcessDied`, routing through the existing pipe-death recovery (dashboard resets the session + re-queues, bounded by `_acp_pipe_death_retries`; cron/other callers get a clean error instead of a wedged slot). `_kill_process` only touches the subprocess/pipes (never `_turn_lock`), and blast radius is one session — each `AcpClient` owns exactly one process.
+- **`AcpClient`** (process-per-session, `_TOOL_STALL_TIMEOUT = 720s`: `_LONGEST_NATIVE_TOOL_WAIT` (600s, the most a harness's built-in tool may legally wait silent — Copilot CLI's `bash` `initial_wait` and `read_bash` `delay`, Claude Code's Bash `timeout`) plus a 120s `_TOOL_STALL_MARGIN`, so a legal maximal wait is never reaped as a stall): the stall clock is measured against `_tool_last_seen = max(last_data_ts, self._last_activity)`, so tools that keepalive-ping without emitting stdout frames (`wait`, `spawn_sub_agents`) don't trip a false stall (`_last_activity` is refreshed out of band by the stderr drain / keepalive). On a real stall it `_kill_process(force=True)` and raises `AcpProcessDied`, routing through the existing pipe-death recovery (dashboard resets the session + re-queues, bounded by `_acp_pipe_death_retries`; cron/other callers get a clean error instead of a wedged slot). `_kill_process` only touches the subprocess/pipes (never `_turn_lock`), and blast radius is one session — each `AcpClient` owns exactly one process.
 - **`runtime.py` / `AcpSessionHandle`**: watchdogs are **verdict-driven, not timeout-driven**; see "Session-handle watchdog" below.
 
 #### Session-handle watchdog
@@ -3270,7 +4600,7 @@ While a turn is dispatching, both ACP transports run a watchdog over a turn gone
 
 **Per-call silence timer.** From the client side a call the harness never answers looks like a call that is only slow: an MCP `tools/call` has no start acknowledgement and progress is optional, and on a shared runtime the ownerless frames of a co-tenant (a subagent's roster broadcast) can keep the queue from ever being empty for a poll, so the oracle arm below never runs at all. That is how a built-in file edit auto-approved next to a subagent launch, and never started, held its turn for 32 minutes. So every non-shell call the harness identifies has its own silence timer, the shape the harnesses that tell a slow call from a lost one use: an idle timer that progress resets, beside a wall-clock cap ([the decision](../../decisions/2026-11-08-a-non-shell-tool-call-has-its-own-silence-timer.md) compares them):
 
-- **The class, at dispatch** (`acp/tool_silence.py`, `classify_tool_silence`), read only from what the harness wrote on the `tool_call` frame: `subagent` for the harness's own sub-agent tool (`use_subagent` / `subagent` / `agent_crew`, KAS `invoke_sub_agent`) and for `spawn_run`, `spawn_continue` and `spawn_sub_agents` when `kirocrew-core` serves them; `mcp_network` for any other MCP tool on a server the session declared with a `url` and no `command` (`session_handle_mcp.mcp_network_servers`, recorded beside the launch roster); `mcp_stdio` for every other MCP tool; `builtin` for a non-shell call that names its tool (kiro-cli's `_meta.kiro.toolName`) or carries a file-plane or fetch `kind` (KAS stamps only the kind). A shell call has no class and keeps the oracle's rules alone, and so does a call on a harness outside `ACP_BACKENDS_TOOL_SILENCE_TIMER` (kiro-cli and KAS, whose frames name the server of every MCP-served call): with no such field a quiet MCP call would read as a built-in. A kindless call that names no tool gets no timer either, and neither does a built-in its harness never terminates (`HARNESS_UNTERMINATED_TOOLS`, keyed by harness: kiro-cli's `introspect`, by the `_meta.kiro.toolName` stamp on a frame that names no server; see "What retires it").
+- **The class, at dispatch** (`acp/tool_silence.py`, `classify_tool_silence`), read only from what the harness wrote on the `tool_call` frame: `subagent` for the harness's own sub-agent tool (`use_subagent` / `subagent` / `agent_crew`, KAS `invoke_sub_agent`) and for `spawn_run`, `spawn_continue` and `spawn_sub_agents` when `kirocrew-core` serves them; `mcp_network` for any other MCP tool on a server the session declared with a `url` and no `command` (`session_handle_mcp.mcp_network_servers`, recorded beside the launch roster); `mcp_stdio` for every other MCP tool; `builtin` for a non-shell call that names its tool (kiro-cli's `_meta.kiro.toolName`) or carries a file-plane or fetch `kind` (KAS stamps only the kind). A shell call has no class and keeps the oracle's rules alone, and so does a call on a harness outside `ACP_BACKENDS_TOOL_SILENCE_TIMER` (whose members, kiro-cli and KAS, name the server of every MCP-served call): with no such field a quiet MCP call would read as a built-in. A kindless call that names no tool gets no timer either, and neither does a built-in its harness never terminates (`HARNESS_UNTERMINATED_TOOLS`, keyed by harness: kiro-cli's `introspect`, by the `_meta.kiro.toolName` stamp on a frame that names no server; see "What retires it").
 - **What restarts it.** Only a frame attributable to that call: a `tool_call_update` naming its `toolCallId` (status, streamed output, refinement), kiro-cli's `tool_call_chunk` preview of it under the extension spelling (`tool_silence.CALL_ACTIVITY_UPDATES`, `_note_call_frame`), the permission request for it, an MCP elicitation naming it (`elicitation/create`, KAS's `_kiro/mcp/elicitation` and `_kiro/userInput`, each naming the call in `params.toolCallId`: `tool_silence.named_tool_call_id`), the answer to either (`approve_tool`, `reject_tool`, `answer_elicitation`, each through `note_ask_answered`), and the heartbeat of one of Kiro Crew's own tools (below). A sub-agent call also counts its sub-agent's own frames: a frame routed to this session under a child's `sessionId` (either session-update spelling), an owned roster, and any KAS frame naming an `agentSubtaskId`, whatever it carries (`note_kas_subtask_frame`: its text, thinking, tool calls or usage); those restart only the sub-agent calls in flight, never a file edit beside them (`note_subagent_frame`). While a native child of this session has any call open, a sub-agent call is not judged at all (`_note_child_calls`: a shell, a built-in, a Kiro Crew `wait` or `ask_question`, any other MCP call, its own sub-agent call, open from its `tool_call` frame until a frame for it carries a terminal status; past the call map's bound the hold stays for the turn). No Kiro Crew watchdog times a native child's calls, and a call it is running sends nothing while it runs: a Kiro Crew tool's heartbeat names the child's call, not the parent's, and a person answering the child's question is a wait no frame shows. This is the rule the keepalive route applies to a `spawn_sub_agents` child mid-tool (`live_turn._subagent_activity_at`, below), and a heartbeat naming a child's open call restarts the sub-agent calls in flight and nothing else. A harness sub-agent call whose sub-agent's frames may not have reached this session loses its timer for good (`_retire_unseen_subagent_timers`). kiro-cli streams a native sub-agent under the child's own `sessionId` (`tool_silence.HARNESS_CHILD_SESSION_STREAMS`), which the runtime routes to its parent only while that parent is the one session registered on it ("Observed, not scheduled", below). The call keeps its timer only while that is proven (`_roster_route_proven`): `AcpRuntime.routes_roster_children_to` answers yes at the timer read, and `AcpRuntime.unrouted_child_frames` has not moved since the turn started. That count only grows: the reader adds one for every update or permission request that named a session and reached no session's queue (a roster child's frame dropped or answered beside a co-tenant, a child no roster names yet, a session already gone; `_note_dropped_frame` and the reader's fail-closed answers). The route's answer holds only at the instant it is asked: a co-tenant registered for less than one timer read drops the child's frames and is gone before the next read asks, so the count is what sees it. It is taken at turn start, before the prompt is sent, so a frame dropped before this session dequeued the call it belongs to counts too, and it is the runtime's, not this session's, since a lost frame's owner is not always known. A frame the runtime fanned out to several sessions proves the route closed by itself. Such a call waits for the oracle and the hard cap, as every call did before this timer: read again once the route is back, the frames dropped meanwhile would count as silence. A co-tenant's fanned-out frame, a sibling call's output and this session's text restart nothing.
 - **Fail open when activity may be invisible.** A timer runs for a call only while the session can prove it would see that call's activity; wherever it cannot, the call is not judged by its silence and the oracle and the hard cap judge it ([the decision](../../decisions/2026-11-08-a-non-shell-tool-call-has-its-own-silence-timer.md)). Besides the harness sub-agent call above: a frame of this session's own of a kind the timer cannot read that names a call it holds (any `sessionUpdate` outside `CALL_ACTIVITY_UPDATES`, a request this client answers `-32601`, a notification classified `skip`) retires that call's timer (`_retire_call_timer`); a call is not judged while an ask for it waits for its answer (`_held_calls`: a permission request until `approve_tool` or `reject_tool` takes its `_permission_gate_events` row, an elicitation until `answer_elicitation` takes its `_pending_elicitations` row), whether or not the consumer holds the event meanwhile; and no call is judged while an ask naming no call waits or a KAS hook this session started runs (`_hook_tasks`: a hook can gate a call already dispatched, and no frame names which), the hold `_sync_silence_hold` opens and closes. The held stretch is subtracted from every call's silence as a consumer park is (`_park_baseline`, `_silence_held_total`), and an instant both held and parked is subtracted once: the consumer parks on the very ask that opened the hold, or holds any event while a hook runs, so the hold keeps the turn's park at its start (`_silence_held_parked`) and banks only the time no park covers. The hold closes at a turn's start, so an ask the last turn left unanswered pauses nothing in the next one; a KAS hook still running opens it again by the next timer read (`_reset_tool_silence`). A call on Kiro Crew's own servers (`mcp_cleanup.KIROCREW_BIN_MCP_SERVERS`, its sub-agent calls included) loses its timer for good on a handle no keepalive reaches (`_retire_unreachable_crew_timers`): its heartbeat is its proof of activity, and `/api/session-keepalive` delivers it only to a provider the registry it reads holds (below). The handle's `keepalive_routed` is set only when that registry, the `SessionManager` the gateway's `DashboardState` holds, publishes the handle's provider (`kiro_crew.keepalive_route`: `serve_keepalive_route` when `DashboardState` takes the registry, `mark_published` where every publication passes, `SessionAllocationService.advance_ownership_generation`); `AcpProvider.mark_keepalive_routed` stores it and forwards it to the live `AcpSessionProvider`, the runtime start re-applies it to the one it creates, and a fresh conversation or an MCP re-injection carries it to the new handle. Every other handle stays unmarked, whatever built its provider: `kirocrew chat` and `kirocrew run` in their own process, `kirocrew eval`'s own registry, a sub-agent run on a shared handle (`_bind_shared_handle_impl` wraps the handle outside the registry), an app's own runner. There a `spawn_sub_agents` whose children run in the gateway, a `wait` or an `ask_question` is judged by the oracle and the hard cap, and the handle's other calls keep their timers. A native child's ask names the child's own call, which its `tool_call` already opened, so the child's open call holds its parent's sub-agent call (above).
 - **What retires it.** This session's own model text or thinking (an `agent_message_chunk` or `agent_thought_chunk` with content, routed to it: not a fanned-out ownerless frame, not a child's, and not a KAS frame naming an `agentSubtaskId`) ends the timer of every call dispatched before it (`_retire_silence_timers`). The model starts a new step only once every call of its batch has returned to it, so a call whose terminal frame never came stops being timed once the model moves past it. The row stays in the tracker for the oracle and the hard cap, which judge it as they did before this timer. A call its harness is known never to terminate is not left to this rule, because nothing need follow it: the model's next step can be another call with no text before it, or a sibling dispatched in the same batch. kiro-cli 3.1.0 sends `introspect`'s `tool_call` and no `tool_call_update` for it, the model's text and `end_turn` next (`test/fixtures/acp_frames/kiro/tool-classes-a-live.jsonl`), so `introspect` gets no class at dispatch (above) and a build after it or beside it, streaming output with or without text between, is never cut for its silence. Text before a call retires nothing of it, and the lost edit of the ticket has no text of its own after it, so that edit is still cut at its bound, an `introspect` in its batch or not.
@@ -3280,7 +4610,7 @@ While a turn is dispatching, both ACP transports run a watchdog over a turn gone
 
 For a shell call, and for a call no class covers, the watchdogs are **verdict-driven, not timeout-driven**, which avoids the failure mode of a pure timeout death detector: killing healthy-but-slow work (a silent 30-min redirected build `long-build > build.log 2>&1` at exactly the blanket window; healthy long non-streamed reasoning at 90s, where the destructive `session/cancel` probe would be acked by the LIVE turn and surfaced as "Turn cancelled by user").
 
-Once a turn is idle past `watchdog.check_after_secs` (60s), the per-session `LivenessOracle` (`acp/liveness.py`) returns a verdict with evidence: **WORKING** (a live cmdline-matched shell child, a kirocrew-core `wait` call inside its declared duration (at most `WAIT_TOOL_MAX_SECS`, the tool's own 1800s maximum) + slack, selected by the provenance-verified adapter identity (`ToolCallState.is_trusted_wait`) and never by the model-authored title, moving CPU/IO counters, backend socket bytes flowing) is never acted on at any elapsed time, with these exceptions: an opaque MCP tool's `mcp subtree active` reading (CPU/IO movement in the tool's own MCP server subtree when that server can be found, else anywhere in the runtime's tree, which the engine itself and a warm sibling MCP server also move, so it cannot tell a live call from one whose result frame was lost) is bounded by `watchdog.tool_stall_hard_cap_secs` on the session's own frame clock and then gets the same session-scoped tool-stall cancel as an UNKNOWN past the cap, and a model wait's `backend activity` reading (CPU or IO movement under the runtime, which a busy MCP server also makes) is bounded by the same cap on the stale clock and then gets the stale probe; both metric points carry `window=working_cap` (the Windows shell-tool reading below is capped the same way); the kirocrew-core `spawn_sub_agents`, which pings `/api/session-keepalive` for its whole run (matched by `ToolCallState.is_trusted_keepalive_tool` on the adapter identity) keeps the unbounded deferral (logged at most once per 10 min — at INFO below the escalation mark, which is the lower of 30 min and a quarter of this turn's deadline, and at WARNING past it so a deferral able to hold the turn to its ceiling is visible at the default `agent.log_level`); **DEAD** (tracked shell child exited without a result frame past a 15s grace; model-wait with flat counters and NO established backend socket — the done-but-lost-frame wedge signature) acts immediately, so recovery lands seconds after actual death instead of at a blanket window; **STUCK_INPUT** (matched subtree flat across samples with a process blocked reading a tty/stdin pipe) acts immediately with a cause the recovery nudge names; **UNKNOWN** is the only timeout-governed class — stale probe at `watchdog.stale_window_secs` (600s; extended to `watchdog.model_silent_probe_secs` = 1800s when the evidence is `established_flat`, i.e. probably a non-streamed server-side think), tool cancel at `watchdog.tool_stall_suspect_secs` (5400s / 90 min — clears every shipped budget a single tool call can legitimately spend silent, such as the task runner's 90-minute test command), hard-capped at `watchdog.tool_stall_hard_cap_secs` (7200s / 2h, UNKNOWN and the tree-wide WORKING readings; also bounds the per-agent overrides).
+Once a turn is idle past `watchdog.check_after_secs` (60s), the per-session `LivenessOracle` (`acp/liveness.py`) returns a verdict with evidence: **WORKING** (a live cmdline-matched shell child, a kirocrew-core `wait` call inside its declared duration (at most `WAIT_TOOL_MAX_SECS`, the tool's own 1800s maximum) + slack, selected by the provenance-verified adapter identity (`ToolCallState.is_trusted_wait`) and never by the model-authored title, moving CPU/IO counters, backend socket bytes flowing) is never acted on at any elapsed time, with these exceptions: an opaque MCP tool's `mcp subtree active` reading (CPU/IO movement in the tool's own MCP server subtree when that server can be found, else anywhere in the runtime's tree, which the engine itself and a warm sibling MCP server also move, so it cannot tell a live call from one whose result frame was lost) is bounded by `watchdog.tool_stall_hard_cap_secs` on the session's own frame clock and then gets the same session-scoped tool-stall cancel as an UNKNOWN past the cap, and a model wait's `backend activity` reading (CPU or IO movement under the runtime, which a busy MCP server also makes) is bounded by the same cap on the stale clock and then gets the stale probe; both metric points carry `window=working_cap` (the Windows shell-tool reading below is capped the same way); the kirocrew-core `spawn_sub_agents` and `mcp_server_wait`, which ping `/api/session-keepalive` for their whole run (matched by `ToolCallState.is_trusted_keepalive_tool` on the adapter identity; `mcp_server_wait` ends itself after `MCP_SERVER_WAIT_SECS`), keep the unbounded deferral (logged at most once per 10 min — at INFO below the escalation mark, which is the lower of 30 min and a quarter of this turn's deadline, and at WARNING past it so a deferral able to hold the turn to its ceiling is visible at the default `agent.log_level`); **DEAD** (tracked shell child exited without a result frame past a 15s grace; model-wait with flat counters and NO established backend socket — the done-but-lost-frame wedge signature; a tree that holds sockets but finds none established reads `/proc/<pid>/net/tcp{,6}` again, up to `liveness_proc._NET_TCP_PASSES` passes, because one pass can skip a live row) acts immediately (after the turn's first own frame), so recovery lands seconds after actual death instead of at a blanket window; **STUCK_INPUT** (matched subtree flat across samples with a process blocked reading a tty/stdin pipe) acts immediately with a cause the recovery nudge names; **UNKNOWN** is the only timeout-governed class — stale probe at `watchdog.stale_window_secs` (600s; extended to `watchdog.model_silent_probe_secs` = 1800s when the evidence is `established_flat`, i.e. probably a non-streamed server-side think), tool cancel at `watchdog.tool_stall_suspect_secs` (5400s / 90 min — clears every shipped budget a single tool call can legitimately spend silent, such as the task runner's 90-minute test command), hard-capped at `watchdog.tool_stall_hard_cap_secs` (7200s / 2h, UNKNOWN and the tree-wide WORKING readings; also bounds the per-agent overrides).
 
 The oracle's evidence is Linux `/proc` where it exists; on macOS (no procfs) it selects an in-process **libproc backend** once per oracle instance (`select_darwin_backend`, injectable for tests): `proc_listchildpids` enumerates the runtime's descendants, `PROC_PIDTBSDINFO` supplies ppid / zombie state / start time, `proc_pidpath` and `sysctl KERN_PROCARGS2` supply the executable and argv for the same cmdline match the `/proc` walk performs, and `PROC_PIDTASKINFO` supplies per-process CPU time summed over the subtree (evidence labelled `darwin cpu-only`, since IO bytes are not readable there). That counter is in Mach ticks, scaled to nanoseconds by `hw.tbfrequency` (the two differ on Apple Silicon; the sysctl is read rather than `mach_timebase_info`, which Rosetta 2 answers 1/1 for an x86_64 process), and a growing sum counts as movement only from one 10 ms Linux tick per sample (`_DARWIN_CPU_FLOOR_NANOS`), so the idle timers of the runtime's MCP servers read flat, as `/proc`'s whole ticks read them. So a shell command is WORKING/DEAD/`shell_child_absent` on macOS by the same rules as Linux, and an active MCP subtree reads WORKING instead of running out the suspect window; evidence only `/proc` carries — the `established_flat` socket tag, the `blocked_read_fd` STUCK_INPUT check, `wchan` — is never invented on macOS: a flat model wait is UNKNOWN tagged `platform_limited` (never `DEAD`), which the dispatch loop gives the same `model_silent_probe_secs` window as `established_flat`, since without socket evidence a non-streamed think and a wedge are one state, and a live tracked shell child whose subtree is flat is UNKNOWN tagged `platform_limited` — bounded by the standard no-progress budget — rather than WORKING, because without stdin-block evidence a stuck child and a quiet one are one state and "alive" must not buy an indefinite deferral (see "Platform evidence matrix" below).
 
@@ -3294,9 +4624,9 @@ Four refinements keep the build-scale tool forbearance from sheltering an **LLM-
 
 (3) An agent definition can override the windows per agent (`agents.<name>.watchdog_tool_stall_suspect_secs` / `watchdog_tool_stall_hard_cap_secs`, 0 = inherit the global — the same empty-inherits convention as the agent's `model`), applied in the `WatchdogSettings` snapshot at handle construction (`_load_watchdog_settings(crew_agent)` — a direct lookup on the CANONICAL crew name, resolved by the surface that owns the identity: the dashboard passes the slot member explicitly through `get_or_create(crew_agent=...)`, and crew-name-passing surfaces (Slack threads, cron, spawned agents) are covered by the provider factory's crew-namespace membership fallback; the identity is plumbed provider → runtime → handle, and a warm-pool claim rebinds the live handle via `rebind_watchdog()` so it travels with the SESSION, not the pool key — a name that is not a crew key simply inherits the global) so a pure-LLM agent like a PR reviewer can declare minutes-scale windows without touching the global build budget; an override is bounded by the same load-time ceiling clamp as the global windows, so it cannot smuggle a window past the prompt timeout.
 
-(4) An opaque MCP tool whose subtree is genuinely flat while the in-flight tool's OWN MCP server holds an established TCP connection to a non-loopback peer is tagged `remote_flat` — the shape of a tool blocked on its own remote call, which with no client timeout holds the call until the build-scale window. "Own server" is the server the call names in its trusted `_meta.kiro.mcpServerName` (`ToolCallState.mcp_server_name`, empty and therefore never tagged when the identity is not provenance-verified), and only that server's process subtree is scanned, so another server's persistent connection (a keepalive, `mcp-remote`) or a shell tool's background tunnel elsewhere in the tree cannot tag a quiet tool of a different server. The server process is found from how the session launched it: the runtime hands the handle the agent spec and the final `mcpServers` array it already read for the session (`AcpSessionHandle.record_mcp_launches`, beside the unresolved-ref guard on both `create_session` and `load_session`, in memory, so no scheduling point), `session_handle.mcp_launch_roster` keeps each stdio server's `(command, *args)` from both sources (bounded where it is retained: the session report's `BUCKET_CAP` servers and `NAME_CAP` name length, `_LAUNCH_MAX_ARGS` arguments, `_LAUNCH_MAX_TOKEN` characters per string and `_LAUNCHES_PER_SERVER` launches per name, an entry past any bound refused whole and the refusals logged once per recording), and `liveness.launch_matches` recognizes a process whose argv is that launch exactly, the same program reached by another path, or an interpreter running it as a `#!` script, each with exactly the declared args. The topmost match below the runtime is the server (a launcher that starts a versioned copy of itself as its child matches twice, and the child sits in its subtree), and the oracle declines unless there is exactly ONE such match that fits no other declared server: a second copy is another session's or a subagent's server on a shared runtime, and which copy serves this call cannot be read from the tree. A launcher that re-executes under a different argv, a server the host mounted from a source the roster does not read, and a remote (`url`) server are never found, which keeps the full window. The handle declares the roster (`server_launches=AcpSessionHandle._remote_flat_launches`) only while `watchdog.remote_flat_probe_secs` is above 0, so with the key off the tag, its metric bucket and the window never appear; the roster is read at verdict time, so a resumed session's re-declared servers govern the next probe. The runtime pid is never a server and, when that pid holds no socket at all (the Linux namespace sandbox's launcher parent), neither are its direct children, so kiro-cli's own model connection never counts, and a loopback peer (Kiro Crew's gateway, which in-tree MCP servers such as `spawn_sub_agents` block on for their whole run) never counts either; on macOS the process view is the libproc backend's argv rows and the socket view is `proc_pidinfo(PROC_PIDLISTFDS)` + `proc_pidfdinfo(PROC_PIDFDSOCKETINFO)` (`darwin_established_tcp_count`, refused on any fill size other than the 792-byte `socket_fdinfo`), and Windows has no socket view so the tag never fires there. The tool branch then uses `min(watchdog.remote_flat_probe_secs, tool_stall_suspect_secs)` when the key is above 0. The same server lookup, with no `remote_flat_probe_secs` gate (`attribution_launches=AcpSessionHandle._mcp_attribution_launches`), also narrows the opaque-MCP movement sample: when the call's own server is found exactly once, only that server's subtree is sampled (evidence `mcp subtree active (own server pid N: ...)`), so a server blocked on a read reads flat and gets the UNKNOWN windows even while the engine moves. That matters on KAS, whose relay route puts kiro-cli and the Node engine in the runtime's tree above the servers: their own CPU/IO read as the tool working and held a hung call to `tool_stall_hard_cap_secs` whatever `tool_stall_suspect_secs` said (#29794). A server that cannot be found keeps the whole-tree sample. The `remote_flat` tag is **off by default** (0) and 900s is the suggested opt-in value; turning it on by default is a separate decision, and ships as a new default value so the key keeps meaning the same number of seconds for an operator who already set it. That value is shorter than `model_silent_probe_secs` (1800s) on purpose: that window is sized for a documented shape, kiro-cli's own non-streamed extended-effort think, while a flat tool waiting on a remote peer has no such contract and is most often a call with no client timeout; a deployment whose MCP tools legitimately block longer (a long-poll API, a non-streaming model behind a third-party server) raises the key, and the recovery on expiry is the non-lethal continue-nudge, not a lost turn. The window is measured from the later of the last own frame and the last probe that read the tree as WORKING, so a slow stream that moves bytes between flat samples keeps the full window; the full suspect window still applies as an upper bound. Every idle window is bounded at load by the resolved prompt timeout (`resolve_prompt_timeout` — the one deadline every caller shares; 14400s default, following a raised `agent.chat_turn_timeout_secs`) minus 10% headroom for the cancel + ack grace, and an over-ceiling on-disk value is clamped with a warning: a window at or past the deadline makes the UNKNOWN class unreachable, because the turn's timeout fires first and the user gets the generic turn-limit card instead of the tool-stall recovery below. A window above the DASHBOARD ceiling (`agent.chat_turn_timeout_secs`) is reported but **not** clamped — the same handle serves callers that pass their own larger prompt timeout, and shrinking their windows would cancel live work. **Watchdog blast radius stays scoped to the stalled work:** a stale probe is non-lethal, and its cancel-ack is reclassified in the turn-complete branch (`_stale_probe` + `stopReason==cancelled` → `STOP_REASON_STALE_RECOVER`; the flag is single-shot — consumed on reclassification and superseded by a genuine `cancel()`, so a user cancel arriving after a probe is never misattributed to auto-recovery) so the dashboard auto-recovers instead of logging a user cancellation — an oracle mistake costs a regeneration, never a session. A tool stall ends the turn with `STOP_REASON_TOOL_STALL` (`"error: tool stall"`, in the `error:` family so branch-less callers degrade to generic handling) carrying the tool title / redacted command / evidence on the terminal `AcpEvent`; `_turn_stop_recovery`'s (`chat_turn/stop_recovery.py`) dedicated branch queues a **continue-nudge** (`build_tool_stall_recovery_prompt` — check partial results, tail any `> file` redirect target, re-run non-interactively on STUCK_INPUT) instead of the legacy verbatim re-queue of the original user message (which restarted the whole task and re-ran the very command that stalled), charged against a separate `slot._tool_stall_retries` budget (3) so a stall never burns the pipe-death reconnect budget. The runtime is **shared** (multiple sessions multiplexed on one process), so the first recovery action is always `session/cancel` for **this `sessionId` only** (bounded by `asyncio.wait_for(..., 5s)`); siblings keep running. Process cleanup after that cancel is described under **Stalled shell cleanup** below. `watchdog.*` config is snapshotted at handle construction (`WatchdogSettings`); the dispatch loop never reads config. The snapshot is **re-bound on a config reload**, so a live handle does not keep boot's windows until its turn ends: `SessionManager._rebind_live_watchdogs(cfg)` fires when a reload touches `watchdog.*`, `agent.chat_turn_timeout_secs`, or any `agents.<name>.watchdog_*` key, walks every registered session's provider (`_watchdog_handle_of` resolves both shapes — `AcpSessionProvider._handle` and `AcpProvider._client._handle`) and calls `handle.rebind_watchdog(crew, _load_watchdog_settings(crew, cfg=cfg))`. It re-runs the loader for the handle's OWN crew identity rather than copying raw seconds across, so the per-agent override overlay and the prompt-timeout ceiling clamp above are re-applied per handle — a raised `agent.chat_turn_timeout_secs` lifts the ceiling that was clamping a window, and a lowered one re-clamps it. The config is the one the watcher already loaded, so the fan-out touches no disk on the loop, and the dispatch loop reads the snapshot every tick, so the new windows govern the next check. A handle that raises is skipped and logged at DEBUG; the rest still rebind.
+(4) An opaque MCP tool whose subtree is genuinely flat while the in-flight tool's OWN MCP server holds an established TCP connection to a non-loopback peer is tagged `remote_flat` — the shape of a tool blocked on its own remote call, which with no client timeout holds the call until the build-scale window. "Own server" is the server the call names in its trusted `_meta.kiro.mcpServerName` (`ToolCallState.mcp_server_name`, empty and therefore never tagged when the identity is not provenance-verified), and only that server's process subtree is scanned, so another server's persistent connection (a keepalive, `mcp-remote`) or a shell tool's background tunnel elsewhere in the tree cannot tag a quiet tool of a different server. The server process is found from how the session launched it: the runtime hands the handle the agent spec and the final `mcpServers` array it already read for the session (`AcpSessionHandle.record_mcp_launches`, beside the unresolved-ref guard on both `create_session` and `load_session`, in memory, so no scheduling point), `session_handle.mcp_launch_roster` keeps each stdio server's `(command, *args)` from both sources (bounded where it is retained: the session report's `BUCKET_CAP` servers and `NAME_CAP` name length, `_LAUNCH_MAX_ARGS` arguments, `_LAUNCH_MAX_TOKEN` characters per string and `_LAUNCHES_PER_SERVER` launches per name, an entry past any bound refused whole and the refusals logged once per recording), and `liveness.launch_matches` recognizes a process whose argv is that launch exactly, the same program reached by another path, or an interpreter running it as a `#!` script, each with exactly the declared args. The topmost match below the runtime is the server (a launcher that starts a versioned copy of itself as its child matches twice, and the child sits in its subtree), and the oracle declines unless there is exactly ONE such match that fits no other declared server: a second copy is another session's or a subagent's server on a shared runtime, and which copy serves this call cannot be read from the tree. A launcher that re-executes under a different argv, a server the host mounted from a source the roster does not read, and a remote (`url`) server are never found, which keeps the full window. The handle declares the roster (`server_launches=AcpSessionHandle._remote_flat_launches`) only while `watchdog.remote_flat_probe_secs` is above 0, so with the key off the tag, its metric bucket and the window never appear; the roster is read at verdict time, so a resumed session's re-declared servers govern the next probe. The runtime pid is never a server and, when that pid holds no socket at all (the Linux namespace sandbox's launcher parent), neither are its direct children, so kiro-cli's own model connection never counts, and a loopback peer (Kiro Crew's gateway, which in-tree MCP servers such as `spawn_sub_agents` block on for their whole run) never counts either; on macOS the process view is the libproc backend's argv rows and the socket view is `proc_pidinfo(PROC_PIDLISTFDS)` + `proc_pidfdinfo(PROC_PIDFDSOCKETINFO)` (`darwin_established_tcp_count`, refused on any fill size other than the 792-byte `socket_fdinfo`), and Windows has no socket view so the tag never fires there. The tool branch then uses `min(watchdog.remote_flat_probe_secs, tool_stall_suspect_secs)` when the key is above 0. The same server lookup, with no `remote_flat_probe_secs` gate (`attribution_launches=AcpSessionHandle._mcp_attribution_launches`), also narrows the opaque-MCP movement sample: when the call's own server is found exactly once, only that server's subtree is sampled (evidence `mcp subtree active (own server pid N: ...)`), so a server blocked on a read reads flat and gets the UNKNOWN windows even while the engine moves. That matters on KAS, whose relay route puts kiro-cli and the Node engine in the runtime's tree above the servers: their own CPU/IO read as the tool working and held a hung call to `tool_stall_hard_cap_secs` whatever `tool_stall_suspect_secs` said. A server that cannot be found keeps the whole-tree sample. The `remote_flat` tag is **off by default** (0) and 900s is the suggested opt-in value; turning it on by default is a separate decision, and ships as a new default value so the key keeps meaning the same number of seconds for an operator who already set it. That value is shorter than `model_silent_probe_secs` (1800s) on purpose: that window is sized for a documented shape, kiro-cli's own non-streamed extended-effort think, while a flat tool waiting on a remote peer has no such contract and is most often a call with no client timeout; a deployment whose MCP tools legitimately block longer (a long-poll API, a non-streaming model behind a third-party server) raises the key, and the recovery on expiry is the non-lethal continue-nudge, not a lost turn. The window is measured from the later of the last own frame and the last probe that read the tree as WORKING, so a slow stream that moves bytes between flat samples keeps the full window; the full suspect window still applies as an upper bound. Every idle window is bounded at load by the resolved prompt timeout (`resolve_prompt_timeout` — the one deadline every caller shares; 14400s default, following a raised `agent.chat_turn_timeout_secs`) minus 10% headroom for the cancel + ack grace, and an over-ceiling on-disk value is clamped with a warning: a window at or past the deadline makes the UNKNOWN class unreachable, because the turn's timeout fires first and the user gets the generic turn-limit card instead of the tool-stall recovery below. A window above the DASHBOARD ceiling (`agent.chat_turn_timeout_secs`) is reported but **not** clamped — the same handle serves callers that pass their own larger prompt timeout, and shrinking their windows would cancel live work. **Watchdog blast radius stays scoped to the stalled work:** a stale probe is non-lethal, and its cancel-ack is reclassified in the turn-complete branch (`_stale_probe` + `stopReason==cancelled` → `STOP_REASON_STALE_RECOVER`; the flag is single-shot — consumed on reclassification and superseded by a genuine `cancel()`, so a user cancel arriving after a probe is never misattributed to auto-recovery) so the dashboard auto-recovers instead of logging a user cancellation — an oracle mistake costs a regeneration, never a session. A tool stall ends the turn with `STOP_REASON_TOOL_STALL` (`"error: tool stall"`, in the `error:` family so branch-less callers degrade to generic handling) carrying the tool title / redacted command / evidence on the terminal `AcpEvent`; `_turn_stop_recovery`'s (`chat_turn/stop_recovery.py`) dedicated branch queues a **continue-nudge** (`build_tool_stall_recovery_prompt` — check partial results, tail any `> file` redirect target, re-run non-interactively on STUCK_INPUT) instead of the legacy verbatim re-queue of the original user message (which restarted the whole task and re-ran the very command that stalled), charged against a separate `slot._tool_stall_retries` budget (3) so a stall never burns the pipe-death reconnect budget. The runtime is **shared** (multiple sessions multiplexed on one process), so the first recovery action is always `session/cancel` for **this `sessionId` only** (bounded by `asyncio.wait_for(..., 5s)`); siblings keep running. Process cleanup after that cancel is described under **Stalled shell cleanup** below. `watchdog.*` config is snapshotted at handle construction (`WatchdogSettings`); the dispatch loop never reads config. The snapshot is **re-bound on a config reload**, so a live handle does not keep boot's windows until its turn ends: `SessionManager._rebind_live_watchdogs(cfg)` fires when a reload touches `watchdog.*`, `agent.chat_turn_timeout_secs`, or any `agents.<name>.watchdog_*` key, walks every registered session's provider (`_watchdog_handle_of` resolves both shapes — `AcpSessionProvider._handle` and `AcpProvider._client._handle`) and calls `handle.rebind_watchdog(crew, _load_watchdog_settings(crew, cfg=cfg))`. It re-runs the loader for the handle's OWN crew identity rather than copying raw seconds across, so the per-agent override overlay and the prompt-timeout ceiling clamp above are re-applied per handle — a raised `agent.chat_turn_timeout_secs` lifts the ceiling that was clamping a window, and a lowered one re-clamps it. The config is the one the watcher already loaded, so the fan-out touches no disk on the loop, and the dispatch loop reads the snapshot every tick, so the new windows govern the next check. A handle that raises is skipped and logged at DEBUG; the rest still rebind.
 
-**Stalled shell cleanup.** After the session-scoped cancel, `_end_stalled_tool` asks the oracle for cleanup targets and, off the event loop, hands them to `platform_compat.terminate_pids_pinned`; the terminal evidence adds `processes_terminated=N`, and the dashboard and sub-agent continuation prompts report that count and still ask for a survivor check before retrying. Only a SHELL call is ever eligible, and only when every fact is positive. The complete decoded command matches the selected process as its entire argv or as a recognised shell `-c` payload. The matched process has a trustworthy start at or after the dispatch stamp; procfs reports starts at tick resolution, so a start inside the tick holding `dispatch_boot_ts` stays liveness-only. The runtime is the caller's sole registered session: `session_tenancy` answers `None` while a session initialization or a timed-out start collector is in flight, while `_subagent_sessions` is nonempty or `_subagent_roster_overflow` is nonzero (a native backend subagent shares the harness tree with no registered queue), while `_unconfirmed_teardowns` lists a session that `terminate_session` or `evict_session` unregistered before the host answered its teardown (its processes may still be in the tree; only a success reply removes an id, so a timed-out, refused or notification teardown leaves that runtime with no cleanup targets for the rest of its life, and a success reply is taken as the host's word that the session's processes are gone), and for a session it does not hold. The matched shell must be the direct child of the identity-pinned harness. `AcpSessionHandle` supplies the runtime's trusted `sandbox_wrapped_by_crew` spawn fact: the runtime PID is the harness for ordinary launches and on macOS, while a Kiro Crew Linux namespace launcher must expose exactly one direct child, whose stable identity becomes the harness parent. On the KAS relay route the shell is the child of the Node engine that kiro-cli starts, one level below the harness, so that route gives no targets yet. A fragment-only, first-program-only, pre-dispatch-tolerance or undatable match, parallel shell calls, two sibling command matches, a foreign parent, a missing spawn fact, PID reuse, an MCP call and the runtime PID all keep the match as `WORKING` liveness evidence and give no targets; the refusal is latched on `ToolCallState.shell_cleanup_disqualified`, so a later oracle `fresh()` or a sibling exiting cannot restore it. Windows' Toolhelp view has no argv and tracks no child, so it never yields targets. `stalled_shell_tree` re-checks tenancy, the root's identity and the lineage, then reads the root's subtree twice with the strict readers (every numeric task's `children` file; an unreadable or malformed branch makes the read inconclusive) and returns leaf-first `(pid, start_id)` pairs only when both reads agree. `terminate_pids_pinned` opens a pidfd before each identity check and sends leaf-first SIGTERM through it, waits three seconds, and sends SIGKILL through a newly opened pidfd only to matching survivors; an attempt that delivers no SIGTERM skips the grace. Linux without usable pidfd operations, macOS and every other host signal nothing (macOS: #11789; cleanup on a multi-session runtime: #26387). The runtime PID and the gateway process are protected explicitly.
+**Stalled shell cleanup.** After the session-scoped cancel, `_end_stalled_tool` asks the oracle for cleanup targets and, off the event loop, hands them to `platform_compat.terminate_pids_pinned`; the terminal evidence adds `processes_terminated=N`, and the dashboard and sub-agent continuation prompts report that count and still ask for a survivor check before retrying. Only a SHELL call is ever eligible, and only when every fact is positive. The complete decoded command matches the selected process as its entire argv or as a recognised shell `-c` payload. The matched process has a trustworthy start at or after the dispatch stamp; procfs reports starts at tick resolution, so a start inside the tick holding `dispatch_boot_ts` stays liveness-only. The runtime is the caller's sole registered session: `session_tenancy` answers `None` while a session initialization or a timed-out start collector is in flight, while `_subagent_sessions` is nonempty or `_subagent_roster_overflow` is nonzero (a native backend subagent shares the harness tree with no registered queue), while `_unconfirmed_teardowns` lists a session that `terminate_session` or `evict_session` unregistered before the host answered its teardown (its processes may still be in the tree; only a success reply removes an id, so a timed-out, refused or notification teardown leaves that runtime with no cleanup targets for the rest of its life, and a success reply is taken as the host's word that the session's processes are gone), and for a session it does not hold. The matched shell must be the direct child of the identity-pinned harness. `AcpSessionHandle` supplies the runtime's trusted `sandbox_wrapped_by_crew` spawn fact: the runtime PID is the harness for ordinary launches and on macOS, while a Kiro Crew Linux namespace launcher must expose exactly one direct child, whose stable identity becomes the harness parent. On the KAS relay route the shell is the child of the Node engine that kiro-cli starts, one level below the harness: the handle also supplies the runtime's `engine_is_child` fact, which `KasHarness.resolve_spawn` states positively on its relay `SpawnPlan` (the bundle route, which launches the engine itself, leaves it False), and then the harness's sole direct child, its start identity pinned like the launcher's, becomes the shell parent instead. Every pinned hop must be the only direct child of the hop above it and the shell a direct child of the last hop, so a second engine, KAS's own bubblewrap or `script` wrapper between the engine and the shell, or a raising or non-boolean engine fact gives no targets; a caller that passes no engine probe adds no hop. A fragment-only, first-program-only, pre-dispatch-tolerance or undatable match, parallel shell calls, two sibling command matches, a foreign parent, a missing sandbox-wrap fact, PID reuse, an MCP call and the runtime PID all keep the match as `WORKING` liveness evidence and give no targets; the refusal is latched on `ToolCallState.shell_cleanup_disqualified`, so a later oracle `fresh()` or a sibling exiting cannot restore it. Windows' Toolhelp view has no argv and tracks no child, so it never yields targets. `stalled_shell_tree` re-checks tenancy, the root's identity and the lineage, then reads the root's subtree twice with the strict readers (every numeric task's `children` file; an unreadable or malformed branch makes the read inconclusive) and returns leaf-first `(pid, start_id)` pairs only when both reads agree. `terminate_pids_pinned` opens a pidfd before each identity check and sends leaf-first SIGTERM through it, waits three seconds, and sends SIGKILL through a newly opened pidfd only to matching survivors; an attempt that delivers no SIGTERM skips the grace. Linux without usable pidfd operations, macOS and every other host signal nothing (macOS: #11789; cleanup on a multi-session runtime: #26387). The runtime PID and the gateway process are protected explicitly.
 
 The tool watchdog remains armed while any dispatched tool-call ID is in flight.
 Only a terminal result removes that ID; partial output and interleaved model text
@@ -3305,9 +4635,25 @@ is armed even if the model never sends another text chunk. The shared handle
 retains each live call's attribution so either completion order leaves the
 watchdog inspecting a surviving call.
 
-**Both idle clocks measure BACKEND silence, so consumer time is subtracted from them.** `_dispatch_events` is an async generator: it is suspended at its `yield` for the whole of a consumer-side await (a tool approval, an IM send, a hook), and `last_data_ts` does not advance while suspended. Charging that interval to the runtime lets the arm cancel a turn moments *after* a human approves a tool — and at that instant the tool has not started, so the oracle draws `UNKNOWN` or `DEAD`, and `DEAD` acts immediately regardless of the window. `prompt()` therefore times each park around its single re-yield (`_parked_since` → `_parked_total`, cleared in a `finally` so an abandoned generator does not read as parked forever), and the timeout arm subtracts the park accumulated since `last_data_ts` was taken. The tool clock is exact; the stale clock can key off the newer stderr/keepalive activity, in which case part of the correction predates its reference point and is subtracted twice — which only makes that branch more patient, never quicker to probe.
+**The model-wait branch judges a prompt from its send.** A prompt turn starts
+stale-eligible (`_run_turn` sets `_stale_eligible`, since no tool is in flight
+yet), so a prompt that never gets a frame is bounded by the model-wait windows
+instead of the turn ceiling; a turn the agent started still arms from its first
+activity frame, and a native command turn never arms (`_COMMAND_TURN_TIMEOUT_SECS`
+bounds it). Until the turn dequeues its first frame of
+its own (the test that moves `last_own_data_ts`: not a fanned-out co-tenant
+frame, and a keepalive touch is no frame), a `DEAD` reading gets the UNKNOWN
+window instead of the immediate probe, because the done-but-lost-frame wedge it
+stands for needs a turn that produced something; the log line and metric still
+carry the oracle's `DEAD` and its evidence. So before a first frame the bound is
+`watchdog.stale_window_secs` for UNKNOWN and DEAD, `watchdog.model_silent_probe_secs`
+for `established_flat` and `platform_limited`, and `watchdog.tool_stall_hard_cap_secs`
+for WORKING. After it, a DEAD reading probes at once, as it did after text. The per-chat `AcpClient`'s
+90 s stale-turn gate ("Stale-turn gate" above) still starts only after text.
 
-**On the shared runtime the tool clock is also SESSION-SCOPED.** `AcpRuntime._reader_loop` marks a frame `fanout_no_owner` when it fans an ownerless frame (no `sessionId`) out to more than one registered session — a lone session is the sole owner and stays unmarked, so a single-session runtime behaves exactly as before. The dispatch loop advances a session-attributable twin of the pair, `last_own_data_ts` / `parked_at_own_data`, only for an unmarked frame, and both the **tool-idle clock** and the **post-compaction-failure budget** read that twin: a co-tenant's roster broadcast (`_kiro.dev/subagent/list_update`) does not defer either on traffic this session never produced. The tool-idle clock also takes the session's own keepalive stamp, `AcpSessionHandle.note_keepalive()`, which `AcpSessionProvider.touch_activity()` sets from `/api/session-keepalive` — the ping `wait` and `spawn_sub_agents` send while they block, since a blocking tool emits no frame. A co-tenant's keepalive stamps only its own handle, so it never defers this session. The stamp records the consumer park accumulated up to the touch, an open park included, so the clock subtracts only park time after it and stays exact. The **stale** clock deliberately keeps reading `last_data_ts`, because it already folds in the runtime-wide `_last_activity` (bumped on every stdout line), so runtime-global traffic is inside its contract by construction. Provenance, not the frame's method, is the discriminator — the same notification kind can arrive routed (this session's own progress) or fanned out (a co-tenant's), and only the runtime knows which. The events a marked frame yields carry that provenance to the consumer as `AcpEvent.runtime_global` — the roster, the compaction, clear and agent-switch notices, the steer echoes, and (by the stricter must-name-this-session test) the MCP registration notifications — so a consumer that measures this session's own activity or its startup can tell a co-tenant's frame from its own. A `session/update` names its session by protocol and is routed, so its events leave the flag clear. The one remaining over-count is deliberate and bounded per frame: a frame that arrives *during* the tool branch's oracle await voids that consult's verdict whoever owns it, because a frame still queued has no known owner until it is dequeued. Only the stale clock advances there. The tool clock moves only for a frame proven to be this session's own: one a concurrent `_wait_for_response` buffered is counted in `_own_ingress_seq` when it is not marked `fanout_no_owner`, and one still queued is dequeued next, where the ownership check above decides. A co-tenant frame landing in the await therefore costs one tick and keeps the idle measured so far, so the next consult that no frame interrupts acts on the whole window; it never restarts the window. A keepalive that lands during the await voids the verdict the same way; it is attributed to this session, so it moves only the tool clock, to the touch's stamp.
+**Both idle clocks measure BACKEND silence, so consumer time is subtracted from them.** `_dispatch_events` is an async generator: it is suspended at its `yield` for the whole of a consumer-side await (a tool approval, an IM send, a hook), and `last_data_ts` does not advance while suspended. Charging that interval to the runtime lets the arm cancel a turn moments *after* a human approves a tool — and at that instant the tool has not started, so the oracle draws `UNKNOWN` or `DEAD`, and `DEAD` acts immediately regardless of the window. `prompt()` therefore times each park around its single re-yield (`_parked_since` → `_parked_total`, cleared in a `finally` so an abandoned generator does not read as parked forever), and the timeout arm subtracts the park accumulated since `last_data_ts` was taken. Both clocks take the correction from the baseline of the frame or touch they measure from, so it is exact.
+
+**On the shared runtime both idle clocks are also SESSION-SCOPED.** `AcpRuntime._reader_loop` marks a frame `fanout_no_owner` when it fans an ownerless frame (no `sessionId`) out to more than one registered session — a lone session is the sole owner and stays unmarked, so a single-session runtime behaves exactly as before. The dispatch loop advances a session-attributable twin of the pair, `last_own_data_ts` / `parked_at_own_data`, only for an unmarked frame, and the **tool-idle clock**, the **stale clock** and the **post-compaction-failure budget** read that twin: a co-tenant's roster broadcast (`_kiro.dev/subagent/list_update`) does not defer any of them on traffic this session never produced. Both idle clocks also take the session's own keepalive stamp, `AcpSessionHandle.note_keepalive()`, which `AcpSessionProvider.touch_activity()` sets from `/api/session-keepalive` — the ping `wait`, `spawn_sub_agents` and `mcp_server_wait` send while they block, since a blocking tool emits no frame. A co-tenant's keepalive stamps only its own handle, so it never defers this session. The stamp records the consumer park accumulated up to the touch, an open park included, so the clock subtracts only park time after it and stays exact. Neither reads the runtime-wide `_last_activity`: every stdout line and every keepalive touch of any session on the process bumps it, so a principal blocked in `wait` or a sibling streaming text would keep a silent sub-agent turn's stale clock near zero and the turn would never be probed. Provenance, not the frame's method, is the discriminator — the same notification kind can arrive routed (this session's own progress) or fanned out (a co-tenant's), and only the runtime knows which. The events a marked frame yields carry that provenance to the consumer as `AcpEvent.runtime_global` — the roster, the compaction, clear and agent-switch notices, the steer echoes, and (by the stricter must-name-this-session test) the MCP registration notifications — so a consumer that measures this session's own activity or its startup can tell a co-tenant's frame from its own. A `session/update` names its session by protocol and is routed, so its events leave the flag clear. The one remaining over-count is deliberate and bounded per frame: a frame that arrives *during* either branch's oracle await voids that consult's verdict whoever owns it, because a frame still queued has no known owner until it is dequeued. The clock moves only for a frame proven to be this session's own: one a concurrent `_wait_for_response` buffered is counted in `_own_ingress_seq` when it is not marked `fanout_no_owner`, and one still queued is dequeued next, where the ownership check above decides. A co-tenant frame landing in the await therefore costs one tick and keeps the idle measured so far, so the next consult that no frame interrupts acts on the whole window; it never restarts the window. A keepalive that lands during the await voids the verdict the same way; it is attributed to this session, so it moves the clock to the touch's stamp.
 
 **The turn's park is readable from outside the turn.** `parked_for_secs()`, `parked_since`, and `awaiting_permission` exist because this arm cannot report on itself: it only advances when a consumer pulls the generator, so a consumer-side await freezes it and it never executes again for that turn. `session.md`'s `stuck_turn` hook reads those accessors from a loop with its own timer. Answering a permission calls `_end_human_wait()`, which banks the human's thinking time into `_parked_total` and restarts `_parked_since`, so the in-band correction stays exact while the external reading counts only what the consumer itself has spent since the answer.
 
@@ -3369,7 +4715,7 @@ A pager is advisory only (under the tool, stdout is a pipe, so a pager degrades
 to `cat` on its own); the other four classes are `INTERACTIVE_NARROWING_RISKS`.
 
 On Windows each segment's program word is read the way Windows runs it
-(`acp.program_name.windows_program_name`, the fold the batch write guard also
+(`program_name.windows_program_name`, the fold the batch write guard also
 applies): `git.exe`, `GIT.EXE`, `Git` and `C:\tools\vim.exe` classify as `git`
 and `vim`. POSIX keeps the exact, case-sensitive `/` basename. The oracle's
 `first_program` and process-row match keep that basename on every platform: the
@@ -3435,7 +4781,7 @@ where kiro-cli carries `_meta.kiro`):
   checkpoint_ref }
 ```
 
-`StructuredStatus.from_meta` (`acp/types.py`) owns the shape and the version
+`StructuredStatus.from_meta` (`acp/types_status.py`, re-exported by `acp/types.py`) owns the shape and the version
 gate: an unsupported `version` rejects the WHOLE frame (a newer schema is never
 half-applied), an unknown `phase` or a non-vocabulary `wait_reason` rejects it,
 a `wait_reason` outside the waiting phase is dropped, non-bool capabilities are
@@ -3484,7 +4830,7 @@ opposed to `spawn_run` / `spawn_sub_agents` tasks Kiro Crew manages
 | kiro-cli (`ACP_BACKEND_KIRO`) `use_subagent` | yes — `_kiro.dev/subagent/list_update` roster (`sessionId`, `status`), and child-routed `session/update` / `_kiro.dev/session/update` frames carry the child `sessionId` (`AcpEvent.sub_session_id`) | attributable: child frames are parsed with the shared parser into origin-scoped caches and re-tagged `EVENT_SUBAGENT_ACTIVITY`; child approvals surface on the PARENT with `sub_session_id` set (`subagent_manager/run_turn.py` `_run_inner_impl` counts them separately) | parent only — `session/cancel` on the parent session takes every child | none independent of the parent | not a task row. `AcpSessionHandle.native_child_sessions` counts child ids seen this turn through `_note_native_child` at three execution-layer seams — the child-routed branch of `_handle_update`, the `_kiro.dev/session/update` child stream in `_dispatch_events`, and the `subagent_list` roster when this handle is its sole owner (`fanout_no_owner` False; a fanned-out roster is counted on nobody) — never from model text. No `HostBudget` charge, because a child lives inside the parent's already-charged runtime process; `report_native_children(budget)` reports the count as `uncharged["native_children"]`. Recovery boundary = the parent session. A child-routed `kirocrew/status` is rejected (`child_origin`), never re-attributed |
 | KAS (`ACP_BACKEND_KAS`) | yes — `_meta.kiro.agentSubtaskId` / `pipeline` on parent `tool_call` frames (`_handle_kas_subagent`), roster keyed by `agentSubtaskId` | child nested tool frames emit an activity prefix and populate the caches | parent only | none | same boundary as kiro-cli; every roster entry (individual `agent-subtask` frame or pipeline stage) is counted through the same `_note_native_child` seam |
 | Codex (`ACP_BACKEND_CODEX`) native subagents | yes, once the client declares `clientCapabilities.subagents` (`CODEX_CLIENT_CAPABILITIES`): each child is announced by a lifecycle `session/update` ON the session that spawned it -- `subagent_spawned` / `subagent_state_update`, keyed on `subagentSessionId` -- and streams its own work under its own `sessionId`. No other lifecycle shape is read until an adapter sends one. A continued child is announced again under `<id>:generation:N`. `_handle_announced_subagent` keeps the roster (`_announced_subagent_roster`, row shape of the KAS roster plus `parentSessionId` for a nested child) and emits it whole as `EVENT_SUBAGENT_LIST`. An adapter built on ACP SDK 1.x drops the declaration while parsing `initialize`, so codex-acp 2.2.2 and older still send only "Start/Complete subagent" tool rows; `_handle_legacy_codex_subagent` reads their `rawInput` (`agentThreadId`, `agentPath`, `activityKind`) into the same roster instead of rendering them, and such an adapter sends no child output | child frames reach the parent through the runtime's announced-child route and take the same child-routed branch of `_handle_update` as kiro-cli's | parent only | none independent of the parent; a continuation is a new generation id, so a new card | same boundary as kiro-cli; announced ids are counted through `_note_native_child` |
-| Claude backend (`ACP_BACKEND_CLAUDE`) | yes — `AcpClient` declares `subagents`, so claude-agent-acp announces each child on the parent (`subagent_update`: the child `sessionId`, title, description and state) and sends the delegated prompt (`session_message`, whose `messageId` is the Agent call's `toolCallId`) and the child's own frames under the child's sessionId; read by `client_native_children` into the same roster shape the cards take | attributable: a child's tool call yields an `EVENT_SUBAGENT_ACTIVITY` prefix and then continues to the ordinary tool path, as a kiro-cli child's does on `AcpClient`; a child's text becomes `EVENT_SUBAGENT_ACTIVITY`, never the parent's text; its other frames are dropped | parent only — the adapter offers `capabilities.cancel` per child, and Kiro Crew does not send it | none | same boundary; the child ids and Agent-call links are kept under `NATIVE_CHILD_ROSTER_CAP` with the overflow counted and logged at the next turn; a child past the cap gets no card, its text is dropped and its tool calls render as ordinary rows. They are not yet reported as uncharged residency, and a resume naming one misses as an unknown conversation. On a session that declares nothing, the Task tool is an ordinary `tool_call` on the parent and the liveness oracle bounds the parent turn identically (`test_claude_backend_counts_no_children_but_oracle_still_bounds_the_parent`, `test_claude_native_subagent_cards.py`) |
+| Claude backend (`ACP_BACKEND_CLAUDE`) | yes — `AcpClient` declares `subagents`, so claude-agent-acp announces each child on the parent (`subagent_update`: the child `sessionId`, title, description and state) and sends the delegated prompt (`session_message`, whose `messageId` is the Agent call's `toolCallId`) and the child's own frames under the child's sessionId; read by `client_native_children` into the same roster shape the cards take | attributable: a child's tool call yields an `EVENT_SUBAGENT_ACTIVITY` prefix and then continues to the ordinary tool path, as a kiro-cli child's does on `AcpClient`; a child's text becomes `EVENT_SUBAGENT_ACTIVITY`, never the parent's text; its other frames are dropped | parent, and one child at a person's Stop on its card when the adapter granted it `capabilities.cancel` (`AcpClient.cancel_native_child`) | none | same boundary; the child ids and Agent-call links are kept under `NATIVE_CHILD_ROSTER_CAP` with the overflow counted and logged at the next turn; a child past the cap gets no card, its text is dropped and its tool calls render as ordinary rows. On the shared runtime the session handle reads the same form (`session_handle_claude_children`, with the client's functions) and `report_native_children` reports this turn's claude children as `uncharged["native_children"]`; the ids outlive the turn, so the count reads the turn's roster, as on the client, and a working child keeps its redactor across parent turns until it ends or a cancel stops it. A resume naming one misses as an unknown conversation. On a session that declares nothing, the Task tool is an ordinary `tool_call` on the parent and the liveness oracle bounds the parent turn identically (`test_claude_backend_counts_no_children_but_oracle_still_bounds_the_parent`, `test_claude_native_subagent_cards.py`) |
 | `spawn_run` / `spawn_sub_agents` (all backends) | task rows (`taskq`) | yes | per task | per task (continuable) | full scheduling. A `spawn_run` child that itself uses `use_subagent` is the boundary for ITS native grandchildren: they are counted on the child's handle only, never on the grandparent |
 
 The minimal recovery boundary for every native subtask is therefore the parent
@@ -3519,9 +4865,42 @@ session: it is counted there, cancelled there, and recovered there. Concretely:
   `taskq` nor `admission` (structural pin), and a child's frames yield only
   `EVENT_SUBAGENT_ACTIVITY` / `EVENT_SUBAGENT_LIST` — no `EVENT_TOOL_CALL`,
   `EVENT_COMPLETE` or `EVENT_STRUCTURED_STATUS` a runner would act on.
+- **A KAS child's finished call.** On the FIRST terminal frame of a KAS child's
+  nested tool call (status in `TERMINAL_TOOL_STATUSES`, or `completed`), its
+  `EVENT_SUBAGENT_ACTIVITY` event also carries these existing `AcpEvent` fields,
+  copied from the shared parser's result and the call's caches before they are
+  released (`acp/kas_child_finished.mark_child_call_finished`): `tool_final`,
+  `tool_status`, `tool_output`, `hook_tool_output`, `hook_tool_output_cut`,
+  `is_shell`, `tool_name`, `mcp_server_name`, `harness_tool_id`, and `title` (the
+  last title the call's frames stated, as the
+  shared parser normalizes it, redacted: a shell call titled "Run Command" on the
+  wire carries its command, as the parent's own tool row does; cut to 512
+  characters, for display only), and `hook_subject`, the same parser title uncut,
+  which every consumer below hands its `PostToolUse` matcher, so a hook meets a
+  child's long command as it meets the parent's. The subject cache is bounded by
+  entry count, and a subject longer than the per-call payload ceiling is not kept
+  at all (logged), never cut; a call whose subject was not kept is matched by
+  its finished frame's own uncut title, or by none (logged), never by the cut
+  display text. A later
+  terminal frame of the same call, and every non-terminal frame, carries none of
+  them; the per-handle set that records marked calls is cleared with the turn's
+  other per-call caches. `is_finished_child_call` reads the mark; its application-side form
+  (`agent_sdk/kas_child_finished.py`) also requires the session's backend to be
+  KAS by positive identity, so a same-shaped event on another backend is never a
+  finished child. Three consumers
+  fire the session agent's `PostToolUse` on it, once, with the same redaction,
+  2000-character output cut and names as for the turn's own call, and drop the
+  hooks' output as they do for that call: the dashboard turn
+  (`chat_turn/tool_results._on_child_tool_finished`), a channel turn
+  (`messaging/tool_hooks.ChannelTurnHooks.on_child_result`) and a Kiro Crew
+  sub-agent run (`subagent_manager/run_turn.py`). The dashboard turn also writes
+  the call's `tool_invocation` audit row there (redacted title and kind,
+  `metadata.sub_agent`, no argument). Every other consumer of the
+  event reads only `sub_session_id`, `tool_call_id`, `title` or `text`
+  (`messaging/directive_tracker`, `acp/client_turn`) or routes it by kind.
 - **One cancel.** `cancel()` sends a single `session/cancel` naming the parent;
   the tool-stall watchdog recovers a stalled parent with that same single cancel
-  however many children it fanned out. Kiro Crew sends no per-child lever, even where an adapter offers one (claude-agent-acp's per-child `capabilities.cancel`).
+  however many children it fanned out. No recovery path sends a per-child cancel; a person's Stop on a claude child's card is the one per-child request (`AcpClient.cancel_native_child`).
 - **No independent resume.** `native_child_resume_refusal(conversation_id)`
   returns a typed `native_child_not_resumable: <id> is a harness-native child of
   session <parent> …` for a `spawn_continue`-style resume naming a child id, or
@@ -3603,23 +4982,37 @@ session: it is counted there, cancelled there, and recovered there. Concretely:
   the per-call silence timer reads both before it judges a native sub-agent call.
 - **A child announced ON a session routes to that session.** The runtime learns
   announced children only for a harness whose `client_capabilities` declares
-  `subagents` (today codex), and the handle's lifecycle intercept is gated on
-  `ACP_BACKEND_CODEX`. A Codex lifecycle
+  `subagents`: codex, from its `subagent_spawned` / `subagent_state_update`
+  lifecycle frames (the handle's lifecycle intercept is gated on
+  `ACP_BACKEND_CODEX`), and claude, from `subagent_update`, whose `sessionId` names
+  the child; a claude child's route is kept until its owner leaves, because an
+  idle claude child can still be messaged. A lifecycle
   frame names its owner, unlike the ownerless kiro-cli roster, so
   `AcpRuntime._note_announced_child` maps the child id to the registered session
   the frame arrived on (a nested child, announced on a child's id, maps to the
   same root owner) in `_announced_children`, before the frame itself is routed.
-  The child's `session/update` and `session/request_permission` frames then reach
+  The child's `session/update`, `session/request_permission` and
+  `elicitation/create` frames then reach
   that owner even while other sessions share the runtime, under the same
   governance as the roster route (`_route_owned_child_frame`: routed while the
-  owner's turn is active, a permission answered fail-closed and an update dropped
-  between turns). The first announcement wins, a registered session is never
+  owner's turn is active; between turns a permission is answered fail-closed, a
+  question is declined and an update dropped). A child's question no registered
+  session owns (a child past the announcement cap, or never announced) is declined
+  at once on every backend instead of left unanswered. Each decline waits on the
+  shared answer-task bound (`_wait_for_answer_capacity`) and is SEL-recorded under
+  `mcp_elicitation` with outcome `decline`, keyed on the owner (the child's own id
+  when there is none), naming the child and the reason (`owner_no_active_turn`, or
+  the roster-overflow / unregistered reason the permission answer uses). On the
+  claude handle, a child's `subagent_update` that a turn-start drain discards is
+  first applied to the child's row, so a child that ended between turns shows
+  ended. The first announcement wins, a registered session is never
   taken as a child, the map holds at most `NATIVE_CHILD_ROSTER_CAP` ids (refusals
   counted in `_announced_overflow`, which selects the overflow reject reason), a
   codex-acp 2.2.x terminal `subagent_state_update` releases that child's route,
   and the owner's ids leave with it on unregister. Pinned by
   `test_codex_native_subagent_cards.py`, whose fixtures are reduced live captures
-  of codex-acp 2.2.3-preview.23 and 2.2.2.
+  of codex-acp 2.2.3-preview.23 and 2.2.2, and, for claude and the question
+  declines, by `test_claude_shared_children.py`.
 
 The UI showing per-child cards (`_native_subagent_sync` in `chat_turn/native_cards.py`)
 never implies the scheduler can pause or restart one child; a backend that later
@@ -3629,9 +5022,20 @@ the runtime shared with unrelated sessions.
 
 ### Model-substitution advisory
 
-kiro can return a `-32603` error that is an *advisory* that it substituted a different model, not a fatal failure. `_is_model_substitution_advisory()` (with `_extract_advisory_detail()` for the human-readable reason) recognizes this shape, and the session stays alive and continues the turn instead of tearing down — a real fatal error still propagates.
+The claude-agent-acp adapter can answer `session/new`, `session/load` or `session/set_config_option` with a `-32603` error that is an *advisory* that policy substituted a different model, not a fatal failure. `_is_model_substitution_advisory()` (with `_extract_advisory_detail()` for the human-readable reason) recognizes this shape, and the session stays alive on the substitute model instead of tearing down — a real fatal error still propagates.
 
 ## Session Update Handling
+
+**Claude's checklist, notices and mode changes.** On a backend in
+`ACP_BACKENDS_PLAN_CHECKLIST` / `ACP_BACKENDS_HARNESS_NOTICES` (claude) `plan`,
+`notice` and a mode-changing `current_mode_update` of the client's own session are
+read, not plumbing-only: `plan` as a read-only `EVENT_TODO_UPDATE`
+(`acp/plan_checklist.py`), the other two as notices (`acp/harness_notices.py`); a
+`notice` reaches every text reader as its text form. `notice` and the native
+compaction pair `compaction_update` / `compaction_summary_chunk` are in
+`KNOWN_SESSION_UPDATES`, so claude logs neither as unhandled. See
+claude-code-provider, *Claude Code's checklist* and *Claude's notices and mode
+changes*.
 
 `_extract_text_chunk()` handles two update types for text streaming:
 
@@ -3642,7 +5046,7 @@ kiro can return a `-32603` error that is an *advisory* that it substituted a dif
 
 **Context-window backfill.** kiro 2.10+ metadata may carry only a context-usage *percentage* (no absolute token counts). `_backfill_context_window(pct)` derives the window and used-token counts from the central `model_registry.model_window(self._resolved_model_id or self._model)` authority (gated on `has_known_window` so an unknown model is never backfilled with a guessed window) and the percentage, so the dashboard token text still renders when only a percentage arrives. `_resolved_model_id` begins as `models.currentModelId`, then becomes a successfully dispatched non-default startup override or explicit switch, whether it uses `session/set_model` or `session/set_config_option`; a policy-substitution advisory on the latter records the model actually served for that request only. Automatic and unusable routes retain the backend-reported default.
 
-**Per-turn kiro billing credits.** `_track_metadata()` parses each `_kiro.dev/metadata` notification via the shared `parse_metadata()`, capturing `meteringUsage` entries with `unit=="credit"` (kiro bills in credits; token fields are 0 for the acp provider) into `AcpPromptStats.credits`, accumulated across the turn and surfaced on `EVENT_COMPLETE`. Credits read between turns by `wait_for_compaction()` and `_drain_post_compaction_metadata()` (`between_turns=True`) are held in `_between_turn_credits` and added once to the next turn's stats right after `carry_over()` in `send_message_stream()`, `_dispatch_events()` and `_read_prompt_response()`. `rekey()` drops the held amount. kiro-cli answers a cancelled prompt before the metadata frame that bills it, so on a kiro `cancelled` answer the shared runtime's `_dispatch_events()` reads that frame through `_drain_post_compaction_metadata()`, bounded by `_CANCELLED_TURN_METERING_GRACE_SECS`, before it yields `EVENT_COMPLETE`, so the stopped turn carries its own credits.
+**Per-turn kiro billing credits.** `_track_metadata()` parses each `_kiro.dev/metadata` notification (the session handle's through the shared `parse_metadata()`), capturing `meteringUsage` entries with `unit=="credit"` (kiro bills in credits; token fields are 0 for the acp provider) into `AcpPromptStats.credits`, accumulated across the turn and surfaced on `EVENT_COMPLETE`. Credits read between turns by `wait_for_compaction()` and `_drain_post_compaction_metadata()` (`between_turns=True`) are held in `_between_turn_credits` and added once to the next turn's stats right after `carry_over()` in `send_message_stream()`, `_dispatch_events()` and `_read_prompt_response()`. `rekey()` drops the held amount. kiro-cli answers a cancelled prompt before the metadata frame that bills it, so on a kiro `cancelled` answer the shared runtime's `_dispatch_events()` reads that frame through `_drain_post_compaction_metadata()`, bounded by `_CANCELLED_TURN_METERING_GRACE_SECS`, before it yields `EVENT_COMPLETE`, so the stopped turn carries its own credits.
 
 **Per-call context readings (kiro).** kiro-cli sends one `_kiro.dev/metadata` frame after every model call, carrying the `contextUsagePercentage` that call left, and closes the turn with a frame whose `meteringUsage` lists one credit entry per call and repeats the last percentage; a session also sends one frame when it opens, before its first call (live-probe confirmed, kiro-cli 2.27.1). Both `_track_metadata()` paths (`AcpClient`, `AcpSessionHandle`) hand every frame to the shared `AcpPromptStats.note_metadata_frame(pct, metering)` after the percentage is applied: a frame with `meteringUsage` adds its credit entries to `metered_calls` and records nothing else, and any other frame adds the call's context in tokens (percentage × known window) to a running sum, counted in `call_readings`, with the turn's first reading kept beside them (fixed size, however many calls the turn makes). Nothing is recorded with the window unknown, or while a real `usage_update` holds the meter. `to_turn_usage()` reports the call count as `TurnUsage.num_turns` (`metered_calls`, else the number of readings) and the sum as `TurnUsage.context_sum_tokens`; a turn with exactly one reading more than it metered calls leaves out its first reading, which is the session-open frame. Any other mismatch keeps every reading, as does a turn whose metering frame never arrived (a cancelled first turn whose frame missed that bounded read then counts the session-open reading), and a turn that compacts mid-way records kiro-cli's post-compaction report like a call's reading, so those sums are approximate. All of it is per-turn and dropped by `carry_over()`. A backend that sends no metadata keeps both at 0, so its `TurnUsage` is unchanged.
 
@@ -3679,6 +5083,14 @@ whose transport behaviour this module owns.
   same tags; its provider sentence is shown as is. Both are terminal in
   `_is_transient_raw_error` too, so neither the retry ladder nor the throttle
   fallback chain re-sends a history every model refuses.
+- The claude adapter's `Internal error: API Error: 400 The request body is not
+  valid JSON: ...` means Claude Code built a request the model service could not
+  parse, from history it re-sends on every turn, so retries, other models and
+  `/compact` all draw the same refusal. Like the adapter's overflow it rides in
+  `message` and is matched at its START (`is_adapter_invalid_json_body`). It is
+  terminal in `_is_transient_raw_error`, tagged `structural_terminal` (not
+  `context_overflow`: nothing is too large), classified `malformed_request` by
+  `classify_provider_error`, and worded to start a fresh session.
 - `AcpPromptBusy` — a prompt is already in progress on the session, classified via `_PROMPT_BUSY_RE` from kiro-cli's "already in progress" text or goose's "session already has active run" (its -32602 answer to a `session/prompt` sent while its own run is live), and raised at prompt-dispatch sites. `slack/handler_runtime/turn.py` catches it and auto-resets the wedged session (`sessions.reset`) before recording the failure, so the next message cold-starts cleanly.
 
 ### `AcpProcessDied` on a stalled stdin write
@@ -3739,17 +5151,17 @@ escaped-child helpers, `acp/runtime.py` the RSS-tree helpers (it also imports
 
 Subprocess lifecycle:
 
-- Spawned with process-tree isolation for clean teardown, dispatched per-platform in the launch tail (`acp.launch.launch`): **POSIX** sets `start_new_session=True` (group leader via `setsid`) so cleanup can `killpg`; **Windows** sets `creationflags=platform_compat.CREATE_NEW_PROCESS_GROUP` (no `setsid`/process groups; an inherited Ctrl-C can't reach the gateway). Both flags are passed explicitly (never via `**dict` unpack, which breaks mypy's Popen overload resolution). Teardown in `_kill_process()` is dispatched per-platform too. **Windows** returns through the owned-handle drain described above and never reaches the signal ladder: `terminate_windows_asyncio_tree` tears the tree down from handles pinned at spawn, so a `taskkill /T` walk that a reaped root leaves empty is not what the teardown depends on. **POSIX** awaits `platform_compat.kill_process_tree_async(pid, SIGTERM)` then `SIGKILL` — `os.killpg(os.getpgid(pid), …)` inline and non-blocking. The Windows `taskkill /T /F` shim in `kill_process_tree_async` remains for callers that hold only a pid, offloaded to `kiro_crew.executors.subprocess_executor` so the event loop is never blocked for the `taskkill.exe` spawn. The escaped-child sweep (`_kill_escaped_children`, which raw-`os.kill`s descendants that reparented out of the killed group) is **POSIX-only** — a no-op on Windows, where the owned-handle drain has already confirmed each retained member's exit before `_kill_process` returns (the drain, not a `taskkill /T` walk, is what the Windows teardown depends on; that shim is only for callers holding a bare pid) and `signal.SIGKILL`/`os.kill(pid,0)` are unavailable/unsafe. The `/proc`+`pgrep`+`ps` child-enumeration helpers (`_direct_children`, `_get_start_time`, `_read_basename`) short-circuit on Windows (return `[]`/`None`) since they only feed that POSIX sweep. `_resolve_ssh_auth_sock()` (called in the spawn prelude) is also a no-op on Windows — its non-darwin branch calls `os.getuid()`, absent on win32, and Windows OpenSSH uses a named pipe with no `SSH_AUTH_SOCK` to repair.
+- Spawned with process-tree isolation for clean teardown, dispatched per-platform in the launch tail (`acp.launch.launch`): **POSIX** sets `start_new_session=True` (group leader via `setsid`) so cleanup can `killpg`; **Windows** sets `creationflags=platform_compat.CREATE_NEW_PROCESS_GROUP` (no `setsid`/process groups; an inherited Ctrl-C can't reach the gateway). Both flags are passed explicitly (never via `**dict` unpack, which breaks mypy's Popen overload resolution). Teardown in `_kill_process()` is dispatched per-platform too. **Windows** returns through the owned-handle drain described above and never reaches the signal ladder: `terminate_windows_asyncio_tree` tears the tree down from handles pinned at spawn, so a `taskkill /T` walk that a reaped root leaves empty is not what the teardown depends on. **POSIX** awaits `platform_compat.kill_process_tree_async(pid, SIGTERM)` then `SIGKILL` — `os.killpg(os.getpgid(pid), …)` inline and non-blocking. Neither reaches a job the agent's shell left in the root's session outside its group, so `shutdown()`, every other stop of a live client (a failed start or fresh conversation, the claude stop before a first prompt, the mode, session-config, pi-gate and MiMo Code governed-MCP tripwires, the tool-stall and stdin-stall kills, and the retire of a steer loop that ignored its cancel; all through `_kill_process_ending_leftovers`) and `AcpRuntime.kill` read the session's members outside the root's live tree before the ladder and end them through `platform_compat.terminate_pids_pinned` once the root is gone (`runtime_tree_kill.kill_ending_session_leftovers`; Linux only). The Windows `taskkill /T /F` shim in `kill_process_tree_async` remains for callers that hold only a pid, offloaded to `kiro_crew.executors.subprocess_executor` so the event loop is never blocked for the `taskkill.exe` spawn. The escaped-child sweep (`_kill_escaped_children`, which raw-`os.kill`s descendants that reparented out of the killed group) is **POSIX-only** — a no-op on Windows, where the owned-handle drain has already confirmed each retained member's exit before `_kill_process` returns (the drain, not a `taskkill /T` walk, is what the Windows teardown depends on; that shim is only for callers holding a bare pid) and `signal.SIGKILL`/`os.kill(pid,0)` are unavailable/unsafe. The `/proc`+`pgrep`+`ps` child-enumeration helpers (`_direct_children`, `_get_start_time`, `_read_basename`) short-circuit on Windows (return `[]`/`None`) since they only feed that POSIX sweep. `_resolve_ssh_auth_sock()` (called in the spawn prelude) is also a no-op on Windows — its non-darwin branch calls `os.getuid()`, absent on win32, and Windows OpenSSH uses a named pipe with no `SSH_AUTH_SOCK` to repair.
 - **A kiro-cli shutdown lets the child exit on the stdin close before it kills**: `_kill_process` closes the pipes first, and EOF on stdin is how an ACP client ends a session. For a client that drives kiro-cli (`_is_kiro`), `AcpClient.shutdown()` and the tool-stall kill pass `exit_grace=_EOF_EXIT_GRACE_SECS` (2 s), so the child has that long to exit on its own. kiro-cli uses it to remove the lock it wrote for the session (`~/.kiro/sessions/cli/<id>.lock`), which a SIGKILL sent at once leaves behind for every closed session; on kiro-cli 3.2.1 the lock is gone 0.21 to 0.37 s after EOF. A child still running at the deadline gets the group `SIGKILL`. A child that exited is not a pid the client may signal, so what it left is finished by `process_identity._finish_gone_leader`: the group id read while the leader lived (`isolated_group_of`) is signalled only while a recorded child still in the group vouches for it, and `_kill_escaped_children` then kills each recorded child in another group. A group that only unrecorded members keep alive is not signalled and is logged. A cancel during the wait finishes the same way without waiting (the kill for a running child, the leftovers for one that exited), with the children recorded before the wait, since one whose parent exited meanwhile is in no later walk; then it propagates. Every other caller passes no grace and kills at once: every other backend, whose sessions a gateway stop closes in batches inside one time budget; a failed start (the child is dead, wedged or refused); a child that stopped reading stdin; a steer loop that ignored its cancel; and the mode, session-config, pi-gate and claude tripwires, where the child must not run a moment longer. Windows never waits, because its drain returns before the pipes are closed. The knowledge pool stops its workers together (`llm_pool._stop_workers`), so a pool's stop costs one wait and not one per worker. `test/test_acp_client_shutdown_eof_grace.py` pins the lock, the bounded kill, the leftovers, the three cancel cases and the backend scope, the first six with real processes.
 - **The exit error credits Crew only for a signal it recorded sending**: when a read reaches end of stream and the child has exited, `AcpClient._read_message` raises `ACP process exited (code=N)`. For a signal death (`N < 0`) `_exit_origin` appends the signal's name and an origin. The origin is `killed by Crew (<reason>)` only when the signal is the one `_kill_process` last sent, which it records in `_kill_sent` (SIGTERM with `stop requested`, SIGKILL with `forced stop` or `SIGTERM timed out`); `_spawn` clears the record for every new child, so one child's kill is never credited to the next. Every other signal reads `not sent by this client`, because a crash the child raises on itself (SIGSEGV, SIGABRT), a signal from another Crew path (for example the `session_pid` orphan sweep) and a kill from outside look the same to the client. `test/test_acp_exit_signal_origin.py` pins each case.
-- **The stderr tail on an exit error is published only when neither spelling carries a secret**: the `ACP process exited` detail and the runtime death summary's `stderr_tail` both go through `acp/stderr_tail.py` `safe_stderr_tail`. The ring holds one entry per line, so a secret a harness wrapped across two lines comes back with the join separator inside it and the bare-secret patterns (one contiguous run) miss it. The helper redacts the joined tail AND the same lines joined with no separator; if either is rewritten, the whole tail becomes `stderr withheld: redacted content`. Both spellings are checked on the whole tail first; only a tail that passes is then cut to its last `STDERR_TAIL_MAX_CHARS` (2000) characters, so a secret straddling the cut is still caught. The cut exists because the ring bounds lines, not their length. `test/test_acp_stderr_tail_redaction.py` pins it (#11671).
-- **Child enumeration on Linux**: one reader, `_read_task_children`, serves `_direct_children` and `_own_children`. `_direct_children` answers from `/proc/<pid>/task/<tid>/children`, empty included, and never spawns for it: a leaf process is `[]`, a pid with no `/proc` entry has exited and is `[]`, and a task whose file vanished mid-scan is skipped while the task directory is listed once more; the children either pass read are kept, each pid once, so an empty second pass cannot drop a child the first pass saw. `pgrep -P` stays the fallback only for a kernel without those files, which `_children_interface()` decides once from the real `/proc/self/task/<tid>/children` and caches in `_CHILDREN_INTERFACE`. `pgrep` scans every `/proc` entry (275 to 428 ms a call at about 3,000 processes), so a per-leaf fallback pushes a small tree walked twice past `TREE_REFRESH_TIMEOUT` (3 s). proc(5) calls the files exact only for stopped children; `guarded_tree_pass`'s two walks, and the next pass, absorb that race. macOS always uses `pgrep`. `walk_observes_descendants()` is the one statement of whether this walk can see a descendant at all (POSIX yes, Windows no, where the owned-handle drain and `taskkill /T` walk the tree themselves): `_direct_children` answers `[]` from it, and a caller that would wait for the walk or schedule another asks it first. A wait for the walk is taken in one place, `wait_for_descendants(delay)`: it sleeps and answers yes where the walk can see, and answers no at once where it cannot, so the caller skips the walk it was waiting for. Its three callers are `AcpClient._spawn` (before its early scan), `AcpClient._snapshot_process_tree` (its one retry after an empty walk) and `AcpRuntime._rescan_descendants_later` (the runtime's deferred retry); no function that walks the tree calls `sleep` itself (`test_no_function_sleeps_beside_the_tree_walk_itself`). The two delays are defined beside it and are different waits, not two copies of one: `EARLY_WALK_SETTLE_DELAY` (0.3 s) comes BEFORE the first look at a process created a moment ago, which has answered nothing yet, and every start that can observe pays it, so it is the shorter; `EMPTY_WALK_RETRY_DELAY` (0.5 s) comes AFTER a look that saw no descendant, and is the one value behind both the client's retry and `AcpRuntime._DESCENDANT_RESCAN_DELAY`.
+- **The stderr tail on an exit error is published only when neither spelling carries a secret**: the `ACP process exited` detail and the runtime death summary's `stderr_tail` both go through `acp/stderr_tail.py` `safe_stderr_tail`. The ring holds one entry per line, so a secret a harness wrapped across two lines comes back with the join separator inside it and a token rule that reads one contiguous run misses it. The helper redacts the joined tail AND the same lines joined with no separator; if either is rewritten, the whole tail becomes `stderr withheld: redacted content`. Both spellings are checked on the whole tail first; only a tail that passes is then cut to its last `STDERR_TAIL_MAX_CHARS` (2000) characters, so a secret straddling the cut is still caught. The cut exists because the ring bounds lines, not their length. `test/test_acp_stderr_tail_redaction.py` pins it.
+- **Child enumeration on Linux**: one reader, `_read_task_children`, serves `_direct_children` and `_own_children`. `_direct_children` answers from `/proc/<pid>/task/<tid>/children`, empty included, and never spawns for it: a leaf process is `[]`, a pid with no `/proc` entry has exited and is `[]`, and a task whose file vanished mid-scan is skipped while the task directory is listed once more; the children either pass read are kept, each pid once, so an empty second pass cannot drop a child the first pass saw. `pgrep -P` stays the fallback only for a kernel without those files, which `_children_interface()` decides once from the real `/proc/self/task/<tid>/children` and caches in `_CHILDREN_INTERFACE`. `pgrep` scans every `/proc` entry (275 to 428 ms a call at about 3,000 processes), so a per-leaf fallback pushes a small tree walked twice past `TREE_REFRESH_TIMEOUT` (3 s). proc(5) calls the files exact only for stopped children; `guarded_tree_pass`'s two walks, and the next pass, absorb that race. macOS always uses `pgrep`, the one in the system directories (`platform_compat.trusted_system_bin`); with none there `_direct_children` answers `[]` rather than run a `pgrep` from `PATH`. `walk_observes_descendants()` is the one statement of whether this walk can see a descendant at all (POSIX yes, Windows no, where the owned-handle drain and `taskkill /T` walk the tree themselves): `_direct_children` answers `[]` from it, and a caller that would wait for the walk or schedule another asks it first. A wait for the walk is taken in one place, `wait_for_descendants(delay)`: it sleeps and answers yes where the walk can see, and answers no at once where it cannot, so the caller skips the walk it was waiting for. Its three callers are `AcpClient._spawn` (before its early scan), `AcpClient._snapshot_process_tree` (its one retry after an empty walk) and `AcpRuntime._rescan_descendants_later` (the runtime's deferred retry); no function that walks the tree calls `sleep` itself (`test_no_function_sleeps_beside_the_tree_walk_itself`). The two delays are defined beside it and are different waits, not two copies of one: `EARLY_WALK_SETTLE_DELAY` (0.3 s) comes BEFORE the first look at a process created a moment ago, which has answered nothing yet, and every start that can observe pays it, so it is the shorter; `EMPTY_WALK_RETRY_DELAY` (0.5 s) comes AFTER a look that saw no descendant, and is the one value behind both the client's retry and `AcpRuntime._DESCENDANT_RESCAN_DELAY`.
 - **Off-loop PID inspection**: the PID-recycling/ownership helpers that shell out on macOS — `_get_start_time` / `_read_basename` (`ps`), `_get_child_pids` → `_direct_children` (`pgrep`), the `_capture_child_records` batch wrapper, and the `_kill_escaped_children` sweep — MUST run via `run_in_executor(subprocess_executor(), ...)`, never directly on the event loop. The PID-file tracking writes — `_track_pid`, `_track_session_pid`, `_track_child_pids` in `AcpClient._spawn()`, and `_track_child_pids` plus the `_untrack_child_pids` prune in `AcpRuntime._snapshot_descendants()` / `_prune_dead_descendants()` (the latter reached through `asyncio.to_thread`) — carry the same obligation: each takes an exclusive file lock and does a read-modify-append under it, and `ensure_ready()` awaits `_spawn()` from the loop on every cold start, so an on-loop tracker serializes concurrent spawns behind one file lock with the waiter holding the loop. The subprocess spawn (fork/exec) can block, and on a wedged child the loop would freeze (the macOS wedge class). `subprocess_executor` is a *dedicated* bounded pool (distinct from the `maintenance_executor` orphan sweep) so a wedged scan/close cannot starve the recovery sweep. The `ps` and `pgrep` calls each carry a 2s timeout so no offloaded scan occupies a pool worker indefinitely.
-- **Pre-teardown tree refresh**: `_snapshot_process_tree()` records the descendants once, after session initialise, and a turn that runs a command which forks its own children adds processes it never saw. A leaderless process group may only be signalled while a RECORDED member vouches for it (`process_identity._group_member_vouches`), so each teardown path that takes a kill handle -- the subagent run's own `_teardown_run_session`, the subagent reaper's `_force_reap`, and the cron reap's `_end_run_processes` -- first awaits `process_identity.refresh_live_process_tree()`, which calls `refresh_process_tree()` on the client of the session live under the key: an `AcpClient` (non-kiro backends) walks its own leader, and a kiro-backend `AcpSessionProvider` -- whose `_child_pids` the handle reads from its `AcpRuntime` -- hands it to `AcpRuntime.refresh_process_tree()`, the same guarded `_snapshot_descendants()` pass spawn, create and resume run. The `AcpClient` refresh walks only a leader verified as this client's (no return code yet, and the pid reads back the recorded start id before the walk and again before the records are kept), only ever adds records, keeps a new child only when a second walk still finds it under the leader and its start id still reads back as the one captured (a pid reused between the walk and the capture is dropped), persists them through `_replace_child_pids` with that captured id and adds them to the in-memory record only once that write succeeds (a failed write leaves the child unrecorded, so the next refresh retries it), and is bounded by `TREE_REFRESH_TIMEOUT` (3 s); a timeout or error is logged and the teardown goes on with the earlier record. In the subagent run's own teardown the refresh runs before the lease is released, so the key is not claimable while the walk runs; a cancel during the walk still releases the lease and is recorded as an undecided kill, like one during the reset. The bound stops the teardown waiting; it cannot stop a walk already running on `subprocess_executor()`, the same residual the kill's own fresh scan carries. Torn-down sessions are not walked: their handles were captured at the pop. A member started after the last refresh is still never recorded and still cannot vouch. A leader that exits before teardown gets no walk at teardown, so the same guarded walk also runs at the END of every prompt turn, while the leader is still alive: both turn paths (`AcpSessionProvider.stream` / `stream_command` and `AcpProvider.stream` / `stream_command`) call `process_identity.record_live_children_after_turn()` in their `finally`, which runs the turn's own client's or runtime's `refresh_process_tree()` through the one bounded wrapper `_bounded_tree_refresh` the teardown refresh shares. So a child a turn forked is recorded while the leader is verified alive, and is on the handle a later teardown takes even if the leader exits on its own first. The wrapper swallows a timeout or error but PROPAGATES a cancellation, so the teardown caller's own `except CancelledError` handling (lease release, undecided-kill record) is unchanged; the shared turn path releases its tenancy before the record so that release is never on the walk's cancel path. The same turn-end call also retains the leader's verified group id (`process_identity._retain_verified_group`): `isolated_group_of` read while the leader is alive, stored on the client with the `(pid, start_id)` it was read for. A leader reaped before teardown no longer answers `getpgid`, so `process_handle_of` falls back to that retained id for the same `(pid, start_id)` only (`_retained_group_of`; a respawned or recycled leader gets nothing from it); the group is still signalled only while a recorded member verified by start id vouches for it.
-- **Windows exe-casing normalization** (`acp.launch._normalize_exe_casing`, applied to the Node-adapter ladder (`_resolve_node_adapter_argv`), the self-served binary ladder (`_resolve_self_served_bin`) and the claude-code and pi resolvers (`_resolve_claude_code_executable`, `_resolve_pi_bin`); kiro-cli's own discovery in `kiro_cli.py` applies its own Windows `os.path.realpath` instead): `shutil.which` builds the resolved name's extension from `PATHEXT`, which lists `.EXE` upper-case, so it returns e.g. `…\kiro-cli.EXE` even though the on-disk file is `kiro-cli.exe`. A case-sensitive multiplexer shim spawned as `kiro-cli.EXE` fails to dispatch, exits instantly, and the ACP pipe breaks (`AcpProcessDied`) → the dashboard shows **"session stuck"** on the first chat turn. `os.path.realpath()` restores the true directory-entry casing. No-op on POSIX (case-sensitive FS). Runnability is checked via `platform_compat.is_executable_file()` (POSIX execute bit; on Windows the X-bit is meaningless so a known runnable extension is required instead), so a bare `.js` adapter entry is correctly treated as **not** directly runnable on Windows and gets wrapped with `node`.
-- **Windows npm shims** (`acp.launch._npm_windows_shim_target`): on Windows `npm i -g` writes text shims (`<bin>`, `<bin>.cmd`, `<bin>.ps1`) into the global bin directory instead of a symlink, and Node's `spawn`/`execFile` refuses a `.cmd`/`.bat` without a shell (`spawn EINVAL`, the CVE-2024-27980 fix). Crew's own spawn runs the adapter's `.cmd` fine (Python's `CreateProcess` accepts it), so the Node-adapter ladder is unchanged; the path Crew hands to the Node adapter to run is what must not be a shim. `_resolve_claude_code_executable` therefore matches a shim by layout (a file named for the bin, any extension, beside `node_modules/<package target>`), never by reading its text, and replaces a mise- or PATH-resolved `claude.cmd` with `node_modules/@anthropic-ai/claude-code/bin/claude.exe`, because the adapter `execFile`s `CLAUDE_CODE_EXECUTABLE` with no shell. A batch shim with no such `claude.exe` beside it is withheld (warning logged) rather than passed, so the SDK falls back to its bundled binary or reports that none is installed. An operator-set `CLAUDE_CODE_EXECUTABLE` is honoured as-is. No shell is ever introduced.
+- **Pre-teardown tree refresh**: `_snapshot_process_tree()` records the descendants once, after session initialise, and a turn that runs a command which forks its own children adds processes it never saw. A leaderless process group may only be signalled while a RECORDED member vouches for it (`process_identity._group_member_vouches`), so each teardown path that takes a kill handle -- the subagent run's own `_teardown_run_session`, the subagent reaper's `_force_reap`, and the cron reap's `_end_run_processes` -- first awaits `process_identity.refresh_live_process_tree()`, which calls `refresh_process_tree()` on the client of the session live under the key: an `AcpClient` (non-kiro backends) walks its own leader, and a kiro-backend `AcpSessionProvider` -- whose `_child_pids` the handle reads from its `AcpRuntime` -- hands it to `AcpRuntime.refresh_process_tree()`, the same guarded `_snapshot_descendants()` pass spawn, create and resume run. The `AcpClient` refresh walks only a leader verified as this client's (no return code yet, and the pid reads back the recorded start id before the walk and again before the records are kept), only ever adds records, keeps a new child only when a second walk still finds it under the leader and its start id still reads back as the one captured (a pid reused between the walk and the capture is dropped), persists them through `_replace_child_pids` with that captured id and adds them to the in-memory record only once that write succeeds (a failed write leaves the child unrecorded, so the next refresh retries it), and is bounded by `TREE_REFRESH_TIMEOUT` (3 s); a timeout or error is logged and the teardown goes on with the earlier record. In the subagent run's own teardown the refresh runs before the lease is released, so the key is not claimable while the walk runs; a cancel during the walk still releases the lease and is recorded as an undecided kill, like one during the reset. The bound stops the teardown waiting; it cannot stop a walk already running on `subprocess_executor()`, the same residual the kill's own fresh scan carries. Torn-down sessions are not walked: their handles were captured at the pop. A member started after the last refresh is still never recorded and still cannot vouch. A leader that exits before teardown gets no walk at teardown, so the same guarded walk also runs at the END of every prompt turn, while the leader is still alive: both turn paths (`AcpSessionProvider.stream` / `stream_command` and `AcpProvider.stream` / `stream_command`) call `process_identity.record_live_children_after_turn()` in their `finally`, which runs the turn's own client's `refresh_process_tree()` through the one bounded wrapper `_bounded_tree_refresh` the teardown refresh shares. The kiro-backend `AcpSessionProvider` holds an `AcpRuntime` on `_runtime`, and for such a source the call starts the same runtime pass as a task instead (`AcpRuntime._record_tree_in_background`), so the turn's end does not wait for it (on macOS it starts a `pgrep` per process, 68 to 105 ms per warm turn with 64 servers); the runtime's refresh and kill wait for that task (`wait_tree_recorded`) before they walk or signal. So a child a turn forked is recorded while the leader is verified alive, and is on the handle a later teardown takes even if the leader exits on its own first. The wrapper swallows a timeout or error but PROPAGATES a cancellation, so the teardown caller's own `except CancelledError` handling (lease release, undecided-kill record) is unchanged; the shared turn path releases its tenancy before the record so that release is never on the walk's cancel path. The same turn-end call also retains the leader's verified group id (`process_identity._retain_verified_group`): `isolated_group_of` read while the leader is alive, stored on the client with the `(pid, start_id)` it was read for. A leader reaped before teardown no longer answers `getpgid`, so `process_handle_of` falls back to that retained id for the same `(pid, start_id)` only (`_retained_group_of`; a respawned or recycled leader gets nothing from it); the group is still signalled only while a recorded member verified by start id vouches for it.
+- **Windows exe-casing normalization** (`acp.launch._normalize_exe_casing`, applied to the Node-adapter ladder (`_resolve_node_adapter_argv`), the self-served binary ladder (`_resolve_self_served_bin`) and the claude-code, pi and host codex resolvers (`_resolve_claude_code_executable`, `_resolve_pi_bin`, `_resolve_host_codex`); kiro-cli's own discovery in `kiro_cli.py` applies its own Windows `os.path.realpath` instead): `shutil.which` builds the resolved name's extension from `PATHEXT`, which lists `.EXE` upper-case, so it returns e.g. `…\kiro-cli.EXE` even though the on-disk file is `kiro-cli.exe`. A case-sensitive multiplexer shim spawned as `kiro-cli.EXE` fails to dispatch, exits instantly, and the ACP pipe breaks (`AcpProcessDied`) → the dashboard shows **"session stuck"** on the first chat turn. `os.path.realpath()` restores the true directory-entry casing. No-op on POSIX (case-sensitive FS). Runnability is checked via `platform_compat.is_executable_file()` (POSIX execute bit; on Windows the X-bit is meaningless so a known runnable extension is required instead), so a bare `.js` adapter entry is correctly treated as **not** directly runnable on Windows and gets wrapped with `node`.
+- **Windows npm shims** (`acp.launch._npm_windows_shim_target`): on Windows `npm i -g` writes text shims (`<bin>`, `<bin>.cmd`, `<bin>.ps1`) into the global bin directory instead of a symlink, and Node's `spawn`/`execFile` refuses a `.cmd`/`.bat` without a shell (`spawn EINVAL`, the CVE-2024-27980 fix). Crew's own spawn runs the adapter's `.cmd` fine (Python's `CreateProcess` accepts it), so the Node-adapter ladder is unchanged; the path Crew hands to the Node adapter to run is what must not be a shim. `_resolve_claude_code_executable` therefore matches a shim by layout (a file named for the bin, any extension, beside `node_modules/<package target>`), never by reading its text, and replaces a mise- or PATH-resolved `claude.cmd` with `node_modules/@anthropic-ai/claude-code/bin/claude.exe`, because the adapter `execFile`s `CLAUDE_CODE_EXECUTABLE` with no shell. A batch shim with no such `claude.exe` beside it is withheld (warning logged) rather than passed, so the SDK falls back to its bundled binary or reports that none is installed. An operator-set `CLAUDE_CODE_EXECUTABLE` is honoured as-is. The lookups that walk up from the adapter's entry script the way Node resolves a dependency -- the Claude SDK's bundled native binary (`harness.claude._sdk_bundles_native_binary`), the bundled `@openai/codex` version that decides `CODEX_PATH` (`harness.codex._bundled_codex_version`), and the `codex` CLI dictation runs (`client_spawn_env.resolve_codex_cli`) -- start from the script a matched shim launches, because the shim sits in the npm prefix and the adapter's own `node_modules` is not on the climb from there. No shell is ever introduced.
 - **Sandbox ownership**: the launch tail both drivers call (`acp.launch.launch`) calls `sandbox.wrap_argv()` to wrap the command with platform-native isolation (Linux: two-stage `unshare -rm` → `unshare -U` bind-mounts + UID drop; macOS: `sandbox-exec` Seatbelt profile). On Windows, where Kiro Crew has no native OS wrapper, an explicitly classified official Kiro backend delegates to Kiro CLI's built-in sandbox; every other backend retains the no-backend fail-closed policy. The parent passes a fully scrubbed child environment on every platform, which is the enforcement point for raw Windows delegation. Configurable via `sandbox_mode` constructor param (`"auto"` default, `"off"` to disable). See `docs/system-specs/modules/security.md`.
-- **Parent-level channel-credential scrub**: both spawn paths (`AcpClient._spawn` and `AcpRuntime._spawn`) hand their plan to the one launch tail (`acp.launch.launch`), which builds the child environment from a raw `os.environ` copy (plus `_extra_env`) and, after merging `_extra_env`, runs `sandbox.scrub_agent_subprocess_env(env, forward_ssh_auth_sock=...)` on it before `create_subprocess_exec`. That one scrub composes `scrub_env` (the `_spawn_scrub_env_prefixes()` credential families: AWS secret and session variables, `SSH_AUTH_SOCK` unless the operator's forward consent is on, `GNUPGHOME`, `GIT_ASKPASS`, and the Slack/WeCom/Telegram tokens and owner id in `_AGENT_DENIED_ENV_KEYS` seeded into `os.environ` by `config.loader.load_credentials`) with the `_PYTHON_ENV_PREFIXES` interpreter variables. This is required because these paths do NOT route through `sandboxed_spawn_argv`, and the OS-sandbox launcher only strips those keys for the `cc`/`strict` tiers — on the default `auto`/`standard` tier the launcher leaves them in place, so without the parent scrub they would be inherited by the agent subprocess. The exact set and the Windows-delegation rationale are owned by `security.md` (Conditional Python-interpreter env strip). One credential is settled per-backend rather than by the deny list: `KIRO_API_KEY` (kiro-cli's own model credential, in `CREDENTIAL_KEYS` but deliberately NOT in `_AGENT_DENIED_ENV_KEYS`) is re-injected from the data home's `.env` via `config.loader.inject_kiro_cli_api_key` for a kiro-cli child (whose environment is where the CLI reads it — required after the Docker entrypoint scrubs it from the gateway's environ) and actively stripped via `strip_kiro_cli_api_key` for a foreign backend (Claude seam), which must never receive it. The KAS relay is a kiro-cli, so its answer follows the spawn plan's auth owner (`apply_spawn_env(..., cli_owned_auth=not plan.host_auth)`): a cli-owned relay (`--auth-method cli`) is handed the key like the kiro backend, because kiro-cli keeps no stored record of an API-key sign-in and the variable is the whole login; a Crew-owned relay has it stripped, because the engine prefers an environment key over the vault callback; both run inside the spawn paths' existing off-loop env hop.
+- **Parent-level channel-credential scrub**: both spawn paths (`AcpClient._spawn` and `AcpRuntime._spawn_admitted`) hand their plan to the one launch tail (`acp.launch.launch`), which builds the child environment from a raw `os.environ` copy (plus `_extra_env`) and, after merging `_extra_env`, runs `sandbox.scrub_agent_subprocess_env(env, forward_ssh_auth_sock=...)` on it before `create_subprocess_exec`. That one scrub composes `scrub_env` (the `_spawn_scrub_env_prefixes()` credential families: AWS secret and session variables, `SSH_AUTH_SOCK` unless the operator's forward consent is on, `GNUPGHOME`, `GIT_ASKPASS`, and the Slack/WeCom/Telegram tokens and owner id in `_AGENT_DENIED_ENV_KEYS` seeded into `os.environ` by `config.loader.load_credentials`) with the `_PYTHON_ENV_PREFIXES` interpreter variables. This is required because these paths do NOT route through `sandboxed_spawn_argv`, and the OS-sandbox launcher only strips those keys for the `cc`/`strict` tiers — on the default `auto`/`standard` tier the launcher leaves them in place, so without the parent scrub they would be inherited by the agent subprocess. The exact set and the Windows-delegation rationale are owned by `security.md` (Conditional Python-interpreter env strip). One credential is settled per-backend rather than by the deny list: `KIRO_API_KEY` (kiro-cli's own model credential, in `CREDENTIAL_KEYS` but deliberately NOT in `_AGENT_DENIED_ENV_KEYS`) is re-injected from the data home's `.env` via `config.loader.inject_kiro_cli_api_key` for a kiro-cli child (whose environment is where the CLI reads it — required after the Docker entrypoint scrubs it from the gateway's environ) and actively stripped via `strip_kiro_cli_api_key` for a foreign backend (Claude seam), which must never receive it. The KAS relay is a kiro-cli, so its answer follows the spawn plan's auth owner (`apply_spawn_env(..., cli_owned_auth=not plan.host_auth)`): a cli-owned relay (`--auth-method cli`) is handed the key like the kiro backend, because kiro-cli keeps no stored record of an API-key sign-in and the variable is the whole login; a Crew-owned relay has it stripped, because the engine prefers an environment key over the vault callback; both run inside the spawn paths' existing off-loop env hop.
 - **`.env` `PATH` extension**: the child's `PATH` is the gateway's, plus `augmented_path` in the launch tail, so the one way the data home's `.env` reaches it is `config.loader.load_credentials`, which hands a `PATH=` line to `env.extend_process_path` instead of seeding it with `setdefault` (a process always has a `PATH`, so `setdefault` would leave the line inert). The line is a list of directories to ADD: each must be an absolute directory (`~` expands; a relative or unexpanded entry such as `$HOME/bin` is dropped with a warning), they land behind the existing `PATH`, which is kept byte for byte, and an entry it already holds is skipped so repeated loads do not grow it. It extends the gateway process's own `PATH`, so everything the gateway spawns sees it, and the terminal completion probe still filters that `PATH` through its ownership check. Every other `.env` key is still seeded with `setdefault`, and no allowlist or scrub list changes. Pinned by `test/test_dotenv_path_extension.py`. A non-`PATH` key the environment already holds with a different value therefore keeps the environment's value; `load_credentials` logs that once, naming the key and never a value. Each key is checked only the first time a load sees it per boot (`_shadow_checked_env_keys`), because later the environment may hold the loader's own seed or a dashboard write; a `secret://` reference is not compared. An in-app restart re-execs with the old environment, so its first load names a key whose `.env` line was edited: that edit is not applied until a stop and start. Pinned by `test/test_dotenv_shadow_warning.py`.
 - **Conversation identity on the child env**: `AcpClient._spawn` sets `KIROCREW_CHANNEL_ID` from `_channel_id` and, beside it, `KIROCREW_SLACK_TEAM_ID` = the Slack workspace the channel lives in (`slack.team_ids.apply_slack_team_env`), on every backend that spawns through `acp/client_start.py` (kiro and Claude alike). Each is set when known and POPPED otherwise, because the child env starts from the gateway's own and an inherited value would name a conversation this session is not serving. The workspace is read at spawn from the one channel-to-home-workspace store that already routes outbound calls, `RealSlackClient._channel_team` (filled from `conversations.info`'s `context_team_id` by `ensure_channel_team`); the client hands that store to `slack.team_ids` when it is built, so the spawn path reads it without importing the Slack client and no second copy exists. There is no fallback: a channel whose home workspace was never resolved gets no value, rather than the bot's own workspace, which on an org-wide or Slack Connect install can be the wrong one. Only an id spelled like a Slack conversation (`C`/`G`/`D…`) is looked up, so a Discord or Telegram channel never inherits a Slack workspace, and an inbound event's `team` is never a source (it is the AUTHOR's workspace). A warm-pool process is spawned before it is claimed, so like `KIROCREW_CHANNEL_ID` the value reaches only a process spawned (or respawned) after `rekey()` named the channel. The mirrors' control-plane element (`providers/mirrors/identity.py`) carries the same pair. Consumer: a hook that opens the conversation as `slack://channel?team=<TEAM>&id=<CHANNEL>`. Pinned by `test/test_slack_team_id_env.py`.
 - **Client application tag**: every kiro-cli ACP child on the kiro backend (the kiro harness's `apply_spawn_env` and `AcpClient._spawn`, both via `harness._common.apply_client_application_env`) gets `KIRO_CLI_CLIENT_APPLICATION=kirocrew` (`CLIENT_NAME`, the `clientInfo.name` value, is the same constant), overwriting any inherited value. kiro-cli puts it on the user-agent of every request to its model backend as `clientApp/kirocrew`, which is how a backend-side record identifies Crew traffic. `clientInfo.name` does not do this: kiro-cli keeps it in telemetry (`acp_client_name`) and in the `AWS_EXECUTION_ENV` of the tools it spawns, never on its own requests. The KAS harness does not set it: the v3 engine behind the KAS relay builds its own fixed user-agent, so the tag would reach no KAS model request until kiro-cli forwards it there. One-shot kiro-cli commands outside ACP (`/usage`, `whoami`, `--list-models`) run no model turn and are not tagged.
@@ -3784,7 +5196,7 @@ message, and shows a failed fetch's own error text under its lead
   `CREATE_NO_WINDOW` (`platform_compat._SUBPROCESS_NO_WINDOW`, `0` off Windows) and keeps a
   caller's own flags, so a console-subsystem child of the console-less gateway opens no
   console window; `/api/models` re-polls `--list-models` every 8 s while degraded.
-- **One-shot `kiro-cli` reads spawn at the CONFIGURED sandbox tier**, via `sandbox.configured_sandbox_mode()` (`agent.sandbox`, falling back to `"auto"` and warning when the config cannot be read — an unreadable config must not yield a looser tier). The affected sites are `/api/models` (`--list-models`), and in `handlers/sessions_parts/usage_scrape.py` the `whoami` identity fetch and, in `handlers/sessions.py`, the `/usage` text scrape. On Windows all three pass `is_kiro_cli=True`, so a default `"auto"` install delegates to Kiro's built-in sandbox exactly like interactive chat and needs no broad unsandboxed-exec opt-in. They also pass `scrub_agent_subprocess_env()` as the explicit child environment. The configured-tier seam still matters for an explicit `agent.sandbox="off"` and for platforms with a Crew backend: a one-shot read must not silently request a stricter posture than the same long-lived Kiro binary. Use `configured_sandbox_mode()` for a spawn of the same binary under the same posture as chat — **not** for spawns that deliberately pin their own tier (the prerequisite probes' `strict`, the credential-free registry clones). Governance still clamps the result up via `_clamp_sandbox_mode`, so a `sandbox.min_level` floor overrides it like any other caller-supplied mode.
+- **One-shot `kiro-cli` reads spawn at the CONFIGURED sandbox tier**, via `sandbox.configured_sandbox_mode()` (`agent.sandbox`, falling back to `"auto"` and warning when the config cannot be read — an unreadable config must not yield a looser tier). The affected sites are `/api/models` (`--list-models`), and in `handlers/sessions_parts/usage_scrape.py` the `whoami` identity fetch and, in `handlers/sessions.py`, the `/usage` text scrape. On Windows all three pass `is_kiro_cli=True`, so a default `"auto"` install delegates to Kiro's built-in sandbox exactly like interactive chat and needs no broad unsandboxed-exec opt-in. Each passes an explicit child environment that `scrub_agent_subprocess_env` built from a copy of the gateway's environment, after `config.loader.inject_kiro_cli_api_key` (off the loop) added kiro-cli's own `KIRO_API_KEY` from the data home's `.env`: `/api/models` in its handler, the two usage reads through `usage_scrape._kiro_cli_child_env`. On a post-scrub Docker gateway signed in with the key alone, that is what lets `whoami` report the key's sign-in and `/usage` print its plan. The key is kiro-cli's own credential: `/api/models` already hands it to the same binary, and these children inherit it on a host whose gateway environment holds the `.env` line. The configured-tier seam still matters for an explicit `agent.sandbox="off"` and for platforms with a Crew backend: a one-shot read must not silently request a stricter posture than the same long-lived Kiro binary. Use `configured_sandbox_mode()` for a spawn of the same binary under the same posture as chat — **not** for spawns that deliberately pin their own tier (the prerequisite probes' `strict`, the credential-free registry clones). Governance still clamps the result up via `_clamp_sandbox_mode`, so a `sandbox.min_level` floor overrides it like any other caller-supplied mode.
   - **Accepted trade on the two usage-refresh sites**, stated explicitly because it is a real (small) loosening on hosts that *do* have a backend: they follow the configured tier rather than a fixed `"standard"`, so on Linux with an explicitly configured `agent.sandbox="off"` they spawn with no Kiro Crew wrap and do not hide `_STANDARD_DIRS` (`.gnupg`, `.config/gcloud`, `.azure`, `.docker`, the auth-staging dir). This is deliberate and is the *same* posture the interactive chat spawn of that identical binary already runs under on that identical host — a one-shot `whoami` cannot need stricter confinement than the long-lived chat session, and the previous asymmetry was an accident of a hardcoded literal, not a designed boundary. Both spawns are fixed argv with no agent-influenced arguments, `kiro-cli`'s own internal sandbox is the layer `"off"` defers to, and an operator who wants the wrap back sets `agent.sandbox="auto"` — the shipped default — which then applies uniformly to chat *and* these reads instead of only to these reads. The narrowness matters: this loosening is reachable only on a host where the operator has *already* declared `"off"` and thereby accepted that posture for every chat turn, which is a far larger and longer-lived exposure than one `whoami`.
   - **All three wraps run OFF the event loop**, in `subprocess_executor()`, via one small per-site helper (`_wrap_list_models_argv`, `_wrap_argv_whoami`, `_wrap_argv_usage_scrape` → `_wrap_argv_at_configured_tier`). Two blocking reads are involved and both must land in the worker: `configured_sandbox_mode()` stats — and on a cache miss re-reads and revalidates — `config.json`, and non-delegated `wrap_argv` calls can cold-probe the backend with a synchronous `subprocess.run(..., timeout=5)`. The mode is therefore resolved *inside* the helper. Each helper passes **`is_kiro_cli=True` explicitly**: on Windows this positive classification is the security gate for Kiro's internal-sandbox delegation, and `_spawns_kiro_cli` basename inference is intentionally insufficient. Both ACP spawn paths already use the same capability-set classification; any new one-shot official-Kiro spawn must too. The helpers are deliberately *named* for the chokepoint they call because `test_spawn_audit.py` audits routed spawns structurally.
 - A **genuine** sandbox refusal on `/api/models` remains possible when the spawn is not positively classified, requests extra path restrictions, cannot write its critical delegation audit, or is not the official Kiro backend. It is caught as `SandboxUnavailableError` **before** the generic `except`, and answers 503 with `code: "model_list_sandbox_unavailable"`. A normal fresh Windows install of the official Kiro CLI follows the positively classified delegation path instead.
@@ -3793,7 +5205,7 @@ message, and shows a failed fetch's own error text under its lead
   (`--no-interactive` does not suppress it; there is no opt-out env var). Every
   dashboard endpoint that shells out to `kiro-cli` on a timer therefore calls
   `reject_if_kiro_unverified()` BEFORE resolving or spawning the binary:
-  `/api/models` (polled every 8s while the model list is degraded) and
+  `/api/models` (polled every 8s while the model list is degraded or cold) and
   `/api/sessions/usage` (polled by the credit pill: fast, ~2.5s, while the
   reading is unsettled — an empty warming cache or a pre-readiness 503 — then a
   30s steady cadence once a reading or a terminal state lands, or once 12 reads
@@ -3805,7 +5217,13 @@ message, and shows a failed fetch's own error text under its lead
   only the subprocess is skipped. Neither gate runs on the KAS bundle route,
   where no kiro-cli is spawned: `/api/models` dispatches to
   `models_kas_bundle.api_models_kas_bundle` first (see "The model picker follows
-  the route" below), and `/api/sessions/usage` takes its vault-owned path. On `/api/models` the gate is not the only
+  the route" below), and `/api/sessions/usage` takes its vault-owned path.
+  On KAS's relay started on Crew's sign-in alone, `/api/models` answers the
+  gate's refusal with the engine's recorded list instead
+  (`models_kas_bundle.api_models_kas_crew_relay`), and spawns nothing. With
+  nothing recorded it answers `auto` marked `"cold": true`, except that a
+  `kiro_probe_timed_out` refusal stands. On
+  `/api/models` the gate is not the only
   source of that code: when the gate passes but the spawned `--list-models` read
   itself surfaces an expired or signed-out login, `_fetch_kiro_catalog`
   classifies that output and answers the same `kiro_prerequisite_required`, so an
@@ -3819,7 +5237,7 @@ message, and shows a failed fetch's own error text under its lead
   (`verified_ready`), never the bare latch — a stale `ready=True` would
   green-light exactly the signed-out spawn the gate exists to prevent. The
   freshness bound differs by site: `/api/models` keeps the tight 30s ceiling
-  (`_VERIFY_MAX_AGE_SECS`) because it is polled while degraded and has no cooldown
+  (`_VERIFY_MAX_AGE_SECS`) because it is polled while degraded or cold and has no cooldown
   on its spawn while no catalog is cached, so a wide window would re-open the
   browser-login storm; `/api/sessions/usage` reads on a 5-minute
   `_POLL_GATE_MAX_AGE_SECS` because its spawn is already throttled to one fetch
@@ -3831,6 +5249,9 @@ message, and shows a failed fetch's own error text under its lead
   fetch has already warmed. The widened worst case is one
   stale-`ready=True` usage spawn up to five minutes after an external logout,
   still caught sooner by the identity-change re-probe and by Refresh.
+  Both spawn sites call the gate with `harness_turn` left False: a Crew sign-in
+  never authorizes a `kiro-cli` spawn. Only the callers that merely start a turn
+  (`harness_turn=True`) accept that sign-in instead.
 - **`AcpAuthRequired` is the authoritative logout signal.** Readiness is probed
   at gateway start and on explicit user action only, so a mid-session sign-out is
   discovered when the ACP attempt fails, not by a poll. `AcpRuntime`/`AcpClient`
@@ -3859,7 +5280,12 @@ message, and shows a failed fetch's own error text under its lead
   retry ladder. A timed-out or refused `whoami`, a failure after output, the
   KAS backend, and callers with no registered service (the CLI) keep the
   connection-failure retry unchanged. Pinned by
-  `test/test_acp_signed_out_dispatch_failure.py`.
+  `test/test_acp_signed_out_dispatch_failure.py`. Off the send path, the
+  Connections mint (`connections/mint.py`, `start_oauth_mint`) is another
+  caller: it asks only after its dedicated client's readiness wait failed with
+  an error that carries no reason of its own (no `kiro_cli_missing` tag, no
+  `mint_reason`) or hit its deadline, and records `mint_kiro_cli_signed_out` on
+  a True answer (see [connections](connections.md)).
 - **The readiness `whoami` runs against the real home, like an ACP session.**
   `kiro_prerequisite._run_auth_command(..., isolate_home=False)` runs the
   resolved CLI against the real environment/home under the standard OS sandbox
@@ -3879,7 +5305,7 @@ message, and shows a failed fetch's own error text under its lead
   `~/.ssh`; the operator-initiated login runs in the real home inside the same
   OS sandbox posture ACP already uses, with the Kiro Crew data home hidden.
 - 10MB stdout buffer for large JSON-RPC lines
-- stderr drained in background (`_drain_stderr`) to prevent pipe deadlock. Each line bumps `_last_activity` (liveness for `is_responsive`), is appended to the bounded 20-entry `_stderr_lines` diagnostic ring buffer, and is forwarded as a redacted `WARNING`. **Exception — suppression filter:** lines matching a marker in the module-level `_SUPPRESSED_STDERR_MARKERS` tuple (currently `thinking_tokens`) are dropped — no `WARNING`, not appended to the ring buffer — but **still** bump `_last_activity`. This handles the claude-agent-acp "Unexpected case: {...thinking_tokens...}" stderr noise. **Mechanism** (confirmed by reading the vendored adapter's `dist/acp-agent.js`): claude-code emits a `system` message with subtype `thinking_tokens`, but the adapter's `switch (message.subtype)` enumerates only ~18 known subtypes (`init`, `status`, `compact_boundary`, `memory_recall`, `api_retry`, …) and routes anything else to `default: unreachable(message)`, which writes `logger.error("Unexpected case: " + JSON.stringify(message))` to stderr — one line per token delta, measured at ~10 lines/sec during active thinking (one per 2–4 thinking tokens). The payload is only `estimated_tokens`/`_delta`/`uuid`/`session_id`, so dropping it loses no response content. This is a forward-compat gap in the vendored adapter, **not** new behavior in a specific claude-code build — the `thinking_tokens` event is present in both `2.1.165.357` and `2.1.168.358` (verified by string-matching both bundled `claude` binaries), so it predates the `.168` update that drew attention to it. The cleaner long-term fix is upstream (add a `thinking_tokens` case to the adapter or bump the vendored version); this filter is the version-agnostic stopgap that also absorbs the next unenumerated subtype's flood. (Note `thinking_tokens` is by far the dominant subtype hitting `unreachable` — ~14k occurrences vs. a handful of rare `permission_denied` across retained logs — which is why the marker tuple stays narrow rather than suppressing all "Unexpected case" lines.) Two concrete reasons to drop rather than downgrade the level: (1) **log hygiene** — `gateway.log` uses `RotatingFileHandler(maxBytes=2MB, backupCount=3)` (`cli_logging.py`), so a sustained burst rolls genuine diagnostics out of the retained 8MB window; (2) **event-loop load** — the file handler is a plain *synchronous* handler and `_drain_stderr` runs on the gateway event loop, so each forwarded line costs a synchronous file write + two regex redaction passes on the same loop that streams responses (small per session, compounding across concurrent thinking sessions). Keeping liveness prevents the idle watchdog from killing an actively-thinking turn; skipping the ring buffer stops a burst from evicting the last real errors. A throttled `DEBUG` summary (≥ `_SUPPRESSED_STDERR_SUMMARY_INTERVAL_SECS` apart, plus a flush at EOF) keeps the suppression observable. Match substrings are kept narrow so a genuine error is never silently swallowed. This is a log-volume / event-loop-load reduction — **not** a fix for any turn-stall or "agent not responding" symptom (no such causal link was established).
+- stderr drained in background (`_drain_stderr`) to prevent pipe deadlock. Each line bumps `_last_activity` (liveness for `is_responsive`), is appended to the bounded 20-entry `_stderr_lines` diagnostic ring buffer, and is forwarded as a redacted `WARNING`. **Exception — suppression filter:** lines matching a marker in the module-level `_SUPPRESSED_STDERR_MARKERS` tuple (currently `thinking_tokens`) are dropped — no `WARNING`, not appended to the ring buffer — but **still** bump `_last_activity`. This handles the claude-agent-acp "Unexpected case: {...thinking_tokens...}" stderr noise. **Mechanism** (confirmed by reading the vendored adapter's `dist/acp-agent.js`): claude-code emits a `system` message with subtype `thinking_tokens`, but the adapter's `switch (message.subtype)` enumerates only ~18 known subtypes (`init`, `status`, `compact_boundary`, `memory_recall`, `api_retry`, …) and routes anything else to `default: unreachable(message)`, which writes `logger.error("Unexpected case: " + JSON.stringify(message))` to stderr — one line per token delta, measured at ~10 lines/sec during active thinking (one per 2–4 thinking tokens). The payload is only `estimated_tokens`/`_delta`/`uuid`/`session_id`, so dropping it loses no response content. This is a forward-compat gap in the vendored adapter, **not** new behavior in a specific claude-code build — the `thinking_tokens` event is present in both `2.1.165.357` and `2.1.168.358` (verified by string-matching both bundled `claude` binaries), so it predates the `.168` update that drew attention to it. The cleaner long-term fix is upstream (add a `thinking_tokens` case to the adapter or bump the vendored version); this filter is the version-agnostic stopgap that also absorbs the next unenumerated subtype's flood. (Note `thinking_tokens` is by far the dominant subtype hitting `unreachable` — ~14k occurrences vs. a handful of rare `permission_denied` across retained logs — which is why the marker tuple stays narrow rather than suppressing all "Unexpected case" lines.) Two concrete reasons to drop rather than downgrade the level: (1) **log hygiene** — `gateway.log` uses `RotatingFileHandler(maxBytes=2MB, backupCount=3)` (`cli_logging.py`), so a sustained burst rolls genuine diagnostics out of the retained 8MB window; (2) **event-loop load** — `_drain_stderr` runs on the gateway event loop, so each forwarded line costs two regex redaction passes and a log-queue put on the same loop that streams responses (the gateway's file handler writes from a `QueueListener` thread) (small per session, compounding across concurrent thinking sessions). Keeping liveness prevents the idle watchdog from killing an actively-thinking turn; skipping the ring buffer stops a burst from evicting the last real errors. A throttled `DEBUG` summary (≥ `_SUPPRESSED_STDERR_SUMMARY_INTERVAL_SECS` apart, plus a flush at EOF) keeps the suppression observable. Match substrings are kept narrow so a genuine error is never silently swallowed. This is a log-volume / event-loop-load reduction — **not** a fix for any turn-stall or "agent not responding" symptom (no such causal link was established).
 - A failure path reads that ring only after a bounded settle of the drain (`settle_drain`, 0.5 s): the EOF branch of `_read_message`, the failure classifiers behind `AcpClient._settle_stderr` and `AcpRuntime.settle_stderr` (at startup, and the per-turn death check in `_prompt_loop`, where a stopped turn ends as the cancel rather than `AcpProcessDied`), and the shared runtime's failed-start cleanup. The settle absorbs the drain's own outcome — its timeout, its error, its cancellation by a teardown — but never a cancel of its caller, told apart by the caller's `cancelling()` count growing during the wait. A Stop, shutdown or outer deadline that lands there propagates: `ensure_ready` ends instead of spawning a second child on its retry arm, after running the cleanup and reset that arm had already decided on (`_classify_failed_start`, which logs a cleanup failure rather than letting it replace the cancel), and a shared runtime's startup site raises the cancel rather than a generic death. Two callers differ on purpose. The EOF branch waits unshielded, because its child has exited and a drain outliving the budget is held open only by a descendant, so later settles on the same failure would wait again. `_failed_start_cleanup` absorbs a cancel of its own task, as its tree scan does, so the kill still runs. Pinned by `test/test_acp_sandbox_init_classification.py` and `test/test_acp_provider.py`.
 
 ### Member MCP routing
@@ -3890,25 +5316,45 @@ from authenticated session identity; `member_context` controls native instructio
 deduplication. Memory V2 neither discards the shared broker overlay nor requires
 a member-specific sandbox or direct-MCP capability.
 
+KAS starts a stdio MCP server with the engine's own process environment, plus
+`AWS_SDK_UA_APP_ID`, plus the entry's `env`, which wins. Measured on the engine
+kiro-cli 3.5.0 runs (`@kiro/agent` 0.66.119) and on the one Kiro Crew bundles
+(0.66.117): a server started through Crew's launcher held every variable of its
+engine with the engine's value, but `KIROCREW_HOME`, which the launcher
+(`kas_env_shim`) takes off.
+That environment is the one Crew spawned the engine with: what Crew's launch
+passes it from the gateway's environment, and what an edition's launcher adds per
+engine process (a credential broker's URL and session files, for one).
+
 KAS projects the gateway's validated `KIROCREW_BOUND_PORT` as `KIROCREW_PORT`
-for native managed MCP servers because native children do not inherit the
-gateway environment. The listener address comes from the gateway, not an editable
-agent spec. Declared secrets remain withheld, a managed server relays no other
+for native managed MCP servers, on the entry, so the listener address comes from
+the gateway itself, not an editable agent spec or the engine's environment.
+Declared secrets remain withheld, a managed server relays no other
 literal, and non-managed servers receive no gateway port.
 
 An `env` value that is exactly `${NAME}` survives projection on every projected server
 when the edition lists `NAME` through
 `McpToolingProvider.kas_relayed_env_references()`; the public default lists none.
 KAS resolves the reference from its own environment at spawn, so the wire carries
-the name and never the value, and a launcher's per-process variable reaches an
-MCP child that KAS starts with a minimal environment of its own. Any other
-reference is withheld, because the KAS environment also holds credentials such as
-the CLI's `KIRO_API_KEY`.
+the name and never the value, and the server gets the engine's value under the
+entry's key. Any other reference is withheld, because the KAS environment also
+holds credentials such as the CLI's `KIRO_API_KEY`. A withheld value goes into the
+launch snapshot with its references expanded against the gateway's own view
+(`rewriter_env._placeholder_source_env`), and a miss stays the literal, as on
+kiro-cli. One miss is left out instead: a key whose whole value is a reference to
+that key itself (`K: ${K}` or `K: ${env:K}`). The launcher lays the snapshot over
+the environment the engine started it with, which can hold a per-engine-process
+value the gateway never has, so the literal would cover it, while leaving the key
+out hands the server the engine's own `K`, if it has one
+(`kas_env_launch._resolved_env`, logged at `INFO` once per agent, server and key
+set). A renamed or embedded reference keeps its literal, so no fixed text around
+it is lost. Pinned by `test/test_kas_env_launch.py`.
 
-That minimal environment also lacks the two auth pointers the gateway arms for
-the KAS spawn, which a kiro-cli MCP child inherits. So the projection hands every
-stdio server the agent block declares (not a managed, pooled or Connection one)
-both through Crew's launcher (`kas_env_launch.inherited_auth_env`): `KRB5CCNAME` as
+The two auth pointers the gateway arms for the KAS spawn, which a kiro-cli MCP
+child inherits, also go into the launch snapshot of every stdio server the agent
+block declares (not a managed, pooled or Connection one), so a server Crew's
+launcher starts holds them as a kiro-cli child would
+(`kas_env_launch.inherited_auth_env`): `KRB5CCNAME` as
 `env.resolve_krb5_ccname` settles it (on Linux, the user's own
 `FILE:/tmp/krb5cc_<uid>` in place of the keyring default the sandbox's user
 namespace reads as empty), and `SSH_AUTH_SOCK` only when the KAS engine's own
@@ -3918,11 +5364,15 @@ and handed back through `forward_ssh_auth_sock_out`) as `_ssh_auth_sock_forwarde
 the runtime hands it to `session_extras`, and the KAS harness ANDs it with the same
 verdict re-judged on
 the tier the engine was spawned under (`KasHarness.spawn_sandbox_mode`). A later
-`agent.sandbox`, floor or consent change can therefore only drop the socket. They are read from the gateway's live environment
+`agent.sandbox`, floor or consent change can therefore only drop the socket from
+the snapshot. It does not take the socket from a server: the engine's own
+environment holds it exactly when its spawn kept it, the server inherits that, and
+it stays until the engine is started again. Both pointers are read from the
+gateway's live environment
 at each projection and go into the owner-only launch snapshot, never the wire. A
 key the server's own `env` sets, or one the wire keeps, wins. When the snapshot
 cannot be written, a server with nothing else withheld is sent as projected and
-starts without them. Pinned by `test/test_kas_inherited_auth_env.py`; every other
+gets only the engine's own copies. Pinned by `test/test_kas_inherited_auth_env.py`; every other
 test runs with the relay pinned empty, so a projection does not depend on the
 runner's ssh-agent or Kerberos cache.
 
@@ -3933,8 +5383,7 @@ does on kiro-cli, which reads the spec off disk. No secret is a boolean, so the
 rule needs no guess about which names or shapes carry one. A boolean is still
 withheld when its key matches the shared `AGENT_ENV_CREDENTIAL_CLASS` (split at
 punctuation and camelCase) or the credential redactor would change it alone or
-beside its key. Every other literal, numbers included, is withheld; #25362 tracks
-relaying it through a local launcher so env stays off the wire. The INFO line
+beside its key. Every other literal, numbers included, is withheld. The INFO line
 names the withheld keys whose names are plain words the redactor leaves alone and
 counts the rest, never a
 value. Crew's own managed servers relay no literal but
@@ -3988,12 +5437,19 @@ Authentication, protocol, and configuration errors are not retried.
 
 Structured `acp_cold_start` logs distinguish queue wait and spawn, and include
 bounded active/queued counts, outcome, duration, backend class, and coarse process
-state. Structured `acp_startup_stage` logs distinguish `initialize`,
-`session/new`, `session/load`, and `session/set_mode`; timeout records carry the
-method and budget plus bounded stderr-line count. They never include prompts,
-workflow source, credentials, session ids, request ids, or raw process ids.
+state. Structured `acp_startup_stage` logs distinguish `scope_admission` (the
+wait of `AcpRuntime` or `AcpClient` for systemd to admit the agent's scope, see
+[scope admission](#scope-admission)), `initialize`, `session/new`, `session/load`, and `session/set_mode`;
+timeout records carry the method and budget plus bounded stderr-line count. They
+never include prompts, workflow source, credentials, session ids or request ids.
+The `AcpRuntime` records about one process (`scope_admission`, and `initialize`
+when it starts under throttle) name its pid, and so does the `AcpClient`
+`scope_admission` record. The `scope_admission` record also
+names the scope unit. Of the runtime's other lines, only the init line names the
+unit, and it logs only after `initialize` succeeds. The spawn line logs before the
+wait and names the pid.
 
-`ensure_ready()` emits the `kirocrew.session.startup.duration` histogram (unit `ms`) timing the cold-start work — subprocess spawn + session init. The warm fast-path (an already-spawned, already-initialized session returns early) is intentionally **not** measured, since it does no startup work. The emit lives in a `finally` covering **every** exit path, with `outcome` recorded as one of `ready` / `auth_required` / `error` (defaulting to `error`, so any unexpected exception propagating through the `finally` is counted as a failure, never a false `ready`) and `spawned` (bool — whether this call actually forked a new process). `get_recorder` is **lazily imported** inside the `finally` to break the `config.loader → acp.types → acp.client → metrics.provider → config.loader` import cycle, and the entire emit is wrapped in `try/except` so a telemetry failure can never break session startup.
+`ensure_ready()` emits the `kirocrew.session.startup.duration` histogram (unit `ms`) timing the cold-start work — subprocess spawn + session init. The warm fast-path (an already-spawned, already-initialized session returns early) is intentionally **not** measured, since it does no startup work. The emit lives in a `finally` covering **every** exit path, with `outcome` recorded as `ready`, as `error` (the default, so any unexpected exception propagating through the `finally` is counted as a failure, never a false `ready`), as `cancelled` when an `asyncio.CancelledError` (Stop, a closed chat, a reset during the start) ended a start that had not already failed, as `timeout` when that cancel is the expiry of a caller's `kiro_crew/startup_deadline.py::startup_deadline` (the `asyncio.timeout` a caller puts around a start in place of `asyncio.wait_for`, so the emitter can read `Timeout.expired()`; `connections/mint.py` bounds both its ready waits with it, the mint's and the grant validation's, and `agent_sdk/drivers/acp.py::run_kiro_native_commands` bounds its readiness-and-commands batch), or as the start failure that ended it: `auth_required`, `tool_gate_unroutable`, `scope_admission_timeout`, `sandbox_init_failed`, `delegate_launch_failed`, `windows_spawn_blocked` or `registration_rate_limited`. A cancel raised while a failure is being handled (its cleanup, its classification, the retry backoff) carries that failure as its `__context__` and keeps the failure's label. The kiro path (`_start_kiro_runtime`) applies the same rule and keeps `error`. The cancel is always re-raised. It also records `spawned` (bool — whether this call actually forked a new process). `get_recorder` is **lazily imported** inside the `finally` to break the `config.loader → acp.types → acp.client → metrics.provider → config.loader` import cycle, and the entire emit is wrapped in `try/except` so a telemetry failure can never break session startup.
 
 ### Session-start gate and tracked start ownership (`SessionStartGate`, `StartCollector`)
 
@@ -4080,7 +5536,10 @@ applies it.
   owner's own slot create, agent switch, project switch or tab-menu Reload; the
   focus resume prefetch, every other reload (the `session_reload` verb, a Bot's
   spec or harness change, the image repair) and any app-token request stay
-  BACKGROUND. Every messaging
+  BACKGROUND. (What a start does for a person once it runs is a separate
+  question with its own predicate, `mcp_start_wait.person_waits`: the focus
+  resume prefetch is a start a person is about to wait on without being a
+  FOREGROUND claim in any queue here.) Every messaging
   channel, for a message a person sent: each transport's `receive` sets
   `person_origin` on the inbound it dispatches, a message the gateway built
   itself (a nudge or monitor wake, built by `build_inbound`) does not, and the
@@ -4094,7 +5553,9 @@ applies it.
   (`dashboard/request_priority.owner_start_priority`, which reads
   `is_owner_dashboard_request`): the composer optimizer, Side Chat, Bot
   reply threads, Task Runner Refine and Plan, workflow authoring, Issue Radar's
-  AI routes (`_run_oneshot_model`), and the eager spawn a slot action arms. An
+  AI routes (`_run_oneshot_model`), an app's one-shot made for a request
+  (`ctx.turns.run_oneshot(on_behalf_of=)`, app-kit-platform.md § 32a), and the
+  eager spawn a slot action arms. An
   app token on its own slot is BACKGROUND there, because the person-only
   reserve is the one resource an app must not take from a person. STT
   endpointing, and the poisoned-conversation canary inside a person's turn,
@@ -4134,9 +5595,9 @@ applies it.
   on every turn while the identity store cannot be fingerprinted), the person's
   turn waits at the drain for every holder, background ones included. A fourth
   queue is not covered yet: with `mcp_gateway.stub_servers` configured, a stub's
-  `ensure_backend` waits in gatewayd's daemon-wide FIFO `SpawnGate` (#15830).
+  `ensure_backend` waits in gatewayd's daemon-wide FIFO `SpawnGate`.
   A warm-pool refill (`session.pool_size > 0`) waits for its BACKGROUND permit
-  with `_pool_fill_lock` released (#15857), so that lock's other waiters are not
+  with `_pool_fill_lock` released, so that lock's other waiters are not
   held behind foreground load. Known residual: `get_bg_session`
   (re)spawns the shared `_bg` runtime while holding `_bg_runtime_lock`, at the
   lock holder's priority: a FOREGROUND caller that arrives while a BACKGROUND
@@ -4367,10 +5828,12 @@ The `audit_source` constructor param of `AcpClient` (default `None`) tags a clie
 4. Shrinks further while the base64 payload still exceeds `MAX_IMAGE_B64_BYTES` (5 MiB), stopping at `MIN_IMAGE_EDGE_PX` (256 px)
 5. Base64-encodes the (possibly downscaled) bytes
 6. Appends an image content block with the content-derived `mimeType`
-7. Replaces the path in the text with `[image: filename.png]`
+7. Replaces the path in the text with `[image: filename.png]`; when the file sits directly in the data home's `uploads/` (a picture the person pasted), the marker keeps its absolute path after it (`[image: filename.png] /abs/uploads/<id>_filename.png`), so a conductor can hand the picture on to a worker by path. Both paths go through `validate_file_path` first, so a UNC host is never probed; a picture anywhere else keeps the bare marker
 8. Sends both text and image blocks in the `prompt` array
 
-**Only the user's own segment is upgraded** (`kiro_crew.prompt_segments`). A prompt is a `SegmentedPrompt`: a `str` whose value is the concatenation of `(source, text)` segments, where `user` is the turn's own text and `injected` is everything the assembly added (memory, lessons, a member's rules and notes, steering, replayed history, a ledger snapshot, a cron job's previous result, the blocks re-sent after a compaction). `build_prompt_blocks` builds extra blocks (an image today; a file, PDF or `resource_link` later goes through the same gate) only from text inside a `user` segment, and sends every `injected` segment as written: no path or rule in it is rewritten. The one edit made in every segment is the backslash before a typed `[image` marker, because an unescaped one reads to the model as a picture attached to this request. A plain `str` is one `user` segment, so a caller that has not moved to segments behaves as before. `ContextBuilder.build_message` returns the segmented prompt, with the measured user span as the `user` segment (or the whole turn part when the caller gave no range), so every channel that sends its result unchanged is covered; when nothing attributable was typed (an `@prompt` body or a quick-prompt expansion), the `user` segment runs from where the typed text stood to the end of the turn, so a prefixed envelope stays injected. The dashboard runner keeps `build_message`'s segments on the turn and re-applies them under its own prefixes, never sending a plain string once segments exist: if the sent tail no longer matches, the whole prompt is marked injected and nothing is upgraded. The subagent run keeps the builder's segments under its hook prefix with `prepend_injected`, marking only the added prefix injected (an empty prefix leaves the prompt object unchanged); initial sends and zero-activity resends reuse that segmented prompt. And the provider's essential-envelope dedup rewrites through `replace_in_injected`, which keeps the segments. A path written as literal text inside a `user` segment -- fenced or inline code, a 4-space-indented line, escaped `\![x](...)` markup -- attaches nothing (`image_refs.mask_literal_spans`, the view the replay scrubber reads too), and each `user` segment is judged on its own: injected text that ends inside a fence it never closes (a cancelled turn's partial answer, a Slack thread root) cannot pair with the user's next fence line and turn the picture between them into code.
+**Only the user's own segment is upgraded** (`kiro_crew.prompt_segments`). A prompt is a `SegmentedPrompt`: a `str` whose value is the concatenation of `(source, text)` segments, where `user` is the turn's own text and `injected` is everything the assembly added (memory, lessons, a member's rules and notes, steering, replayed history, a ledger snapshot, a cron job's previous result, the blocks re-sent after a compaction). `build_prompt_blocks` builds extra blocks (an image today; a file, PDF or `resource_link` later goes through the same gate) only from text inside a `user` segment, and sends every `injected` segment as written: no path or rule in it is rewritten. The one edit made in every segment is the backslash before a typed `[image` marker, because an unescaped one reads to the model as a picture attached to this request. A plain `str` is one `user` segment, so a caller that has not moved to segments behaves as before. `ContextBuilder.build_message` returns the segmented prompt, with the measured user span as the `user` segment (or the whole turn part when the caller gave no range), so every channel that sends its result unchanged is covered; when nothing attributable was typed (an `@prompt` body or a quick-prompt expansion), the `user` segment runs from where the typed text stood to the end of the turn, so a prefixed envelope stays injected. The dashboard runner keeps `build_message`'s segments on the turn and re-applies them under its own prefixes, never sending a plain string once segments exist: if the sent tail no longer matches, the whole prompt is marked injected and nothing is upgraded. The subagent run keeps the builder's segments under its hook prefix with `prepend_injected`, marking only the added prefix injected (an empty prefix leaves the prompt object unchanged); initial sends and zero-activity resends reuse that segmented prompt. And the provider's essential-envelope dedup rewrites through `replace_in_injected`, which keeps the segments. A path written as literal text inside a `user` segment -- fenced or inline code, a 4-space-indented line, escaped `\![x](...)` markup -- attaches nothing (`image_refs.mask_literal_spans`, the view the replay scrubber reads too), and each `user` segment is judged on its own: injected text that ends inside a fence it never closes (a cancelled turn's partial answer, a Slack thread root) cannot pair with the user's next fence line and turn the picture between them into code. A prompt the runtime writes itself is one `injected` segment, because it quotes model-written or hook-written text such as a stalled call's title: the timed-out continuation (`timed_out_call.build_timed_out_continuation`, which `stream_and_collect` and `continue_timed_out_calls` send unchanged), every prompt a sub-agent run sends after its assembled task (a stall nudge, a refused-turn resume, a Stop hook's reason, a continue), and a dashboard recovery turn whose queue entry holds runner-written text (`_turn_build_prompt`). A picture such a prompt names reaches the model as its path; a recovery that replays the person's own message is still theirs and attaches as before.
+
+**A heartbeat prompt or workflow follow-up in a dashboard chat is injected throughout.** These are turns the gateway starts with its own words: a heartbeat prompt delivered with `deliver:prompt:dashboard:<slot>`, the follow-up after a chat-launched workflow finishes, and a regenerate of either. Each runs with `_text_injected`, and the runner sends its whole prompt as one `injected` segment (`chat_runner._segment_user_span`), so a picture its text names reaches the model as its path. Started at once, the turn takes the mark from its producer; queued, from the entry's `TEXT_INJECTED_META_KEY`, which the durable queue keeps across a restart (where the entry loses its kind), a recovery requeue of the turn carries, and an edit that changes the text drops, since the edited words are the person's. The drain keeps the mark on the row it writes, so a regenerate of a prompt a restart handed back, which drains as a user row, is injected too; a send cannot set the mark itself (`RESERVED_ROW_META_KEYS`). When Resume would send a marked turn's text again after a `memory_unavailable` end (`turn_failures._unsent_resend`), the record keeps the mark, so the resend goes out as injected context too. Such a turn sends no picture of its own, so a path in its text does not stop the recovery that restarts a session whose retained image the backend can no longer process, unless the harness ran the text as a command, which goes out the way that harness chooses.
 
 **One prompt's own rules** (`build_prompt_blocks`). The marker lands only where the path grammar matched: a URL's own path or a longer path that merely contains the same characters is left alone (one pass over the grammar's match spans, never a whole-text replace), while a local path quoted as a URL query value (`?src=/tmp/a.png`) is a path to the grammar and is rewritten like any other; and the shared path grammar refuses a name that merely begins with a picture's path (`/var/a.png.backup`, `/var/a.png~`, `/var/a.png/other`), so neither this builder nor the replay scrubber treats it as a picture -- nothing is read, rewritten or scrubbed for it; a period followed by a capital letter is sentence punctuation (`/var/a.png.Then`), so the path ends there and the picture is attached. A second distinct file with the same basename in one message gets `[image: filename.png (2)]`, and so on, so every block's marker is unique within the prompt. The same bytes under two names are one block, marked at both places with the first name: the digest of the file's bytes is compared before any cap is consulted, so a duplicate of an attached picture past the cap maps to that picture's block instead of being dropped. A `[image: ...]` or `[image not attached: ...]` token the user typed, in any case, is escaped with a backslash, so only a marker this builder wrote reads as an attachment; the replay scrubber's own `[image not carried into this context]` is left as it is. A kept-out picture written as a markdown image (`![alt](path)`, `![alt](<path>)` or `![alt](path "title")`) gets its note after the closing parenthesis, so the link stays intact. A typed marker is escaped even when the agent takes no images, since the text still reaches the model. One prompt inlines at most `MAX_PROMPT_IMAGE_BLOCKS` (20) images and `MAX_PROMPT_IMAGE_B64_BYTES` (12 MiB) of base64; a picture past either cap stays a path in the text, followed by `[image not attached: prompt image limit]`, exactly as one over the per-image cap (or one that cannot be rendered within the size caps) is followed by `[image not attached: image size limit]`, so neither the user nor the model takes a dropped picture as seen (the notes speak about images, so only bytes that sniff as a raster earn one -- a text file named like a picture stays plain text, and so does an oversize picture reached through a hardlink, which the bounded sniff refuses to read); each is logged, the pictures past the block cap tallied into one line, and a picture past the block cap is read only to tell a duplicate from a new one, never decoded. The byte cap is half of the images' share (three quarters) of the smallest backend request-body ceiling measured so far -- 32 MiB, bracketed by a replayed request of 30.4 MB of base64 that was accepted and one of 33.8 MB that was refused as improperly formed; the count is where the backend's many-image dimension rule begins, and each replayed image costs about 1,600 tokens on every later turn. Both caps bound one prompt alone; what the conversation's replayed history carries in total is not measured here.
 
@@ -4410,6 +5873,8 @@ message of spaced fragments from every start before the tail guard refused it.
 
 This leverages kiro-cli's `promptCapabilities.image: true` capability. The LLM receives the image inline — no tool call needed.
 
+**Attached sheets** (`acp/sheet_digest.py`, off by default). With `dashboard.attachment_sheet_digest` on, `build_prompt_blocks` follows the user's text with a short digest of each CSV, TSV or workbook (`.xlsx`, `.xlsm`, `.xltx`, `.xltm`) it names that sits directly in the data home's `uploads/` folder (a file attached in dashboard chat): column names, an inferred type per column, a row count and the first `SAMPLE_ROWS` (3) rows. Each step is bounded: `MAX_READ_BYTES` (256 KiB) read per file, `MAX_COLUMNS` (20), `MAX_CELL_CHARS` (40), `MAX_FILES` (3) per prompt and `MAX_DIGEST_CHARS` (4000) per digest. A workbook larger than `MAX_WORKBOOK_BYTES` (8 MiB) is skipped; a smaller one is read through `workbook_rows.read_workbook_rows`, which refuses an archive past `WORKBOOK_MAX_MEMBERS` (1024) members or `WORKBOOK_MAX_EXPANDED_BYTES` (64 MiB) expanded, keeps at most `MAX_READ_BYTES` characters and stops at `WORKBOOK_WALL_SECS` (5 s). It gives one block per sheet, split where each sheet begins, for the first `MAX_SHEETS` (5) sheets, then a line counting the sheets not shown; when the walk stops early only the sheet it stopped in shows a floor, and the count of sheets not shown is a floor too. A path may end a sentence: a trailing `.`, `:`, `!` or `?` is dropped with the wrapping quotes and brackets. A `.csv` is read with `;` when its first non-blank record, read with comma rules, has a single field (a comma inside a quoted field does not count) and, read with `;` and the same quote rules, every non-blank record among the first `MAX_TYPED_ROWS` + 1 has the same number of cells, at least two (`_csv_delimiter`; when only part of the file was read and the read stopped inside a quoted field, the last record is cut short and is left out of this check); every other `.csv` is read with `,` and a `.tsv` with a tab. Every count comes from the file text as written; the column names, types and sample cells come from the same text after `redact_exfiltration_urls` and `redact_credentials`, so a secret in a cell never reaches the prompt. When redaction moves a row or cell break (a key spread over lines), in a CSV, TSV or workbook sheet, the block gives only the row and column counts and a note that the names, types and samples are left out. The digest's typed markers are escaped like the rest of the text. The setting is read per prompt (`digest_enabled`, false on any failure), so a change takes effect on the next message. Off, the agent gets the path alone.
+
 **Text-only turns.** Every prompt entry point (`LLMProvider.stream`, the handle's `prompt`, the direct client's `stream_events`) takes a keyword-only `allow_image` (default `True`) and forwards it down to `build_prompt_blocks`. `False` builds the blocks with `allow_image=False`, whatever the agent advertises: no path in the message is read or inlined, and it stays in the text. `llm_helpers.stream_and_collect` (and `stream_and_collect_json`) forward the same keyword to every attempt. `run_bg_oneliner` sends every background one-liner this way, and the history consolidator every turn it sends, because its prompt is text about a session and any path in it is quoted history (see the history-scrub section of [session](session.md)). The default call shape is unchanged for every other caller.
 
 The suffix selects only which paths are candidates. `messaging.raster.sniff_raster_mime` derives the wire media type from the file content, and Pillow verifies the complete container when available. A real image with a misleading name is still inlined with truthful metadata; non-raster, unsupported, or truncated content fails closed and remains a path that a tool-capable agent can inspect.
@@ -4425,7 +5890,7 @@ The suffix selects only which paths are candidates. `messaging.raster.sniff_rast
 
 `summarize_prompt_structure(blocks)` in `acp/prompt_blocks.py` returns a **purely structural** summary of the outbound `session/prompt` block list — total block count, a count per block `type` (`text` / `image` / `tool_use` / `tool_result` / `other`), the number of empty (blank/whitespace-only) text blocks, the `tool_use` vs `tool_result` counts (so a pairing imbalance is visible), and `total_bytes` (the serialized `json.dumps` size, or `-1` if the content will not serialize). `AcpSessionHandle.prompt` logs this summary once per turn build at **DEBUG** (the level this module reserves for per-turn diagnostics), tagged with the `sessionId`.
 
-The summary carries **no message content** — only counts, types, and sizes — which is a hard requirement (issue #6022): the kiro-cli data dir is fenced precisely because it holds SSO tokens, so the diagnostics must never record block text, image bytes, or tool arguments. This lets an operator tell a stale/invalid model id apart from a structurally malformed payload the next time a turn is rejected as `Improperly formed request` (see the `_RE_MALFORMED_REQUEST` classifier), without ever exposing what the turn contained. The helper is defensive by contract: it never raises into the live prompt path (a malformed block list yields a partial/minimal summary), so a diagnostics failure can never break a turn.
+The summary carries **no message content** — only counts, types, and sizes — which is a hard requirement: the kiro-cli data dir is fenced precisely because it holds SSO tokens, so the diagnostics must never record block text, image bytes, or tool arguments. This lets an operator tell a stale/invalid model id apart from a structurally malformed payload the next time a turn is rejected as `Improperly formed request` (see the `_RE_MALFORMED_REQUEST` classifier), without ever exposing what the turn contained. The helper is defensive by contract: it never raises into the live prompt path (a malformed block list yields a partial/minimal summary), so a diagnostics failure can never break a turn.
 
 ### Opt-in wire recording of what was sent (`acp/_frame_record.py`)
 
@@ -4452,7 +5917,14 @@ count or the bare fact.
 - **Pre-turn stale drain.** The drain empties the session queue of frames left by
   an abandoned turn (see the cancel-unacked / stale / tool-stall / timeout paths,
   which synthesize a terminal and return while the real kiro-cli turn keeps
-  emitting). A consumer that leaves before the turn's terminal (a caller timeout, a
+  emitting). The cancel-unacked terminal also marks its turn
+  (`cancel_went_unacked`, cleared by the next turn's reset). A turn that ended on
+  it is never an ack: `AcpSessionProvider.cancel` reports it as `"timeout"`, and the
+  client-compat `AcpSessionProvider.wait_turn_done` returns
+  `STOP_REASON_CANCEL_UNACKED` (not the `end_turn` it maps the other synthesized
+  terminals to), which `AcpProvider.cancel` reads as `"timeout"`. The agent did not
+  answer the cancel, so a Stop that waited on it escalates (session.md "Stop
+  Orchestration", step 4). A consumer that leaves before the turn's terminal (a caller timeout, a
   cancelled task, or a closed stream raises `CancelledError`/`GeneratorExit` before
   any terminal is yielded) synthesizes no terminal: the handle records that prompt's
   request id (`_abandoned_prompt_id`), and the next prompt first calls
@@ -4463,7 +5935,15 @@ count or the bare fact.
   clears only once the answer arrives or the grace ends, so a turn cancelled while it
   waits, or one that fails to send the cancel, leaves the id set and the next turn
   closes the abandoned turn again. Permission REQUESTS are answered rather than dropped; everything else
-  is discarded. The drain counts the discarded frames, classifies each one, and emits **one** WARNING per turn — one
+  is discarded. Between-turn state notifications are counted apart
+  (`_is_between_turn_state`), by an allowlist measured on KAS: a notification
+  `classify_notification` skips (for example a backend's own MCP status, tool
+  list or sessions report), which no turn reads either, a standard `session/update` of
+  kind `available_commands_update` or `config_option_update`, and a KAS
+  `session_info_update` whose `_meta.kiro.kind` is `context_usage` or
+  `display_error`. KAS sends them after every `session/new` answer and after each
+  prompt's answer, so they get one DEBUG count per turn and never the WARNING.
+  Every frame the allowlist does not name keeps the WARNING, whatever carries it. The drain counts every other discarded frame, classifies each one, and emits **one** WARNING per turn — one
   line regardless of how many frames drained, so a burst cannot flood the log.
   The classification is structural: a JSON-RPC response (`method` is `None`, `id`
   set) whose result carries a non-empty string `stopReason` is by construction
@@ -4530,6 +6010,37 @@ handshake: it issues `session/load` directly under the original sessionId and
 registers the session queue **after** the load response so replayed transcript
 frames are dropped rather than counted against the current turn.
 
+**Re-sent catalogs share one copy.** A KAS engine re-sends a session's whole MCP
+status and its whole `configOptions` whenever something changes, idle sessions
+included, and an idle session holds those frames on its queue until its next
+turn. Before a frame is queued, `RepeatedPayloads.share` (`acp/frame_payload_sharing.py`)
+replaces each server's `tools`, `prompts`, `resources` and `resourceTemplates`
+list, and an update's `configOptions`, with an equal list the runtime already
+holds (by server name for the catalogs). Every frame, its order and the queue's
+length stay as the engine sent them, and every value a reader compares is
+equal, so no reader can tell; none writes to these lists. At most
+`MAX_SERVERS` server names are held.
+
+**A parked queue keeps one of each re-sent state.** A session's queue is a
+`SessionFrameQueue` (`acp/session_frame_queue.py`) with a `parked` flag. It is
+born unparked; `create_session` and `load_session` park it once their readiness
+wait or init drain has returned, and `mark_turn_active` unparks it for the
+length of a turn. On a parked queue the reader loop calls
+`drop_superseded_if_parked` right before it queues a frame, with no await
+between the check and the frame landing, so a turn that begins sees the queue
+only after both: a new
+`config_option_update` removes the unread one before it,
+and a new `_kiro/mcp/status` removes the nearest unread status before it when
+the two agree on everything except each server's `tools`, `prompts`, `resources`
+and `resourceTemplates`. A nearest status that differs is a state the reader
+must still pass through, so it and everything older stay. The search stops at
+the first frame of any other kind, so no frame moves past another. Only the pre-turn drain reads a parked queue, and
+it feeds status frames to the sign-in tracker, which reads only the fields the
+comparison keeps, and absorbs no options; the MCP report already folded each
+frame on arrival. So an idle session's queue stays bounded however long it
+idles, and a turn or a start, which count frames by queue length, never sees a
+frame leave.
+
 They share the stdio framing (`acp/transport_framing.py`), the error taxonomy
 (`acp/transport_errors.py`), the model catalog (`acp/runtime_models.py`) and
 process-tree inspection (`acp/runtime_process_tree.py`) the same way.
@@ -4537,7 +6048,7 @@ process-tree inspection (`acp/runtime_process_tree.py`) the same way.
 **The runtime tracks its descendants, not just its root.** `spawn()` registers
 the launcher PID it created, which on a sandboxed host is two forks above the
 process that holds the memory. `_snapshot_descendants()` records the rest into
-`kiro_pids.txt` — after the initialize handshake, and at the end of every
+`kiro_pids.txt` — after the initialize handshake, and after every
 `_finish_create_session()` and `load_session()` — and keeps the same
 `(start_id, basename)` record shape in `self._child_pids` that
 `session_pid._provider_descendant_records` verifies a pid's identity against.
@@ -4547,17 +6058,37 @@ grandchild's exit, so a record is only ever as good as the last look. The pass
 is serialized per runtime, brackets itself with the root's own start identity,
 and writes only identities it captured under confirmation: see
 [session](session.md) for why writing a freshly read one is a kill-a-stranger
-bug rather than a refresh. Each of
-the three call sites runs under a cleanup guard, because the scan is reached
-with a runtime already `_initialized` or a session already live in the shared
-process: a cancellation inside it must tear that down, not abandon it. No call
-site waits for a tree to appear. The spawn's scan ends the handshake a caller is
-waiting on, so when it sees no descendant it returns at once and leaves one
-more look to a task of its own (`_rescan_descendants_later`,
-`_DESCENDANT_RESCAN_DELAY` later): an ordinary pass, serialized and
-identity-bracketed like the rest, which the kill cancels. Where the walk cannot
-see a descendant (`walk_observes_descendants()` is false: Windows) the scan is
-a no-op: nothing is read, and no retry is scheduled. That in-memory snapshot is the half the
+bug rather than a refresh. None of
+the three call sites waits for the pass: each hands it to a task of its own
+(`_record_tree_in_background`), because the spawn ends the handshake a person
+is waiting on and a session start ends right before their first prompt, and
+neither has any use for the record. Its users are the kills, so each waits
+for every pass still running before it acts (`wait_tree_recorded`): the
+runtime's own `_kill_inner` before it signals the root, and
+`refresh_process_tree` (the pre-teardown and turn-end pass, which takes a kill
+handle from the record) before its own walk. The record is the same
+identity data the start used to write in line, and it is written before
+anything signals by it; a waiter cancelled while it waits leaves the pass
+running, so the record still lands for the orphan sweep. No pass runs inside a
+start, so a cancelled start cannot cut one short. Both waits are bounded.
+`refresh_process_tree` runs inside the 3 s `TREE_REFRESH_TIMEOUT` of its
+callers. `_kill_inner` waits at most `_KILL_TREE_WAIT_SECS` (3 s): each `pgrep`
+and `ps` call of a walk carries a 2 s timeout, but a pass makes about three
+calls per process, so a hung walk has no useful bound of its own. A pass still
+running at the bound is cancelled, and the kill acts on the record the earlier
+passes wrote, as a kill that came before the pass did: the root's group is
+signalled and only recorded escapees are retained, with every identity check
+unchanged.
+On macOS the walk starts a `pgrep` per process and a `ps` per pid: 352 ms
+with no servers and 954 ms with 64 at a session start. No call site waits for a tree to appear. The spawn's pass
+leaves one more look to a task of its own when it sees no descendant
+(`_rescan_descendants_later`, `_DESCENDANT_RESCAN_DELAY` later): an ordinary
+pass, serialized and identity-bracketed like the rest, which the kill cancels.
+Where the walk cannot
+see a descendant (`walk_observes_descendants()` is false: Windows) the runtime's
+pass walks `platform_compat.attributed_descendants` from the root's spawn
+identity instead, and no retry is scheduled; the client's scans record nothing
+there. That in-memory snapshot is the half the
 teardown sweep falls back on when the root cannot be walked: a walk enumerates
 descendants FROM the root, so a root that exits first leaves its subtree
 reparented to init and unreachable. Teardown prunes by descendant liveness and
@@ -4570,10 +6101,10 @@ kiro-cli launches every stdio MCP server as the leader of a group of its own. Th
 descendant scan above runs only after a successful start, so a runtime that failed
 before it had recorded nothing and its MCP servers outlived it untracked. The
 failed-start arm of `AcpRuntime._spawn_admitted` therefore scans the tree first
-(`_record_tree_before_failed_start_kill`, while the root still links it; POSIX
-only), kills
+(`_record_tree_before_failed_start_kill`, while the root still links it), kills
 the group, then `_kill_failed_start_escapees` SIGKILLs each recorded descendant
-whose identity still matches the scan and prunes the confirmed-dead entries; a
+whose identity still matches the scan (on Windows the drain has already ended the
+tree, so only the prune runs) and prunes the confirmed-dead entries; a
 survivor keeps its entry for the orphan sweep. The whole cleanup (stderr settle,
 scan, kill, reap) runs as one task, `_failed_start_cleanup`, that the guard only
 waits on behind `asyncio.shield`. A cancel of the spawning task, which ordinary
@@ -4631,6 +6162,23 @@ is deliberately three-valued: only a read that happened and disagreed may
 describe the root as no longer ours, while an unrecorded or unreadable identity
 refuses just as firmly but reports itself as unmeasured.
 
+**A root that dies at once does not end the kill for its group.** The Linux
+sandbox launcher forks the agent into the root's own process group and waits for
+it under the default `SIGTERM` disposition, so the group's `SIGTERM` ends the
+launcher at once. The root's `wait()` then returns when the agent's exit closes
+the root's pipes, while the agent is still in the group: exiting, or a zombie
+the init it was reparented to has not reaped. So when the root's identity held
+at the `SIGTERM` and the root exited inside the grace, `_kill_inner` waits for
+the group to empty (`runtime_tree_kill._wait_for_group_exit`, polling
+`platform_compat.pgroup_exists`) for the rest of the same `_KILL_TERM_TIMEOUT`
+grace before it prunes the descendants. Without the wait the prune retains the
+agent as a survivor and a sub-agent reset's survivor check force-kills it with
+the reason `graceful reset hung`. The root's number cannot be reissued while its
+group has a member, so the probe reads this runtime's group. The wait sends no
+signal, and a member still there when the grace ends is left to the survivor
+tracking. Pinned by
+`test_acp_runtime_kill.py::test_kill_waits_for_the_group_a_root_that_dies_at_once_leaves`.
+
 **What no signal reached still reads EOF.** Once its signal ladder has run,
 whatever that reached, the POSIX kill releases the gateway's write end of the
 root's stdin before it drops the handle (`runtime_tree_kill._release_stdin`). A
@@ -4669,11 +6217,11 @@ and the manual-handling state an unbounded tree lands in, are owned by
 
 `AcpClient._kill_process` keeps the same reaped-root window **on POSIX**, and
 there it is known and
-deferred, not closed here. The client holds no spawn of its own and therefore no
-`KIROCREW_SPAWN_INSTANCE`, so the vouched group path refuses for it by
-construction; reaching its tree needs the client to mint and carry an
-incarnation token at spawn time, which is a change to the client's own spawn
-path. What it has instead is the descendant snapshot it takes at spawn, which
+deferred, not closed here. The client now mints its `process_instance` before
+launch and writes it to the child as `KIROCREW_SPAWN_INSTANCE`, which is the
+spawn-path half of reaching its tree; `_kill_process` does not yet pass that
+token to the vouched group path, so the path still refuses for a client root
+and the window stays open until it does. What it has instead is the descendant snapshot it takes at spawn, which
 covers every client root that dies after its first scan; the uncovered case is a
 client root that dies before it, and the cost there is the same bounded leak the
 orphan sweep reports. On Windows the client needs neither the token nor the scan:
@@ -4696,7 +6244,7 @@ kiro-cli's ACP relay (`build_kas_argv` in `acp/kas_transport.py`), which forward
 unrelated NDJSON frames byte-for-byte. Without a vault identity the relay runs
 with `--auth-method cli`, consumes `_kiro/auth/getAccessToken` itself and resolves
 tokens from kiro-cli's own store, so Crew never sees that frame. With a vault
-identity the flag is omitted and Crew answers `_kiro/auth/getAccessToken` from
+identity the relay runs with `--auth-method client` (omitted on a kiro-cli below `KAS_AUTH_CLIENT_MIN_KIRO_CLI`, which reads no flag as client-owned) and Crew answers `_kiro/auth/getAccessToken` from
 the vault (`_answer_get_access_token`); [kas-auth.md](kas-auth.md) owns that
 contract. For the relay-owned case, one consequence is
 recorded in KAS's auth declaration and reaches callers as
@@ -4710,10 +6258,10 @@ engaged for this backend and KAS is excluded from
 
 **KAS bundle route: the same harness, no kiro-cli.** `agent.kas_bundle = true`
 makes `KasHarness.resolve_spawn` spawn the engine from Kiro Crew's OWN install
-instead of kiro-cli's relay. Unset, it is on in a Nightly build and off in every
-other build (`config.loader_document.kas_bundle_build_default`, read from the
-build's own `_build_info.BUILD_CHANNEL` stamp, never the update-channel file;
-see config.md's omitted-key departures); a saved value always wins. `kirocrew kas install` (`cli_kas.py` →
+instead of kiro-cli's relay. Unset, a packaged build prefers it (rule 1b in the
+route paragraph below, `acp/kas_build_default`, read from the build's own
+distribution stamp, never the update-channel file; see config.md's omitted-key
+departures); a saved value always wins. `kirocrew kas install` (`cli_kas.py` →
 `acp/kas_bundle.py`) fetches the pinned version's manifest from `agent.kas_bundle_url`
 (`<base>/kas/<version>/manifest.json`; there is no "current" pointer, because the
 release's pin is the only version anything asks for), picks this
@@ -4729,23 +6277,62 @@ update's refresh included) runs the same sweep when the version is already there
 and no install runs: an install ended from outside (the refresh's hard-stop
 `os._exit`, the update's 900 s kill) runs no cleanup and left it. A younger tree,
 a link or junction at a listed name, and a `.staging-retired-*` or
-`.staging-lipo-*` tree are kept, and a sweep failure is logged, never fatal. On a Linux
-host whose glibc is below the official Node floor (2.28; Amazon Linux 2 ships
-2.26) the install refuses up front, before any download, naming the found glibc,
-the minimum, and that the bundled Node needs glibc 2.28 while Amazon Linux 2-era
-hosts (glibc below 2.27) also lack the glibc 2.27 the engine's native onnxruntime
-library needs (the glibc reader and floor are `constants._host_glibc_version` /
-`_OFFICIAL_NODE_GLIBC_FLOOR`, the same ones doctor's Node remedy uses); nothing is
-published. The gateway's install (`install_pinned`) runs the same local host checks
+`.staging-lipo-*` tree are kept, and a sweep failure is logged, never fatal. `kirocrew kas
+remove --version V` (`remove_version`) is whole-or-nothing the same way: it renames the
+version to a hidden `.staging-retired-*` sibling first, which Windows refuses while a
+session holds a file inside open, so a held engine stays installed and usable (exit 1
+naming the version) and a delete of the renamed tree that then fails leaves a hidden
+folder, never a half-engine at the version's name. Removing every version still
+deletes in place. On a Linux
+host whose glibc is below the release's floor for its architecture the install
+refuses up front, before any download, naming the found glibc, the minimum, the
+Node key and why; nothing is published. There are two pins, one engine release:
+`KAS_PIN_VERSION` (nodejs.org Node and the npm onnxruntime, floor 2.28) and
+`KAS_PIN_AL2_VERSION` (`KAS_PIN_VERSION` plus `-al2.2`: the same engine and Node
+release republished with the Amazon Linux 2 builds from `packaging/kas-al2/` on
+linux-x64 and linux-arm64, floor 2.26). `kas_pin.host_pin_version()` picks the AL2 pin only on a
+Linux host whose glibc reads below 2.28 and whose Node key the AL2 pin lists in
+`KAS_PIN_GLIBC_FLOORS` below 2.28 (linux-x64 and linux-arm64, from the
+`-al2.2` republish that added the arm64 builds; `-al2.<n>` is the republish
+revision, since a published version is never overwritten); every other host
+(macOS, Windows, Linux at 2.28+ or with an unreadable glibc) gets
+`KAS_PIN_VERSION`.
+It is read on every call, so a host that moves to glibc 2.28+ installs the normal
+pin on its next install check, and one that stays at 2.28+ never picks the AL2 pin.
+`pinned_version()` is `KIROCREW_KAS_VERSION` when set, else that host pin, and every
+"is this the pin?" check (`install_pinned`, `kirocrew kas install`/`status`, the
+startup and spawn installs, doctor, the dashboard card, diagnostics) compares
+against `host_pin_version()`. The floor (`kas_bundle._glibc_floor`) is
+`kas_pin.KAS_PIN_GLIBC_FLOORS[<version>][<node key>]` for either pin and the
+official nodejs.org floor (`constants._OFFICIAL_NODE_GLIBC_FLOOR`, 2.28, the one
+doctor's Node remedy also uses) for any other version or key, so `--unpinned`,
+`--from` and the override are held to 2.28. A pin's floor moves only in the
+commit that moves that pin.
+The glibc reader is `constants._host_glibc_version`. The gateway's install (`install_pinned`) runs the same local host checks
 (the glibc floor and the OS and architecture keys) before it fetches the manifest, so
 the refusal names its cause on an offline host too and a spawn that asks again makes
 no network round trip. Which
-version runs is the release's pin, not a file on disk: `acp/kas_pin.py` holds
+version runs is the host's pin, not a file on disk: `acp/kas_pin.py` holds
 `KAS_PIN_VERSION` and `KAS_PIN_MANIFEST_SHA256` (the sha256 of that version's
-published `manifest.json`, which in turn pins every artifact), `kirocrew kas
+published `manifest.json`, which in turn pins every artifact), and
+`KAS_PIN_AL2_MANIFEST_SHA256` for the AL2 pin (`KAS_PIN_MANIFESTS` maps each pin to
+its digest). The desktop, Docker and platform-wheel builds stage `KAS_PIN_VERSION`:
+they target glibc 2.28+. The version is
+an engine release, optionally followed by `-node<N>` when the same engine build
+is republished with a different bundled Node runtime (a Node security fix is
+never an overwrite of a published `kas/<version>/` key); `KAS_PIN_ENGINE_RELEASE`
+is the part before the suffix, and anything comparing engine versions reads that,
+never the directory name. `kirocrew kas
 install` installs exactly that and refuses a manifest whose bytes do not hash to
 the pin, and `installed_bundle()` looks up exactly that version's directory --
-under the data home's `engines/kas` first, then under the desktop app's staged
+first inside the installed package (`kas_bundle.packaged_kas_root()`,
+`kiro_crew/_kas_engine/<pin>/`, which only a platform wheel carries:
+`scripts/kas_platform_wheel.py`, #39623; `InstalledKasBundle.packaged` says it
+answered, and `install_pinned` and `kirocrew kas install` then download nothing;
+the directory is inside the package, so the install-tree seal already makes it
+read-only for every sandboxed child, and an update or rollback that swaps the
+package swaps the engine with it; a version override is never the packaged pin,
+so it resolves below), then under the data home's `engines/kas`, then under the desktop app's staged
 copy when the Electron shell exported one (`KIROCREW_BUNDLED_KAS_DIR`, set by
 `gateway-env.js` only when the build staged the pin for this architecture,
 without running it at boot; `packaging/build-desktop.sh`, `BUNDLE_KAS`), or that
@@ -4768,7 +6355,24 @@ the KAS build's `.tar.zst` engine tarballs in, recompressed to `.tar.xz` (same t
 bytes; CPython 3.12 reads xz with the standard library and zstd with nothing, and
 stock macOS and Windows carry no `zstd` executable), official Node builds from
 nodejs.org verified against that release's `SHASUMS256.txt`, manifest out,
-optional `aws s3 cp`. The installer still accepts a `.tar.zst` manifest entry
+`provenance.json` beside it (each engine tarball's upstream sha256, each Node
+build's source, any overlay; the installer never reads it), and an optional
+upload (`--s3` with `--cdn-base`): one `aws s3api put-object --if-none-match '*'`
+per file, so a published object is never replaced. A 412 passes only when the
+bytes `--cdn-base` serves at that key match this run's; different bytes stop the
+upload and ask for a new `--version`.
+For an Amazon Linux 2 release, inputs per Linux architecture (`x64`, `arm64`),
+each pinned by a caller-given sha256, replace that architecture's pieces only:
+`--node-linux-<arch>` publishes a local Node tarball under nodejs.org's name
+(refused unless its one top directory is `node-v<N>-linux-<arch>/`, it carries
+`bin/node`, and that binary prints exactly `v<N>`, checked on a publishing host
+of that architecture), and `--onnx-overlay-linux-<arch>` re-packs that engine
+tarball after its upstream sha256 check with the overlay's files swapped in under
+`onnxruntime-node/bin/napi-v3/linux/<arch>/` (names, modes, owners and mtimes
+kept, a file stays a file and a symlink a symlink, every overlay name must
+replace something). The x64 overlay's sha256 flag is `--onnx-overlay-sha256`,
+the arm64 one's `--onnx-overlay-linux-arm64-sha256`. An overlaid tarball is then
+no longer the same tar bytes as the build's; every other platform still is. The installer still accepts a `.tar.zst` manifest entry
 (stdlib on 3.14+, the `zstandard` package, or a `zstd` executable) for a
 locally built bundle handed to `--from`. The harness reads the flag off the loop and, when
 on (or when the route below is chosen automatically), resolves
@@ -4781,11 +6385,43 @@ and a failed install is an `AcpRuntimeError` naming the route, the cause and
 the next attempt finds the same host -- never a fallback to the relay, because a relay spawn
 after a bundle failure would make a bundle problem look like a kiro-cli one. The argv is `build_kas_bundle_argv`:
 `node --experimental-wasm-modules <acp-server.js> --transport=stdio
---auth=acp-callback`, byte-for-byte what kiro-cli's relay builds for the engine
-minus kiro-cli. There is no `--auth-method` on this route, so the plan carries
-`host_auth=True` unconditionally: Crew's vault is the only credential
+--auth=acp-callback --cloud-config-endpoint=<bff>`. The shared builder resolves
+`<bff>` from the launch environment for both the harness and diagnostic argv.
+`KIRO_AUTH_PORTAL_URL` selects gamma or beta when its trimmed, trailing-slash-free
+value is that stage's exact HTTPS portal; every other portal selects production.
+`CLOUD_CONFIG_ENDPOINT` overrides that default only for HTTPS on `app.kiro.dev`,
+`gamma.app.kiro.dev` or `beta.app.kiro.dev`, or HTTP(S) on `localhost`,
+`127.0.0.1` or `::1` for local fixtures. Blank values use the stage default.
+Untrusted hosts, malformed URLs, userinfo, backslashes and control characters
+produce a value-free warning and use the stage default. The bundle's environment
+repair removes `CLOUD_CONFIG_ENDPOINT` after inherited and `agent.env` layers
+merge, so the validated explicit argument is the only process-level source.
+KAS uses the signed-in profile for regional routing. The endpoint enables its
+per-user native memory resolution and cloud configuration machinery; account
+and organization consent still govern synchronization, and Crew's session
+memory policy is unchanged. There is no `--auth-method` on this route, so the plan carries
+`host_auth=True`: Crew's vault is the only credential
 ([kas-auth.md](kas-auth.md)), and an empty vault surfaces as the engine's own
 "not signed in" prompt failure, which maps to a sign-in prompt as on the relay.
+From engine 3.4 that failure is `-32000` "Sign in to Kiro to send a prompt." with
+`data.errorType` `SignInRequiredError` and no expiry wording; `_RE_SESSION_EXPIRED`
+matches that type name, so the row is tagged `auth_required` and its card offers
+Sign in rather than Resume.
+One exception is machine mode (`agent_sdk/kas_machine.py`): with the
+`crew_client` preview on and `agent.kas_auth` `machine`, `with_engine_args`
+replaces `--auth=acp-callback` with `--auth=machine --token-path=<file>
+--endpoint=<url> --control-plane-endpoint=<url> --region=<region>`, the plan
+carries `host_auth=False` and `machine_auth`, and the engine reads the token file
+itself; Crew only checks the path with `access(2)` and `stat(2)`. The engine's
+environment loses Crew's API key and every name in `agent.kas_machine_env_drop`.
+A missing cell or token file refuses the spawn before any install
+(`machine_cell_missing`, `machine_token_missing`), and machine mode runs on
+`agent.kas_bundle` only (`machine_route_not_bundle`). The dashboard's KAS sign-in
+prompts (`chat_needs_sign_in`, the Agent Harness line's `bots_need_sign_in`) are not
+raised in machine mode (`kas_route.bundle_route_lacks_sign_in`, `crew_sign_in_lapsed`).
+The other is the opt-in `agent.kas_api_key_sign_in` with machine mode off, an empty
+vault and `KIRO_API_KEY` set: that plan carries `host_auth=False`, so the launch hands
+the engine the key as for a cli-owned relay ([kas-auth.md](kas-auth.md)).
 The spawn is labelled `kas-bundle` (a Node program names no engine). Every seam
 after the spawn is unchanged — measured: `initialize`, the
 `_kiro/auth/getAccessToken` callback answered from the vault, and the
@@ -4795,7 +6431,7 @@ under `<data home>/engines/kas` or the desktop app's staged copy
 the engine-version gate: that engine keeps its `tools` array fixed when a
 deferred tool loads (measured on 0.66.33 with thinking models), so every Crew
 server defers and only an operator's ambient `ASBX_KIRO_MANDATORY_MCPS` is
-passed. The relay keeps `pin_mandatory_mcps_env`. The `engines` leaf is `READONLY` in every sandbox mode and on the
+passed. The relay keeps `pin_mandatory_mcps_env`, whose gate reads the version of the file the spawn runs: the pinned install's and an absolute `KIROCREW_KIRO_BIN`'s inside the sandbox at the configured tier (`kiro_cli_version_at`, through `kiro_cli._sandboxed_probe`), and a kiro-cli found only through `PATH` inside the strict one (`kiro_cli_path_probe`: `kiro_prerequisite._run_process` in strict mode with `require_crew_sandbox`, in the background, never waited for; the table is in [mcp](../../architecture/mcp.md#what-belongs-in-kirocrew-core-and-what-does-not)). The `engines` leaf is `READONLY` in every sandbox mode and on the
 file-tool floor ([security.md](security.md)): a sandboxed KAS process reads and
 executes its engine, and nothing in a sandbox rewrites the code the next session
 runs. `kirocrew doctor` reports the route when selected (`_report_kas_bundle`:
@@ -4820,7 +6456,11 @@ the unit of install) and the gateway's boot-time outdated-kiro-cli
 warning (skipped) all agree on when kiro-cli is not part of the installation, and all keep their
 relay-route behaviour byte for byte when the predicate is false.
 `kas_bundle_route()`'s route half is `kas_bundle.kas_spawn_takes_bundle(agent)`,
-the one spelling over a loaded `agent` section. The sign-in owner
+the one spelling over a loaded `agent` section. Its optional `pin` (a session's
+stored Bot pin, `crewmate_harness.route_pin`) reaches `resolve_kas_route(pin=...)`,
+so rule 2 is judged on that pin as the spawn judges it; the turn-start readiness
+gate (`dashboard/kiro_readiness._kas_bundle_turn_sync`) applies the same two halves
+inline, so one `kas_route(pin)` read also answers the relay's `crew_auth`. The sign-in owner
 (`auth.whoami.agent_owns_sign_in`) reads it behind the backend half and the vault;
 the install probe and spec `permissions` gate (`backend_install._kas_bundle_route`)
 and a `?backend=kas` model list (`crewmate_harness.models_route`) read it bare,
@@ -4834,7 +6474,37 @@ selected it, and `resolve_spawn` decides the automatic half itself. Pinned by
 Choosing KAS means Kiro Crew's own engine and Kiro Crew's own sign-in. The
 route is `acp/kas_route.py`, one rule read by the harness and, through
 `agent_sdk.kas_bundle.kas_route()`, by every reader that describes a spawn:
-(1) `agent.kas_bundle` on is the bundle route; (2) a stored Kiro CLI pick is
+(1) `agent.kas_bundle` on is the bundle route; (1b) `agent.kas_bundle` unset
+in a packaged build (`acp/kas_build_default.kas_bundle_preferred_by_build`: a
+`beacon.baked_distribution()` stamp other than `source`, on a host
+`host_unsupported_reason()` clears) is the bundle route once Kiro Crew's own
+sign-in is usable, or the engine already ran on the host, and the route is open
+to the switch (no `KIROCREW_KIRO_BIN`, no stored Kiro CLI pick, no first-switch
+or sharing-preview failure cooling down), reason `build_default`
+(`kas_route.build_default_selects_bundle`). kiro-cli's sign-in is never copied:
+a host signed in only to kiro-cli keeps the relay, and the dashboard asks the
+owner to sign in once (`crew_sign_in_moves_to_bundle`, `GET /api/kas-bundle`
+`sign_in_moves_to_engine`, the chat's `KiroSignInPrompt`). A saved
+`agent.kas_bundle` of either value turns the rule off. Two kinds of host,
+told apart by the marker `kas/engine-ran` (written by the gateway after the first
+engine start that succeeded, `remember_engine_ran`, inside the sign-in store's
+`kas` directory, which every sandbox mode masks and the file tools refuse, so
+sandboxed code cannot choose the host's kind; a linked `kas` directory is not
+trusted, and the data-home-root `kas_engine_ran` an older build wrote is ignored,
+so such a host counts as a first switch until its next engine start): on a FIRST SWITCH (the
+default moved the host and the engine never ran there) a start that cannot build
+its plan (`kas_build_default.build_default_plan`) or whose engine dies or leaves
+`initialize` unanswered (`runtime_spawn_entry._fell_back_from_preview_bundle`)
+runs that chat on kiro-cli once, says so in a notice row
+(`ENGINE_FALLBACK_NOTICE`, `LLMProvider.engine_fallback_notice`), and keeps new
+chats on kiro-cli for `FIRST_SWITCH_COOLDOWN_SECS`, each spawn the cooldown alone
+keeps there carrying the same notice (a chat may land on a later spawn than the
+one that failed, such as a pre-started session); a host ALREADY ON THE ENGINE
+(the marker, a saved `true`, or no usable relay) is fixed in place: the engine
+start is tried `ENGINE_RETRIES` more times `ENGINE_RETRY_DELAY_SECS` apart
+(`runtime_spawn_entry._spawn_retrying_engine_in_place`), then fails with the
+plain `ENGINE_DID_NOT_START` and the chat's own Resume, the cause in the log
+only, and kiro-cli is never offered; (2) a stored Kiro CLI pick is
 the relay, because it runs on KAS only where kiro-cli itself offers v3
 ([2026-10-28](../../decisions/2026-10-28-a-kiro-cli-choice-runs-on-kas.md)):
 the session's own Bot pin (`agents.<name>.acp_backend == "kiro"`) when it has
@@ -4853,8 +6523,10 @@ describes the installation rather than one spawn, reads the global pick;
 sign-in is PROVEN absent (`kiro_cli_signed_out`: no `KIRO_API_KEY` inherited or
 in the data home's `.env`, and `identity_fingerprint` read kiro-cli's store
 definitively empty), and Crew's sign-in cannot stand in for it (no vault
-identity, or no `kiro-cli-chat` entry that skips the launcher's own sign-in
-check, `crew_entry_skips_launcher`): the bundle route; (5) otherwise the relay.
+identity, or an entry that passes the launcher's own sign-in check: a
+`kiro-cli` below 3.0.0 with no `kiro-cli-chat` beside it,
+`crew_entry_skips_launcher`; from 3.0.0 `kiro-cli` is the chat binary itself,
+`kiro_cli.standalone_kiro_cli`): the bundle route; (5) otherwise the relay.
 Every unknown -- an unreadable store, a relocated store, a login the reader cannot
 identify, a kiro-cli lookup that raised -- keeps the relay, whose own error names
 the cause. An operator's `KIROCREW_KIRO_BIN` is never second-guessed
@@ -4871,7 +6543,9 @@ it. The floor, before it moves a stored Kiro CLI pick onto KAS, starts the v3
 engine of the kiro-cli a session spawn runs once, with stdin and stdout on
 `/dev/null` (`agent_sdk.kas_engine_start_verdict` over
 `kiro_cli.kas_relay_start_output`, 30 s cap; a healthy engine exits at EOF, about
-ten seconds measured on kiro-cli 3.1.0). The start runs outside the sandbox, so it
+ten seconds measured on kiro-cli 3.1.0). A start the sandbox launcher refused (its
+own exit line in the output) is unknown and never recorded
+(`kiro_cli._launcher_refused`, [slack-gateway](slack-gateway.md)). The start runs outside the sandbox, so it
 runs only the pinned install's own path (`kas_engine_start_binary`); a kiro-cli
 reached only through `PATH` is never started, its record alone is read, and with
 nothing recorded its help verdict stands. The start runs in an empty private
@@ -4934,8 +6608,21 @@ The decision is per spawn, so a later kiro-cli install or sign-in moves the next
 process back. It is never silent: `kas_route.note_spawn_route` logs each change
 of route (WARNING when automatic) and keeps the last spawn's route in a process
 slot that `GET /api/kas-bundle` returns as `route` (the Agent Harness engine card
-says why Crew's engine runs) and that leads the KAS sign-in messages
-(`host_auth._with_kas_route`); `kirocrew doctor` prints a `route:` row computed
+says why Crew's engine runs) and that leads a KAS sign-in message written with
+no runtime in hand (`host_auth._with_kas_route`). The same reply carries
+`restart_pending`, which the handler decides: `agent.kas_bundle` is saved and a
+process that is already running keeps that slot's engine until the gateway
+restarts. Saved on, it is true while that slot is a relay, since every spawn takes
+the engine once it is saved on. Saved off, the handler compares the last spawn's
+engine with the route a spawn takes now: true only while the slot is a bundle and
+a spawn started now takes the relay, because where kiro-cli cannot run a restart
+keeps the engine. The engine card shows its restart line only then, and no
+restart pill. It is false before the first spawn and with nothing saved, and it
+judges the last spawn only: once a newer process has started on the saved engine
+it is false, though an older chat keeps its engine until the restart. A message for a runtime's own
+failure names the route that runtime's harness recorded (`KasHarness.spawn_route`,
+read as `AcpRuntime.kas_spawn_route`), never this slot, which another chat's spawn
+can move first; `kirocrew doctor` prints a `route:` row computed
 fresh. **The gateway installs a missing engine.** `acp/kas_engine_install.install_pinned_engine`
 runs in the gateway process, one install at a time (a process lock; a second
 caller waits and reads what the first laid down), for both callers: a KAS spawn
@@ -4957,7 +6644,10 @@ positive two-fact test `agent_sdk.kas_bundle.kas_bundle_route` (`acp_backend ==
 "kas"` AND `agent.kas_bundle`) BEFORE the kiro-cli path, so on this route it never
 calls `reject_if_kiro_unverified` and never spawns `--list-models`
 (`dashboard/handlers/models_kas_bundle.py`; the kiro-cli path below is unchanged
-for every other configuration, the relay route included). Measured on the bundled
+for every other configuration, the relay route included, except that a relay
+started on Crew's sign-in alone answers the kiro-cli gate's refusal with the
+same recording, without a cold probe, and keeps a timed-out gate's 503 while
+nothing is recorded). Measured on the bundled
 engine (`test/fixtures/acp_frames/kas/bundle-session-live.jsonl`), `session/new`
 carries no `models` object: the list is the `configOptions` `model` select, each
 option with `_meta.kiro.rateMultiplier` and no structured context window. The
@@ -4966,8 +6656,10 @@ the vault identity fingerprint the session's request went out under
 (`agent_sdk/kas_model_catalog.py`, [model-selection.md](../common/model-selection.md)),
 and the endpoint serves the recording: readiness is the bundle's (an installed
 engine, or one this host can install, since the first spawn installs the pinned
-engine, else 503 `kas_bundle_not_installed`; Crew's vault holding a usable
-identity, else 503 `kas_bundle_sign_in_required` -- never kiro-cli's code, which
+engine, else 503 `kas_bundle_not_installed`; something that signs the engine in
+(`agent_sdk.engine_sign_in`: machine mode, a stored Kiro Crew sign-in, or
+`KIRO_API_KEY` under `agent.kas_api_key_sign_in`, whose list is kept under the
+key's own account key), else 503 `kas_bundle_sign_in_required` -- never kiro-cli's code, which
 renders a `kiro-cli login` remedy); a cold process answers `auto` alone with 200,
 not a degraded 503, because nothing failed and the dashboard refetches the list
 when a session spawns -- and "cold" includes a process whose Crew sign-in changed
@@ -4989,9 +6681,11 @@ list (`auto` alone, say) would hide models the bundle account has.
 
 **A broken kiro-cli engine copy is moved aside once.** kiro-cli unpacks the KAS engine into `<its data dir>/kas/<version>-<sha256>/` and afterwards only checks that the directory exists, so a copy whose `node_modules` is missing or unreadable (a home directory copied to another machine) makes every relay start exit with `failed to canonicalize KAS server path: <dir>/node_modules/@kiro/agent/dist/server/acp-server.js`, and kiro-cli never unpacks again on its own (issue 33762). `runtime_spawn_entry.spawn` routes a KAS runtime's start (`acp_backend == ACP_BACKEND_KAS`, a declared identity test in `test_harness_parity.py`) through `_spawn_admitted_repairing_kas_extract`; every other harness, Kiro CLI included, starts exactly as before. On a KAS start: when a start fails and `_drain_stderr` latched that line before the first session (`_kas_extract_server_path`, latched whatever `recording_allowed` says, so temporary and incognito sessions are covered; printed only by kiro-cli, so only the relay route), `acp/kas_extract_repair.repair` moves `<version>` to `<data dir>/<version>.kas-broken-<UTC stamp>` (outside `kas/`, whose untracked entries kiro-cli deletes at its next start) under a process lock and the handle revives and starts once more (`_revive_after_failed_start`). It renames only when the path parses to that layout with a real `<version>` name (not empty, `.` or `..`), the `kas` directory resolves to `<kiro-cli data dir>/kas` (`identity_stores.state_db_candidates`; a linked `kas` is refused), `<version>` is a real directory and not a link or junction (`platform_compat_links.is_link_or_junction`), nothing in `<version>` changed in the last `MIN_EXTRACT_AGE_SECS` (60 s, so another process's unpack is left alone), the server path does not resolve, and `agent.kas_repair_kiro_cli_extract` is on (default on, read fail-closed: a raised or degraded config load, or a non-boolean value, does not rename). A `<version>` already gone counts as repaired by a concurrent start. Otherwise, or when the second start fails the same way, the original error propagates with the runtime's `kas_extract_broken_message()` set; the provider's startup-death translation raises it as `AcpKasExtractBroken` (non-retryable, `user_worded`) beside `AcpDelegateLaunchFailed`, and `kas_extract_repair.note_blocked` records the directory so `session_pool`'s fill loop stops respawning a pool whose provider is KAS on the relay route (`agent_sdk.kas_floor_wait.kas_extract_held` -> `warm_pool_held`: `is_kas_backend`, and the last KAS spawn not on the bundle route) until the directory is moved or repaired; pools on other backends keep filling. None of this runs on a start that succeeds, and the warm-pool check reads one module slot unless a broken copy was recorded, so a healthy host makes no extra filesystem call.
 
-**Setup and the install probe follow the route.** On the bundle route (`agent.kas_bundle` on, or the automatic switch above), KAS never runs kiro-cli, so the two places that decide "is KAS usable on this host" ask the engine instead of the binary: `agent_sdk.backend_install._probe_kas` answers `installed` when `installed_bundle()` finds the pinned engine or when this host can run the engine the first spawn will install (`_engine_installable_here`: the platform keys and the glibc floor, no network), and `missing` with the one component `COMPONENT_KAS_BUNDLE` (and `kirocrew kas install` as the install command) only on a host that cannot run it, consulting kiro's resolver on neither path; and `KiroPrerequisiteService.record_independent_backend_setup("kas")` records first-run completion on the same rule, deciding the route through the shared `agent_sdk.kas_bundle.kas_bundle_route()` (its callers pass the configured backend, so the predicate's backend half is already settled there), spawning no `--version` / `acp --help` probe. A host with no kiro-cli at all therefore completes setup and gets its engine at the first chat. The dashboard's install handler evicts the KAS probe (`forget_probe`) when an install lands, so the Agent Harness row flips without waiting out the probe TTL. With the switch off both checks are unchanged: KAS is kiro-cli's relay and its verdict is a copy of kiro's. **The spec `permissions` block follows the route too.** Crew's auto-approve list reaches KAS's policy engine as the spec's `permissions` block, and the one writer (`agent_materialization/auto_approve._write_derived_permissions`, gate `_spec_permissions_accepted`) writes it only when every program that may read the spec accepts it. With the switch off that is the installed kiro-cli alone (`kiro_cli.spec_permissions_supported(installed_kiro_cli_version())`, floor 2.23.0). With `agent.kas_bundle` on it is the installed engine bundle (`installed_bundle().version` through `kas_pin.engine_spec_permissions_supported`, floor `KAS_SPEC_PERMISSIONS_MIN_ENGINE_VERSION` (0.66.33, the pinned release the block was measured against; `test_kas_pin` keeps the floor at or below the pin so a stock install always passes)), and also kiro-cli whenever one is installed (`kiro_cli.kiro_cli_installed`: a `resolve_kiro_cli` stat, never a spawn; a lookup that raises counts as installed; the doctor row reads the same predicate): the switch changes only the kas backend, and kiro-cli reads the same `~/.kiro/agents` files for a native Kiro session, a member on kiro, or a hand-run `kiro-cli`, where a release below its floor refuses the whole spec. A kiro-cli-free host is never version-probed and gets the block from the engine alone. The gate fails closed the way kiro-cli's does: no engine installed, or an engine below the floor (one selected through `KIROCREW_KAS_VERSION`), is an unknown reader and the block is withheld (an inherited block is removed, as on the relay route). `kirocrew doctor`'s bundle branch (`_report_kas_bundle_spec_permissions`) prints the `auto-approve:` row from the same predicates — written when the engine accepts and no installed kiro-cli refuses, withheld with the floor and the remedy when the engine is below it, withheld without a second issue when nothing is installed, and withheld naming kiro-cli and its update when an installed kiro-cli is old or unprobeable. The switch is read on every spec write through the install probe's own reader (`agent_sdk.backend_install._kas_bundle_route`) and never cached by the writer; a config that cannot be loaded selects the relay gate.
+**A signed-out backend holds the warm pool.** A pool start that fails with `AcpAuthRequired` would fail the same way on every health sweep until someone signs in, so `session_pool`'s fill loop records it (`agent_sdk.kas_floor_wait.note_warm_pool_start_failed` -> `acp/kiro_signin_hold.note_signed_out`) under the pool provider's backend id, and `warm_pool_start_held` skips the start while that backend's hold runs, alongside `kas_extract_held`. A start on the same backend that gets a session (`providers.acp_runtime_start._start_kiro_runtime`) releases it, so the next sweep after a chat turn on a renewed sign-in fills the pool. With nothing else starting, the hold lapses after 60 s, the pool tries once, and each further failure doubles the hold up to 15 min. The hold is keyed by backend, so one harness's sign-in neither holds nor releases another's pool.
 
-**Hooks on the bundle route: the same events, in the same shapes (#20729).** Kiro Crew's PreToolUse gate (`HookManager.on_tool_call`, reached through `hook_gate_kwargs`) and its SEL tool records are fed by three engine frames -- the `tool_call` update, the `session/request_permission` request and the `tool_call_update` frames through `completed` -- not by the `_kiro/hooks/*` surface, which the handshake announces on neither route: `KasHarness.client_capabilities` is the one `KAS_CLIENT_CAPABILITIES` constant with no route branch, so the engine asks for no hook on either and `kas_wire.hooks_announced()` is false for both. Measured live (2026-10-17) on the pinned 0.66.33 engine spawned by the bundle argv through a gateway with `agent.kas_bundle = true` and `KIROCREW_ACP_RECORD_FRAMES` set, one shell call (`run_command`) produced: a `tool_call` with `kind: execute`, `rawInput.command` and `_meta.kiro.toolOrigin: default`; a `session/request_permission` whose `_meta.kiro` carries `toolId: run_command`, `command`, `consent {capability: shell, resource, askType: implicit, triggeringResource, workspaceRoot}` and `consentRound`, with the four options `accept` / `always-accept` / `reject` / `always-reject`; and `tool_call_update` frames `in_progress`, `in_progress`, `completed` with `rawOutput {output, exitCode, message}`. Key path by key path those are the relay capture's shapes (`test/fixtures/acp_frames/kas/session.jsonl`, 0.63.3 through `kiro-cli acp --agent-engine v3`). Replayed through the same dispatch, both routes hand the gate the same permission event (`harness_tool_id` and trusted `mcp_tool_name` `run_command`, `is_shell`, `shell_classified`, `raw_params_trusted`, the same option ids) and the gate reaches the same decision; on the live run the SEL recorded the call through the dashboard dispatcher as `tool_invocation` `invoked`, `auto_approved`, then `refined` for each update, and the engine ran the command only after Crew answered the request. Nothing was adapted: the bundle route reaches the existing seam unchanged. The capture is `test/fixtures/acp_frames/kas/bundle-tool-path.jsonl` (its `_meta` names the spawn and the id reduction) and `test/test_kas_bundle_hooks_parity.py` pins the parity frame class by frame class, through `hook_gate_kwargs`, and through the gate's decision. Two differences from the 0.63.3 capture are engine-version, not route -- the relay forwards session frames byte for byte, so neither can be the relay's doing: 0.66.33 emitted an engine-internal `tool_call` of `kind: other` with `_meta.kiro.toolId: fetch_cloud_config` before the first prompt (the 0.66.104 capture shows none), and the completed update's `content[].text` is the `rawOutput.message` text rather than the JSON rendering of `rawOutput`; the parsed `tool_result` event has the same fields either way. The agent-spec `postToolUse` matcher is compared with the call's title on both routes, because the finished call names no tool (the same `spec_hooks` warning the relay logs).
+**Setup and the install probe follow the route.** On the bundle route (`agent.kas_bundle` on, or the automatic switch above), KAS never runs kiro-cli, so the two places that decide "is KAS usable on this host" ask the engine instead of the binary: `agent_sdk.backend_install._probe_kas` answers `installed` when `installed_bundle()` finds the pinned engine or when this host can run the engine the first spawn will install (`_engine_installable_here`: the platform keys and the glibc floor, no network), and `missing` with the one component `COMPONENT_KAS_BUNDLE` (and `kirocrew kas install` as the install command) only on a host that cannot run it, consulting kiro's resolver on neither path; and `KiroPrerequisiteService.record_independent_backend_setup("kas")` records first-run completion on the same rule, deciding the route through the shared `agent_sdk.kas_bundle.kas_bundle_route()` (its callers pass the configured backend, so the predicate's backend half is already settled there), spawning no `--version` / `acp --help` probe. A host with no kiro-cli at all therefore completes setup and gets its engine when the gateway starts: `acp/kas_engine_startup.ensure_engine_at_startup` (post-bind, off the loop) installs a missing pin through the same single-flight installer whatever `agent.kas_bundle` says, and a failure is logged as an error and held as the install state's `error` while the gateway keeps serving (the engine guarantee, #39623). The first chat retries it. The dashboard's install handler evicts the KAS probe (`forget_probe`) when an install lands, so the Agent Harness row flips without waiting out the probe TTL. With the switch off both checks are unchanged: KAS is kiro-cli's relay and its verdict is a copy of kiro's. **The spec `permissions` block follows the route too.** Crew's auto-approve list reaches KAS's policy engine as the spec's `permissions` block, and the one writer (`agent_materialization/auto_approve._write_derived_permissions`, gate `_spec_permissions_accepted`) writes it only when every program that may read the spec accepts it. With the switch off that is the installed kiro-cli alone (`kiro_cli.spec_permissions_supported(installed_kiro_cli_version())`, floor 2.23.0). With `agent.kas_bundle` on it is the installed engine bundle (`installed_bundle().version` through `kas_pin.engine_spec_permissions_supported`, floor `KAS_SPEC_PERMISSIONS_MIN_ENGINE_VERSION` (0.66.33, the engine release the block was measured against; `test_kas_pin` keeps the floor at or below the pin so a stock install always passes)), and also kiro-cli whenever one is installed (`kiro_cli.kiro_cli_installed`: a `resolve_kiro_cli` stat, never a spawn; a lookup that raises counts as installed; the doctor row reads the same predicate): the switch changes only the kas backend, and kiro-cli reads the same `~/.kiro/agents` files for a native Kiro session, a member on kiro, or a hand-run `kiro-cli`, where a release below its floor refuses the whole spec. A kiro-cli-free host is never version-probed and gets the block from the engine alone. The gate fails closed the way kiro-cli's does: no engine installed, or an engine below the floor (one selected through `KIROCREW_KAS_VERSION`), is an unknown reader and the block is withheld (an inherited block is removed, as on the relay route). `kirocrew doctor`'s bundle branch (`_report_kas_bundle_spec_permissions`) prints the `auto-approve:` row from the same predicates — written when the engine accepts and no installed kiro-cli refuses, withheld with the floor and the remedy when the engine is below it, withheld without a second issue when nothing is installed, and withheld naming kiro-cli and its update when an installed kiro-cli is old or unprobeable. The switch is read on every spec write through the install probe's own reader (`agent_sdk.backend_install._kas_bundle_route`) and never cached by the writer; a config that cannot be loaded selects the relay gate.
+
+**Hooks on the bundle route: the same events, in the same shapes.** Kiro Crew's PreToolUse gate (`HookManager.on_tool_call`, reached through `hook_gate_kwargs`) and its SEL tool records are fed by three engine frames -- the `tool_call` update, the `session/request_permission` request and the `tool_call_update` frames through `completed` -- not by the `_kiro/hooks/*` surface, which the handshake announces on neither route: `KasHarness.client_capabilities` is the one `KAS_CLIENT_CAPABILITIES` constant with no route branch, so the engine asks for no hook on either and `kas_wire.hooks_announced()` is false for both. Measured live (2026-10-17) on the pinned 0.66.33 engine spawned by the bundle argv through a gateway with `agent.kas_bundle = true` and `KIROCREW_ACP_RECORD_FRAMES` set, one shell call (`run_command`) produced: a `tool_call` with `kind: execute`, `rawInput.command` and `_meta.kiro.toolOrigin: default`; a `session/request_permission` whose `_meta.kiro` carries `toolId: run_command`, `command`, `consent {capability: shell, resource, askType: implicit, triggeringResource, workspaceRoot}` and `consentRound`, with the four options `accept` / `always-accept` / `reject` / `always-reject`; and `tool_call_update` frames `in_progress`, `in_progress`, `completed` with `rawOutput {output, exitCode, message}`. Key path by key path those are the relay capture's shapes (`test/fixtures/acp_frames/kas/session.jsonl`, 0.63.3 through `kiro-cli acp --agent-engine v3`). Replayed through the same dispatch, both routes hand the gate the same permission event (`harness_tool_id` and trusted `mcp_tool_name` `run_command`, `is_shell`, `shell_classified`, `raw_params_trusted`, the same option ids) and the gate reaches the same decision; on the live run the SEL recorded the call through the dashboard dispatcher as `tool_invocation` `invoked`, `auto_approved`, then `refined` for each update, and the engine ran the command only after Crew answered the request. Nothing was adapted: the bundle route reaches the existing seam unchanged. The capture is `test/fixtures/acp_frames/kas/bundle-tool-path.jsonl` (its `_meta` names the spawn and the id reduction) and `test/test_kas_bundle_hooks_parity.py` pins the parity frame class by frame class, through `hook_gate_kwargs`, and through the gate's decision. Two differences from the 0.63.3 capture are engine-version, not route -- the relay forwards session frames byte for byte, so neither can be the relay's doing: 0.66.33 emitted an engine-internal `tool_call` of `kind: other` with `_meta.kiro.toolId: fetch_cloud_config` before the first prompt (the 0.66.117 capture shows none), and the completed update's `content[].text` is the `rawOutput.message` text rather than the JSON rendering of `rawOutput`; the parsed `tool_result` event has the same fields either way. The agent-spec `postToolUse` matcher is compared with the call's title on both routes, because the finished call names no tool (the same `spec_hooks` warning the relay logs).
 
 **Off-loop answers are bounded.** The off-loop answers — the unroutable-permission
 auto-reject, the KAS access-token answer and the MCP sign-in answer
@@ -5025,7 +6719,12 @@ while zero sessions are registered (sentinel `_DROP_NO_SESSION`) — through
 `_note_dropped_frame()`, which also emits the `kirocrew.acp.dropped_frames`
 counter (`method_class` label), which tallies `(sessionId, method)` and emits
 one `DEBUG` summary carrying the accumulated count at most every
-`_DROP_SUMMARY_INTERVAL_SECS` (60s). The key stays **per session** deliberately:
+`_DROP_SUMMARY_INTERVAL_SECS` (60s). A turn the engine replays for a
+`session/load` that asked for its replay (`require_replay`, the KAS resume) and is
+still in flight (`_load_replay_frames`) is counted `method_class=replay` and leaves
+`unrouted_child_frames` alone: the load drops its own replay by design, so a KAS
+resume never reads as a lost update. A load that does not ask (kiro-cli, the KAS MCP
+re-injection load) keeps no such count, so its replay is still counted `update`. The key stays **per session** deliberately:
 the decisive signal in the incident was that two *different* session UUIDs were
 flooding at once, which a single global tally would hide. The level stays `DEBUG`
 — the goal is far fewer lines, not louder ones. The roster-truncation warning above
@@ -5053,6 +6752,34 @@ frame, so aggregating by it would give the counter an unbounded key space while
 aggregating without it would discard the only identifying datum; both are also
 bounded by the requests this runtime issued, so neither has the after-teardown
 steady state.
+
+**An agent file KAS skipped is logged, not dropped.** KAS rescans the agents
+directories on every `session/new` and reports each file it cannot load as
+`_kiro/customAgent/config_error` `{sessionId, path, reasonCode, error}`. The
+report arrives before the `session/new` response, so the session it names is not
+registered yet (measured on kiro-cli 3.5.0). The reader hands the frame to
+`acp/kas_agent_config_error.py` ahead of session routing, which logs one `WARNING`
+per distinct (path, reasonCode, error) per gateway process. Each field passes
+through `_loggable_request_id` before it is kept, and the set of reports is bounded
+(`_MAX_REPORTED`). A report past the bound gets no row: the first one logs one
+`WARNING` naming the cap, and each one is a counted drop like any other unroutable
+frame. Below the bound the frame is never a counted drop and reaches no session
+queue. The set is process-wide because every runtime reads the same directory and a
+runtime starts for most sessions.
+
+**A session-start notice Crew does not read is not a drop.** kiro-cli sends
+`_kiro/governance/state`, `_kiro/powers/items_changed`,
+`_kiro/steering/documents_changed`, `_kiro/sessions/changed` and
+`_kiro/memory/syncStatus` at every `session/new` and `session/load`, and Crew reads
+none of them (`classify_notification` skips them; Crew acts on none of the feature
+flags in `_kiro/governance/state`). The three that name a session arrive before it
+is registered. The two that name none arrive while a fresh runtime has no
+registered session (measured on kiro-cli 3.5.0). The reader drops such a frame
+without `_note_dropped_frame`, so `dropped_frames{method_class=other}` counts
+frames Crew lost, not session starts.
+The set is `KAS_UNREAD_SESSION_START_NOTICES` in `acp/runtime_frame_accounting.py`.
+A registered session still receives these notices, and any other unroutable
+`_kiro/*` notice is still counted.
 
 **An oversize stdout line is a dropped frame, not a dead runtime.** A single
 JSON-RPC line over the reader's `_STDOUT_BUFFER_LIMIT` (10 MB) used to
@@ -5098,8 +6825,9 @@ instead of waiting forever. The reply carries `data: OVERSIZE_REPLY_DATA`
 never reads the raw frame; the byte counts stay in the reader's log line. A backend
 can send the same marker, so that message still goes through the credential and
 exfiltration-URL redaction every formatted error does. `_error_kind_from_frame` (the
-structured `errorKind` reader) lives in the same module, which keeps `transport_errors.py`
-under the file-line cap. Without the `AcpFrameTooLarge` fast-fail the caller would instead time out much
+structured `errorKind` reader) and `frame_is_unknown_session` (the ACP SDK's
+unknown-session answer, read for the `session_unknown` tag) live in the same module,
+which keeps `transport_errors.py` under the file-line cap. Without the `AcpFrameTooLarge` fast-fail the caller would instead time out much
 later under an unrelated name (a `session/new` timeout reads as slow MCP
 servers). A frame whose head names no
 pending request keeps the timeout path, and the warning still lists the ids in
@@ -5177,6 +6905,123 @@ the same line at WARNING. The tail is the last five lines through
 `safe_stderr_tail`; a restricted session shows `<not retained>`. Pinned by
 `test/test_acp_runtime_initialize_death.py` with a real child that exits 3 after
 writing stderr.
+`AcpClient`, which starts one process per session for every adapter, ends the same
+death as a start that cannot run rather than a lost connection. When the child
+exits during the scope admission wait (`_admit_scope`'s `AcpProcessDied`, below),
+the `initialize` write meets a closed pipe, or the read of its answer reaches the
+end of stdout, and the child has exited on its own, `_initialize_session` settles the
+stderr drain and raises a non-transient `AcpError`: `the agent exited during
+initialize (code=<rc>) — <tail>`, the signal origin and the tail spelled as the EOF
+branch's `ACP process exited` detail. An `AcpProcessDied` whose child is not yet
+reaped (the write met the closed pipe first) waits up to `_INIT_EXIT_REAP_SECS` for
+the reap. The error it raises is not an `AcpProcessDied`, and
+`llm_helpers.acp_error_is_pipe_death` reads no non-transient error as a death, so
+the chat shows it once on an error card instead of re-queuing behind "Connection
+lost — retrying…"; `ensure_ready` still starts one fresh process first. An error
+frame with a JSON-RPC code, a kill this client sent (`_kill_sent`), a scope admission
+timeout and a pipe that broke with the child still running keep their error.
+Pinned by `test/test_acp_client_initialize_death.py` with real children, and for
+the admission exit by `test_acp_client_scope_admission.py`.
+A child that answers `initialize` and then exits before `session/new`, `session/load`
+or `session/resume` answers ends the start the same way, through the same check
+(`client_start._start_exit_error`), with the stage named: `the agent exited during
+session/new (code=<rc>) — <tail>`. A restore whose child exited raises it at once
+instead of falling back to `session/new`, which that child cannot answer. An error
+frame the harness answers there keeps its error. Pinned by
+`test/test_acp_client_session_new_death.py`.
+
+<a id="scope-admission"></a>**Scope admission is a startup stage of its own.** On a
+host with cgroup delegation the runtime's argv starts with `systemd-run --user
+--scope`. systemd-run asks the user systemd manager for the transient
+`kirocrew-rt-<token>.scope`, waits until the manager has moved its own pid into
+it, and then execs the next layer (`env`, `bwrap` or the agent) in the same pid.
+Until the manager has moved the pid, no agent exists. `_spawn_admitted` therefore
+waits for that move before it sends `initialize` (`_admit_scope`, with the wait,
+budget, log and message helpers in `src/kiro_crew/acp/scope_admission.py`). The
+wait reads `/proc/<pid>/cgroup` every 50 ms until the unit name is a component of
+the pid's cgroup path. It does not use the process name. The pid first runs the
+rlimit spawn shim, a Python interpreter that execs systemd-run, and the layer
+after systemd-run can be Python as well, so no name marks the move.
+It runs only when `_scope_unit` is set, inside the failed-start guard, after the
+stderr drain, the reader and the exit watcher have started.
+
+One cold-start window of `_INITIALIZE_TIMEOUT` (90 s) covers admission and
+`initialize`, so the startup watchdog arithmetic does not change. Admission can
+use `_SCOPE_ADMISSION_TIMEOUT`, which is the window less the reserve
+`_SCOPE_ADMISSION_RESERVE` (30 s). `_admit_scope` returns the `initialize`
+budget: the rest of the window, and never less than that reserve. A spawn with
+no scope keeps the whole window. On a healthy host admission takes milliseconds,
+and `initialize` keeps about 90 s. These errors end the stage, and neither
+writes anything to the agent's stdin:
+
+- A bound that passes with the pid still outside its scope raises
+  `AcpScopeAdmissionTimeout`. It is `transient = False`, because each retry
+  asks a slow manager for one more transient unit. Its text names the unit and
+  the pid and tells the operator to count the manager's failed units. A
+  sub-agent start on a companion runtime ends its attempt on it and starts no
+  dedicated process in its place (subagent.md § Session sharing).
+- An exit seen during the wait raises an `AcpRuntimeDead`, so every caller
+  that respawns on a death keeps doing so. The wait reads every 50 ms, so it
+  knows only that no read found the pid in its scope: the manager can move it,
+  and the next layer exit, between two reads.
+  The text says no more than that. It names `stage=scope_admission`, `reads`
+  (the reads that found the pid outside its scope, `0` when none ran), the pid,
+  the unit, the return code and the stderr tail, which names the layer that
+  failed. `scope_admission.exit_evidence` waits for the tail and the exit status
+  the same way as for an `initialize` death, and publishes the tail only through
+  `safe_stderr_tail` (`scope_admission.published_stderr_tail`).
+
+`AcpClient` runs the same stage on its own spawn path. `_spawn` names the scope
+`kirocrew-cl-<process instance>.scope` (`scope_unit_name` and `name_scope_unit`
+with `_CLIENT_SCOPE_UNIT_PREFIX`), and keeps the unit systemd received in
+`_scope_unit`. The prefix is not the runtime's, so the readers of `kirocrew-rt-*`
+scopes (`session_scope_reap.kept_scopes`, `containment.populated_scopes`) do not
+count a client process. The token is the client's `process_instance`, and the
+client writes it to the child's environment as `KIROCREW_SPAWN_INSTANCE` (with
+`KIROCREW_SPAWN_HOME`) through `LaunchRequest.env_after_marker`, as the runtime
+does. A client child therefore carries its own client's token, not one it
+inherited. That is what lets `runtime_reconcile`'s live-owner condition anchor a
+harness an agent starts from a client session's shell tool to the recorded client
+root; without it the harness read as unowned and was reclaimed while the session
+was still serving. A client can run under a runtime-stamped parent (a
+`kirocrew chat` started from an agent's shell builds its providers in that
+process), but replacing the inherited token removes nothing the outer runtime's
+teardown reached: the client spawn is `start_new_session=True` on POSIX, so its
+children lead their own process group, and the vouched group path signals only
+members of the runtime's own group. Both `initialize` sites call
+`_admit_scope` before they write the request: `_initialize_session` and the
+entitlement probe's `_entitlement_probe_answer`. The client's window is
+`_INIT_TIMEOUT` (240 s) with the same 30 s reserve, so admission can use 210 s
+(`client_timeouts._SCOPE_ADMISSION_TIMEOUT`). The process's own return code marks
+an exit, so the exit status is already read when the wait sees it. The errors are
+the client's own:
+
+- A timeout raises `AcpScopeNotAdmitted` (`src/kiro_crew/acp/scope_not_admitted.py`),
+  an `AcpError` with `transient` fixed `False` and the same text as
+  `AcpScopeAdmissionTimeout`. `ensure_ready` ends the
+  start without its one retry, with startup outcome `scope_admission_timeout`.
+- An exit raises `AcpProcessDied` with the same text as the runtime's death.
+  `_initialize_session` turns it into the same non-transient `the agent exited
+  during initialize (code=<rc>) — <tail>` error as a death during `initialize`
+  (the admission death is its cause), and `ensure_ready` handles it as it handles
+  that death: it reads the stderr for a known start failure, then retries once.
+
+The client's `scope_admission` record logs under `kiro_crew.acp.client`. A start
+that ends in the stage goes through `ensure_ready`'s failed-start cleanup, and
+`_probe_advertised_models` shuts down a probe process that ends there.
+
+A `/proc` read that cannot run counts as admitted, so the spawn goes on to
+`initialize` as it did before the stage. That covers a permission error and a
+file that does not parse at once, a pid that procfs does not list (no procfs, or
+one for another pid namespace) after 2 s with no exit, and a read still waiting
+for a worker thread when the bound passes. Each outcome logs one
+`acp_startup_stage stage=scope_admission outcome=admitted|timeout|exited
+duration_ms=... budget_s=... pid=... scope=...` line. An exit adds
+`reads=... returncode=...`, and a `/proc` read that cannot run adds
+`proc_check=unavailable reason=...`. An admission logs at INFO,
+or at WARNING when it took more than 5 s. A timeout and an exit log at WARNING.
+Pinned by `test/test_acp_scope_admission.py` and, for `AcpClient`,
+`test/test_acp_client_scope_admission.py`.
 
 **Death-log severity is a contract: expected teardowns are INFO, genuine deaths
 are WARNING.** `_mark_dead(reason, *, expected=False)` logs the single
@@ -5200,7 +7045,7 @@ TTL recycle of a healthy provider logs at INFO, while a provider found dead —
 in a TTL branch or a dead-provider branch — stays WARNING. Note the default
 `agent.log_level` is WARNING, so expected teardowns are absent from
 `gateway.log` unless the operator raises verbosity; that silence is the point
-of the split (issue #4052).
+of the split.
 
 **The death line is written before the signal, so its exit status is filled in
 afterwards — on BOTH teardown branches.** A kill marks the death while the child
@@ -5243,9 +7088,9 @@ with the measured code (logged as `reaped after an observed exit`, a literal tem
 distinct from the kill path's `reaped after kill`, because a log line that says
 "killed" must name who killed), re-probes `pid_exists`, and retires the ROOT's
 lines off the loop (`asyncio.to_thread`, since the untrack takes the file locks
-the sweep contends for). On Windows a descendant has no line of its own for the
-sweep to reap it by, so the confirmed exit drains the root's exact-handle tree and
-its Job instead, which retires the root's lines under its pin
+the sweep contends for). On Windows a sweep ends only the descendants a line names,
+so the confirmed exit drains the root's exact-handle tree and its Job instead, which
+retires the root's lines under its pin
 ([platform-compat](../common/platform-compat.md#windows-session-tree-teardown)).
 EOF is not the only confirmed-exit observer: the
 `_exit_watch_loop` task — started beside the reader at spawn and cancelled beside
@@ -5344,11 +7189,17 @@ until the reap has settled, so being cancelled twice cannot skip it. Pinned by t
 ### Codex under Crew's OS sandbox
 
 Crew keeps its mandatory credential mask around the adapter. The spawn environment
-sets `CODEX_ACP_EXTERNAL_SANDBOX=true`. When `session/new` (or `session/load`)
+sets `CODEX_ACP_EXTERNAL_SANDBOX=true`. When `session/new` (or the restore)
 advertises `mode=external-sandbox`, both drivers write that value
 (`ACP_BACKEND_PREFERRED_PERMISSION_CONFIG`, `permission_value_for`). An adapter that
 does not offer it gets `mode=read-only`, the required floor, as before; a session
 that offers neither is refused. There is no fallback to full access.
+Codex has no `ACP_BACKEND_FORBIDDEN_MODES` row, so none of the checks that call
+`session_config_drift_issue` (the read-back after Crew's write, the mid-session
+tripwire and the check before each prompt) reads its `mode`. A backend that gets a
+row must have every value `permission_value_for` can write read back as no drift;
+`test_every_value_crew_writes_reads_back_as_no_drift` in
+`test/test_acp_copilot_backend.py` fails otherwise.
 
 The adapter mode uses Codex's `externalSandbox` policy with `untrusted` approvals
 and the user reviewer. Unsafe commands and edits still reach Crew's permission gate;
@@ -5362,6 +7213,16 @@ This avoids the Linux bubblewrap failure (`Failed to make /` private to the new 
 namespace): the outer namespace launcher's seccomp filter deliberately denies mount
 and unshare. It also avoids nesting Seatbelt on macOS. The env opt-in alone does
 not grant a sandbox waiver: the existing mask preflight and OS wrap still apply.
+
+While the adapter does not offer `external-sandbox`, a new codex chat shows one
+notice row saying shell commands, git included, cannot run inside Codex's own
+sandbox, that Codex may ask to run a command outside it, and that Crew answers
+that ask as it answers any other command, inside Crew's sandbox. The row comes
+from `KNOWN_LIMITATIONS` in `agent_sdk/backends_routing.py`: plain data per harness
+(the missing config value, the message, the adapter package, the first fixed
+release or `""` while none exists), read by `known_limitation_issue` through the
+same offer test `permission_value_for` uses (`offers_config_value`). Tests:
+`test/test_codex_known_limitation_notice.py`.
 
 ### Codex MCP result envelopes
 
@@ -5381,9 +7242,19 @@ The Codex spawn environment also sets `CODEX_SQLITE_HOME`, so concurrent
 one set of SQLite databases and fail new sessions with `database is locked`. The
 harness names the need (`SpawnPlan.private_state_env`) and the runtime points the
 variable at a scratch allocation of its own (`<data home>/scratch/<token>`), made before
-the sandbox wrap, mounted as a private window of that process alone and reclaimed
-by `agent_scratch.sweep_dead_scratch` once the process is dead -- so no new tree,
-lock or slot exists. It is not the process's own scratch directory (the one
+the sandbox wrap and mounted as a private window of that process alone. The
+runtime keeps it in `_private_state_dir`, and `AcpRuntime.kill` deletes it once
+that kill confirms the tree dead (`_process_tree_confirmed_dead`): the last step
+of the kill's `try` block runs `agent_scratch.sweep_dead_scratch(only=<name>)`
+off the loop, the sweep's one-directory mode with the same checks (owner groups
+dead, the Linux live-user read, a linked or garbled marker kept, a repository
+quarantined, a partial delete writing the owner back) and no idle wait, logging
+any failure at DEBUG. A refused kill, a raised one (a Windows drain pending), a
+kill with survivors and a death no kill reaps leave it to the hourly
+`agent_scratch.sweep_dead_scratch`, which reclaims it once the process is dead.
+Each index can be gigabytes, and a host restarting runtimes on `initialize`
+timeouts otherwise piles up an hour of dead ones. No new tree, lock or
+slot exists. It is not the process's own scratch directory (the one
 `TMPDIR` names): when the process starts a session tree, that directory is the
 tree's work directory, and every subagent, companion runtime and successor
 spawned for its sessions mounts it writable. Only the databases move: config,
@@ -5408,6 +7279,15 @@ and only when nobody chose a location for the variable. It copies
 pages included, the source left unchanged) only when that index reports
 `backfill_state.status = 'complete'`, inside a 10 s budget, through a staging file
 renamed into place.
+A read-only open of a WAL database must create its `-shm` file, which a Codex
+home the gateway may read but not write refuses. The seed then uses the
+snapshot code's immutable stand-in read (`snapshot._immutable_read_may_stand_in`,
+`_hold_reader_lock`, `_refuse_if_changed_since`; see `snapshot_archive.py`), so
+both paths make one decision: an immutable read only for a refusal coded
+`SQLITE_READONLY`, `SQLITE_CANTOPEN` or `SQLITE_PERM` with no `-wal` or
+`-journal` beside the file, under an SQLite reader lock (POSIX only), and the copy
+kept only if the source did not change meanwhile. Any refusal there means a cold
+start.
 Only the state index is copied, never credentials or the log database, and each
 runtime still owns its own copy. A missing, incomplete or unreadable source, an
 existing destination, or any copy error leaves the directory as it was, and codex
@@ -5435,6 +7315,20 @@ deletes the kiro-cli replay log (`agent_sdk/codex_transcripts.py`,
 - the shutdown of an incognito or temporary chat, and every other caller of
   `AcpProvider.cleanup_session` (`providers/acp_lifecycle.py`, on
   `is_codex_backend`, off the loop);
+- every caller of `AcpSessionProvider.cleanup_session`, such as the crewmate
+  lessons draft (`acp/session_handle_lifecycle.py`, `delete_native_record`, through
+  the same `TeardownPolicy.delete_disposable_record` with the runtime's `extra_env`),
+  and `SessionManager.release(key, cleanup=True)` through `_safe_cleanup` for a key
+  that cannot be continued. That call deletes the record whatever the memory mode,
+  as kiro-cli's unlink does, since nothing can load the key again. On KAS the same
+  call sends `_kiro/session/delete` on the session's runtime, and when that runtime
+  is gone it schedules the delete due now in `released_sessions`, whose sweep sends
+  it on the background runtime. A KAS `AcpProvider.cleanup_session` hands the call
+  to the `AcpSessionProvider` its runtime start put in `_client`, so a provider
+  `get_or_create` hands out unshared takes the same path after its shutdown.
+  `AcpProvider.shutdown` does not make that call on KAS: a non-persistent session's
+  `destroy` has sent `_kiro/session/delete` already, and a persistent one keeps its
+  record;
 - the subagent tombstone prune and `spawn_release`
   (`subagent_persistence._cleanup_session_files_sync` for `PROVIDER_LABEL_CODEX`);
 - the teardown of a session handle on the shared runtime
@@ -5472,8 +7366,8 @@ nothing and answers not done in these cases:
 
 A failed unlink, or a rollout that a second scan still finds, also answers not
 done. In each of these cases the prune keeps its retry record and `spawn_release`
-answers `not_disposed`. The cleanup removes no directory, and it never touches a
-persistent session's rollout.
+answers `not_disposed`. The cleanup removes no directory, and it never touches the
+rollout of a persistent session that can be resumed.
 
 Codex keeps text from the conversation in SQLite too, and this cleanup does not
 delete it. The thread's row in the state database (`state_5.sqlite`, with
@@ -5520,3 +7414,7 @@ start after another ID. Codex retains its missing-terminal `failed` verdict.
 Legacy tool-marker/text paths remain available for older adapters. No AIR
 capability is advertised, so read, terminal and MCP output contracts remain
 unchanged. Unknown lifecycle statuses and summary chunks are tolerated.
+On a backend in `ACP_BACKENDS_COMPACTION_SUMMARY` (claude) a `completed` event's
+title is the compaction's summary, the text the compaction card folds
+(`acp/compaction_summary.py`; claude-code-provider, *A compaction's summary*);
+elsewhere it stays empty.

@@ -15,11 +15,15 @@ import asyncio
 import functools
 import logging
 from collections.abc import Awaitable, Callable
+from typing import Any
 
 from aiohttp import web
 
 from kiro_crew import conductor_patrol, session_ledger
 from kiro_crew.dashboard import session_control as sc
+from kiro_crew.dashboard import session_control_queue as scq
+from kiro_crew.dashboard import session_control_replay
+from kiro_crew.dashboard import session_control_run_queued as scrq
 from kiro_crew.dashboard import session_send_receipts
 from kiro_crew.dashboard.handlers import remote_dispatch_routes as crew_routes
 from kiro_crew.dashboard.handlers import work_ledger as work_ledger_routes
@@ -36,6 +40,7 @@ from kiro_crew.metrics.session_control_calls import (
     record_session_control_call,
 )
 from kiro_crew.sel import sel
+from kiro_crew.tracing import workers as trace_workers
 from kiro_crew.validation import MAX_BROADCAST_TARGETS, MAX_SHORT_STRING
 
 logger = logging.getLogger(__name__)
@@ -438,10 +443,18 @@ def _counted(op: str) -> Callable[[_Route], _Route]:
 
 @_counted("create")
 async def api_session_control_create(request: web.Request) -> web.Response:
-    """POST /api/session-control/create — open a session this caller will own."""
+    """POST /api/session-control/create — open a session this caller will own.
+
+    A resend of the same ``request_id`` gets the first create's reply rather than a
+    second session (``session_control_replay``).
+    """
     refused = await _require_internal(request)
     if refused is not None:
         return refused
+    return await session_control_replay.once(request, "create", lambda: _create(request))
+
+
+async def _create(request: web.Request) -> web.Response:
     state: DashboardState = request.app["state"]
     try:
         body = await _body(request)
@@ -527,9 +540,20 @@ async def api_session_control_create(request: web.Request) -> web.Response:
             # may be bound to a member's private store.
             caller_fenced=_carried_fence(request),
             backend=backend,
+            # Typed and checked against the child's scope by `create_session`.
+            trigger_skills=body.get("skills"),
         )
     except sc.SessionControlError as exc:
         return _refusal(exc)
+    if not dry_run and isinstance(result, dict):
+        # Before the first message: that starts the worker's first turn, which takes
+        # the link this registers.
+        trace_workers.created(
+            getattr(state, "sessions", None),
+            _read_session_key(request),
+            str(result.get("target") or ""),
+            trace_workers.OP_CREATE,
+        )
     if failover_from is not None and isinstance(result, dict):
         # Moved by agent.acp_failover, as a spawn is: the caller asked for one
         # harness and the session runs on another vendor's, so the reply says so.
@@ -633,6 +657,13 @@ async def api_session_control_fork(request: web.Request) -> web.Response:
         )
     except sc.SessionControlError as exc:
         return _refusal(exc)
+    if isinstance(result, dict):
+        trace_workers.created(
+            getattr(state, "sessions", None),
+            _read_session_key(request),
+            str(result.get("target") or ""),
+            trace_workers.OP_FORK,
+        )
     return web.json_response(result)
 
 
@@ -1000,10 +1031,18 @@ async def api_session_control_history(request: web.Request) -> web.Response:
 
 @_counted("send")
 async def api_session_control_send(request: web.Request) -> web.Response:
-    """POST /api/session-control/send — deliver a message to another session."""
+    """POST /api/session-control/send — deliver a message to another session.
+
+    A resend of the same ``request_id`` gets the first send's reply rather than a
+    second delivery (``session_control_replay``).
+    """
     refused = await _require_internal(request)
     if refused is not None:
         return refused
+    return await session_control_replay.once(request, "send", lambda: _send(request))
+
+
+async def _send(request: web.Request) -> web.Response:
     # No prewarm here: `send_to_target` warms the config after its own SEL
     # prewarm, the same ordering `stop_target` uses and for the same reason.
     state: DashboardState = request.app["state"]
@@ -1065,9 +1104,10 @@ async def api_session_control_send(request: web.Request) -> web.Response:
     # ``blocked`` / ``question`` item is also its ``decide``, so a conductor that
     # forgets the second call does not leave the item waiting on it forever (the
     # hand-back stamp is what :func:`kiro_crew.work_ledger.is_stale` reads to put
-    # the worker's silence back under the wake). Best-effort and conditional on
-    # the store's own bindings, so an ordinary message between sessions writes
-    # nothing.
+    # the worker's silence back under the wake). A steer after a ``done`` is one
+    # too: its ``decision`` event lets the worker's next ``done`` wake the
+    # conductor. Best-effort and conditional on the store's own bindings, so an
+    # ordinary message between sessions writes nothing.
     if handback is not None:
         await work_ledger_routes.stamp_send_handback(
             state,
@@ -1203,6 +1243,7 @@ async def api_session_control_adopt(request: web.Request) -> web.Response:
         )
     except sc.SessionControlError as exc:
         return _refusal(exc)
+    _trace_manager_change(request, state, trace_workers.OP_ADOPT, result, "parent", "parent")
     return web.json_response(result)
 
 
@@ -1218,15 +1259,20 @@ async def api_session_control_handoff(request: web.Request) -> web.Response:
         recipient = body.get("to")
         if not isinstance(recipient, str) or not recipient.strip():
             raise sc.SessionControlError("to is required", code="recipient_required")
+        bind = body.get("bind", False)
+        if not isinstance(bind, bool):
+            raise sc.SessionControlError("bind must be a boolean", code="invalid_bind")
         result = await sc.handoff_target(
             state,
             caller_session_key=_read_session_key(request),
             target=_target(body),
             to=recipient.strip(),
             caller_fenced=_carried_fence(request),
+            bind=bind,
         )
     except sc.SessionControlError as exc:
         return _refusal(exc)
+    _trace_manager_change(request, state, trace_workers.OP_HANDOFF, result, "manager", "manager")
     return web.json_response(result)
 
 
@@ -1247,7 +1293,24 @@ async def api_session_control_release(request: web.Request) -> web.Response:
         )
     except sc.SessionControlError as exc:
         return _refusal(exc)
+    _trace_manager_change(request, state, trace_workers.OP_RELEASE, result, "parent", "")
     return web.json_response(result)
+
+
+def _trace_manager_change(
+    request: web.Request, state: "DashboardState", op: str, result: Any, old: str, new: str
+) -> None:
+    """A committed adopt, handoff or release as a span; *old* and *new* name the result's
+    keys for the previous and the new manager (``previous_<old>``, ``<new>``)."""
+    if isinstance(result, dict):
+        trace_workers.manager_changed(
+            getattr(state, "sessions", None),
+            _read_session_key(request),
+            op,
+            str(result.get("target") or ""),
+            str(result.get(f"previous_{old}") or ""),
+            str(result.get(new) or "") if new else "",
+        )
 
 
 # ``read_message``, not ``read``: the op names the TOOL the agent called
@@ -1313,6 +1376,73 @@ async def api_session_control_summary(request: web.Request) -> web.Response:
             state,
             caller_session_key=_read_session_key(request),
             target=target,
+            caller_fenced=_carried_fence(request),
+        )
+    except sc.SessionControlError as exc:
+        return _refusal(exc)
+    return web.json_response(result)
+
+
+# ``queue`` is not in ``SESSION_CONTROL_OPS``, so it folds to ``other`` like
+# ``revive`` and ``history``; adding it to the closed list needs no route edit.
+@_counted("queue")
+async def api_session_control_queue(request: web.Request) -> web.Response:
+    """POST /api/session-control/queue — list or move a managed session's queue."""
+    refused = await _require_internal(request)
+    if refused is not None:
+        return refused
+    state: DashboardState = request.app["state"]
+    try:
+        body = await _body(request)
+        action = body.get("action", "list")
+        entry = body.get("entry", "")
+        position = body.get("position")
+        if not isinstance(action, str):
+            raise sc.SessionControlError("action must be a string", code="bad_request")
+        if not isinstance(entry, str) or len(entry) > MAX_SHORT_STRING:
+            raise sc.SessionControlError("entry must be a short string", code="bad_request")
+        if position is not None and (isinstance(position, bool) or not isinstance(position, int)):
+            raise sc.SessionControlError("position must be an integer", code="bad_request")
+        target = _target(body)
+        # After the body read, like `summary`: `queue_target` is synchronous from
+        # its gate to its write, so this is the last suspension before the gate.
+        await sc.prewarm_enabled_check()
+        result = await scq.queue_target(
+            state,
+            caller_session_key=_read_session_key(request),
+            target=target,
+            action=action,
+            entry=entry.strip(),
+            position=position,
+            caller_fenced=_carried_fence(request),
+        )
+    except sc.SessionControlError as exc:
+        return _refusal(exc)
+    return web.json_response(result)
+
+
+# ``run_queued`` folds to ``other`` like ``queue``.
+@_counted("run_queued")
+async def api_session_control_run_queued(request: web.Request) -> web.Response:
+    """POST /api/session-control/run-queued — run one of the caller's queued messages now."""
+    refused = await _require_internal(request)
+    if refused is not None:
+        return refused
+    # No prewarm here: `run_queued_target` warms after its own SEL prewarm, for
+    # the reason `api_session_control_stop` gives.
+    state: DashboardState = request.app["state"]
+    try:
+        body = await _body(request)
+        queue_id = body.get("queue_id")
+        if not isinstance(queue_id, str) or not queue_id.strip():
+            raise sc.SessionControlError("queue_id is required", code="bad_request")
+        if len(queue_id) > MAX_SHORT_STRING:
+            raise sc.SessionControlError("queue_id must be a short string", code="bad_request")
+        result = await scrq.run_queued_target(
+            state,
+            caller_session_key=_read_session_key(request),
+            target=_target(body),
+            queue_id=queue_id.strip(),
             caller_fenced=_carried_fence(request),
         )
     except sc.SessionControlError as exc:

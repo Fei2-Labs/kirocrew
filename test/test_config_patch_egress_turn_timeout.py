@@ -144,7 +144,7 @@ class TestTelemetryEnabledEgressGate:
         self, tmp_config  # noqa: F811
     ) -> None:
         self._seed_endpoint(tmp_config, "http://otel.internal:4318/v1/metrics")
-        with patch("kiro_crew.metrics.provider.shutdown") as reset:
+        with patch("kiro_crew.metrics.provider._detach", return_value=None) as reset:
             async with TestClient(TestServer(_make_app())) as c:
                 assert (await _patch(c, "telemetry.enabled", True)).status == 409
         reset.assert_not_called()

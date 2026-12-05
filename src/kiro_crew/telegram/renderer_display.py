@@ -13,8 +13,14 @@ from __future__ import annotations
 
 import re
 
-from kiro_crew.messaging.display_safety import TELEGRAM_FALLBACK_FENCE, redact_for_display
+from kiro_crew.messaging.display_safety import (
+    TELEGRAM_FALLBACK_FENCE,
+    outside_redaction_tags,
+    redact_for_display,
+)
 from kiro_crew.messaging.renderer import _default_redactor, split_options_trailer
+from kiro_crew.messaging.split import rewrite_outside_fences
+from kiro_crew.messaging.steer_ack import strip_steering_acks
 
 
 def _display_safe(text: str) -> str:
@@ -118,25 +124,11 @@ def _extract_options(text: str) -> tuple[str, list[str]]:
 # instruction (and gets a steer-ack reaction), so the raw inline marker is just
 # redundant noise in the bubble.
 #
-# The frame is recognised by its GRAMMAR, and opening with the sentinel is not
-# being a marker: ``messaging.driver._STEER_MARKER_RE`` requires ``steer-<id>``,
-# and so does the dashboard's own parser
-# (``website/src/app-sdk/protocol/steering.ts``). A bare ``[STEERING`` class
-# matched ordinary prose that merely mentions the sentinel and deleted it from
-# the delivered message — and because ``[^\]]*`` does not stop at a line end, it
-# ran on to whatever ``]`` came next, taking the text in between with it.
-#
-# The id class matches driver's ``[0-9a-f-]+`` and is the SAME in both patterns,
-# because the summary is matched at the offset the marker pattern chose — a
-# narrower class there silently drops the summary. That is what the dash did:
-# the marker matched a dashed id through its old catch-all, the summary pattern
-# did not, and the chip lost the one piece of new information it carries.
-_STEER_MARKER_RE = re.compile(r"\[STEERING\s+steer-[0-9a-f-]+(?:\s*:[^\]]*)?\]", re.IGNORECASE)
-# Same marker, capturing the ack SUMMARY kiro-cli embeds after "steer-<id>:".
-# The dashboard renders this summary as its "Steered — …" chip; we prefer it
-# for the Telegram chip too (the user's own words are already on screen as
-# their message — the summary is the only NEW information).
-_STEER_SUMMARY_RE = re.compile(r"\[STEERING\s+steer-[0-9a-f-]+\s*:\s*([^\]]*)\]", re.IGNORECASE)
+# The frame's grammar (``steer-<id>`` required, so prose that only mentions the
+# word stays) and where it ends (the ``]`` that balances its ``[``, so a markdown
+# link in the summary stays inside it) come from ``messaging.steer_ack``. The
+# chip prefers the frame's summary: the user's own words are already on screen
+# as their message, and the summary is the only new information.
 
 
 def _strip_steering(text: str) -> str:
@@ -148,18 +140,27 @@ def _strip_steering(text: str) -> str:
     jarring show-then-vanish. Stripping the partial marker keeps the draft in
     sync with the final message.
     """
-    cleaned = _STEER_MARKER_RE.sub("", text)  # complete markers anywhere
-    cleaned = re.sub(r"\[STEERING\b[^\]]*$", "", cleaned)  # unclosed, still streaming
-    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)  # collapse gaps left behind
+    cleaned = strip_steering_acks(text)  # complete markers anywhere
+    # A match cannot start before the last ``]``, so the literal runs on the text
+    # after it only; every opener before it would scan to that bracket and fail.
+    bound = cleaned.rfind("]") + 1
+    tail = re.sub(r"\[STEERING\b[^\]]*$", "", cleaned[bound:])  # unclosed, still streaming
+    cleaned = cleaned[:bound] + tail
+    # Collapse the gaps left behind, outside code: a blank line inside a code block
+    # separates code, so only the prose is capped.
+    cleaned = rewrite_outside_fences(cleaned, lambda prose: re.sub(r"\n{3,}", "\n\n", prose))
     return cleaned.strip()
 
 
 def _neutralize_md(raw: str) -> str:
     """Collapse whitespace, cap length, and strip Markdown control chars from a
     steer's text so the chip renders literally (inside a blockquote) and can't
-    perturb surrounding formatting."""
+    perturb surrounding formatting. Redacted before the strip: dropping ``_`` takes a
+    token's own separator (``ghp_``) with it, and the send-time pass would not read
+    the stripped text as that token."""
     t = " ".join((raw or "").split())[:120]
-    return re.sub(r"[*_`\[\]()]", "", t)
+    t, _ = redact_for_display(t, _default_redactor)
+    return outside_redaction_tags(t, lambda text: re.sub(r"[*_`\[\]()]", "", text))
 
 
 def _strip_hr(text: str) -> str:

@@ -31,6 +31,7 @@ from kiro_crew.mcp_caller import (
     CallerContext,
     caller_identity_capability,
 )
+from kiro_crew.mcp_listing_relay import RelayedFrames
 from kiro_crew.mcp_shared_policy import (
     ToolPolicy,
     _ambient_audit_session,
@@ -54,6 +55,15 @@ logger = logging.getLogger("kiro_crew.mcp_shared")
 
 #: The MCP revision every Kiro Crew stdio server answers ``initialize`` with.
 PROTOCOL_VERSION = "2024-11-05"
+
+#: The largest ``maxLength`` any advertised tool schema may state. The OpenAI
+#: Responses API refuses a request whose tool list carries a string ``maxLength``
+#: over 1,000,000 (``'maxLength' must not exceed 1000000``), and the harness turns
+#: that 400 into an empty reply, so one larger hint silences every session on that
+#: provider that mounts the server. A tool whose real cap is higher advertises
+#: ``min(cap, ADVERTISED_MAX_LENGTH_CAP)`` and keeps enforcing the real cap itself;
+#: ``test_mcp_tool_schema_max_length.py`` walks every server's list.
+ADVERTISED_MAX_LENGTH_CAP = 1_000_000
 
 #: Longest :func:`serve_before_handlers` waits for the client's next frame. A client
 #: sends ``initialize`` as it starts the server and lists the tools as soon as that is
@@ -186,8 +196,20 @@ def listable_tools(
         except Exception as sel_exc:
             logger.warning("SEL audit failed for unfiltered listing: %s", sel_exc)
         return tools
+    return within_policy(server_name, tools, policy)
+
+
+def within_policy(
+    server_name: str, tools: list[dict[str, Any]], policy: ToolPolicy
+) -> list[dict[str, Any]]:
+    """*tools* minus what a resolved *policy* withholds from *server_name*'s session.
+
+    The one filter of a tool list. :func:`listable_tools` applies it to the list a
+    server built, and the gateway applies it to the list it builds for a server to
+    relay (``kiro_crew.mcp_listing_relay``), so the two cannot filter differently.
+    """
     if policy.excluded:
-        tools = [t for t in tools if t.get("name") not in policy.excluded]
+        tools = [t for t in tools if not policy.excludes(server_name, t.get("name"))]
     included = policy.include_for(server_name)
     if included is not None:
         tools = [t for t in tools if t.get("name") in included]
@@ -226,7 +248,12 @@ class _EarlyState:
 _EARLY = _EarlyState()
 
 
-def serve_before_handlers(server: StdioServer, *, wait_secs: float = EARLY_FRAME_WAIT_SECS) -> None:
+def serve_before_handlers(
+    server: StdioServer,
+    *,
+    wait_secs: float = EARLY_FRAME_WAIT_SECS,
+    relayed: RelayedFrames | None = None,
+) -> None:
     """Answer *server*'s ``initialize`` and ``tools/list`` now, from this process's stdin.
 
     Called by the server's entry before it imports the tool handlers. It answers the two
@@ -237,6 +264,10 @@ def serve_before_handlers(server: StdioServer, *, wait_secs: float = EARLY_FRAME
 
     The answers are the dispatch loop's own (:func:`initialize_result`,
     :func:`listable_tools`), so a client cannot tell which of the two wrote them.
+
+    *relayed* is what the entry already read from stdin while it answered with the
+    gateway's copy of those answers (``kiro_crew.mcp_listing_relay``). Nothing more is
+    read here then: its frames become the ones the loop takes, in their order.
     """
     if _EARLY.served:
         return
@@ -245,6 +276,11 @@ def serve_before_handlers(server: StdioServer, *, wait_secs: float = EARLY_FRAME
     _EARLY.frames = early
     if server.before_first_request is not None:
         server.before_first_request()
+    if relayed is not None:
+        early.init_params = relayed.init_params
+        early.pending.extend(relayed.pending)
+        early.pump = relayed.pump
+        return
     snapshot_stdout_fd()
     stdin = sys.stdin
     try:

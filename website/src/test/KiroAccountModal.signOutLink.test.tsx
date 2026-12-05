@@ -12,6 +12,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import KiroAccountModal, { type KiroAccountUsage } from '../components/KiroAccountModal'
 import { api } from '../api/client'
+import { ApiError } from '../api/apiError'
 import type { AcpBackendConfig } from '../api/acpBackend'
 import { KIRO_SIGN_IN_PATH } from '../pages/developer/kiroSignInLink'
 import { NavigationLeaveGuardProvider, useRegisterNavigationLeaveGuard } from '../components/NavigationLeaveGuard'
@@ -254,16 +255,51 @@ describe('KiroAccountModal with no usable Kiro sign-in', () => {
     expect(screen.getByTestId('loc').textContent).toBe(KIRO_SIGN_IN_PATH)
   })
 
+  it('shows a refused kiro-cli credential on KAS as an error with the agent hand-off (#35483)', async () => {
+    // Crew holds no sign-in, so the agents run on kiro-cli's login, and the
+    // usage API refused that credential: a read failed, so it is not the
+    // passive "no sign-in" notice.
+    crewSignIn(false)
+    renderModal('signin-rejected')
+    const dialog = await screen.findByRole('dialog', { name: 'Kiro Account' })
+    await within(dialog).findByRole('button', SIGN_IN_LINK, QUERY_CHAIN)
+    // The notice waits on Crew's sign-in read, which lands after the link's config read.
+    const alert = await within(dialog).findByRole('alert', {}, QUERY_CHAIN)
+    expect(alert).toHaveTextContent('Your Kiro sign-in is no longer valid, so your account and credits can’t be shown. Sign in again to see them.')
+    expect(within(dialog).getByRole('button', { name: /Ask the agent/i })).toBeInTheDocument()
+    expect(within(dialog).queryByText(/No active Kiro sign-in/)).toBeNull()
+  })
+
+  it('keeps the lapsed notice for a stored KAS sign-in when a credential was refused', async () => {
+    crewSignIn(true)
+    renderModal('signin-rejected')
+    const dialog = await screen.findByRole('dialog', { name: 'Kiro Account' })
+    await within(dialog).findByText(/Your Kiro sign-in is no longer valid/, {}, QUERY_CHAIN)
+    expect(within(dialog).queryByRole('button', { name: /Ask the agent/i })).toBeNull()
+  })
+
   it('says the KAS sign-in could not be checked when its read fails, not that there is none', async () => {
     signInMock.mockRejectedValue(new Error('token store unreadable'))
     renderModal('signin-required')
     const dialog = await screen.findByRole('dialog', { name: 'Kiro Account' })
     // Waits on this notice's own text: before the config read lands the popup shows the kiro-cli alert.
     await within(dialog).findByText('We could not check sign-in status', {}, QUERY_CHAIN)
-    expect(within(dialog).getByRole('alert')).toHaveTextContent('We could not check sign-in status')
+    expect(within(dialog).getByRole('status')).toHaveTextContent('We could not check sign-in status')
     expect(within(dialog).getByRole('button', { name: /Ask the agent/i })).toBeInTheDocument()
     expect(within(dialog).queryByText(/No active Kiro sign-in/)).toBeNull()
     expect(dialog.textContent).not.toMatch(/kiro-cli/)
+  })
+
+  it('tells a caller who is not the owner whose sign-in it is, with no error and no hand-off', async () => {
+    const message = 'Only the dashboard owner can manage Kiro sign-in.'
+    signInMock.mockRejectedValue(new ApiError(403, message, JSON.stringify({ error: message, code: 'owner_only' })))
+    renderModal('signin-required')
+    const dialog = await screen.findByRole('dialog', { name: 'Kiro Account' })
+    expect(await within(dialog).findByTestId('kiro-account-owner-only', {}, QUERY_CHAIN)).toHaveTextContent(message)
+    expect(within(dialog).queryByText('We could not check sign-in status')).toBeNull()
+    expect(within(dialog).queryByRole('button', { name: /Ask the agent/i })).toBeNull()
+    // The link only names the page: there is no sign-in there for this caller.
+    expect(within(dialog).getByTestId('kiro-account-sign-in-settings')).toHaveTextContent('Kiro account in Settings')
   })
 
   it.each<[string, AcpBackendConfig]>([
@@ -285,5 +321,19 @@ describe('KiroAccountModal with no usable Kiro sign-in', () => {
     await waitFor(() => expect(screen.getByTestId('harness').textContent).toBe(backend), QUERY_CHAIN)
     expect(within(dialog).getByRole('alert')).toHaveTextContent('Sign in to Kiro again — for example by running kiro-cli login')
     expect(within(dialog).queryByRole('button', SIGN_IN_LINK)).toBeNull()
+  })
+
+  it('keeps the kiro-cli sentence for a refused credential on the kiro harness', async () => {
+    configMock.mockResolvedValue({ agent: { acp_backend: 'kiro' } } as never)
+    renderWithProviders(
+      <>
+        <KiroAccountModal open onClose={vi.fn()} usage="signin-rejected" />
+        <HarnessProbe />
+      </>,
+    )
+    const dialog = await screen.findByRole('dialog', { name: 'Kiro Account' })
+    await waitFor(() => expect(screen.getByTestId('harness').textContent).toBe('kiro'), QUERY_CHAIN)
+    expect(within(dialog).getByRole('alert')).toHaveTextContent('Sign in to Kiro again — for example by running kiro-cli login')
+    expect(within(dialog).getByRole('button', { name: /Ask the agent/i })).toBeInTheDocument()
   })
 })

@@ -1,0 +1,1196 @@
+"""``kirocrew chat --headless``: flags, conductor-agent resolution, the run loop and exit codes.
+
+The run loop is driven against a scripted gateway client, so every way a run ends is
+pinned without a gateway; the end-to-end run against a real gateway and the fake ACP
+backend is in ``test_e2e_smoke.py``.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import time
+from types import SimpleNamespace
+
+import pytest
+
+from kiro_crew import cli_chat_headless as h
+from kiro_crew import crew_mode
+from kiro_crew.cloud import aws as cloud_aws  # loaded so conftest pins its confinement off
+
+
+def _parse(argv):
+    from kiro_crew.cli_parser_agent import register_chat_parser
+
+    parser = argparse.ArgumentParser()
+    sub = parser.add_subparsers(dest="command")
+    register_chat_parser(sub, argparse.ArgumentParser(add_help=False))
+    return parser.parse_args(["chat", *argv])
+
+
+# ---------- flags ----------
+def test_parser_accepts_every_headless_flag(tmp_path):
+    a = _parse(
+        [
+            "--headless",
+            "-m",
+            "go",
+            "--mode",
+            "conductor",
+            "--approval-mode",
+            "trust",
+            "--until-done",
+            "--idle-grace",
+            "5",
+            "--cwd",
+            str(tmp_path),
+            "--timeout",
+            "60",
+            "--budget",
+            "12.5",
+            "--json",
+        ]
+    )
+    o = h.options_from_args(a)
+    assert (o.mode, o.approval_mode, o.until_done, o.idle_grace) == (
+        "conductor",
+        "trust",
+        True,
+        5.0,
+    )
+    assert (o.cwd, o.timeout, o.budget, o.json) == (str(tmp_path), 60.0, 12.5, True)
+
+
+def test_approval_mode_offers_only_trust():
+    with pytest.raises(SystemExit):
+        _parse(["--headless", "-m", "x", "--approval-mode", "yolo"])
+
+
+def test_message_file_is_read(tmp_path):
+    f = tmp_path / "seed.txt"
+    f.write_text("from a file", encoding="utf-8")
+    assert (
+        h.options_from_args(_parse(["--headless", "--message-file", str(f)])).message
+        == "from a file"
+    )
+    f.write_text("from PowerShell", encoding="utf-16")
+    with pytest.raises(h.UsageError, match="UTF-8"):
+        h.options_from_args(_parse(["--headless", "--message-file", str(f)]))
+
+
+def test_message_file_refuses_a_sensitive_path():
+    # Refused on the path alone, before any open: no file is needed.
+    with pytest.raises(h.UsageError, match="sensitive path"):
+        h.options_from_args(_parse(["--headless", "--message-file", "~/.aws/credentials"]))
+
+
+@pytest.mark.parametrize(
+    "argv, why",
+    [
+        (["--headless"], "needs a seed"),
+        (["--headless", "-m", "@task"], "cannot open with / or @"),
+        (["--headless", "-m", " /compact"], "cannot open with / or @"),
+        (["--headless", "-m", "x", "--mode", "conductor", "--agent", "kirocrew"], "--agent cannot"),
+        (["--headless", "-m", "x", "--cwd", "relative/dir"], "--cwd must be"),
+        (["--headless", "-m", "x", "--timeout", "-1"], "--timeout must not"),
+        (["--headless", "-m", "x", "--budget", "-2"], "--budget must not"),
+    ],
+)
+def test_bad_flag_sets_are_usage_errors(argv, why):
+    with pytest.raises(h.UsageError, match=why):
+        h.options_from_args(_parse(argv))
+
+
+def test_headless_flags_need_headless():
+    assert (
+        h.refuse_headless_flags_without_headless(_parse(["-m", "x", "--until-done"]))
+        == "--until-done"
+    )
+    assert h.refuse_headless_flags_without_headless(_parse(["-m", "x", "--json"])) == "--json"
+    assert h.refuse_headless_flags_without_headless(_parse(["-m", "x"])) == ""
+
+
+def test_main_usage_error_exits_2(capsys):
+    assert h.main(_parse(["--headless"])) == h.EXIT_USAGE
+
+
+@pytest.mark.parametrize("marker", ["env", "confinement"])
+def test_main_refuses_inside_an_agent_session(monkeypatch, capsys, marker):
+    def no_sign_in(self):
+        raise AssertionError("an agent-session run must not sign in")
+
+    monkeypatch.setattr(h.GatewayClient, "sign_in", no_sign_in)
+    if marker == "env":
+        monkeypatch.setenv("KIROCREW_SESSION_KEY", "agent-slot")
+    else:
+        monkeypatch.setattr(cloud_aws, "_agent_confinement", lambda: True)
+    argv = ["--headless", "--approval-mode", "trust", "-m", "go", "--json"]
+    assert h.main(_parse(argv)) == h.EXIT_USAGE
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "refused inside an agent session" in captured.err
+    assert "normal terminal" in captured.err
+
+
+# ---------- conductor agent ----------
+def _cfg(value):
+    return SimpleNamespace(agent=SimpleNamespace(crew_mode_agent=value))
+
+
+def test_conductor_agent_default_when_unset():
+    got = h.resolve_conductor_agent(_cfg(""))
+    assert got == {
+        "name": crew_mode.DEFAULT_CREW_MODE_AGENT,
+        "source": "default",
+        "configured": crew_mode.DEFAULT_CREW_MODE_AGENT,
+    }
+
+
+def test_conductor_agent_from_config():
+    got = h.resolve_conductor_agent(_cfg("kirocrew-ledger-conductor"))
+    assert got["name"] == "kirocrew-ledger-conductor" and got["source"] == "config"
+
+
+def test_conductor_agent_fallback_when_unusable(monkeypatch):
+    monkeypatch.setattr(crew_mode, "_unusable", {"no-such-agent": "kirocrew-conductor"})
+    got = h.resolve_conductor_agent(_cfg("no-such-agent"))
+    assert got == {
+        "name": "kirocrew-conductor",
+        "source": "fallback",
+        "configured": "no-such-agent",
+    }
+
+
+# ---------- reading the run ----------
+def _usage_rows(rows, age_days=0.0):
+    """Append per-turn usage rows, written *age_days* ago, to that day's shard."""
+    from datetime import datetime
+
+    from kiro_crew.dashboard.handlers.usage import _shard_path_for
+
+    now = datetime.fromtimestamp(time.time() - age_days * 86400).astimezone()
+    path = _shard_path_for(now)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as f:
+        for slot, credits in rows:
+            row = {"_type": "tokens", "ts": now.isoformat(), "slot": slot, "credits": credits}
+            f.write(json.dumps(row) + "\n")
+        f.write("not json\n")
+
+
+def test_run_spend_counts_a_turn_that_left_no_reply(monkeypatch, tmp_path):
+    # A conductor turn that ends on tool calls has no reply row, so no turn_stats
+    # footer in its transcript; its usage row is the only record of what it cost.
+    slot = "chat-6-1800000006"
+    monkeypatch.setattr(h, "transcript_path", lambda k: tmp_path / f"dashboard_{k}.jsonl")
+    rows = [
+        {"_type": "metadata"},
+        {"role": "user", "content": "go"},
+        {"role": "tool", "content": "autonudge_stop"},
+        {"role": "user", "content": "continue"},
+        {"role": "assistant", "content": "done", "meta": {"turn_stats": {"credits": 0.25}}},
+    ]
+    h.transcript_path(slot).write_text("".join(json.dumps(r) + "\n" for r in rows))
+    _usage_rows([(slot, 1.5), (slot, 0.25)])
+
+    class Gw:
+        def call(self, method, path, body=None, timeout=60):
+            return {"agents": []}
+
+    assert h.run_spend(Gw(), {slot}, time.time() - 60, h.Spawns()) == 1.75
+
+
+def test_usage_credits_sums_each_slots_rows():
+    since = time.time() - 60
+    _usage_rows([("chat-7-1800000007", 1.5), ("chat-7-1800000007", 0.25)])
+    _usage_rows([("chat-8-1800000008", 2.0), ("chat-7-1800000007", True)])
+    assert h.usage_credits({"chat-7-1800000007"}, since) == 1.75
+    assert h.usage_credits({"chat-7-1800000007", "chat-8-1800000008"}, since) == 3.75
+    assert h.usage_credits({"chat-9-1800000009"}, since) == 0.0
+
+
+def test_usage_credits_keeps_every_turn_of_a_long_run():
+    # A run past the Spend view's 7-day window still counts its first turns, so a
+    # --budget over a long run is not reset by old turns ageing out.
+    slot = "chat-5-1800000005"
+    _usage_rows([(slot, 4.0)], age_days=12)
+    _usage_rows([(slot, 1.0)], age_days=8)
+    _usage_rows([(slot, 0.5)])
+    assert h.usage_credits({slot}, time.time() - 10 * 86400) == 1.5
+    assert h.usage_credits({slot}, time.time() - 13 * 86400) == 5.5
+
+
+def test_classify_failure():
+    assert (
+        h.classify_failure("KAS runs through kiro-cli's relay. Not signed in to Kiro.")
+        == "not_signed_in"
+    )
+    assert h.classify_failure("The sandbox is unavailable on this host") == "sandbox_refused"
+    assert h.classify_failure("model unavailable") == "error"
+
+
+def test_exit_codes_are_distinct():
+    assert len(set(h.STATUS_EXIT.values())) == len(h.STATUS_EXIT)
+    assert h.STATUS_EXIT["done"] == 0 and h.STATUS_EXIT["asked"] == 3
+
+
+# ---------- the run loop ----------
+ROOT = "chat-1-1800000000"
+WORKER = "chat-2-1800000001"
+
+
+class FakeGateway:
+    """Answers the run's requests from a script of per-poll states.
+
+    Each state: ``row`` (the root's slot row), ``worker`` (a worker's row, listed only
+    with ``crew=all``, as the owner's slot list does), ``text`` / ``role`` (the root's
+    last turn) and ``cards`` (pending question cards).
+    """
+
+    def __init__(self, states, *, slot_extra=None, catalog=None):
+        self.states = list(states)
+        self.calls = []
+        self.slot_extra = slot_extra or {}
+        self.catalog = catalog or {}
+        self.i = -1
+
+    def sign_in(self):
+        self.calls.append(("SIGN_IN", "", None))
+
+    def call(self, method, path, body=None, timeout=60):
+        self.calls.append((method, path, body))
+        if path == "/api/agents/catalog":
+            return self.catalog
+        if path == "/api/chat/slots" and method == "POST":
+            return {"key": ROOT, "agent": (body or {}).get("agent", "kirocrew"), **self.slot_extra}
+        if path.startswith("/api/chat/slots?") and method == "GET":
+            self.i = min(self.i + 1, len(self.states) - 1)
+            state = self.states[self.i]
+            rows = [dict(state.get("row", {}), key=ROOT)]
+            if "worker" in state and "crew=all" in path:
+                rows.append(dict(state["worker"], key=WORKER))
+            return rows
+        if path == f"/api/chat/slots/{ROOT}" and method == "GET":
+            state = self.states[self.i]
+            text = state.get("text", "")
+            turn = [{"role": state.get("role", "assistant"), "content": text}] if text else []
+            return {"messages": [{"role": "user", "content": "go"}] + turn}
+        if path == "/api/ask-question/pending":
+            return {"pending": self.states[self.i].get("cards", [])}
+        return {}
+
+
+class Clock:
+    def __init__(self):
+        self.t = 0.0
+
+    def __call__(self):
+        return self.t
+
+    def sleep(self, s):
+        self.t += max(s, 1.0)
+
+
+def _item(state, worker=None, **extra):
+    """One board row, as ``GET /api/crew-board`` returns it."""
+    return {
+        "item_id": "it_00000001",
+        "title": "t",
+        "state": state,
+        "worker_session_key": worker,
+        **extra,
+    }
+
+
+def _opts(caps=None, **kw):
+    """Options; the duration caps come in one dict, applied as attributes."""
+    o = h.Options(message="go", **kw)
+    for k, v in (caps or {}).items():
+        o.__dict__[k] = v
+    return o
+
+
+def _run(opts, gw, monkeypatch, *, items=None, credits=0.0, cfg=None, poll_secs=1.0):
+    monkeypatch.setattr(
+        h, "ledger_items", lambda client, slot: items() if callable(items) else (items or [])
+    )
+    monkeypatch.setattr(
+        h, "usage_credits", lambda slots, since: credits() if callable(credits) else credits
+    )
+    monkeypatch.setattr(
+        h, "transcript_path", lambda slot: __import__("pathlib").Path(f"/x/dashboard_{slot}.jsonl")
+    )
+    clock = Clock()
+    return h.run(opts, gw, cfg or _cfg(""), clock=clock, sleep=clock.sleep, poll_secs=poll_secs)
+
+
+BUSY = {"row": {"running": True}}
+REPLY = {"row": {}, "text": "done, pong"}
+
+
+def test_single_turn_done(monkeypatch, capsys):
+    gw = FakeGateway([BUSY, REPLY])
+    r = _run(_opts(), gw, monkeypatch)
+    assert (r.status, r.completed, r.asks) == ("done", True, 0)
+    seed = {
+        "message": "go",
+        "slot": ROOT,
+        "agent": "kirocrew",
+        "unattended": True,
+        "run_id": r.run_id,
+    }
+    assert ("POST", "/api/chat?ws=1", seed) in gw.calls
+    assert len(r.run_id) == 16 and r.to_json()["run_id"] == r.run_id
+    assert not any(c[1] == "/api/chat/mode" for c in gw.calls)
+    assert r.to_json()["exit_code"] == 0 and r.transcript.endswith(f"dashboard_{ROOT}.jsonl")
+    assert "headless: poll=2 busy=0" in capsys.readouterr().err
+
+
+def test_approval_mode_trust_sets_trust_on_own_slot_only(monkeypatch):
+    gw = FakeGateway([REPLY])
+    r = _run(_opts(approval_mode="trust"), gw, monkeypatch)
+    modes = [c for c in gw.calls if c[1] == "/api/chat/mode"]
+    assert modes == [("POST", "/api/chat/mode", {"slot": ROOT, "mode": "trust"})]
+    # Never `normal` at the end: on the owner route that also ends a process-wide YOLO.
+    assert r.approval_mode == "trust"
+
+
+def test_a_clean_done_disarms_automation_too(monkeypatch):
+    class Armed(FakeGateway):
+        def call(self, method, path, body=None, timeout=60):
+            if path == f"/api/autonudge/slot/{ROOT}":
+                self.calls.append((method, path, body))
+                return {"enabled": True, "loop": {"id": "loop-9"}}
+            return super().call(method, path, body, timeout)
+
+    gw = Armed([REPLY])
+    r = _run(_opts(), gw, monkeypatch)
+    assert (r.status, r.completed) == ("done", True)
+    assert ("DELETE", "/api/autonudge/loop-9", None) in gw.calls
+
+
+def test_a_refused_seed_is_not_done(monkeypatch):
+    gw = FakeGateway(
+        [{"row": {}, "role": "system", "text": "🔒 Prompt blocked — size limit (64KB)."}]
+    )
+    r = _run(_opts(), gw, monkeypatch)
+    assert (r.status, r.completed, r.to_json()["exit_code"]) == ("error", False, h.EXIT_ERROR)
+
+
+def test_cwd_sets_the_chat_project_without_a_folder(monkeypatch, tmp_path):
+    gw = FakeGateway([REPLY])
+    _run(_opts(cwd=str(tmp_path)), gw, monkeypatch)
+    assert ("POST", f"/api/chat/slots/{ROOT}/project", {"project": str(tmp_path)}) in gw.calls
+    project_at = gw.calls.index(
+        ("POST", f"/api/chat/slots/{ROOT}/project", {"project": str(tmp_path)})
+    )
+    assert project_at < next(i for i, c in enumerate(gw.calls) if c[1] == "/api/chat?ws=1")
+    assert not any(c[1] == "/api/chat/folders" for c in gw.calls)
+    create = next(c for c in gw.calls if c[:2] == ("POST", "/api/chat/slots"))
+    assert "folder_id" not in create[2] and create[2]["no_session_folder"] is True
+
+
+def test_a_conductor_quiet_with_open_items_is_incomplete(monkeypatch):
+    gw = FakeGateway([REPLY], slot_extra={"crew_mode_agent": "kirocrew-conductor"})
+    r = _run(
+        _opts(mode="conductor", until_done=True, caps={"idle_grace": 1}),
+        gw,
+        monkeypatch,
+        items=[_item("open")],
+    )
+    assert (r.status, r.completed, r.to_json()["exit_code"]) == (
+        "incomplete",
+        False,
+        h.EXIT_INCOMPLETE,
+    )
+
+
+def test_conductor_mode_opens_on_the_gateway_resolved_agent(monkeypatch):
+    gw = FakeGateway(
+        [REPLY],
+        slot_extra={"crew_mode_agent": "kirocrew-ledger-conductor"},
+        catalog={"crew_mode_agent": "kirocrew-ledger-conductor"},
+    )
+    r = _run(_opts(mode="conductor"), gw, monkeypatch, cfg=_cfg("kirocrew-ledger-conductor"))
+    create = next(c for c in gw.calls if c[:2] == ("POST", "/api/chat/slots"))
+    assert create[2]["agent"] == "kirocrew-ledger-conductor"
+    assert create[2]["agent_kind"] == "template"
+    assert r.agent == {
+        "name": "kirocrew-ledger-conductor",
+        "source": "config",
+        "configured": "kirocrew-ledger-conductor",
+    }
+
+
+def test_conductor_mode_takes_the_gateway_fallback(monkeypatch):
+    # The configured name is unusable; only the gateway knows the conductor in force.
+    gw = FakeGateway(
+        [REPLY],
+        slot_extra={"crew_mode_agent": "kirocrew-conductor"},
+        catalog={"crew_mode_agent": "kirocrew-conductor"},
+    )
+    r = _run(_opts(mode="conductor"), gw, monkeypatch, cfg=_cfg("no-such-agent"))
+    create = next(c for c in gw.calls if c[:2] == ("POST", "/api/chat/slots"))
+    assert create[2]["agent"] == "kirocrew-conductor"
+    assert r.agent == {
+        "name": "kirocrew-conductor",
+        "source": "fallback",
+        "configured": "no-such-agent",
+    }
+
+
+def test_conductor_mode_refuses_a_slot_not_stamped(monkeypatch):
+    gw = FakeGateway([REPLY])  # no crew_mode_agent on the created slot
+    r = _run(_opts(mode="conductor"), gw, monkeypatch)
+    assert r.status == "error" and "conductor mode" in r.error
+
+
+def test_until_done_waits_for_every_item(monkeypatch):
+    seq = iter([[_item("open")], [_item("open")], [_item("accepted")]])
+    last = [[]]
+
+    def items():
+        last[0] = next(seq, last[0])
+        return last[0]
+
+    gw = FakeGateway([REPLY] * 4, slot_extra={"crew_mode_agent": "kirocrew-conductor"})
+    r = _run(
+        _opts(mode="conductor", until_done=True, caps={"idle_grace": 100}),
+        gw,
+        monkeypatch,
+        items=items,
+    )
+    assert (r.status, r.completed) == ("done", True)
+    assert r.items == {"total": 1, "terminal": 1, "open": 0}
+
+
+def test_until_done_survives_a_wake(monkeypatch):
+    # idle, then a patrol wake makes it busy again, then idle past the grace window
+    gw = FakeGateway([REPLY, BUSY, REPLY, REPLY, REPLY, REPLY])
+    r = _run(_opts(until_done=True, caps={"idle_grace": 2}), gw, monkeypatch)
+    assert r.status == "done" and gw.i >= 4
+
+
+def test_a_busy_worker_keeps_the_run_alive(monkeypatch):
+    # The worker row only shows with crew=all; while it is busy the run is not done.
+    states = [dict(REPLY, worker={"running": True})] * 3 + [dict(REPLY, worker={})]
+    gw = FakeGateway(states, slot_extra={"crew_mode_agent": "kirocrew-conductor"})
+    seq = iter(
+        [[_item("open", f"dashboard:{WORKER}")]] * 3 + [[_item("accepted", f"dashboard:{WORKER}")]]
+    )
+    r = _run(
+        _opts(mode="conductor", until_done=True, caps={"idle_grace": 100}),
+        gw,
+        monkeypatch,
+        items=lambda: next(seq),
+    )
+    assert r.status == "done" and gw.i == 3
+    assert all(
+        "crew=all" in c[1]
+        for c in gw.calls
+        if c[0] == "GET" and c[1].startswith("/api/chat/slots?")
+    )
+
+
+def test_a_worker_approval_is_an_ask(monkeypatch):
+    gw = FakeGateway(
+        [dict(BUSY, worker={"pending_approval": True, "pending_approval_info": {"tool": "shell"}})],
+        slot_extra={"crew_mode_agent": "kirocrew-conductor"},
+    )
+    r = _run(_opts(mode="conductor"), gw, monkeypatch, items=[_item("open", f"dashboard:{WORKER}")])
+    assert r.status == "asked"
+    assert r.ask_events[0] | {"t_s": ""} == {
+        "kind": "approval",
+        "slot": WORKER,
+        "text": "shell",
+        "t_s": "",
+    }
+    stops = {c[1] for c in gw.calls if c[1].endswith("/stop")}
+    assert stops == {f"/api/chat/slots/{ROOT}/stop", f"/api/chat/slots/{WORKER}/stop"}
+
+
+def test_a_root_chat_approval_is_an_ask(monkeypatch):
+    gw = FakeGateway(
+        [
+            {
+                "row": {
+                    "running": True,
+                    "pending_approval": True,
+                    "pending_approval_info": {"tool": "x"},
+                }
+            }
+        ]
+    )
+    r = _run(_opts(), gw, monkeypatch)
+    assert (r.status, r.ask_events[0]["kind"], r.ask_events[0]["slot"]) == (
+        "asked",
+        "approval",
+        ROOT,
+    )
+
+
+def test_a_run_without_timeout_ends_at_the_default_cap(monkeypatch):
+    assert h.options_from_args(_parse(["--headless", "-m", "x"])).timeout == 6 * 3600
+    assert h.options_from_args(_parse(["--headless", "-m", "x", "--timeout", "0"])).timeout == 0
+    # A run that never ends on its own (a busy turn, no ask) stops at the cap.
+    r = _run(_opts(), FakeGateway([BUSY]), monkeypatch, poll_secs=600.0)
+    assert r.status == "timeout" and r.wall_s >= h.DEFAULT_TIMEOUT_SECS
+
+
+def test_ask_by_options_list_ends_the_run(monkeypatch):
+    gw = FakeGateway([{"row": {}, "text": "Pick one [OPTIONS: A | B]"}])
+    r = _run(_opts(), gw, monkeypatch)
+    assert (r.status, r.asks, r.ask_events[0]["kind"]) == ("asked", 1, "options")
+    assert r.to_json()["exit_code"] == h.EXIT_ASKED
+    assert ("POST", f"/api/chat/slots/{ROOT}/stop", {}) in gw.calls
+
+
+def test_ask_by_question_card(monkeypatch):
+    card = {"slot": ROOT, "questions": [{"question": "which?"}]}
+    gw = FakeGateway([{"row": {"running": True}, "cards": [card]}])
+    r = _run(_opts(), gw, monkeypatch)
+    assert r.status == "asked" and r.ask_events[0]["text"] == "which?"
+
+
+def test_timeout(monkeypatch):
+    gw = FakeGateway([BUSY])
+    r = _run(_opts(caps={"timeout": 3}), gw, monkeypatch)
+    assert r.status == "timeout" and r.to_json()["exit_code"] == h.EXIT_TIMEOUT
+
+
+def test_budget(monkeypatch):
+    gw = FakeGateway([BUSY])
+    r = _run(_opts(caps={"budget": 5}), gw, monkeypatch, credits=6.0)
+    assert r.status == "budget" and r.credits == 6.0 and r.to_json()["exit_code"] == h.EXIT_BUDGET
+
+
+def test_an_error_row_is_a_failure_not_done(monkeypatch):
+    gw = FakeGateway([{"row": {}, "role": "error", "text": "model unavailable"}])
+    r = _run(_opts(), gw, monkeypatch)
+    assert (r.status, r.completed, r.to_json()["exit_code"]) == ("error", False, h.EXIT_ERROR)
+
+
+def test_a_run_says_whether_the_agent_ever_answered(monkeypatch):
+    # An error before any reply or spend: the agent never started.
+    gw = FakeGateway([{"row": {}, "role": "error", "text": "agent not found"}])
+    r = _run(_opts(), gw, monkeypatch)
+    assert (r.status, r.started, r.to_json()["started"]) == ("error", False, False)
+    # A conductor chat that did not open in conductor mode never ran a turn either.
+    assert _run(_opts(mode="conductor"), FakeGateway([REPLY]), monkeypatch).started is False
+    # A reply, or spend with no reply, is an agent that ran.
+    assert _run(_opts(), FakeGateway([REPLY]), monkeypatch).started is True
+    # Spend counted only once the stopped turn is saved, after the last poll, still counts.
+    spend = iter([0.0, 0.4])
+    gw = FakeGateway([{"row": {}, "role": "error", "text": "tool crashed"}])
+    assert _run(_opts(), gw, monkeypatch, credits=lambda: next(spend)).started is True
+
+
+def test_a_refused_chat_reports_the_agent_never_started(monkeypatch, capsys):
+    class Refusing(FakeGateway):
+        def call(self, method, path, body=None, timeout=60):
+            if path == "/api/chat/slots" and method == "POST":
+                raise RuntimeError("POST /api/chat/slots: HTTP 409 agent_choice_unavailable")
+            return super().call(method, path, body, timeout)
+
+    monkeypatch.setattr("kiro_crew.port_resolution.resolve_client_port", lambda port=None: 1)
+    monkeypatch.setattr(h, "GatewayClient", lambda port: Refusing([REPLY]))
+    monkeypatch.setattr(h, "run_spend", lambda *a, **k: 0.0)
+    assert h.main(_parse(["--headless", "-m", "go", "--json"])) == h.EXIT_ERROR
+    out = json.loads(capsys.readouterr().out)
+    assert (out["status"], out["started"]) == ("error", False) and "409" in out["error"]
+
+
+def test_not_signed_in_only_from_an_error_row(monkeypatch):
+    gw = FakeGateway([{"row": {}, "role": "error", "text": "Not signed in to Kiro."}])
+    assert _run(_opts(), gw, monkeypatch).status == "not_signed_in"
+    gw = FakeGateway([{"row": {}, "text": "The docs say: not signed in means log in."}])
+    assert _run(_opts(), gw, monkeypatch).status == "done"
+
+
+def test_interrupt_stops_the_run_chats(monkeypatch):
+    class Interrupting(FakeGateway):
+        def call(self, method, path, body=None, timeout=60):
+            if path.startswith("/api/chat/slots?") and self.i < 0:
+                self.i = 0
+                raise KeyboardInterrupt
+            return super().call(method, path, body, timeout)
+
+    gw = Interrupting([BUSY])
+    r = _run(_opts(), gw, monkeypatch)
+    assert r.status == "interrupted" and r.slot == ROOT
+    assert ("POST", f"/api/chat/slots/{ROOT}/stop", {}) in gw.calls
+    assert r.to_json()["exit_code"] == h.EXIT_INTERRUPTED
+
+
+def test_interrupt_during_the_seed_still_stops(monkeypatch):
+    class InterruptSeed(FakeGateway):
+        def call(self, method, path, body=None, timeout=60):
+            if path == "/api/chat?ws=1":
+                raise KeyboardInterrupt
+            return super().call(method, path, body, timeout)
+
+    gw = InterruptSeed([BUSY])
+    r = _run(_opts(approval_mode="trust"), gw, monkeypatch)
+    assert r.status == "interrupted"
+    assert ("POST", f"/api/chat/slots/{ROOT}/stop", {}) in gw.calls
+
+
+@pytest.mark.parametrize(
+    "exc, status",
+    [
+        (RuntimeError("GET: HTTP 502"), "error"),
+        (h.NoGateway("lost"), "no_gateway"),
+        (ValueError("bad json"), "error"),
+    ],
+)
+def test_a_failed_poll_stops_the_run_chats(monkeypatch, exc, status):
+    class Failing(FakeGateway):
+        def call(self, method, path, body=None, timeout=60):
+            if path == f"/api/chat/slots/{ROOT}" and method == "GET":
+                raise exc
+            return super().call(method, path, body, timeout)
+
+    gw = Failing([BUSY])
+    r = _run(_opts(approval_mode="trust"), gw, monkeypatch)
+    assert r.status == status and r.error
+    assert ("POST", f"/api/chat/slots/{ROOT}/stop", {}) in gw.calls
+
+
+def test_stop_disarms_automation_and_forces_a_declined_stop(monkeypatch):
+    class Compacting(FakeGateway):
+        def call(self, method, path, body=None, timeout=60):
+            if path == f"/api/autonudge/slot/{ROOT}":
+                self.calls.append((method, path, body))
+                return {"enabled": True, "loop": {"id": "loop-1"}}
+            if path == f"/api/chat/slots/{ROOT}/stop":
+                self.calls.append((method, path, body))
+                return {"ok": False, "compacting": True}
+            return super().call(method, path, body, timeout)
+
+    gw = Compacting([{"row": {}, "text": "Pick [OPTIONS: A | B]"}])
+    _run(_opts(), gw, monkeypatch)
+    assert ("DELETE", "/api/autonudge/loop-1", None) in gw.calls
+    assert ("POST", f"/api/chat/slots/{ROOT}/stop?force=true", {}) in gw.calls
+
+
+def test_a_literal_options_mention_is_not_an_ask(monkeypatch):
+    gw = FakeGateway([{"row": {}, "text": "The literal [OPTIONS: starts a list."}])
+    assert _run(_opts(), gw, monkeypatch).status == "done"
+
+
+def test_a_ledger_ask_is_an_ask(monkeypatch):
+    item = _item("open", ask={"what": "approve the deploy?"}, awaits_person=True)
+    gw = FakeGateway([REPLY], slot_extra={"crew_mode_agent": "kirocrew-conductor"})
+    r = _run(_opts(mode="conductor", until_done=True), gw, monkeypatch, items=[item])
+    assert r.status == "asked"
+    assert (
+        r.ask_events[0]["kind"] == "needs_human"
+        and r.ask_events[0]["text"] == "approve the deploy?"
+    )
+
+
+def test_a_chat_created_child_is_part_of_the_run(monkeypatch):
+    # chat mode: a session_create child (gateway-minted lineage) keeps the run busy and is stopped.
+    child = {"running": True, "created_by": f"dashboard:{ROOT}", "lineage_minted": True}
+    gw = FakeGateway([dict(REPLY, worker=child)])
+    r = _run(_opts(caps={"timeout": 2}), gw, monkeypatch)
+    assert r.status == "timeout"
+    assert ("POST", f"/api/chat/slots/{WORKER}/stop", {}) in gw.calls
+
+
+def test_unminted_lineage_is_not_trusted():
+    rows = {WORKER: {"created_by": ROOT, "lineage_minted": False}}
+    assert h.descendant_slots(rows, {ROOT}) == {ROOT}
+
+
+def test_sandbox_producer_text_maps_to_exit_7():
+    text = "Sandbox backend unavailable: No OS-level sandbox backend is available"
+    assert h.classify_failure(text) == "sandbox_refused"
+
+
+def test_main_json_reports_no_gateway(monkeypatch, capsys):
+    def boom(self):
+        raise h.NoGateway("no gateway secret for port 1")
+
+    monkeypatch.setattr(h.GatewayClient, "sign_in", boom)
+    monkeypatch.setattr("kiro_crew.port_resolution.resolve_client_port", lambda port=None: 1)
+    code = h.main(_parse(["--headless", "-m", "go", "--json"]))
+    out = json.loads(capsys.readouterr().out)
+    assert code == h.EXIT_NO_GATEWAY == out["exit_code"] and out["status"] == "no_gateway"
+    assert {"asks", "wall_s", "credits", "completed", "transcript", "agent", "mode"} <= set(out)
+
+
+# ---------- gateway client ----------
+class _Resp:
+    def __init__(self, body=b"{}", cookies=()):
+        self._body = body
+        self.headers = SimpleNamespace(get_all=lambda name: list(cookies))
+
+    def read(self, n=-1):
+        return self._body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+def _client(monkeypatch, answers, secret="s3cret"):
+    import io
+    import urllib.error
+
+    monkeypatch.setattr(
+        "kiro_crew.config.loader.read_local_secret", lambda port, dial_host=None: secret
+    )
+    c = h.GatewayClient(4321)
+    seen = []
+
+    def fake_open(req, timeout, operation):
+        seen.append((req.get_method(), req.full_url, dict(req.header_items())))
+        a = answers.pop(0)
+        if isinstance(a, int):
+            raise urllib.error.HTTPError(req.full_url, a, "x", {}, io.BytesIO(b"denied"))
+        if isinstance(a, Exception):
+            raise a
+        return a
+
+    c._open = fake_open
+    return c, seen
+
+
+def test_client_signs_in_and_sends_the_cookie(monkeypatch):
+    c, seen = _client(
+        monkeypatch,
+        [
+            _Resp(b'{"token":"tok"}'),
+            _Resp(cookies=["mc_token_4321=sess; Path=/"]),
+            _Resp(b'{"ok":1}'),
+        ],
+    )
+    c.sign_in()
+    assert c.call("POST", "/api/chat/mode", {"slot": "s", "mode": "trust"}) == {"ok": 1}
+    assert (
+        seen[0][1].endswith("/api/token/local?ttl=1m") and seen[0][2]["X-local-secret"] == "s3cret"
+    )
+    assert "token=tok" in seen[1][1]
+    method, url, headers = seen[2]
+    assert (
+        method == "POST"
+        and url.endswith("/api/chat/mode")
+        and headers["Cookie"] == "mc_token_4321=sess"
+    )
+
+
+def test_client_without_cookie_uses_the_token_and_resigns_on_401(monkeypatch):
+    c, seen = _client(
+        monkeypatch,
+        [_Resp(b'{"token":"t1"}'), _Resp(), 401, _Resp(b'{"token":"t2"}'), _Resp(), _Resp(b"")],
+    )
+    c.sign_in()
+    assert c.call("GET", "/api/chat/slots?x=1") == {}
+    assert "?x=1&token=t1" in seen[2][1] and "token=t2" in seen[5][1]
+
+
+def test_a_run_longer_than_the_sign_in_token_keeps_polling(monkeypatch):
+    """The cookie dies with its one-minute token; the gateway then answers 403 with
+    ``X-Auth-Required: true``, and each lapse is met with a fresh sign-in."""
+    import io
+    import urllib.error
+
+    monkeypatch.setattr(
+        "kiro_crew.config.loader.read_local_secret", lambda port, dial_host=None: "s3cret"
+    )
+    c = h.GatewayClient(4321)
+    state = {"session": "", "minted": 0, "calls": 0}
+
+    def fake_open(req, timeout, operation):
+        url = req.full_url
+        if "/api/token/local" in url:
+            state["minted"] += 1
+            return _Resp(json.dumps({"token": f"t{state['minted']}"}).encode())
+        if "/api/status?token=" in url:
+            state["session"], state["calls"] = f"sess{state['minted']}", 0
+            return _Resp(cookies=[f"mc_token_4321={state['session']}; Path=/"])
+        # A session serves three polls, then lapses the way the gateway's auth layer
+        # refuses an expired cookie on an /api/ path.
+        state["calls"] += 1
+        if dict(req.header_items()).get("Cookie") != f"mc_token_4321={state['session']}" or (
+            state["calls"] > 3
+        ):
+            raise urllib.error.HTTPError(
+                url,
+                403,
+                "Forbidden",
+                {"X-Auth-Required": "true"},
+                io.BytesIO(b'{"code":"forbidden"}'),
+            )
+        return _Resp(b'{"slots":[]}')
+
+    c._open = fake_open
+    c.sign_in()
+    for _ in range(10):  # past three lapses
+        assert c.call("GET", "/api/chat/slots?crew=all") == {"slots": []}
+    assert state["minted"] == 4
+
+
+def test_sign_in_waits_as_long_as_kirocrew_token(monkeypatch):
+    """A busy gateway can take 12-14 s to answer; a shorter wait reads it as down."""
+    from kiro_crew.cli_server_requests import _TOKEN_REQUEST_TIMEOUT
+
+    monkeypatch.setattr(
+        "kiro_crew.config.loader.read_local_secret", lambda port, dial_host=None: "s3cret"
+    )
+    c = h.GatewayClient(4321)
+    answers = [_Resp(b'{"token":"tok"}'), _Resp(cookies=["mc_token_4321=sess; Path=/"])]
+    waits = {}
+
+    def fake_open(req, timeout, operation):
+        waits[operation] = timeout
+        return answers.pop(0)
+
+    c._open = fake_open
+    c.sign_in()
+    assert set(waits) == {"cli_headless_token", "cli_headless_session"}
+    assert min(waits.values()) >= _TOKEN_REQUEST_TIMEOUT
+
+
+def test_client_errors(monkeypatch):
+    c, _ = _client(monkeypatch, [403])
+    with pytest.raises(RuntimeError, match="refused sign-in: HTTP 403"):
+        c.sign_in()
+    c, _ = _client(monkeypatch, [], secret="")
+    with pytest.raises(h.NoGateway):
+        c.sign_in()
+    c, _ = _client(monkeypatch, [OSError("refused")])
+    with pytest.raises(h.NoGateway):
+        c.sign_in()
+    c, _ = _client(monkeypatch, [403])
+    with pytest.raises(RuntimeError, match="HTTP 403"):
+        c.call("GET", "/api/chat/slots")
+    c, _ = _client(monkeypatch, [OSError("gone")])
+    with pytest.raises(h.NoGateway):
+        c.call("GET", "/api/chat/slots")
+
+
+# ---------- ledger read ----------
+def test_ledger_items_read_the_owner_board(monkeypatch):
+    class Board(FakeGateway):
+        def call(self, method, path, body=None, timeout=60):
+            if path.startswith("/api/crew-board?conductor="):
+                self.calls.append((method, path, body))
+                if "chat-0-" in path:
+                    raise RuntimeError('GET /api/crew-board: HTTP 404 {"code": "no_ledger"}')
+                return {"items": [_item("accepted", "dashboard:chat-10-1"), "junk"]}
+            return super().call(method, path, body, timeout)
+
+    gw = Board([REPLY])
+    items = h.ledger_items(gw, "chat-9-1800000000")
+    assert ("GET", "/api/crew-board?conductor=chat-9-1800000000", None) in gw.calls
+    assert h.item_counts(items) == {"total": 1, "terminal": 1, "open": 0}
+    assert h.worker_slots(items) == {"chat-10-1"}
+    assert h.ledger_items(gw, "chat-0-1") == []
+    assert h.transcript_path("chat-9-1800000000").parts[-2:] == (
+        "sessions",
+        "dashboard_chat-9-1800000000.jsonl",
+    )
+
+
+def test_main_prints_text_and_maps_run_errors(monkeypatch, capsys):
+    monkeypatch.setattr("kiro_crew.port_resolution.resolve_client_port", lambda port=None: 1)
+
+    def fail(*a, **k):
+        raise RuntimeError("POST /api/chat/slots: HTTP 500")
+
+    monkeypatch.setattr(h, "run", fail)
+    assert h.main(_parse(["--headless", "-m", "go"])) == h.EXIT_ERROR
+    assert "error: asks=0" in capsys.readouterr().err
+
+    def odd(*a, **k):
+        raise ValueError("not json")
+
+    monkeypatch.setattr(h, "run", odd)
+    assert h.main(_parse(["--headless", "-m", "go", "--json"])) == h.EXIT_ERROR
+    assert json.loads(capsys.readouterr().out)["error"] == "ValueError: not json"
+
+    def interrupted(*a, **k):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(h, "run", interrupted)
+    assert h.main(_parse(["--headless", "-m", "go"])) == h.EXIT_INTERRUPTED
+
+
+def test_cli_dispatch_refuses_headless_flags_without_headless(monkeypatch):
+    from kiro_crew import cli
+
+    monkeypatch.setattr(sys, "argv", ["kirocrew", "chat", "-m", "x", "--until-done"])
+    with pytest.raises(SystemExit) as e:
+        cli.main()
+    assert e.value.code == h.EXIT_USAGE
+
+
+def test_spend_counts_a_worker_closed_between_polls(monkeypatch, tmp_path):
+    # Its transcript names the run's chat as creator; it is gone from the live list.
+    sessions = tmp_path / "sessions"
+    sessions.mkdir()
+    monkeypatch.setattr(h, "transcript_path", lambda slot: sessions / f"dashboard_{slot}.jsonl")
+
+    def write(key, creator, credits):
+        meta = {"_type": "metadata", "created_by": creator}
+        (sessions / f"dashboard_{key}.jsonl").write_text(json.dumps(meta) + "\n")
+        _usage_rows([(key, credits)])
+
+    write(ROOT, "", 1.0)
+    write("chat-3-1", f"dashboard:{ROOT}", 2.0)
+    write("chat-4-1", "chat-3-1", 4.0)
+    write("chat-9-9", "someone-else", 8.0)
+    slots = h.spend_slots({ROOT}, since=0)
+    assert slots == {ROOT, "chat-3-1", "chat-4-1"}
+    assert h.usage_credits(slots, time.time() - 60) == 7.0
+
+
+def test_a_child_chat_option_list_is_an_ask(monkeypatch):
+    child = {
+        "created_by": f"dashboard:{ROOT}",
+        "lineage_minted": True,
+        "has_options": True,
+        "options": ["Retry", "Abort"],
+    }
+    gw = FakeGateway([dict(REPLY, worker=child)])
+    r = _run(_opts(), gw, monkeypatch)
+    assert r.status == "asked"
+    assert r.ask_events[0] | {"t_s": ""} == {
+        "kind": "options",
+        "slot": WORKER,
+        "text": "Retry | Abort",
+        "t_s": "",
+    }
+
+
+def test_a_harness_advisory_row_is_the_turn_answer():
+    advisory = {
+        "role": "notice",
+        "content": "Blocked by hook: tests must pass",
+        "meta": {"kind": "harness_advisory"},
+    }
+    other = {"role": "notice", "content": "Context compacted", "meta": {"kind": "compaction"}}
+    user = {"role": "user", "content": "go"}
+    assert h.last_agent_turn([user, advisory]) == ("assistant", "Blocked by hook: tests must pass")
+    assert h.last_agent_turn([user, other]) == ("", "")
+
+
+def test_running_subagents_keep_the_run_busy_and_every_exit_closes_the_chats(monkeypatch):
+    # The parent turn is idle but a background subagent still runs: not done yet.
+    gw = FakeGateway([{"row": {"subagents_running": True}, "text": "spawned"}, REPLY])
+    r = _run(_opts(), gw, monkeypatch)
+    assert r.status == "done" and gw.i == 1
+    assert ("DELETE", f"/api/chat/slots/{ROOT}", None) in gw.calls
+    stop_at = gw.calls.index(("POST", f"/api/chat/slots/{ROOT}/stop", {}))
+    assert stop_at < gw.calls.index(("DELETE", f"/api/chat/slots/{ROOT}", None))
+
+
+def test_queued_subagents_keep_the_run_busy(monkeypatch):
+    queued = {"row": {"subagents_queued": 1}, "text": "queued"}
+    gw = FakeGateway([queued, queued, queued, REPLY])
+    r = _run(_opts(until_done=True, caps={"idle_grace": 1}), gw, monkeypatch)
+    assert r.status == "done" and gw.i == 3
+
+
+def test_stop_reads_the_slot_list_again_for_children_made_since_the_last_poll(monkeypatch):
+    # Interrupted before any poll saw the child: the stop re-reads the list and stops it.
+    child = {"running": True, "created_by": f"dashboard:{ROOT}", "lineage_minted": True}
+
+    class InterruptFirstPoll(FakeGateway):
+        def call(self, method, path, body=None, timeout=60):
+            if path.startswith("/api/chat/slots?") and not self.calls_seen:
+                self.calls_seen = True
+                raise KeyboardInterrupt
+            return super().call(method, path, body, timeout)
+
+    gw = InterruptFirstPoll([dict(BUSY, worker=child)])
+    gw.calls_seen = False
+    r = _run(_opts(), gw, monkeypatch)
+    assert r.status == "interrupted"
+    root_stop = gw.calls.index(("POST", f"/api/chat/slots/{ROOT}/stop", {}))
+    assert root_stop < gw.calls.index(("POST", f"/api/chat/slots/{WORKER}/stop", {}))
+    assert ("DELETE", f"/api/chat/slots/{WORKER}", None) in gw.calls
+
+
+def test_an_empty_turn_notice_ends_the_run_as_error():
+    # The runner gave up on an empty reply: no assistant row, only its notice.
+    user = {"role": "user", "content": "go"}
+    gave_up = {"role": "notice", "content": "No response.", "meta": {"kind": "empty_turn"}}
+    assert h.last_agent_turn([user, gave_up]) == ("error", "No response.")
+
+
+def test_spend_is_counted_again_after_the_chats_close(monkeypatch):
+    # The stopped turn's usage lands on disk only when `_stop` closes the chat.
+    closed = []
+
+    class Closing(FakeGateway):
+        def call(self, method, path, body=None, timeout=60):
+            if method == "DELETE" and path == f"/api/chat/slots/{ROOT}":
+                closed.append(path)
+            return super().call(method, path, body, timeout)
+
+    gw = Closing([BUSY])
+    r = _run(_opts(caps={"timeout": 2}), gw, monkeypatch, credits=lambda: 2.5 if closed else 0.0)
+    assert r.status == "timeout" and r.credits == 2.5
+
+
+def test_finished_background_agents_count_toward_the_budget(monkeypatch):
+    # A spawn_run agent of the root spent 6 credits; the root's own turn spent 1.
+    class Spawning(FakeGateway):
+        def call(self, method, path, body=None, timeout=60):
+            if path == "/api/spawn":
+                self.calls.append((method, path, body))
+                return {
+                    "agents": [
+                        {"id": "sa-1", "done": True, "parent": f"dashboard:{ROOT}"},
+                        {"id": "sa-2", "done": True, "parent": "dashboard:chat-other"},
+                        {"id": "sa-3", "done": False, "parent": ROOT},
+                    ]
+                }
+            if path.startswith("/api/spawn/"):
+                self.calls.append((method, path, body))
+                return {"id": path.rsplit("/", 1)[1], "done": True, "credits": 6.0}
+            return super().call(method, path, body, timeout)
+
+    gw = Spawning([BUSY])
+    r = _run(_opts(budget=5.0), gw, monkeypatch, credits=1.0)
+    assert r.status == "budget" and r.credits == 7.0
+    reads = [c[1] for c in gw.calls if c[1].startswith("/api/spawn/sa-")]
+    assert reads == ["/api/spawn/sa-1"]  # read once, other chats' and running ones skipped
+
+
+def test_nested_and_closed_chat_background_agents_count_too(monkeypatch):
+    # sa-1 is the root's run; sa-2 is sa-1's own run; sa-3 belongs to a worker chat
+    # closed between polls (known only from its transcript); sa-4 is someone else's.
+    agents = [
+        {"id": "sa-1", "done": True, "parent": f"dashboard:{ROOT}"},
+        {"id": "sa-2", "done": True, "parent": "subagent:sa-1"},
+        {"id": "sa-3", "done": True, "parent": f"dashboard:{WORKER}"},
+        {"id": "sa-4", "done": True, "parent": "subagent:sa-9"},
+    ]
+
+    class Gw:
+        def call(self, method, path, body=None, timeout=60):
+            if path == "/api/spawn":
+                return {"agents": agents}
+            return {"credits": 2.0}
+
+    monkeypatch.setattr(h, "usage_credits", lambda slots, since: 0.0)
+    monkeypatch.setattr(h, "spend_slots", lambda roots, since: set(roots) | {WORKER})
+    settled = h.Spawns()
+    assert h.run_spend(Gw(), {ROOT}, 0.0, settled) == 6.0
+    assert sorted(settled.credits) == ["sa-1", "sa-2", "sa-3"]
+
+
+def test_remote_dispatch_on_refuses_the_run_before_any_chat(monkeypatch):
+    # A remote crew's worker could not be stopped by this CLI, so nothing starts.
+    cfg = SimpleNamespace(
+        agent=SimpleNamespace(crew_mode_agent=""),
+        work_ledger=SimpleNamespace(remote_dispatch=True),
+    )
+    gw = FakeGateway([REPLY])
+    r = _run(_opts(), gw, monkeypatch, cfg=cfg)
+    assert r.status == "error" and "remote_dispatch" in r.error and not r.slot
+    assert gw.calls == []
+
+
+def test_a_just_finished_background_agent_holds_the_run_open(monkeypatch):
+    # The root is idle, but its agent just finished: its result may still be held
+    # for the teardown, so the run is not done (here it runs into the timeout).
+    class Finished(FakeGateway):
+        def call(self, method, path, body=None, timeout=60):
+            if path == "/api/spawn":
+                return {"agents": [{"id": "sa-1", "done": True, "parent": ROOT}]}
+            if path.startswith("/api/spawn/"):
+                return {"credits": 0.0}
+            return super().call(method, path, body, timeout)
+
+    r = _run(_opts(caps={"timeout": 3}), Finished([REPLY]), monkeypatch)
+    assert r.status == "timeout"
+    spawns = h.Spawns(done_at={"sa-1": 100.0})
+    assert spawns.delivering(130.0, 60.0) and not spawns.delivering(161.0, 60.0)
+
+
+def test_the_delivery_window_matches_the_gateway_report_wait():
+    from kiro_crew.subagent_parts import run_limits
+
+    assert h._DELIVERY_GRACE_SECS == run_limits._RESET_TIMEOUT + run_limits._TEARDOWN_REPORT_GRACE
+
+
+def test_a_refused_close_still_cancels_agents_and_is_reported(monkeypatch):
+    # A pending history write makes the close answer 500; the chat's background
+    # agents are cancelled before it, and the result names the chat left open.
+    class Refusing(FakeGateway):
+        def call(self, method, path, body=None, timeout=60):
+            if method == "DELETE" and path == f"/api/chat/slots/{ROOT}":
+                self.calls.append((method, path, body))
+                raise RuntimeError(f"DELETE {path}: HTTP 500 history_write_running")
+            return super().call(method, path, body, timeout)
+
+    gw = Refusing([BUSY])
+    r = _run(_opts(caps={"timeout": 2}), gw, monkeypatch)
+    assert r.status == "timeout" and r.unclosed == [ROOT] and "not closed" in r.error
+    cancel_at = gw.calls.index(("POST", "/api/spawn/stop-all", {"slot": ROOT}))
+    assert cancel_at < gw.calls.index(("DELETE", f"/api/chat/slots/{ROOT}", None))
+    assert r.to_json()["unclosed"] == [ROOT]
+
+
+def test_a_trust_chat_left_open_is_reported_as_left_in_trust():
+    class Refusing:
+        def call(self, method, path, body=None, timeout=60):
+            if method == "DELETE":
+                raise RuntimeError(f"DELETE {path}: HTTP 500 history_write_running")
+            return {}
+
+    res = h.Result(slot=ROOT, approval_mode="trust")
+    h._stop(Refusing(), {ROOT}, res, "done")
+    assert res.unclosed == [ROOT] and res.error == f"not closed, left in Trust: {ROOT}"
+
+
+def test_an_already_closed_chat_is_not_reported():
+    class Gone:
+        def call(self, method, path, body=None, timeout=60):
+            if method == "DELETE":
+                raise RuntimeError(f"DELETE {path}: HTTP 404 slot not found")
+            return {}
+
+    res = h.Result(slot=ROOT)
+    h._stop(Gone(), {ROOT}, res, "done")
+    assert res.unclosed == [] and res.error == ""
+
+
+def test_a_choice_list_asks_even_while_a_background_agent_runs(monkeypatch):
+    # The root's turn ended on [OPTIONS:] but an agent it started still runs: an ask.
+    gw = FakeGateway([{"row": {"subagents_running": True}, "text": "Pick [OPTIONS: A | B]"}])
+    r = _run(_opts(caps={"timeout": 5}), gw, monkeypatch)
+    assert r.status == "asked" and r.ask_events[0]["kind"] == "options"
+    child = {
+        "subagents_queued": 1,
+        "has_options": True,
+        "options": ["A", "B"],
+        "created_by": ROOT,
+        "lineage_minted": True,
+    }
+    gw = FakeGateway([dict(BUSY, worker=child)])
+    r = _run(_opts(caps={"timeout": 5}), gw, monkeypatch)
+    assert r.status == "asked" and r.ask_events[0]["slot"] == WORKER
+
+
+def test_ledger_asks_stops_on_a_wait_or_a_current_record_only():
+    """The board sends ``ask`` only while it is current and ``awaits_person`` only for
+    a relayed person wait, so a record on a ``done`` item (a ``human_approval`` ask)
+    stops the run, and an item the main chat is still checking does not."""
+    asked = {"item_id": "it_1", "state": "open", "awaits_person": True, "ask": {"what": "Pick one"}}
+    approval = {
+        "item_id": "it_2",
+        "state": "open",
+        "awaits_person": False,
+        "ask": {"what": "Ship?"},
+    }
+    checking = {"item_id": "it_3", "state": "open", "awaits_person": False}
+    assert [a["text"] for a in h.ledger_asks([asked, approval, checking])] == ["Pick one", "Ship?"]

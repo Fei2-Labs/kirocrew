@@ -21,6 +21,7 @@ from types import SimpleNamespace
 
 import pytest
 from aiohttp.test_utils import make_mocked_request
+from source_corpus import untraced
 
 from kiro_crew.dashboard.origin import is_direct_local_request, is_ssm_request
 from kiro_crew.shared_crew.contracts import SSM_GUEST_REQUEST_KEY, SSM_REQUEST_KEY
@@ -86,8 +87,20 @@ def test_an_ssm_request_mints_no_bearer_link() -> None:
 # ── every site that trusts a peer address ──
 
 #: ``is_direct_local_request(...)`` call sites per file. Each is covered by the
-#: predicate's SSM refusal above.
+#: predicate's SSM refusal above, except where its comment says otherwise.
 PREDICATE_SITES = {
+    # The app web origin router runs ahead of token auth, so the SSM gate has not
+    # set its mark yet and the predicate alone would pass an SSM request. The
+    # router refuses by listener first (``SsmGate.owns``, the socket's local port).
+    "apps/app_web_origin.py": 1,
+    # The relayed-Crew router (a browser tab's relay Crew) sits beside it and
+    # refuses by listener first the same way.
+    "relay_viewer/browser_origin.py": 1,
+    "dashboard/handlers/relay_viewer.py": 1,
+    # Recording a Remote Crew pane port runs inside token auth, after the SSM gate
+    # has marked what it admits, so the predicate refuses an SSM request here. The
+    # router that serves the recorded port still refuses by listener first.
+    "apps/pane_ports.py": 1,
     "dashboard/file_api/desktop.py": 1,
     "dashboard/handlers/core.py": 2,
     "dashboard/handlers/external_terminal.py": 1,
@@ -97,14 +110,20 @@ PREDICATE_SITES = {
     "dashboard/handlers/webapp_preview.py": 1,
     "dashboard/handlers/whatsapp_setup.py": 5,
     "dashboard/messaging_api/channel_folder_backfill.py": 1,
+    # Local authorization's four routes: token auth admits an SSM request and sets
+    # its mark before the method-scoped bypass these routes pass through.
+    "dashboard/routes/local_authorization.py": 1,
+    "dashboard/crew_api_auth.py": 2,
     "dashboard/messaging_api/discord_settings.py": 2,
-    "dashboard/messaging_api/feishu_settings.py": 2,
+    "dashboard/messaging_api/feishu_settings.py": 3,
     "dashboard/messaging_api/imessage_settings.py": 2,
+    "dashboard/messaging_api/slack_owner_claim.py": 1,
     "dashboard/messaging_api/slack_settings.py": 3,
     "dashboard/messaging_api/teams_settings.py": 2,
     "dashboard/messaging_api/telegram_settings.py": 2,
     "dashboard/messaging_api/webex_settings.py": 2,
     "dashboard/messaging_api/wecom_settings.py": 2,
+    "dashboard/slack_shared_access.py": 1,
 }
 
 #: ``is_loopback(request.remote ...)`` call sites per file, and why each is safe.
@@ -119,6 +138,9 @@ RAW_LOOPBACK_SITES = {
     # Each of these also requires the internal secret, X-Local-Secret or
     # ``internal_auth``, none of which an SSM guest holds.
     "apps/builtins/dev_fleet/agent_pod_api.py": 1,
+    # ``ctx.is_local_internal_caller``: ``internal_auth`` decides, an SSM-admitted
+    # request is refused, and loopback only narrows a verified caller further.
+    "apps/local_caller_sdk.py": 1,
     "dashboard/handlers/core.py": 2,
     "dashboard/handlers/core_local_token.py": 1,
     "dashboard/handlers/external_terminal.py": 1,
@@ -137,21 +159,24 @@ RAW_LOOPBACK_SITES = {
 def _call_sites() -> tuple[dict[str, int], dict[str, int]]:
     direct: collections.Counter[str] = collections.Counter()
     raw: collections.Counter[str] = collections.Counter()
-    for path in SRC.rglob("*.py"):
-        rel = path.relative_to(SRC).as_posix()
-        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
-            if not isinstance(node, ast.Call):
-                continue
-            func = node.func
-            name = func.id if isinstance(func, ast.Name) else getattr(func, "attr", "")
-            if name == "is_direct_local_request":
-                direct[rel] += 1
-            elif (
-                name == "is_loopback"
-                and node.args
-                and "request.remote" in ast.unparse(node.args[0])
-            ):
-                raw[rel] += 1
+    # The walk only parses source text and runs no package code, so pausing the
+    # coverage tracer loses no measured line.
+    with untraced():
+        for path in SRC.rglob("*.py"):
+            rel = path.relative_to(SRC).as_posix()
+            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+                if not isinstance(node, ast.Call):
+                    continue
+                func = node.func
+                name = func.id if isinstance(func, ast.Name) else getattr(func, "attr", "")
+                if name == "is_direct_local_request":
+                    direct[rel] += 1
+                elif (
+                    name == "is_loopback"
+                    and node.args
+                    and "request.remote" in ast.unparse(node.args[0])
+                ):
+                    raw[rel] += 1
     return dict(direct), dict(raw)
 
 
@@ -173,6 +198,7 @@ def test_the_raw_sites_that_grant_something_read_the_marker_or_a_secret() -> Non
     """The secret-or-marker claim above is checked, not just stated."""
     needs_secret_or_marker = {
         "apps/builtins/dev_fleet/agent_pod_api.py",
+        "apps/local_caller_sdk.py",
         "dashboard/handlers/core.py",
         "dashboard/handlers/core_local_token.py",
         "dashboard/handlers/external_terminal.py",

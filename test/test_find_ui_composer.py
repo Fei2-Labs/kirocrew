@@ -14,9 +14,16 @@ from named_cases_helpers import named_cases
 from kiro_crew import ui_index
 
 
-@pytest.fixture(autouse=True)
-def _fresh_cache(_floor_monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+@pytest.fixture(autouse=True, scope="module")
+def _fresh_cache() -> None:
+    # Once per module: the cache is keyed on the index file's path, mtime and size,
+    # so a stale entry from another file is re-read anyway, and nothing here writes
+    # to a loaded index. Clearing it per test re-parsed the index for every case.
     ui_index._cache.update(key=None, index=None)
+
+
+@pytest.fixture(autouse=True)
+def _no_auto_tier(_floor_monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     # The committed tiers only, whatever dashboard build this checkout has:
     # the build-time auto tier is pinned in test_find_ui_auto.py.
     _floor_monkeypatch.setattr(ui_index, "AUTO_INDEX_PATH", tmp_path / "no-auto-tier.json")
@@ -69,6 +76,34 @@ def test_composer_newcomer_questions_find_their_control(query: str, lang: str, t
     d = ui_index.find_ui(query, lang)
     assert d["status"] == "ok", d
     assert d["results"][0]["id"] == target, [r["id"] for r in d["results"]]
+
+
+@pytest.mark.parametrize(
+    ("query", "lang"),
+    [
+        ("AWS profile", "en"),
+        ("which AWS profile does a chat use", "en"),
+        ("AWS profile for this project", "en"),
+        ("这个项目用哪个 AWS profile", "zh-CN"),
+    ],
+)
+def test_aws_profile_questions_find_the_project_picker_row(query: str, lang: str) -> None:
+    d = ui_index.find_ui(query, lang)
+    assert d["status"] == "ok", d
+    hit = d["results"][0]
+    assert hit["id"] == "composer.project-aws-profile", [r["id"] for r in d["results"]]
+    (p,) = hit["placements"]
+    assert p["route"] == "/chat"
+    assert _reqs(p) == ["session_open", EXPAND, "project_aws_profile_shown"]
+    # The row's own text is the folder and profile name, so the answer is a
+    # description that names the picker and the docs section.
+    if lang == "en":
+        assert "label" not in hit
+        assert "project picker" in hit["description"]
+        assert "pick a profile from your AWS config" not in hit["description"]
+        assert "only in the computer's AWS config are not listed" in hit["description"]
+        assert "registered in the AWS Control app" in hit["description"]
+        assert "An AWS profile per project" in hit["description"]
 
 
 @pytest.mark.parametrize(("query", "lang"), [("how do I attach a file", "en"), ("附件", "zh-CN")])

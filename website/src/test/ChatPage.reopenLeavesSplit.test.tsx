@@ -1,7 +1,8 @@
 /**
  * The reopen-closed-session shortcut resumes through `resumeFromHistory` with
  * `leaveSplit`, and a slot switch may request the same exit, so the opened chat
- * is what the page shows; requests without it keep Split View. Driven through a
+ * is what the page shows; requests without it keep Split View. The grid gets
+ * the folder opener only while connected. Driven through a
  * real `render(<ChatPage />)` with the split grid stubbed to a prop recorder
  * (split from ChatPageMoreCoverage.test.tsx, whose setup this copies the minimum
  * of).
@@ -15,8 +16,21 @@ import { MemoryRouter, Routes, Route } from 'react-router-dom'
 import { createTestStore } from './helpers'
 import { ThemeProvider } from '../hooks/useTheme'
 import { resumeFromHistory, switchSlot } from '../store/chatSlice'
+import { sseDisconnected } from '../store/dashboardSlice'
 import type { RootState } from '../store'
 import type { ChatMessage } from '../types'
+import type { ChatHistorySearchProps } from '../components/chatHistorySearch/ChatHistorySearch'
+import { closeCrewWindow, openCrewWindow } from '../pages/chat/crew-window/crewWindowStore'
+
+vi.mock('../pages/chat/crew-window/CrewChatWindow', () => ({
+  default: () => <div data-testid="crew-chat-window" />,
+}))
+
+vi.mock('../components/chatHistorySearch/ChatHistorySearch', () => ({
+  default: ({ onQuoteMessage, onForkMessage }: ChatHistorySearchProps) => (
+    <div data-testid="history-search" data-quote={typeof onQuoteMessage} data-fork={typeof onForkMessage} />
+  ),
+}))
 
 let assistantMounted = false
 vi.mock('../pages/chat', async () => {
@@ -40,7 +54,11 @@ vi.mock('../components/ChatInput', async (importOriginal) => {
   return { ...actual, default: () => React.createElement('textarea', { 'aria-label': 'Message input' }) }
 })
 
-interface GridProps { openSideChat?: (slot: string) => boolean | void | Promise<boolean | void> }
+interface GridProps {
+  onClose: () => void
+  openSideChat?: (slot: string) => boolean | void | Promise<boolean | void>
+  onFolderOpen?: (path: string, opts?: { slot?: string | null }) => void
+}
 let gridProps: GridProps | null = null
 vi.mock('../components/SessionGridView', async () => {
   const React = await import('react')
@@ -238,6 +256,7 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  act(() => { closeCrewWindow() })
   vi.clearAllTimers()
   vi.useRealTimers()
 })
@@ -264,5 +283,45 @@ describe('ChatPage resume from history in Split View', () => {
     await act(async () => { await store.dispatch(switchSlot({ key: 'chat-2', leaveSplit: true })).unwrap() })
     expect(store.getState().chat.activeSlot).toBe('chat-2')
     await waitFor(() => expect(screen.queryByTestId('session-grid')).toBeNull())
+  })
+})
+
+describe('ChatPage Split View folder opener', () => {
+  it('hands the panes the folder opener while connected and withholds it offline', async () => {
+    const { store } = await renderSplit()
+    expect(gridProps!.onFolderOpen).toBeTypeOf('function')
+    // Its switch to a pane's chat would be rejected offline and blank that pane.
+    act(() => { store.dispatch(sseDisconnected()) })
+    await waitFor(() => expect(gridProps!.onFolderOpen).toBeUndefined())
+  })
+})
+
+describe('ChatPage history search in Split View', () => {
+  it('withholds quotes until the page owns the composer, while keeping fork available', async () => {
+    await renderSplit()
+    fireEvent.keyDown(document, { key: 'f', metaKey: true })
+    // Wait for ChatSidePanels' lazy history-search boundary.
+    const search = await screen.findByTestId('history-search', {}, { timeout: 5000 })
+    expect(search).toHaveAttribute('data-quote', 'undefined')
+    expect(search).toHaveAttribute('data-fork', 'function')
+
+    act(() => { gridProps!.onClose() })
+    await waitFor(() => expect(screen.queryByTestId('session-grid')).toBeNull())
+    expect(screen.getByTestId('history-search')).toHaveAttribute('data-quote', 'function')
+
+    act(() => { openCrewWindow({ instanceId: 'peer-1', key: 'peer-chat-1' }) })
+    // Wait for ChatPaneChrome's lazy CrewChatWindow boundary.
+    expect(await screen.findByTestId('crew-chat-window', {}, { timeout: 5000 })).toBeInTheDocument()
+    expect(screen.getByTestId('history-search')).toHaveAttribute('data-quote', 'undefined')
+    expect(screen.getByTestId('history-search')).toHaveAttribute('data-fork', 'function')
+
+    act(() => { closeCrewWindow() })
+    await waitFor(() => expect(screen.queryByTestId('crew-chat-window')).toBeNull())
+    expect(screen.getByTestId('history-search')).toHaveAttribute('data-quote', 'function')
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Enter split view' }))
+    await waitFor(() => expect(screen.getByTestId('session-grid')).toBeInTheDocument())
+    expect(screen.getByTestId('history-search')).toHaveAttribute('data-quote', 'undefined')
+    expect(screen.getByTestId('history-search')).toHaveAttribute('data-fork', 'function')
   })
 })

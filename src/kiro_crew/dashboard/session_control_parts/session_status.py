@@ -15,20 +15,27 @@ from kiro_crew.crew_log.session_tree_projection import projection
 from kiro_crew.dashboard.chat_delivery import sanitize_outbound
 from kiro_crew.dashboard.chat_persistence import _TRANSIENT_ROLES as _PERSISTENCE_TRANSIENT_ROLES
 from kiro_crew.dashboard.chat_persistence import _recent_session_slot_name
+from kiro_crew.dashboard.session_activity import session_activity, session_execution_active
 from kiro_crew.dashboard.session_control_parts.caller_access import (
     SessionControlError,
     _audit,
     _caller_is_ownership_fenced,
 )
+from kiro_crew.dashboard.session_control_parts.code_channel_exemption import (
+    _defuse,
+    worker_dashboard_link,
+)
 from kiro_crew.dashboard.session_control_parts.model_switch import _pending_pick_view
 from kiro_crew.dashboard.session_control_parts.session_messaging import broadcast_audience
 from kiro_crew.dashboard.session_control_parts.target_authorization import (
     _broadcast_resolution_slots,
+    _code_channel_admitted,
     _deny_factory,
     authorize_target,
     refuse_caller_identity,
     refuse_caller_surface,
 )
+from kiro_crew.dashboard.slot_queue_repository import is_held_queue_entry
 from kiro_crew.metrics.sessions import END_REASON_REMOVED
 from kiro_crew.metrics.turns import turn_outcome
 from kiro_crew.security import redact, redact_and_truncate
@@ -268,6 +275,39 @@ def process_state(state: "DashboardState", slot: Any) -> str:
     return "live" if live else "released"
 
 
+def _activity_fields(slot: Any) -> dict[str, Any]:
+    """``{"last_activity_at", "since_activity_s"}``: when *slot* last wrote a row.
+
+    State only: the timestamp of the newest transcript row this process holds
+    (or the on-disk tail it was told about), never any of its text. Read through
+    ``sidebar_messages``, which for a restored row whose window is still pending
+    returns the bounded tail read at restore instead of loading the transcript --
+    so this never reads a file on the event loop. Empty when no row has a
+    readable stamp.
+    """
+    from datetime import datetime, timezone
+
+    from kiro_crew.history_schema import latest_transcript_ts
+
+    sidebar = getattr(slot, "sidebar_messages", None)
+    try:
+        rows = sidebar() if callable(sidebar) else []
+        newest = rows[-1].get("ts") if rows else None
+    except Exception:
+        newest = None
+    last = latest_transcript_ts(newest, getattr(slot, "_disk_tail_ts", None))
+    if not last:
+        return {}
+    try:
+        when = datetime.fromisoformat(str(last).replace("Z", "+00:00"))
+    except ValueError:
+        return {}
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    elapsed = max(0, int((datetime.now(timezone.utc) - when).total_seconds()))
+    return {"last_activity_at": when.isoformat(), "since_activity_s": elapsed}
+
+
 def _pending_approval_fields(state: "DashboardState", slot: Any) -> dict[str, Any]:
     """``{"pending_approval": True, "pending_approval_tool": ...}`` while *slot* waits.
 
@@ -397,8 +437,9 @@ async def created_session_status(
     differently:
 
     * ``working`` — a turn is in flight. Wait.
-    * ``queued`` — idle, but messages are waiting to run. Also wait, but nothing is
-      happening yet, so a steer would land on nothing.
+    * ``queued`` — idle, but messages are waiting to run on their own (a card
+      restored after a restart waits for a person, so it does not count). Also
+      wait, but nothing is happening yet, so a steer would land on nothing.
     * ``idle`` — open and doing nothing. This is the one that needs a decision,
       unless the row's ``looping`` is true: the session's own bounded loop (a
       ``monitor_start`` waiting on CI) will wake it, so wait, as for ``working``.
@@ -438,9 +479,13 @@ async def created_session_status(
     deny = _deny_factory(caller_session_key=caller_session_key, operation="status", target="")
     caller_key = refuse_caller_identity(state, caller_session_key=caller_session_key, deny=deny)
     caller_slot = refuse_caller_surface(state, caller_key=caller_key, deny=deny)
+    # A code channel's conductor (admitted by the gate above) is told each live
+    # worker's last-activity age and dashboard link: state only, never transcript
+    # text. Every other caller's rows are exactly as before.
+    via_code_channel = _code_channel_admitted(deny)
     ownership_fenced = (
         _caller_is_ownership_fenced(state, caller_key) if caller_fenced is None else caller_fenced
-    )
+    ) or via_code_channel
     tree_children, tree_state = _created_tree_roster(caller_key)
 
     # The first suspension in this verb, deliberately AFTER the complete
@@ -597,7 +642,8 @@ async def created_session_status(
             rows.append(
                 {
                     "target": key,
-                    "title": meta["title"],
+                    # Relayed into the channel for a code channel's conductor.
+                    "title": _defuse(meta["title"]) if via_code_channel else meta["title"],
                     "status": "unknown",
                     "source": "history",
                 }
@@ -620,25 +666,45 @@ async def created_session_status(
             # clause that has to be restated again on every change to the predicate.
             continue
         queue_depth = len(slot._queue)
-        running = bool(slot.running)
-        from kiro_crew import ledger_wake
-        from kiro_crew.autonudge import get_instance as get_nudge
+        # A restored card waits for a person, so a queue of only those is idle.
+        queue_ready = any(not is_held_queue_entry(item) for item in slot._queue)
+        activity = session_activity(state, slot)
+        running = session_execution_active(activity)
+        from kiro_crew.dashboard import deferred_steer
 
-        rows.append(
-            {
-                "target": key,
-                "title": _bounded_status_title(slot.display_title),
-                "status": "working" if running else ("queued" if queue_depth else "idle"),
-                "running": running,
-                # Its own loop will wake it (``ledger_wake.worker_looping``): an
-                # ``idle`` row with it is waiting on something outside, not stopped.
-                "looping": not running and ledger_wake.worker_looping(get_nudge(), key),
-                "queue_depth": queue_depth,
-                "process": process_state(state, slot),
-                **_pending_approval_fields(state, slot),
-                "source": "+".join(sources),
-            }
-        )
+        link = worker_dashboard_link(key) if via_code_channel else ""
+        steer_receipts = deferred_steer.receipts(slot)
+        row = {
+            "target": key,
+            "title": _bounded_status_title(slot.display_title),
+            "status": (
+                "working"
+                if running
+                else "queued" if queue_ready or "subagents_queued" in activity else "idle"
+            ),
+            "running": running,
+            "activity": list(activity),
+            # An active automation wakes the worker between checks. It remains
+            # distinct from execution, so a loop-only row is idle with this flag.
+            "looping": not running and "automation" in activity,
+            "queue_depth": queue_depth,
+            "process": process_state(state, slot),
+            **_pending_approval_fields(state, slot),
+            **(_activity_fields(slot) if via_code_channel else {}),
+            **({"dashboard_link": link} if link else {}),
+            # Peer steers held for a tool boundary, and how recent ones settled:
+            # "pending-steer", then "delivered@<ts>" or "queued@<ts>".
+            **({"steer_receipts": steer_receipts} if steer_receipts else {}),
+            "source": "+".join(sources),
+        }
+        if via_code_channel:
+            # A code channel's conductor relays these rows into its channel: the
+            # worker-set text loses Slack mention markup, as the ledger's
+            # published fields do.
+            for field_name in ("title", "pending_approval_tool"):
+                if field_name in row:
+                    row[field_name] = _defuse(str(row[field_name]))
+        rows.append(row)
 
     _audit(
         caller_session_key=caller_session_key,
@@ -801,6 +867,8 @@ def read_messages(
             row["truncated"] = True
         out.append(row)
 
+    activity = session_activity(state, slot)
+    running = session_execution_active(activity)
     _audit(
         caller_session_key=caller_session_key,
         operation="read",
@@ -812,9 +880,10 @@ def read_messages(
         "ok": True,
         "target": slot.key,
         "title": sanitize_outbound(slot.display_title),
-        # Busy means "more output is coming", which is exactly what a poller needs
-        # to decide whether to wait.
-        "running": bool(slot.running),
+        # Busy means the target still owns execution; ``activity`` names which
+        # kind, ``turn`` for the model turn itself.
+        "running": running,
+        "activity": list(activity),
         # True when the target is mid-reply: rows exist that the cursor
         # deliberately does not cover yet, so "nothing new" here does not mean
         # "nothing happening".
@@ -938,7 +1007,6 @@ async def read_summary(
         )
 
     slot = _authorize(recheck=False)
-    running = bool(slot.running)
 
     cfg = await asyncio.to_thread(KiroCrewConfig.load)
     enabled = bool(cfg.session_summary.enabled)
@@ -958,6 +1026,8 @@ async def read_summary(
             code="target_replaced",
         )
     bounded = _bounded_summary(payload or {})
+    activity = session_activity(state, slot)
+    running = session_execution_active(activity)
 
     _audit(
         caller_session_key=caller_session_key,
@@ -975,6 +1045,7 @@ async def read_summary(
         "target": slot.key,
         "title": sanitize_outbound(slot.display_title),
         "running": running,
+        "activity": list(activity),
         "enabled": enabled,
         "stale": stale,
         "generated_at": (payload or {}).get("generated_at"),

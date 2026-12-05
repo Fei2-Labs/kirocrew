@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
+import { describe, it, expect, vi, beforeEach, afterEach, onTestFinished } from 'vitest'
 import { screen, waitFor, within, fireEvent, act } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { DisplayPanel } from '../pages/settings/DisplayPanel'
@@ -6,6 +6,8 @@ import { renderWithProviders } from './helpers'
 import { api } from '../api/client'
 import { experiencePack, readExperience, saveExperienceChoice } from '../utils/themeConsent'
 import { registerThemeBranding } from '../themeBranding'
+import type { ThemeSchedule } from '../utils/themeSchedule'
+import { waitForMenuFocusRestore } from './focusRestore'
 
 // The rail mounts one item at a time; each describe sets the item it exercises
 // in its beforeEach and renders through this helper.
@@ -320,6 +322,7 @@ describe('DisplayPanel – theme install', () => {
       renderPanel()
       await chooseLocalFolder()
       expect(screen.queryByRole('button', { name: 'Browse…' })).toBeNull()
+      await waitForMenuFocusRestore()
     })
 
     it('is absent for a GitHub source even when the shell can pick', async () => {
@@ -662,6 +665,72 @@ describe('DisplayPanel – desktop app tray icon row', () => {
     fireEvent.click(screen.getByRole('switch', { name: TRAY_LABEL }))
     expect(trayIconAPI.set).toHaveBeenCalledWith(false)
     await waitFor(() => expect(screen.getByRole('switch', { name: TRAY_LABEL })).toHaveAttribute('aria-checked', 'false'))
+  })
+})
+
+// Settings > Display > View > Desktop app > Minimize to tray (#21924). Offered
+// only where a tray can bring the window back, and locked off while the tray
+// icon is hidden; the row reads its state again whenever the icon changes.
+describe('DisplayPanel – desktop app minimize to tray row', () => {
+  const TRAY_LABEL = 'Show tray icon'
+  const MINIMIZE_LABEL = 'Minimize to tray'
+  const BRIDGES = ['closeActionAPI', 'trayIconAPI', 'minimizeToTrayAPI'] as const
+
+  // A stand-in for the main process whose close button quits, so the icon can be hidden.
+  function fakeMain(offered: boolean) {
+    const state = { show: true, on: false }
+    const minimize = () => ({ on: state.show && state.on, offered, canEnable: offered && state.show })
+    const minimizeToTrayAPI = {
+      get: vi.fn(async () => minimize()),
+      set: vi.fn(async (on: boolean) => {
+        if (!on || minimize().canEnable) state.on = on
+        return minimize()
+      }),
+    }
+    const w = window as unknown as Record<(typeof BRIDGES)[number], unknown>
+    w.closeActionAPI = { get: vi.fn(async () => 'quit'), set: vi.fn(async (value: string) => value) }
+    w.trayIconAPI = {
+      get: vi.fn(async () => ({ show: state.show, canHide: true })),
+      set: vi.fn(async (show: boolean) => { state.show = show; return { show, canHide: true } }),
+    }
+    w.minimizeToTrayAPI = minimizeToTrayAPI
+    return minimizeToTrayAPI
+  }
+
+  beforeEach(() => {
+    displaySub = 'view'
+    vi.clearAllMocks()
+    localStorage.clear()
+  })
+  afterEach(() => {
+    const w = window as unknown as Record<string, unknown>
+    for (const bridge of BRIDGES) delete w[bridge]
+  })
+
+  it('turns on, and is locked off with its reason while the tray icon is hidden', async () => {
+    const minimizeToTrayAPI = fakeMain(true)
+    renderPanel()
+
+    fireEvent.click(await screen.findByRole('switch', { name: MINIMIZE_LABEL }))
+    expect(minimizeToTrayAPI.set).toHaveBeenCalledWith(true)
+    await waitFor(() => expect(screen.getByRole('switch', { name: MINIMIZE_LABEL })).toHaveAttribute('aria-checked', 'true'))
+
+    fireEvent.click(await screen.findByRole('switch', { name: TRAY_LABEL }))
+    await waitFor(() => expect(screen.getByRole('switch', { name: MINIMIZE_LABEL })).toHaveAttribute('aria-disabled', 'true'))
+    const minimize = screen.getByRole('switch', { name: MINIMIZE_LABEL })
+    expect(minimize).toHaveAttribute('aria-checked', 'false')
+    const note = screen.getByText(/Turn on Show tray icon to use this/)
+    expect(minimize.getAttribute('aria-describedby')).toContain(note.id)
+  })
+
+  it('is not offered where no tray can bring the window back', async () => {
+    const minimizeToTrayAPI = fakeMain(false)
+    renderPanel()
+
+    await screen.findByRole('switch', { name: TRAY_LABEL })
+    await waitFor(() => expect(minimizeToTrayAPI.get).toHaveBeenCalled())
+    await act(async () => { await minimizeToTrayAPI.get.mock.results[0]?.value })
+    expect(screen.queryByRole('switch', { name: MINIMIZE_LABEL })).toBeNull()
   })
 })
 
@@ -1038,5 +1107,148 @@ describe('DisplayPanel – sidebar session colors', () => {
     expect(defaults.getByRole('radio', { name: 'Color 2' })).toHaveAttribute('aria-checked', 'true')
     fireEvent.click(defaults.getByRole('radio', { name: 'No color' }))
     expect(state().sessionDefaultColor).toBeNull()
+  })
+})
+
+describe('DisplayPanel – Scheduled mode times', () => {
+  beforeEach(() => {
+    displaySub = 'theme'
+    vi.clearAllMocks()
+  })
+
+  // A time field reports each segment it edits, and '' while one is cleared:
+  // saving per edit would re-theme and write the workspace once per keystroke.
+  it('saves a time once on blur, and keeps the saved one when the field is cleared', () => {
+    const setSchedule = vi.fn()
+    mockUseTheme.mockImplementation(() => ({
+      ...DEFAULT_THEME,
+      preference: 'schedule',
+      schedule: { light: '07:00', dark: '19:00' },
+      setSchedule,
+    }))
+    renderPanel()
+    const light = screen.getByLabelText('Light from')
+    fireEvent.change(light, { target: { value: '02:00' } })
+    fireEvent.change(light, { target: { value: '21:00' } })
+    expect(setSchedule).not.toHaveBeenCalled()
+    fireEvent.blur(light)
+    expect(setSchedule).toHaveBeenCalledTimes(1)
+    expect(setSchedule).toHaveBeenCalledWith({ light: '21:00', dark: '19:00' })
+
+    const dark = screen.getByLabelText('Dark from')
+    fireEvent.change(dark, { target: { value: '' } })
+    fireEvent.blur(dark)
+    expect(setSchedule).toHaveBeenCalledTimes(1)
+    expect(dark).toHaveValue('19:00')
+  })
+
+  it('shows a refused save under the times, and leaving a field saves the same pair again', () => {
+    const setSchedule = vi.fn()
+    mockUseTheme.mockImplementation(() => ({
+      ...DEFAULT_THEME,
+      preference: 'schedule',
+      schedule: { light: '07:00', dark: '19:00' },
+      setSchedule,
+      scheduleSaveFailed: true,
+    }))
+    renderPanel()
+    expect(screen.getByText("Couldn't save these times. This device uses them; other devices keep the old ones. Try again.")).toBeInTheDocument()
+    fireEvent.blur(screen.getByLabelText('Light from'))
+    expect(setSchedule).toHaveBeenCalledWith({ light: '07:00', dark: '19:00' })
+  })
+
+  it('offers Fixed times by default, with the two time fields and no location', () => {
+    mockUseTheme.mockImplementation(() => ({
+      ...DEFAULT_THEME,
+      preference: 'schedule',
+      schedule: { light: '07:00', dark: '19:00' },
+    }))
+    renderPanel()
+    expect(screen.getByRole('radio', { name: 'Fixed times' })).toHaveAttribute('aria-checked', 'true')
+    expect(screen.getByLabelText('Light from')).toHaveValue('07:00')
+    expect(screen.getByLabelText('Dark from')).toHaveValue('19:00')
+    expect(screen.queryByLabelText('Latitude')).toBeNull()
+  })
+
+  it('choosing Sunrise and sunset keeps it in this browser and says the fixed times apply until a location is typed', () => {
+    const setSunSchedule = vi.fn()
+    const setSchedule = vi.fn()
+    mockUseTheme.mockImplementation(() => ({
+      ...DEFAULT_THEME,
+      preference: 'schedule',
+      schedule: { light: '07:00', dark: '19:00' },
+      setSunSchedule,
+      setSchedule,
+    }))
+    const { rerender } = renderPanel()
+    fireEvent.click(screen.getByRole('radio', { name: 'Sunrise and sunset' }))
+    expect(setSunSchedule).toHaveBeenCalledWith({ method: 'sun' })
+
+    mockUseTheme.mockImplementation(() => ({
+      ...DEFAULT_THEME,
+      preference: 'schedule',
+      schedule: { light: '07:00', dark: '19:00', method: 'sun' },
+      setSunSchedule,
+      setSchedule,
+    }))
+    rerender(<DisplayPanel />)
+    expect(screen.getByLabelText('Latitude')).toBeInTheDocument()
+    expect(screen.getByLabelText('Longitude')).toBeInTheDocument()
+    expect(screen.getByText('The location and this choice are kept only in this browser or app, at this address; anywhere else the two fixed times apply until a location is typed there.')).toBeInTheDocument()
+    expect(screen.getByTestId('theme-schedule-sun-status')).toHaveTextContent('Without a valid latitude and longitude, the Light from and Dark from times below apply.')
+
+    const latitude = screen.getByLabelText('Latitude')
+    fireEvent.change(latitude, { target: { value: '95' } })
+    fireEvent.blur(latitude)
+    expect(setSunSchedule).toHaveBeenCalledTimes(1)
+    expect(latitude).toHaveValue(null)
+    fireEvent.change(latitude, { target: { value: '47.61' } })
+    fireEvent.blur(latitude)
+    expect(setSunSchedule).toHaveBeenLastCalledWith({ latitude: 47.61 })
+    expect(setSchedule).not.toHaveBeenCalled()
+  })
+
+  it("names today's switch times for a valid location", () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    onTestFinished(() => { vi.useRealTimers() })
+    vi.setSystemTime(new Date('2026-06-21T12:00:00Z'))
+    mockUseTheme.mockImplementation(() => ({
+      ...DEFAULT_THEME,
+      preference: 'schedule',
+      schedule: { light: '07:00', dark: '19:00', method: 'sun', latitude: 51.5074, longitude: -0.1278 },
+      setSunSchedule: vi.fn(),
+    }))
+    renderPanel()
+    expect(screen.getByTestId('theme-schedule-sun-status')).toHaveTextContent(/^Today: light from 3:4\d AM, dark from 8:2\d PM\.$/)
+  })
+
+  // The row's info tip is its `title` while closed.
+  const FALLBACK_HINT = 'Sunrise and sunset decides here. This time applies where no location is set, such as other browsers, and here when Fixed times is chosen.'
+  const scheduledWith = (schedule: ThemeSchedule) => mockUseTheme.mockImplementation(() => ({
+    ...DEFAULT_THEME, preference: 'schedule', schedule, setSunSchedule: vi.fn(), setSchedule: vi.fn(),
+  }))
+
+  it('labels the two times as the fallback while the sun decides at a valid location', () => {
+    scheduledWith({ light: '07:00', dark: '19:00', method: 'sun', latitude: 47.61, longitude: -122.33 })
+    renderPanel()
+    expect(screen.getByLabelText('Light from (without a location)')).toHaveValue('07:00')
+    expect(screen.getByLabelText('Dark from (without a location)')).toHaveValue('19:00')
+    expect(screen.queryByLabelText('Light from')).toBeNull()
+    expect(screen.getAllByTitle(FALLBACK_HINT)).toHaveLength(2)
+    expect(screen.queryByTitle("Scheduled mode switches to light at this time, in this device's time zone.")).toBeNull()
+  })
+
+  it.each([
+    ['Sunrise and sunset without a location', { light: '07:00', dark: '19:00', method: 'sun' as const }],
+    ['Sunrise and sunset with only a latitude', { light: '07:00', dark: '19:00', method: 'sun' as const, latitude: 47.61 }],
+    ['Fixed times with a stored location', { light: '07:00', dark: '19:00', latitude: 47.61, longitude: -122.33 }],
+  ])('keeps the plain time labels and hints for %s', (_, schedule) => {
+    scheduledWith(schedule)
+    renderPanel()
+    expect(screen.getByLabelText('Light from')).toHaveValue('07:00')
+    expect(screen.getByLabelText('Dark from')).toHaveValue('19:00')
+    expect(screen.getByTitle("Scheduled mode switches to light at this time, in this device's time zone.")).toBeInTheDocument()
+    expect(screen.getByTitle("Scheduled mode switches to dark at this time, in this device's time zone.")).toBeInTheDocument()
+    expect(screen.queryByTitle(FALLBACK_HINT)).toBeNull()
   })
 })

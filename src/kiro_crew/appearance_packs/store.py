@@ -40,7 +40,8 @@ from kiro_crew.appearance_packs.ids import DEFAULT_PACK, pack_id_key, safe_pack_
 from kiro_crew.appearance_packs.sounds import SOUND_STATES, SOUND_SUFFIXES, sound_body
 from kiro_crew.atomic_write import read_bytes_with_retry, replace_with_retry
 from kiro_crew.constants import WINDOWS_DEVICE_STEMS
-from kiro_crew.platform_compat import chmod_safe, is_link_or_junction, remove_with_retry
+from kiro_crew.owner_only_files import restrict_file_to_owner_soft
+from kiro_crew.platform_compat import is_link_or_junction, remove_with_retry
 from kiro_crew.user_json import loads_user_json
 
 logger = logging.getLogger(__name__)
@@ -57,6 +58,9 @@ MAX_FILE_BYTES = 8 * 1024 * 1024
 
 #: Animation formats the renderer knows how to draw.
 FORMATS = ("svg", "lottie", "sprite")
+
+#: The manifest maps that name art files, the three ``pack_detail`` reads.
+ART_CATEGORIES = ("states", "moods", "random")
 
 
 @dataclass(frozen=True)
@@ -121,11 +125,11 @@ def _safe_id(raw: Any) -> str | None:
     rule itself lives in :mod:`kiro_crew.appearance_packs` because the config
     loader needs it too: ``agents.*.avatar`` may name a pack, and a value it
     stores must be one this store can look up. Keeping one copy is what makes
-    that true — importing this module from ``config/sections.py`` would invert
-    the dependency and pull the app's tree into every config load. The
-    Windows-reserved-name check stays local: it is specific to a pack id
-    becoming a directory name on disk, which is this module's concern, not the
-    shared validator's.
+    that true — importing this module from ``config/sections.py`` would load a
+    filesystem reader on every config load, for a rule that needs only the
+    standard library. The Windows-reserved-name check stays local: it is
+    specific to a pack id becoming a directory name on disk, which is this
+    module's concern, not the shared validator's.
     """
     ident = safe_pack_id(raw)
     if ident is None:
@@ -282,28 +286,23 @@ class AppearanceStore:
             # ties on coarse-granularity filesystems and loses all order when a
             # ``stat()`` fails.
             group.sort(key=lambda p: p.name)
-            keep: Path | None = group[-1]
             stale = group[:-1]
             try:
                 if target.exists():
                     # The new pack already won; every backup is leftover garbage.
                     stale = group
-                    keep = None
                 else:
-                    os.replace(group[-1], target)
+                    replace_with_retry(group[-1], target)
                     logger.info(
                         "appearance-packs: restored pack %r from backup %s", head, group[-1].name
                     )
             except OSError as exc:
+                # The restore did not land, so ``stale`` still spares the backup
+                # we failed to promote and drops only the older ones.
                 logger.warning(
                     "appearance-packs: backup recovery failed for %s: %s", group[-1].name, exc
                 )
-                # The restore did not land, so do not delete the backup we
-                # failed to promote; only the ones we were going to drop anyway.
-                stale = group[:-1]
             for extra in stale:
-                if extra is keep:
-                    continue
                 shutil.rmtree(extra, ignore_errors=True)
                 logger.info("appearance-packs: removed stale pack backup %s", extra.name)
 
@@ -322,7 +321,7 @@ class AppearanceStore:
             if not entry.is_dir():
                 continue
             # Only directories whose name is a legal pack id are packs. This skips
-            # the `.old.<pid>` directory an overwrite parks the previous version in:
+            # the `.old.<transaction>` directory an overwrite parks the previous version in:
             # if the process dies before the cleanup, the gallery would otherwise
             # list the backup as a second, duplicate pack.
             if _safe_id(entry.name) is None:
@@ -388,12 +387,12 @@ class AppearanceStore:
         # already looks moods and random slots up in this same flat map, so folding
         # them in is all it needs.
         #
-        # `random_names` names which flat-map keys are open-ended random extras. The
+        # `randomNames` names which flat-map keys are open-ended random extras. The
         # editor can't recover this from the flat map alone (states/moods/random are
         # indistinguishable once folded together), so without it the editor treats
         # every random clip as absent and re-saving drops them — the same data loss
         # in a subtler form. Preserve manifest order and only list names whose file
-        # content actually loaded, mirroring the skip-on-missing-content above.
+        # content actually loaded, mirroring the skip-on-missing-content below.
         #
         # `categories` is the AUTHORITATIVE taxonomy: which slot belongs to which
         # of the three category maps. A consumer that re-derives it from the flat
@@ -401,10 +400,9 @@ class AppearanceStore:
         # indistinguishable once folded together — so the bundle export, which
         # rebuilds a categorized manifest from this payload, reads this one
         # source instead of guessing. `randomNames` stays for the editor's
-        # existing contract; it equals categories["random"].
-        random_names: list[str] = []
-        categories: dict[str, list[str]] = {"states": [], "moods": [], "random": []}
-        for category in ("states", "moods", "random"):
+        # existing contract, as a copy of categories["random"].
+        categories: dict[str, list[str]] = {category: [] for category in ART_CATEGORIES}
+        for category in ART_CATEGORIES:
             section = manifest.get(category)
             if not isinstance(section, dict):
                 continue
@@ -433,13 +431,11 @@ class AppearanceStore:
                     # where there is no content to show it is empty.
                     animations[slot] = {"format": slot_fmt}
                 categories[category].append(slot)
-                if category == "random":
-                    random_names.append(slot)
         sprite = manifest.get("sprite") or {}
         detail: dict[str, Any] = {
             "meta": (self._read_meta(pack_dir) or self._builtin_meta()).to_dict(),
             "animations": animations,
-            "randomNames": random_names,
+            "randomNames": list(categories["random"]),
             "categories": categories,
             # PRESENCE only. The client needs to know what exists in order to
             # decide whether to play anything at all; inlining the audio would
@@ -690,12 +686,12 @@ class AppearanceStore:
                 backup = target.with_name(f"{target.name}.old.{transaction}")
                 if backup.exists():
                     shutil.rmtree(backup, ignore_errors=True)
-                os.replace(target, backup)
+                replace_with_retry(target, backup)
             try:
-                os.replace(staging, target)
+                replace_with_retry(staging, target)
             except OSError:
                 if backup is not None:  # put the original back, then report
-                    os.replace(backup, target)
+                    replace_with_retry(backup, target)
                 raise
             if backup is not None:
                 shutil.rmtree(backup, ignore_errors=True)
@@ -977,11 +973,9 @@ class AppearanceStore:
         tmp = self._colour_path.with_suffix(f".json.tmp.{transaction}")
         try:
             tmp.write_text(json.dumps(self._colour_maps, indent=2), "utf-8")
-            # chmod_safe, not os.chmod: docs/system-specs/common/platform-compat.md
-            # mandates the platform_compat shim, which is a no-op where POSIX
-            # modes mean nothing (Windows) instead of raising or silently
-            # misleading.
-            chmod_safe(tmp, 0o600)
+            # 0600 on POSIX, an owner-only DACL on Windows (chmod_safe would
+            # be a no-op there); the rename keeps it.
+            restrict_file_to_owner_soft(tmp)
             replace_with_retry(tmp, self._colour_path)
         finally:
             try:

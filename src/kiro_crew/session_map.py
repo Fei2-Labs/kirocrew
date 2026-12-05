@@ -16,6 +16,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from kiro_crew import session_map_links as _links
+from kiro_crew import session_map_selection as _selection
 from kiro_crew import session_map_store as _store
 from kiro_crew._facade_bindings import own_methods as _own_methods
 from kiro_crew.acp.types import PROVIDER_LABEL_DEFAULT
@@ -37,6 +38,7 @@ from kiro_crew.messaging.link import (  # noqa: F401
 from kiro_crew.messaging.privacy_mode import PRIVACY_LRU_MAX, needs_tightening
 from kiro_crew.sel import _infer_source, sel
 from kiro_crew.session_map_links import ConversationOwnershipConflict  # noqa: F401
+from kiro_crew.session_map_selection import AppConversationRefused  # noqa: F401
 from kiro_crew.session_map_store import (  # noqa: F401
     _MAP_LOCK,
     _P,
@@ -133,6 +135,12 @@ MIRROR_OPT_OUT_FLAG = "mirror_opt_out"
 #: it is consumed, by the first cold start that honours it.
 SUPPRESS_REPLAY_FLAG = "suppress_replay"
 
+#: The on-disk copy of a session's post-compaction re-injection flag: a restart
+#: drops the in-memory flag, and the resume that follows still owes the context
+#: the compaction took. Cleared once the turn that consumed it lands, and when a
+#: claim starts fresh.
+COMPACTED_FLAG = "compacted_since_reinjection"
+
 #: The sid of a fresh native session that still owes its Kiro Crew history: the
 #: session was mapped at creation, but no turn has delivered the history to it yet
 #: (``SessionManager.mark_first_turn_history_owed`` writes it, the settle in
@@ -146,6 +154,14 @@ SUPPRESS_REPLAY_FLAG = "suppress_replay"
 #: later mapping of a different sid can never inherit the verdict.
 UNLANDED_SID_FIELD = "unlanded_sid"
 
+#: The sid of a native session whose first turn left ``[AGENT SYSTEM PROMPT]`` to
+#: its session head, the agent prompt the engine keeps in its first message
+#: (``kiro_crew.session_head``). A resume that cannot re-apply
+#: that head gets a first message rebuilt without the block, so the resumed turn
+#: re-sends it while this names the mapped sid. Scoped to the sid, as
+#: :data:`UNLANDED_SID_FIELD` is, so a later mapping never inherits it.
+HEAD_SID_FIELD = "head_sid"
+
 # Highest explicit DM generation acknowledged before its first provider turn:
 # ``kiro_crew.session_map_store.GENERATION_FLOOR_FIELD``, which reads it too.
 
@@ -153,6 +169,13 @@ UNLANDED_SID_FIELD = "unlanded_sid"
 # discarded: ``{"sid": <source sid>, "message_id": <fork point>}``. It stands in
 # for an empty ``sid``, so every write or clear of ``sid`` drops it.
 NATIVE_FORK_FIELD = "native_fork"
+
+#: The KAS local-memory mode the mapped sid's session was created under
+#: (:mod:`kiro_crew.acp.kas_memory`). Carried beside ``provider`` and read for
+#: the same kind of decision: KAS honours a session's stored memory record over
+#: anything a ``session/load`` names, so a chat whose recorded mode reads the
+#: host's memories its chat is not granted must stop resuming that session.
+KAS_MEMORY_FIELD = "kas_memory"
 
 # Flags that are durable SETTINGS rather than session-scoped state, and so keep
 # their entry alive through :meth:`SessionMap.prune`. Membership is opt-in
@@ -362,7 +385,7 @@ def _keeps_entry(entry: dict) -> bool:
 
 
 def _stash_and_clear_sid(entry: dict) -> bool:
-    """Drop *entry*'s ``sid`` while keeping it as ``discarded_sid``. True if it changed.
+    """Drop *entry*'s session pointer and metadata. True if either changed.
 
     One definition for every path that empties ``sid`` in place, because the
     three that existed disagreed and the disagreement was reachable: a provider
@@ -373,13 +396,16 @@ def _stash_and_clear_sid(entry: dict) -> bool:
     the one between them. Which path emptied the field is not a distinction any
     reader of it can use, so the field cannot be written by only some of them.
 
-    A pending native fork is dropped too, even with no ``sid`` to stash: it
-    would otherwise restore a conversation the caller has just cleared.
+    The KAS memory mode describes only the mapped SID, so it is dropped with
+    the pointer. A pending native fork is dropped too, even with no ``sid`` to
+    stash: it would otherwise restore a conversation the caller has just
+    cleared.
     """
     fork_dropped = entry.pop(NATIVE_FORK_FIELD, None) is not None
+    mode_dropped = entry.pop(KAS_MEMORY_FIELD, None) is not None
     sid = entry.get("sid")
     if not sid:
-        return fork_dropped
+        return fork_dropped or mode_dropped
     entry["discarded_sid"] = sid
     entry["sid"] = ""
     return True
@@ -583,6 +609,8 @@ class SessionMap:
         self._set_aside_owed = False
         # Moved by ``_touch`` after every mutation (see ``mutation_generation``).
         self._mutation_gen = 0
+        # Stored keys whose app-owner claim is not on disk yet (``session_map_selection``).
+        self._pending_owner_claims: set[str] = set()
         self._load()
 
     def mutation_generation(self) -> int:
@@ -894,23 +922,44 @@ class SessionMap:
             self._note_inbound_unbind(key, inbound, reason)
 
     @_guarded
-    def set(self, key: str, sid: str, *, provider: str = "", cwd: str = "") -> None:
-        """Save mapping and persist to disk, preserving existing slack fields."""
+    def set(
+        self,
+        key: str,
+        sid: str,
+        *,
+        provider: str = "",
+        cwd: str = "",
+        kas_memory: str | None = None,
+    ) -> None:
+        """Save mapping and persist to disk, preserving existing link fields.
+
+        ``kas_memory=None`` preserves the mapped session's mode when its id is
+        remapped, as ``seed_conversation`` does. A string replaces the mode;
+        ``""`` clears it for a session created without a KAS memory setting.
+        """
         key = canonical_key(key)
         existing = self._data.get(key)
         if existing:
             if existing.get(UNLANDED_SID_FIELD) not in (None, sid):
                 existing.pop(UNLANDED_SID_FIELD, None)
+            if existing.get(HEAD_SID_FIELD) not in (None, sid):
+                existing.pop(HEAD_SID_FIELD, None)
             existing["sid"] = sid
             existing.pop(NATIVE_FORK_FIELD, None)
             if provider:
                 existing["provider"] = provider
+            if not sid or kas_memory == "":
+                existing.pop(KAS_MEMORY_FIELD, None)
+            elif kas_memory is not None:
+                existing[KAS_MEMORY_FIELD] = kas_memory
             if cwd:
                 existing["cwd"] = cwd
         else:
             entry: dict = {"sid": sid, "slack_thread_ts": None, "slack_channel_id": None}
             if provider:
                 entry["provider"] = provider
+            if sid and kas_memory:
+                entry[KAS_MEMORY_FIELD] = kas_memory
             if cwd:
                 entry["cwd"] = cwd
             self._data[key] = entry
@@ -942,6 +991,19 @@ class SessionMap:
         if not entry:
             return ""
         return entry.get("provider", "")
+
+    def get_kas_memory(self, key: str) -> str:
+        """The KAS memory mode *key*'s mapped session was created under, or ''.
+
+        ``''`` for every entry written before the setting existed and for every
+        session that stated no mode, which is the same answer: that session
+        asked KAS for no memory. See :data:`KAS_MEMORY_FIELD`.
+        """
+        entry = self._data.get(canonical_key(key))
+        if not entry:
+            return ""
+        recorded = entry.get(KAS_MEMORY_FIELD, "")
+        return recorded if isinstance(recorded, str) else ""
 
     def provider_label_for(self, key: str) -> str:
         """Return the backend identity bound to *key*, or ``""`` if unbound.
@@ -976,17 +1038,21 @@ class SessionMap:
         manually reversible — the native conversation still exists on disk;
         only the pointer to it is dropped.
 
-        Returns whether a pointer was actually dropped, so a caller clearing a
-        SET of keys can report how many conversations it orphaned without a
-        second lookup. ``get`` is the wrong probe for that: it gates on the
+        Returns whether a pointer was actually dropped -- the ``sid`` or a
+        pending native fork -- so a caller clearing a SET of keys can report how
+        many conversations it orphaned without a second lookup. Dropping only a
+        leftover KAS memory mode is saved but answers False: it pointed at no
+        conversation. ``get`` is the wrong probe for that: it gates on the
         transcript file existing and prunes stale entries as a side effect, so
         it answers "is this resumable" rather than "is a pointer recorded".
         """
         entry = self._data.get(canonical_key(key))
-        if entry and _stash_and_clear_sid(entry):
+        if not entry:
+            return False
+        pointer_dropped = bool(entry.get("sid")) or entry.get(NATIVE_FORK_FIELD) is not None
+        if _stash_and_clear_sid(entry):
             self._save()
-            return True
-        return False
+        return pointer_dropped
 
     @_guarded
     def mark_sid_unlanded(self, key: str, sid: str) -> bool:
@@ -1024,6 +1090,28 @@ class SessionMap:
         entry.pop(UNLANDED_SID_FIELD, None)
         self._save()
         return True
+
+    @_guarded
+    def mark_sid_head(self, key: str, sid: str) -> bool:
+        """Record that *sid*, *key*'s current mapping, started with a session head.
+
+        Written only over the sid the entry already holds, so the record never
+        describes another session. Returns whether it is recorded. See
+        :data:`HEAD_SID_FIELD`.
+        """
+        entry = self._data.get(canonical_key(key))
+        if not sid or not entry or entry.get("sid") != sid:
+            return False
+        if entry.get(HEAD_SID_FIELD) != sid:
+            entry[HEAD_SID_FIELD] = sid
+            self._save()
+        return True
+
+    @_guarded
+    def sid_head_pending(self, key: str) -> bool:
+        """Whether *key*'s mapped sid started with a session head."""
+        entry = self._data.get(canonical_key(key))
+        return bool(entry and entry.get("sid") and entry.get(HEAD_SID_FIELD) == entry["sid"])
 
     def get_discarded_sid(self, key: str) -> str:
         """Return the last sid dropped from *key* by any path, or ''.
@@ -1228,6 +1316,24 @@ class SessionMap:
         }
 
     @_guarded
+    def mapped_sid_cwds(self, provider: str) -> frozenset[tuple[str, str]]:
+        """``(sid, cwd)`` of every entry mapped under *provider* with both recorded.
+
+        Compared by equality against the label the entry was mapped under, so only
+        the named provider's sessions are returned. A sid two keys share appears
+        once, under each cwd recorded for it.
+        """
+        return frozenset(
+            (sid, cwd)
+            for entry in self._data.values()
+            if entry.get("provider") == provider
+            and isinstance(sid := entry.get("sid"), str)
+            and sid
+            and isinstance(cwd := entry.get("cwd"), str)
+            and cwd
+        )
+
+    @_guarded
     def reserve_generation(self, session_key: str) -> None:
         """Persist the generation in *session_key* before its first provider turn.
 
@@ -1314,8 +1420,9 @@ class SessionMap:
         return ""
 
     # --- v1c-B: per-conversation state on the session entry ---------------
-    # Durable backing for per-thread state (``temporary``, ``incognito``,
-    # ``agents``, ``projects``). Storing it on the session entry makes it
+    # Durable backing for per-thread state (``temporary``, ``incognito``; the
+    # agent and project overrides are in ``kiro_crew.session_map_selection``,
+    # and use ``_ensure_entry`` too). Storing it on the session entry makes it
     # survive gateway restarts and ties its lifetime to the session (pruned
     # with the entry) rather than an ad-hoc bounded LRU in module-global dicts.
 
@@ -1392,42 +1499,6 @@ class SessionMap:
         return bool(flags and flags.get(flag))
 
     @_guarded
-    def set_agent_override(self, key: str, agent: str | None) -> None:
-        """Set (or clear, when *agent* is falsy) the per-thread agent override."""
-        key = canonical_key(key)
-        if agent:
-            self._ensure_entry(key)["agent_override"] = agent
-        else:
-            entry = self._data.get(key)
-            if not entry or "agent_override" not in entry:
-                return
-            entry.pop("agent_override", None)
-        self._save()
-
-    def get_agent_override(self, key: str) -> str | None:
-        """Return the per-thread agent override for *key*, or None."""
-        entry = self._data.get(canonical_key(key))
-        return entry.get("agent_override") if entry else None
-
-    @_guarded
-    def set_project_override(self, key: str, project: str | None) -> None:
-        """Set (or clear, when *project* is falsy) the per-thread project dir."""
-        key = canonical_key(key)
-        if project:
-            self._ensure_entry(key)["project_override"] = project
-        else:
-            entry = self._data.get(key)
-            if not entry or "project_override" not in entry:
-                return
-            entry.pop("project_override", None)
-        self._save()
-
-    def get_project_override(self, key: str) -> str | None:
-        """Return the per-thread project-dir override for *key*, or None."""
-        entry = self._data.get(canonical_key(key))
-        return entry.get("project_override") if entry else None
-
-    @_guarded
     def set_native_fork(self, key: str, source_sid: str, message_id: str) -> None:
         """Ask *key*'s next cold start to fork *source_sid* at *message_id*."""
         self._ensure_entry(canonical_key(key))[NATIVE_FORK_FIELD] = {
@@ -1487,6 +1558,7 @@ class SessionMap:
     set_slack_paused = _links.set_slack_paused
     is_slack_paused = _links.is_slack_paused
     get_session_for_thread = _links.get_session_for_thread
+    slack_thread_owners = _links.slack_thread_owners
     set_mirror_link = _links.set_mirror_link
     mirror_claim_blockers = _links.mirror_claim_blockers
     _mirror_key = _links._mirror_key
@@ -1506,11 +1578,24 @@ class SessionMap:
     get_link = _links.get_link
     set_link = _links.set_link
 
+    # Whom a conversation belongs to and what it runs as: ``kiro_crew.session_map_selection``.
+    app_owner = _selection.app_owner
+    stamp_app_owner = _selection.stamp_app_owner
+    claim_app_owner = _selection.claim_app_owner
+    set_agent_override = _selection.set_agent_override
+    get_agent_override = _selection.get_agent_override
+    set_project_override = _selection.set_project_override
+    get_project_override = _selection.get_project_override
+
 
 #: The modules whose ``self``-first functions :class:`SessionMap` binds, lowest layer first:
 #: each imports only the ones before it, and none imports this module at run time.
 #: ``test/test_session_map_bindings.py`` pins the bindings and that direction.
-_OWNERS: tuple[str, ...] = ("kiro_crew.session_map_store", "kiro_crew.session_map_links")
+_OWNERS: tuple[str, ...] = (
+    "kiro_crew.session_map_store",
+    "kiro_crew.session_map_links",
+    "kiro_crew.session_map_selection",
+)
 
 
 _own_methods(SessionMap, frozenset(_OWNERS), module=__name__)

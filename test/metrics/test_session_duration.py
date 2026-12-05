@@ -17,6 +17,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
+from pid_lifecycle_helpers import reaped_pid
 
 from kiro_crew.metrics import sessions as sess
 
@@ -514,9 +515,7 @@ class TestEnd:
         assert "run_in_executor(" in body, "the hop must be a bare future, not a Task"
         assert "asyncio.shield(" in body, "a cancellation must not reach the queued item"
         assert "to_thread(" not in body, "shield would wrap a coroutine in a cancellable Task"
-        assert (
-            "_unlink_all(paths)" not in body
-        ), "the unlink must never run on the event loop, which is what #7537 is about"
+        assert "_unlink_all(paths)" not in body, "the unlink must never run on the event loop"
 
     def test_no_end_path_hands_its_caller_a_new_abort_point(self):
         """All three absorb; the helper owns not-dropping the unlink.
@@ -882,11 +881,17 @@ class TestCrossProcessOwnership:
 
     def test_a_crumb_whose_owner_is_gone_is_still_claimed(self, home, rec):
         started = time.time() - 7200
-        _write_crumb(home, "dashboard:chat-1", started, owner_pid=424242)
+        gone = reaped_pid()
+        _write_crumb(home, "dashboard:chat-1", started, owner_pid=gone)
         TestCrashedBackfill()._transcript(home, "dashboard:chat-1", started + 3600)
-        with patch(
-            "kiro_crew.platform_compat.get_process_start_id",
-            side_effect=lambda pid: None if pid == 424242 else "self",
+        # Windows can hand a freed PID to a new process at once, so the probe is pinned
+        # for the reaped PID rather than trusted to still read it as gone.
+        with (
+            patch("kiro_crew.platform_compat.pid_exists", side_effect=lambda pid: pid != gone),
+            patch(
+                "kiro_crew.platform_compat.get_process_start_id",
+                side_effect=lambda pid: None if pid == gone else "self",
+            ),
         ):
             assert sess.backfill_crashed_sessions() == 1
         assert _duration_calls(rec)[0]["attrs"]["end_reason"] == "crashed"
@@ -1240,6 +1245,11 @@ class TestEveryRegistryRemovalRecordsAnEnd:
             "the send-race registry's OrderedDict[str, _Session] of per-session "
             "send revisions, bounded by an idle-only LRU -- not the session registry, "
             "and it writes no crumb, so evicting a revision cannot leave one behind"
+        ),
+        "browser_harness.live_hub": (
+            "the live browser card hub's dict[str, LiveSession] of per-chat card "
+            "state, dropped when the chat's tab closes -- not the session registry, "
+            "and it writes no crumb, so dropping a card cannot leave one behind"
         ),
     }
 

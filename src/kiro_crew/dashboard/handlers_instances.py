@@ -2,8 +2,8 @@
 
 Backs the ``/api/instances/*`` routes. Every route:
 
-* is **gated behind ``instances.enabled``** (default off) — returns 403 when
-  the feature is disabled, so toggling requires an explicit opt-in;
+* is **gated behind ``instances.enabled``** (default on) — returns 403 when
+  the feature is set off;
 * is **owner-only and never reachable via the Slack path** — a request whose
   ``X-Session-Key`` indicates a Slack origin is rejected, so chat-sharing a hub
   can never pivot into SSH control;
@@ -60,6 +60,7 @@ from kiro_crew.dashboard.handlers_instances_gate import (
     _registry,
     _status_for,
 )
+from kiro_crew.dashboard.handlers_instances_remint import remint_failure
 from kiro_crew.dashboard.peer_redaction import redact_peer_text  # noqa: F401
 from kiro_crew.dashboard.session_transfer import (
     SnapshotUnstable,
@@ -89,6 +90,7 @@ from kiro_crew.instances.registry import (  # noqa: F401
     InstanceNotFoundError,
     InstancesError,
     InstancesRegistry,
+    InstanceStoppedError,
     InvalidInstanceError,
     RegistryUnreadableError,
     ancestor_ids,
@@ -139,18 +141,8 @@ async def api_instances_list(request: web.Request) -> web.Response:
     # instances.json under a threading lock a to_thread worker may hold across
     # its fsync — so every registry touch in these handlers goes off the loop.
     items = [_instance_view(state, i) for i in await asyncio.to_thread(reg.list)]
-    # Resolved here rather than served raw: the automatic mode (0) means "as many
-    # as could be warm at once", and this is the only place that holds both the
-    # stored value and the registry. The browser therefore always receives a
+    # Resolved here rather than served raw, so the browser always receives a
     # concrete integer and needs no notion of automatic.
-    #
-    # Counted from the REGISTRY, not from live status. A connected-count made the
-    # cap race tunnel startup: a crew that finished connecting just after this
-    # poll was not counted, the cap came back one short, and the viewport evicted
-    # a pane to honour it -- so one crew looked broken, and which one depended on
-    # connection order. Registered crews cannot race, and the count rises by
-    # itself when a crew is added.
-    eligible = len(items)
     instances_cfg = KiroCrewConfig.load().instances
     _audit("list", "success")
     return web.json_response(
@@ -162,7 +154,7 @@ async def api_instances_list(request: web.Request) -> web.Response:
             # active, the UI shows a "restart the gateway to activate" hint.
             "active": getattr(state, "instances_manager", None) is not None,
             "instances": items,
-            "warm_set_cap": resolve_warm_set_cap(instances_cfg.warm_set_cap, eligible),
+            "warm_set_cap": resolve_warm_set_cap(instances_cfg.warm_set_cap),
             # Served as stored: the menu resolves it against ``instances`` above,
             # so an id naming no registered crew simply marks nothing.
             "default_destination": instances_cfg.default_destination,
@@ -335,9 +327,11 @@ async def api_instances_update(request: web.Request) -> web.Response:
     try:
         body = await request.json()
     except Exception:
-        return web.json_response({"error": "invalid JSON body"}, status=400)
+        return web.json_response({"error": "invalid JSON body", "code": "invalid_json"}, status=400)
     if not isinstance(body, dict):
-        return web.json_response({"error": "body must be an object"}, status=400)
+        return web.json_response(
+            {"error": "body must be an object", "code": "body_not_object"}, status=400
+        )
     # Only allow editing user-facing config fields (not internal hints). Derived
     # from the type map rather than listed twice, so a field can never be editable
     # without a declared type to check it against.
@@ -753,6 +747,17 @@ async def api_instances_connect(request: web.Request) -> web.Response:
             },
             status=409,
         )
+    except InstanceStoppedError as e:
+        _audit("connect", "denied", request_id=instance_id, error="stopped")
+        return web.json_response(
+            {
+                "instance_id": instance_id,
+                "state": "disconnected",
+                "error": f"{e}; start it from Settings > Remote Crew to connect",
+                "code": "instance_stopped",
+            },
+            status=409,
+        )
     except InstanceDisabledError as e:
         _audit("connect", "denied", request_id=instance_id, error="disabled")
         return web.json_response(
@@ -807,12 +812,15 @@ async def api_instances_connect(request: web.Request) -> web.Response:
                     error="token unconfirmed and re-mint failed",
                 )
                 # The token may still have hours left; what failed is the far
-                # end answering for it, usually a stopped remote gateway.
-                body["error"] = (
+                # end answering for it, usually a stopped remote gateway, unless
+                # the mint itself said otherwise.
+                body["error"], code = remint_failure(
+                    mgr,
+                    instance_id,
                     "the crew's token could not be confirmed or re-minted; "
-                    "check that its remote gateway is running"
+                    "check that its remote gateway is running",
                 )
-                body["code"] = _connect_failure_code(body, "instance_token_unconfirmed")
+                body["code"] = code or _connect_failure_code(body, "instance_token_unconfirmed")
                 return web.json_response(body, status=502)
         # The token and the port it is paired with are one answer. `body` froze the
         # port before the probe and the re-mint, both of which await for seconds,
@@ -877,8 +885,11 @@ async def api_instances_refresh_token(request: web.Request) -> web.Response:
             request_id=instance_id,
             error="mint failed or instance not connected",
         )
+        error, code = remint_failure(
+            mgr, instance_id, "could not refresh token (instance not connected?)"
+        )
         return web.json_response(
-            {"error": "could not refresh token (instance not connected?)"}, status=502
+            {"error": error, "code": code or "instance_token_refresh_failed"}, status=502
         )
     _audit("refresh_token", "success", request_id=instance_id)
     st = mgr.status(instance_id)
@@ -1234,6 +1245,10 @@ async def api_instances_search_sessions(request: web.Request) -> web.Response:
                 if field in SESSION_SEARCH_TEXT_FIELDS:
                     value = redact(value)
                 out[field] = value
+        # RFC session semantic search 8.2: a peer's match kind is kept when it is
+        # one of the two kinds; a row without one reads as a text match.
+        if row.get("match") in ("text", "meaning"):
+            out["match"] = row["match"]
         for field in ("modified", "messages"):
             value = row.get(field)
             # bool is an int subclass and 1e309 is a float — but True/Infinity
@@ -1629,9 +1644,11 @@ if TYPE_CHECKING:  # every owner-defined name in _EXPORTS, for type checkers and
         _redact_sse_event_async,
         _remote_is_behind,
         api_instances_approval_state,
+        api_instances_bots,
         api_instances_capabilities,
         api_instances_chat_slots,
         api_instances_proxy,
         api_instances_versions,
+        read_peer_capabilities,
         read_peer_slots,
     )

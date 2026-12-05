@@ -9,14 +9,22 @@ import and patch; this module never imports it."""
 
 from __future__ import annotations
 
+import hashlib
 import logging
+import os
 from pathlib import Path
 from typing import Iterable
 
+from kiro_crew import platform_compat
 from kiro_crew.config.loader import KiroCrewConfig
 from kiro_crew.dashboard.handlers._shared_workspace import active_project_dir
 from kiro_crew.dashboard.state import DashboardState
 from kiro_crew.security import is_sensitive_path
+from kiro_crew.skill_package_key import (  # noqa: F401
+    _HEX,
+    _PACKAGE_QUALIFIER_BYTES,
+    split_package_key,
+)
 from kiro_crew.skills import _trusted_skill_roots, skills_dir
 
 logger = logging.getLogger("kiro_crew.dashboard.handlers._shared")
@@ -123,23 +131,87 @@ def _dedupe_resolved(paths: list[Path]) -> list[Path]:
     both a directory and a symlink into it — and that is NOT an ambiguity. Only
     distinct FILES are.
 
-    ``Path.resolve()`` raises ``RuntimeError`` (not ``OSError``) on a symlink
-    loop, and a looping ``SKILL.md`` is yielded by ``glob`` because a literal
-    pattern matches the dirent without following it. Catching only ``OSError``
-    would turn that into a 500 on a browser-triggered request, so an
-    unresolvable path is skipped instead: it cannot be read anyway.
+    ``platform_compat.resolve_refusing_loops`` raises ``RuntimeError`` (not
+    ``OSError``) on a symlink loop, and a looping ``SKILL.md`` is yielded by
+    ``glob`` because a literal pattern matches the dirent without following it.
+    Catching only ``OSError`` would turn that into a 500 on a browser-triggered
+    request, so an unresolvable path is skipped instead: it cannot be read anyway.
     """
     out: list[Path] = []
     seen: set[Path] = set()
     for p in paths:
         try:
-            key = p.resolve()
+            key = platform_compat.resolve_refusing_loops(p)
         except (OSError, RuntimeError):
             continue
         if key in seen:
             continue
         seen.add(key)
         out.append(p)
+    return out
+
+
+def package_root_qualifier(root: Path) -> str | None:
+    """A stable token naming *root*, for ``package/<qualifier>:<rel>`` keys.
+
+    Two package roots can bundle the same relative path, and ``package/<rel>``
+    then names two files. The qualifier picks one root. It is a digest of the
+    root's canonical path, so an alias of a root shares its token, the token
+    survives restarts and unrelated installs, and it never carries ``:``, ``/``
+    or a glob character. ``None`` when the root cannot be canonicalised.
+    """
+    try:
+        basis = os.fsencode(str(root.resolve()))
+    except (OSError, RuntimeError, ValueError):
+        return None
+    return hashlib.blake2b(basis, digest_size=_PACKAGE_QUALIFIER_BYTES).hexdigest()
+
+
+def resolved_skill_file(raw: object) -> Path | None:
+    """The canonical ``SKILL.md`` a listed row's ``path`` names, or ``None``.
+
+    A row may carry the skill directory instead of the file. Two rows naming one
+    file through a root and its alias compare equal here.
+    """
+    if not raw:
+        return None
+    try:
+        path = Path(str(raw))
+        if path.is_dir():
+            path = path / "SKILL.md"
+        return path.resolve()
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def fold_package_keys(per_root: list[tuple[Path, dict[str, Path]]]) -> dict[str, Path]:
+    """Merge per-root ``package/<rel>`` catalogs, qualifying keys that collide.
+
+    A key one distinct file claims stays as it is. A key two or more distinct
+    files claim is replaced by one ``package/<qualifier>:<rel>`` key per copy,
+    because :func:`_resolve_package_skill_path` refuses the bare key for it. A
+    root with no qualifier drops its colliding copy rather than share a key.
+    """
+    claims: dict[str, list[tuple[Path, Path]]] = {}
+    for root, entries in per_root:
+        for key, skill_md in entries.items():
+            claims.setdefault(key, []).append((root, skill_md))
+    out: dict[str, Path] = {}
+    for key, copies in claims.items():
+        distinct: dict[Path, tuple[Path, Path]] = {}
+        for root, skill_md in copies:
+            try:
+                distinct.setdefault(skill_md.resolve(), (root, skill_md))
+            except (OSError, RuntimeError):
+                continue
+        if len(distinct) == 1:
+            out[key] = next(iter(distinct.values()))[1]
+            continue
+        rel = key[len("package/") :]
+        for root, skill_md in distinct.values():
+            qualifier = package_root_qualifier(root)
+            if qualifier is not None:
+                out.setdefault(f"package/{qualifier}:{rel}", skill_md)
     return out
 
 
@@ -162,14 +234,20 @@ def _resolve_package_skill_path(name: str, canonical: set[Path] | None = None) -
 
     An exact relative-path hit wins over a nested leaf hit. Within a tier, two
     DISTINCT files matching is a genuine ambiguity — the same relative path
-    bundled by two packages, which this key grammar cannot tell apart — so it
-    returns ``None`` and logs instead of picking one. Serving an arbitrary one of
-    the two looks completely successful and shows the wrong skill's content,
-    which is the failure mode worth being loud about.
+    bundled by two packages — so an unqualified *name* returns ``None`` and logs
+    instead of picking one. Serving an arbitrary one of the two looks completely
+    successful and shows the wrong skill's content, which is the failure mode
+    worth being loud about. ``<qualifier>:<rel>`` (see
+    :func:`package_root_qualifier`) searches only the root that qualifier names,
+    which is how each colliding copy stays addressable.
     """
+    qualifier, name = split_package_key(name)
+    roots = _edition_package_roots(canonical)
+    if qualifier is not None:
+        roots = [r for r in roots if package_root_qualifier(r) == qualifier]
     exact: list[Path] = []
     nested: list[Path] = []
-    for root in _edition_package_roots(canonical):
+    for root in roots:
         exact.extend(root.glob(f"{name}/SKILL.md"))
         nested.extend(root.glob(f"*/{name}/SKILL.md"))
     for tier, label in ((exact, "relative path"), (nested, "leaf name")):
@@ -179,7 +257,7 @@ def _resolve_package_skill_path(name: str, canonical: set[Path] | None = None) -
         if candidates:
             logger.warning(
                 "edition skill %r matches %d distinct files by %s (%s); refusing "
-                "to guess — the package/<path> key cannot address more than one",
+                "to guess — address one copy as package/<qualifier>:<path>",
                 name,
                 len(candidates),
                 label,
@@ -300,6 +378,8 @@ def _resolve_skill_root(name: str, state: DashboardState, session_key: str = "")
     - ``utils/tiny-url`` → ``~/.kiro/crew/skills/utils/tiny-url``
     - ``package/<skill>`` → resolved via _resolve_package_skill_path() lookup
     - ``kiro-user/<skill>`` → ``~/.kiro/skills/<skill>``
+    - ``kiro-org/<skill>``, ``kiro-cloud/<skill>`` → Kiro cloud's replica
+      (:func:`kiro_crew.kiro_cloud_skills.replica_skill_roots`)
     - ``kiro-workspace/<skill>`` → ``<project>/.kiro/skills/<skill>``
 
     *session_key* scopes ``kiro-workspace/`` to the requesting chat slot's
@@ -312,6 +392,8 @@ def _resolve_skill_root(name: str, state: DashboardState, session_key: str = "")
     exception is a ``kiro-user/`` leaf symlink; see
     :data:`LEAF_SYMLINK_PREFIX`.
     """
+    from kiro_crew.kiro_cloud_skills import REPLICA_KEY_PREFIXES, replica_skill_roots
+
     if not name or ".." in name or name.startswith("/"):
         return None
     # Only the edition-install prefix may resolve to a leaf outside its root.
@@ -319,6 +401,21 @@ def _resolve_skill_root(name: str, state: DashboardState, session_key: str = "")
     if name.startswith("kiro-user/"):
         rel = name[len("kiro-user/") :]
         root = Path.home() / ".kiro" / "skills"
+    elif name.startswith(REPLICA_KEY_PREFIXES):
+        # Kiro cloud's skills, read-only (``kiro_cloud_skills``). No tree while KAS
+        # syncs the replica or its state is unreadable: then the key resolves to
+        # nothing, as an uninstalled skill's does.
+        cloud = next(
+            (
+                (name[len(source) + 1 :], tree)
+                for source, tree in replica_skill_roots()
+                if name.startswith(f"{source}/")
+            ),
+            None,
+        )
+        if cloud is None:
+            return None
+        rel, root = cloud
     elif name.startswith("kiro-workspace/"):
         rel = name[len("kiro-workspace/") :]
         # NOT trust-gated, deliberately: reading a SKILL.md is how the operator

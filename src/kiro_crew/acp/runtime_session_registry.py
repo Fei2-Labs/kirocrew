@@ -8,11 +8,13 @@ binds it by name, so it reads and writes the runtime's own state on the instance
 of the method on the class or on an instance reaches every caller.
 
 Instance fields written: ``_announced_children``, ``_announced_overflow``,
-``_mcp_sign_in_ended_hooks``, ``_pending_init_notifications``, ``_routed_requests``,
-``_session_activity_at``, ``_session_cwds``, ``_session_inits_in_flight``, ``_session_queues``,
-``_subagent_owner``, ``_subagent_roster_overflow``, ``_subagent_sessions``, ``_turn_active_sessions``.
+``_mcp_consent_hooks``, ``_mcp_sign_in_ended_hooks``, ``_pending_init_notifications``,
+``_routed_requests``, ``_session_activity_at``, ``_session_cwds``, ``_session_harness_states``,
+``_session_inits_in_flight``, ``_session_mcp_reports``, ``_session_queues``,
+``_subagent_owner``, ``_subagent_roster_overflow``, ``_subagent_sessions``,
+``_turn_active_sessions``.
 
-Instance fields read: ``_agent_capabilities``, ``_dead``, ``_process``,
+Instance fields read: ``_agent_capabilities``, ``_dead``, ``_mcp_reports``, ``_process``,
 ``_record_keeping_sessions``, ``_start_collectors``.
 
 The chat turn gate scope also reads the runtime's backend and its chat turn lock,
@@ -21,13 +23,17 @@ through the runtime it holds rather than through a self parameter.
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import re
 from typing import TYPE_CHECKING, Any
 
+from kiro_crew import kas_registry_loopback
+from kiro_crew.acp.mcp_session_report import McpSessionReport
 from kiro_crew.acp.runtime_start import _split_init_frames
+from kiro_crew.acp.session_frame_queue import set_parked
 from kiro_crew.acp.session_handle import AcpRequestTimeout
 from kiro_crew.acp.types import (
-    ACP_BACKEND_KAS,
     MCP_ROSTER_COMPLETE_NOTE,
     METHOD_MCP_OAUTH_REQUEST,
     METHOD_MCP_SERVER_INIT_FAILURE,
@@ -35,6 +41,7 @@ from kiro_crew.acp.types import (
     METHOD_SESSION_CLOSE,
     JsonRpcMessage,
 )
+from kiro_crew.bot_chat_ending_fence import note_start_teardown
 
 if TYPE_CHECKING:
     from kiro_crew.acp.runtime import AcpRuntime
@@ -50,6 +57,41 @@ logger = logging.getLogger("kiro_crew.acp.runtime")
 _MCP_PROGRESS_NAME_CAP = 8
 _MCP_PROGRESS_ERROR_CAP = 120
 _MCP_PROGRESS_NAME_LEN_CAP = 64
+
+#: Pattern an RPC error ``message`` or ``data`` field matches when the host reports
+#: that it does not hold the requested session.  Matching is case-insensitive.
+#: Only this answer marks the session as positively absent; any other RPC error
+#: (including ``"Internal error"`` with unrelated detail) does NOT confirm closure.
+#:
+#: Each host words it differently (recorded in
+#: ``test/fixtures/acp_frames/<harness>/session-evict-live.jsonl``):
+#:   - kiro-cli: ``data: "Session not found"``
+#:   - KAS: ``message: "Session '<sid>' not found"``
+#:   - codex-acp: ``data: {"details": "Session <sid> not found"}``
+_RPC_SESSION_ABSENT_RE = re.compile(
+    r"\bsession(?:\s+(?:'[^']*'|\"[^\"]*\"|[\w.:-]+))?\s+not found\b",
+    re.IGNORECASE,
+)
+
+
+def _rpc_error_is_session_absent(rpc_error: object) -> bool:
+    """True when *rpc_error* positively identifies the session as absent on the host.
+
+    Only returns True for recognised ``session not found`` answers.  An internal
+    error, a timeout or any unclassified failure returns False so the caller
+    retains a retry handle rather than silently dropping it.
+    """
+    if not isinstance(rpc_error, dict):
+        return False
+    # Check both `message` and `data`; codex nests the text inside a `data` dict.
+    parts: list[str] = []
+    for field in ("message", "data"):
+        value = rpc_error.get(field)
+        if isinstance(value, dict):
+            parts.extend(str(v) for v in value.values() if isinstance(v, str))
+        elif value:
+            parts.append(str(value))
+    return any(_RPC_SESSION_ABSENT_RE.search(part) for part in parts)
 
 
 def _strip_unprintable(text: str) -> str:
@@ -139,9 +181,15 @@ def unregister_session(self: AcpRuntime, session_id: str) -> None:
     """Unregister a session queue (called by AcpSessionHandle.destroy)."""
     self._session_queues.pop(session_id, None)
     self._session_cwds.pop(session_id, None)
+    self._mcp_reports().pop(session_id, None)
     self._switched_model_record().pop(session_id, None)
     self._session_activity_at.pop(session_id, None)
     self._mcp_sign_in_ended_hooks.pop(session_id, None)
+    self._mcp_consent_hooks.pop(session_id, None)
+    # Its registry loopback record too: a load the host refused is evicted with
+    # no handle to tear down, and the fresh session that replaces it on this
+    # runtime must not find that record beside its own.
+    kas_registry_loopback.forget(pid=self.pid, session_id=session_id)
     # Clean up any pending routed requests for this session
     stale = [k for k, v in self._routed_requests.items() if v == session_id]
     for k in stale:
@@ -179,12 +227,15 @@ def mark_turn_active(self: AcpRuntime, session_id: str, active: bool) -> None:
     Called by ``AcpSessionHandle.prompt()`` on entry and (in a finally)
     on every exit path. Child permission requests are routed only while
     the owner is marked active; otherwise they are answered fail-closed
-    immediately, because nothing reads the queue until the next turn.
+    immediately, because nothing reads the queue until the next turn. The
+    session's queue is parked between turns and read during one
+    (``session_frame_queue``).
     """
     if active:
         self._turn_active_sessions.add(session_id)
     else:
         self._turn_active_sessions.discard(session_id)
+    set_parked(self._session_queues.get(session_id), not active)
 
 
 async def terminate_session(
@@ -219,6 +270,11 @@ async def terminate_session(
     in the direction that looks like nothing is wrong — the eviction still happens,
     just a whole budget later, with a timeout logged against it.
     """
+    from kiro_crew.acp.session_provider_shared import is_local_close_token
+
+    if is_local_close_token(session_id):
+        self._unconfirmed_teardowns.add(session_id)  # a local token: nothing to send
+        return
     if session_id in getattr(self, "_record_keeping_sessions", ()):
         # A load that re-injects a LIVE conversation's projection: every failure arm
         # on that path ends the session through this method, and on KAS the
@@ -227,6 +283,15 @@ async def terminate_session(
         await self.evict_session(session_id)
         return
     try:
+        if self._dead:
+            # A dead transport says nothing about the child: a stdin-stall death
+            # leaves it running, and a detached descendant can outlive the root.
+            # The same rule as ``evict_session``: confirmed only when the process
+            # exited and the whole tree is confirmed dead; otherwise the close
+            # stays recorded as unconfirmed for ``teardown_confirmed``.
+            _exited = _root_exited(self._process)
+            if not (_exited and await _tree_confirmed_dead_now(self)):
+                self._unconfirmed_teardowns.add(session_id)
         if not self._dead and self._process is not None:
             policy = self._harness.teardown
             unclaimed = session_id in self._unclaimed_new_sessions
@@ -257,6 +322,12 @@ async def terminate_session(
     finally:
         self._unclaimed_new_sessions.discard(session_id)
         self.unregister_session(session_id)
+        # What the harness prepared for this session (``HarnessAdapter.end_session``).
+        # A host without per-session state recorded nothing, so nothing is awaited.
+        harness_state = self._session_harness_states.pop(session_id, None)
+        if harness_state is not None:
+            await self._harness.end_session(harness_state)
+        note_start_teardown(self, session_id)
 
 
 class _RecordKeepingScope:
@@ -300,55 +371,41 @@ def keep_record_on_teardown(self: AcpRuntime, session_id: str) -> _RecordKeeping
     return _RecordKeepingScope(self, session_id)
 
 
-class _ChatTurnGate:
-    """The scope :func:`chat_turn_gate` opens; see it for the why.
+def _root_exited(process: Any) -> bool:
+    """Whether the root process is known to have exited: none is held, or it has a
+    reaped return code. A process object that cannot say (no ``returncode``) is not
+    known to have exited, so a close judged on it stays unconfirmed."""
+    return process is None or getattr(process, "returncode", None) is not None
 
-    A class rather than a generator context manager for the reason
-    :class:`_RecordKeepingScope` gives.
+
+async def _tree_confirmed_dead_now(runtime: AcpRuntime) -> bool:
+    """Whether *runtime*'s whole tree is confirmed dead, re-checking what its kill left.
+
+    A kill that left survivors wrote ``_unreaped_pids``; once every one of them is
+    gone (the orphan sweep reaped it, or it exited), the tree is confirmed dead from
+    then on. With no PID recorded nothing new can be shown, and the verdict stands.
     """
+    if getattr(runtime, "process_tree_confirmed_dead", False) is True:
+        return True
+    from kiro_crew.acp.session_provider_shared import windows_receipt_retired
 
-    def __init__(self, runtime: AcpRuntime) -> None:
-        self._runtime = runtime
-        self._lock: Any = None
+    if windows_receipt_retired(getattr(runtime, "_windows_cleanup_receipt", None)):
+        # The cleanup sweep drained the Windows tree the kill left pending.
+        runtime._process_tree_confirmed_dead = True
+        return True
+    pids = tuple(getattr(runtime, "_unreaped_pids", ()) or ())
+    if not pids:
+        return False
+    from kiro_crew.session_pid_tracking import _pid_gone_or_unmanaged
 
-    async def __aenter__(self) -> None:
-        if getattr(self._runtime, "_acp_backend", None) == ACP_BACKEND_KAS:
-            return
-        lock = getattr(self._runtime, "_chat_turn_lock", None)
-        if lock is None:
-            return
-        await lock.acquire()
-        self._lock = lock
-
-    async def __aexit__(self, *exc: Any) -> None:
-        lock, self._lock = self._lock, None
-        if lock is not None:
-            lock.release()
-
-
-def chat_turn_gate(self: AcpRuntime) -> _ChatTurnGate:
-    """Serialize CHAT co-tenant turns on this shared process, one at a time.
-
-    Held for the whole turn, from before the prompt is written through the last
-    event the consumer pulls. kiro-cli emits some session-control frames
-    (compaction, ``/clear``, an agent switch) without a ``sessionId``; the reader
-    loop fans such a frame to every session queue marked ``fanout_no_owner``.
-    While the gate is held at most one chat turn is in flight, so that turn is
-    the frame's only possible producer and an idle co-tenant discards it at its
-    next pre-turn drain. Only shared chat sessions enter
-    (``AcpSessionProvider`` with ``shared_runtime=True``); a subagent turn stays
-    out, because it runs while its principal's turn is open and would deadlock.
-
-    A no-op on KAS. Its engine names the session on every ``session/update`` and
-    keeps its own turn order: one turn per session, and a Crew custom-agent turn
-    waits in the engine's model queue while another session's turn runs
-    (``acp.chat_runtime_sharing.KAS_CHAT_SHARING_MIN_KIRO_CLI``). The frame
-    ownership this gate establishes is already on the wire there.
-    """
-    return _ChatTurnGate(self)
+    if await asyncio.to_thread(lambda: all(_pid_gone_or_unmanaged(p) for p in pids)):
+        runtime._process_tree_confirmed_dead = True
+        runtime._unreaped_pids = ()
+        return True
+    return False
 
 
-async def evict_session(self: AcpRuntime, session_id: str) -> None:
+async def evict_session(self: AcpRuntime, session_id: str) -> bool:
     """Make the host drop a RESIDENT session while keeping its stored record.
 
     The standard ``session/close`` as a bounded request, then the local
@@ -365,15 +422,133 @@ async def evict_session(self: AcpRuntime, session_id: str) -> None:
     hold) is the state this call was reaching for. The local unregister always
     runs, so the reader loop stops routing to the departing queue even when the
     request could not be delivered.
+
+    Returns ``True`` when ``session/close`` was acknowledged by the host, when
+    the host rejects the id (it does not hold the session), or when the
+    runtime's transport died AND the child process has actually exited
+    (the resident copy is gone regardless).
+    Returns ``False`` when the request timed out, failed with an unknown
+    error, or when only the transport died while the child process is still
+    running (stdin-stall death): the session may still be resident; callers
+    that need a confirmed teardown should treat ``False`` as unconfirmed.
     """
+    from kiro_crew.acp.session_handle_runtime_contract import AcpRuntimeDead as _AcpRuntimeDead
+    from kiro_crew.acp.session_handle_runtime_contract import AcpRuntimeError as _AcpRuntimeError
+    from kiro_crew.acp.session_provider_shared import is_local_close_token
+    from kiro_crew.acp.transport_errors import AcpError as _AcpError
+
+    if is_local_close_token(session_id):
+        # A local tracking token names no session the host holds: never sent, and
+        # never confirmed by the "not found" the host would answer.
+        return False
+
+    # When the transport is already dead, decide up-front whether the child has
+    # actually exited.  A stdin-stall death marks ``_dead`` while the process is
+    # still running; in that case the session may still be resident, so we start
+    # unconfirmed and return False.  When the process has exited (or there is no
+    # process object) AND the whole process tree is confirmed dead, the resident
+    # copy is gone regardless of transport state, so we start confirmed and skip
+    # the wire request.  Requiring process_tree_confirmed_dead prevents a
+    # detached app-server descendant (one that survived the KAS parent's exit)
+    # from being misreported as stopped.
+    if self._dead:
+        _proc = self._process
+        _process_exited = _root_exited(_proc)
+        if _process_exited and await _tree_confirmed_dead_now(self):
+            confirmed = True
+            logger.debug(
+                "session/close for %s skipped: runtime is dead, process exited, "
+                "and process tree confirmed dead; session is gone",
+                session_id,
+            )
+        else:
+            confirmed = False
+            self._unconfirmed_teardowns.add(session_id)
+            logger.debug(
+                "session/close for %s skipped: transport is dead but process tree "
+                "not fully confirmed dead (process_running=%s, tree_confirmed=%s); "
+                "session may still be resident — retaining unconfirmed state",
+                session_id,
+                not _process_exited,
+                self.process_tree_confirmed_dead,
+            )
+    else:
+        confirmed = True
     try:
         if not self._dead and self._process is not None:
             self._unconfirmed_teardowns.add(session_id)
+            confirmed = False  # Assume unconfirmed until the host responds.
             try:
                 await self._send_and_await(
                     METHOD_SESSION_CLOSE, {"sessionId": session_id}, timeout=_TERMINATE_TIMEOUT
                 )
                 self._unconfirmed_teardowns.discard(session_id)
+                confirmed = True
+            except _AcpError as exc:
+                # Host answered with a JSON-RPC error.  It does not hold this id,
+                # so the session is already freed — count as confirmed.
+                if getattr(exc, "code", None) is not None:
+                    logger.debug(
+                        "session/close for %s rejected by host (code %s); session already freed",
+                        session_id,
+                        exc.code,
+                    )
+                    confirmed = True
+                else:
+                    logger.debug(
+                        "session/close failed for %s (AcpError, no code); proceeding with local unregister",
+                        session_id,
+                        exc_info=True,
+                    )
+            except _AcpRuntimeDead:
+                # Only confirm when the process has actually exited (returncode set
+                # or no process object) AND the whole process tree is confirmed
+                # dead.  A stdin-stall death marks the transport dead while the
+                # child is still running; a detached app-server descendant may
+                # survive even after the KAS parent exits.  In either case the
+                # session may still be resident, so we return False and keep the
+                # retry handle.
+                _proc = self._process
+                _process_exited = _root_exited(_proc)
+                if _process_exited and await _tree_confirmed_dead_now(self):
+                    logger.debug(
+                        "session/close for %s: runtime died mid-request, process exited "
+                        "and process tree confirmed dead; session is gone",
+                        session_id,
+                    )
+                    confirmed = True
+                else:
+                    logger.debug(
+                        "session/close for %s: runtime died mid-request but process tree "
+                        "not fully confirmed dead (process_running=%s, tree_confirmed=%s); "
+                        "session may still be resident — retaining unconfirmed state",
+                        session_id,
+                        not _process_exited,
+                        self.process_tree_confirmed_dead,
+                    )
+            except _AcpRuntimeError as exc:
+                # _runtime_rpc_exception raises AcpRuntimeError (not a subclass of
+                # AcpError) when the host answers with a JSON-RPC error frame.
+                # Only confirm when the rpc_error positively identifies the session
+                # as absent: the host says "Session not found" (or equivalent).
+                # An internal-error or other failure does NOT confirm: the session
+                # may still be resident, so keep the unconfirmed record and return
+                # False so callers retain a retry handle.
+                if exc.rpc_error is not None and _rpc_error_is_session_absent(exc.rpc_error):
+                    logger.debug(
+                        "session/close for %s rejected by host (rpc_error: session absent); session already freed",
+                        session_id,
+                    )
+                    self._unconfirmed_teardowns.discard(session_id)
+                    confirmed = True
+                else:
+                    logger.debug(
+                        "session/close failed for %s (AcpRuntimeError, rpc_error=%r); "
+                        "retaining unconfirmed state — session may still be resident",
+                        session_id,
+                        exc.rpc_error,
+                        exc_info=True,
+                    )
             except Exception:
                 logger.debug(
                     "session/close failed for %s (runtime dead/slow); proceeding with local unregister",
@@ -382,6 +557,13 @@ async def evict_session(self: AcpRuntime, session_id: str) -> None:
                 )
     finally:
         self.unregister_session(session_id)
+        # What the harness prepared for this session (``HarnessAdapter.end_session``).
+        # A host without per-session state recorded nothing, so nothing is awaited.
+        harness_state = self._session_harness_states.pop(session_id, None)
+        if harness_state is not None:
+            await self._harness.end_session(harness_state)
+        note_start_teardown(self, session_id)
+    return confirmed
 
 
 def can_release(self: AcpRuntime) -> bool:
@@ -647,6 +829,62 @@ def _stage_init_frame(self: AcpRuntime, msg: JsonRpcMessage) -> None:
         self._pending_init_notifications.append(msg)
     for collector in self._start_collectors.values():
         collector.stage_init_frame(msg)
+
+
+def _open_mcp_report(self: AcpRuntime, session_id: str, servers: Any) -> McpSessionReport:
+    """Begin and register the MCP report of a session about to get its queue.
+
+    Called with no ``await`` between it and the queue's registration, so no
+    frame can reach the session before its report exists, and nothing a frame
+    reported can be wiped by a later reset. *servers* is the roster the session
+    put on the wire, so the report reads as "of the N we sent, these reported".
+    """
+    report = McpSessionReport(folded_on_arrival=True)
+    report.begin_session(servers)
+    self._mcp_reports()[session_id] = report
+    return report
+
+
+def _mcp_reports(self: AcpRuntime) -> dict[str, McpSessionReport]:
+    """The per-session MCP reports, created on first use.
+
+    Read through this rather than the attribute for the reason
+    ``_switched_model_record`` gives: a runtime built with ``object.__new__``
+    never ran ``__init__``, and a start must not fail for want of an empty record.
+    """
+    reports: dict[str, McpSessionReport] | None = getattr(self, "_session_mcp_reports", None)
+    if reports is None:
+        reports = {}
+        self._session_mcp_reports = reports
+    return reports
+
+
+def _fold_mcp_frame(self: AcpRuntime, session_id: Any, msg: JsonRpcMessage) -> None:
+    """Fold one MCP registration frame into the report of the session it names.
+
+    THE fold on the shared runtime (``McpSessionReport.fold_frame``): the reader
+    loop calls it for every frame that carries a ``sessionId``, before routing
+    it, and the two session-start paths call it for the frames staged while
+    that id was unknown. Whoever takes the frame off the session's queue later
+    (the start drain, the pre-turn drain, a turn, or nobody between turns) does
+    not fold it again. A frame names its owner or is not folded: one with no
+    ``sessionId`` is broadcast, and crediting it would give a session a
+    co-tenant's server.
+
+    Never raises: the reader serves every session on the runtime, and a frame is
+    whatever the backend sent. One the report cannot read is left out of it.
+    """
+    report = self._mcp_reports().get(session_id) if isinstance(session_id, str) else None
+    method = msg.method
+    if report is None or msg.id is not None or not isinstance(method, str) or "mcp" not in method:
+        return
+    params = msg.params if isinstance(msg.params, dict) else {}
+    if params.get("sessionId") != session_id:
+        return
+    try:
+        report.fold_frame(msg)
+    except Exception:  # noqa: BLE001 - an unreadable frame never stops the shared reader
+        logger.debug("MCP report fold failed for session %s", session_id, exc_info=True)
 
 
 def _finish_session_init(self: AcpRuntime, session_id: str) -> list[JsonRpcMessage]:

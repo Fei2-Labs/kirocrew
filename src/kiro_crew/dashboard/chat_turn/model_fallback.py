@@ -9,6 +9,7 @@ import asyncio
 import functools
 from typing import TYPE_CHECKING, Any
 
+from kiro_crew.agent_sdk.kas_model_catalog import session_lists_auto
 from kiro_crew.agent_sdk.provider_identity import is_claude_code
 from kiro_crew.dashboard.chat_utils import (
     _REFUSAL_FALLBACK_RESUME_MSG,
@@ -24,9 +25,11 @@ from kiro_crew.llm_helpers import (
     pick_epoch_host,
     provider_active_model,
     provider_advertised_ids,
+    provider_model_pin_refused,
     provider_raw_model,
     resolve_substitute_set_model,
 )
+from kiro_crew.platform import redact_log_via_context
 from kiro_crew.security import redact
 
 if TYPE_CHECKING:
@@ -92,10 +95,11 @@ def _slot_backend_allocation_kwargs(slot: "_ChatSlot") -> dict[str, str]:
 def _live_session_off_slot_backend(state: Any, slot: "_ChatSlot") -> bool:
     """Whether *slot* was created on a harness and its live session runs another.
 
-    A hard Stop's respawn starts the key with no identity, so on the default
-    harness; the turn then resets it onto the pick. Compared with what the
-    selection gate resolves the pick to, so a pick governance has since degraded
-    does not reset on every turn. A live provider naming no backend is left alone.
+    A live session that runs another harness than the pick takes the slot
+    reset onto the pick: an idle one before the claim, a busy one at its next
+    idle point. Compared with what the selection gate resolves the pick to, so
+    a pick governance has since degraded does not reset on every turn. A live
+    provider naming no backend is left alone.
     """
     from kiro_crew.agent_sdk.backends import resolve_selected_backend
     from kiro_crew.agent_sdk.capabilities import SessionCapabilities
@@ -114,6 +118,44 @@ def _live_session_off_slot_backend(state: Any, slot: "_ChatSlot") -> bool:
         slot.key,
         picked,
         caps.backend,
+    )
+    return True
+
+
+def _live_session_off_slot_agent(state: Any, slot: "_ChatSlot", agent: str | None) -> bool:
+    """Whether *slot*'s live session runs another agent than the one this turn resolved.
+
+    The agent twin of :func:`_live_session_off_slot_backend`, so a chat runs on
+    the agent it is set to. *agent* is what the turn hands ``get_or_create``
+    (``kiro_agent or slot.agent``). A turn that resolved no agent, a live
+    provider naming none, and a crew member's session are left alone: for the
+    last, ``prepare_runtime`` picks the template, so its provider names the
+    template, not the member the conversation records.
+    """
+    from kiro_crew.dashboard.handlers.usage import read_effective_agent
+
+    if not agent:
+        return False
+    key = effective_session_key(slot)
+    provider = state.sessions.get_provider(key)
+    if provider is None:
+        return False
+    live = read_effective_agent(provider)
+    if not live:
+        return False
+    try:
+        kind, _ = state.sessions.get_agent_selection(key)
+    except ValueError:
+        return False
+    if kind == "member":
+        return False
+    if live == agent:
+        return False
+    logger.info(
+        "Slot %s resolved agent %r but its live session runs %r; resetting it",
+        slot.key,
+        agent,
+        live,
     )
     return True
 
@@ -749,6 +791,62 @@ async def _restore_refusal_fallback(slot: Any, client: Any) -> None:
         )
 
 
+async def _reassert_explicit_auto(slot: _ChatSlot, client: Any) -> None:
+    """Put a fresh or reloaded KAS session a person set to Auto back on ``auto``.
+
+    The start path sends nothing for ``auto`` (``acp_effective_model`` reads it as
+    "nothing pinned"), so a reloaded session comes back on the model it ran before
+    the pick, and a KAS start inherits kiro-cli's ``chat.defaultModel``. ``""`` is
+    a chat that never picked, which keeps both. Sent only where a live Auto pick
+    would be (``_wire_model_id``). A pick made since the session last ran a turn
+    (``_model_pick_gen`` past ``_turn_pick_gen``) is judged where a live pick is,
+    in the handle's ``set_model``. An older value, which the session has run
+    under, moves it only when the ids that judge it are known and list ``auto``
+    (``session_lists_auto``): unjudged, a reopened chat on an account served no
+    ``auto`` would fail every later turn. A refusal (``model_pin_refused``) or a
+    switch that sent nothing leaves the session on its model. Best effort, as a
+    failed switch leaves the turn on the model it has.
+    """
+    # circular import: chat_handlers imports chat_turn, and binds slot_model's names.
+    from kiro_crew.dashboard.chat_handlers import _wire_model_id
+
+    if not capabilities_of(client).model_auto_switches_in_place:
+        return
+    running = provider_raw_model(client.client)
+    if not running or running == "auto" or _wire_model_id(client, "auto") != "auto":
+        return
+    picked = getattr(slot, "_model_pick_gen", 0) != getattr(slot, "_turn_pick_gen", 0)
+    if not picked and not session_lists_auto(client.client):
+        logger.info(
+            "Slot %s is set to auto from before its session last ran and no known model "
+            "list judges it; the session stays on %s",
+            slot.key,
+            running,
+        )
+        return
+    try:
+        await client.set_model("auto")
+    except Exception as exc:
+        logger.warning(
+            "Slot %s is set to auto but its session runs %s; switching it failed: %s",
+            slot.key,
+            running,
+            redact_log_via_context(str(exc)),
+        )
+        return
+    if provider_model_pin_refused(client):
+        logger.info(
+            "Slot %s is set to auto but its session's account lists no auto; it stays on %s",
+            slot.key,
+            running,
+        )
+        return
+    if provider_raw_model(client.client) == running:
+        logger.info("Slot %s is set to auto; its session stays on %s", slot.key, running)
+        return
+    logger.info("Slot %s is set to auto; moved its session off %s", slot.key, running)
+
+
 async def _settle_session_model(
     slot: _ChatSlot,
     client: Any,
@@ -759,17 +857,15 @@ async def _settle_session_model(
     resumed: bool,
     _is_refusal_retry_turn: bool,
     _synthetic_recovery_turn: bool,
-    crew_model: str = "",
 ) -> bool:
     """Settle the model a turn's session runs on before anything model-dependent.
 
-    Restores a refusal fallback the previous turn left, backfills an unpinned slot
-    from the provider, records the pinned-model verdict a fresh or reloaded session
-    gives and the model it serves. True when the session withheld the slot's pin.
+    Restores a refusal fallback the previous turn left, records the pinned-model
+    verdict a fresh or reloaded session gives and the model it serves. True when
+    the session withheld the slot's pin.
 
-    ``crew_model`` is the crew's own pin for this turn. Only a slot that pins
-    nothing itself but has a crew pin is backfilled; a slot with neither pin
-    inherits the default, whatever it resolves to, and is never written.
+    A slot with no pick of its own is never written, whether it inherits the
+    default or its Bot's model: ``slot.model`` holds only a person's pick.
     """
     # ── Refusal-fallback restore (agent.refusal_fallback_model) ──
     # A refusal retry swapped the live session for ONE message; at the
@@ -791,47 +887,21 @@ async def _settle_session_model(
         and not _synthetic_recovery_turn
     ):
         await _restore_refusal_fallback(slot, client)
-    # Backfill slot.model from provider if user didn't explicitly set one.
-    # AcpProvider stores the resolved model on client._model. For claude_code
-    # that is a provider id; map it back to the canonical registry key so it
-    # matches the canonical-keyed dropdown rows (else the active row won't
-    # highlight and the header shows the raw provider id). Gated on the real
-    # provider so a kiro/acp dotted id (which collides with a claude_code
-    # alias spelling) is left as-is.
     withheld_pin = False
-    # None = no verdict this spawn: either nothing is pinned (the backfill
-    # branch below) or the pin is unjudgeable here (see
-    # `_pinned_model_verdict`). Bound before the branch so the backfill path
-    # cannot leave it undefined.
+    # None = no verdict this spawn: either nothing is pinned or the pin is
+    # unjudgeable here (see `_pinned_model_verdict`).
     verdict: bool | None = None
-    if not slot.model and not slot._active_fallback_model and not slot._refusal_fallback_primary:
-        # The fallback-active guard is load-bearing: while a throttle
-        # fallback is serving this session, the provider's resolved model
-        # IS the fallback candidate, and slot.model is PERSISTED — writing
-        # the candidate here would outlive the in-memory sticky state
-        # across a gateway restart and turn a temporary fallback into a
-        # permanent pin. The refusal-fallback record guards the same
-        # hazard on the replay turn (the restore above skips that turn by
-        # design, so the provider still reports the refusal candidate
-        # here). An unpinned slot simply stays unpinned for the
-        # fallback's duration; the next non-fallback turn applies the
-        # rule below.
-        #
-        # A slot that inherits (no crew pin either) is not written, whatever
-        # the default resolves to, Auto included: storing the served model
-        # would turn "inherit" into a pin, and the slot would stop following
-        # a later change to the default. The chip reads the served model
-        # through ``_sync_served_model`` instead.
-        #
-        # Nor while a deferred model pick is pending: a mid-turn Auto pick
-        # commits ``slot.model = ""`` and marks ``_deferred_model_switch_key``
-        # for the boundary. Backfilling the served (old) model here would
-        # overwrite that "" and the boundary would then apply the old model,
-        # silently undoing the pick — the same guard the completion backfill
-        # carries (``turn_stats``).
-        if crew_model and not slot._deferred_model_switch_key:
-            slot.model = _backfill_canonical_model(client, provider_name) or slot.model
-    elif is_new or resumed:
+    # A slot with no pick of its own is never written from the provider, Bot
+    # pin or not: `slot.model` is persisted and re-sent on every resume, so a
+    # stored served model would turn "inherit" into a pin. The slot would then
+    # stop following its Bot's model and the default, and take an engine
+    # fallback's promotion as if a person had picked it. The chip reads the
+    # served model through ``_sync_served_model`` instead. While Crew's own
+    # fallback serves the slot, the provider's model is the candidate, so no
+    # verdict is recorded for it either.
+    if (slot.model or slot._active_fallback_model or slot._refusal_fallback_primary) and (
+        is_new or resumed
+    ):
         # Record the verdict for BOTH answers, not only the withhold: it is
         # carried in the slots payload so the composer reads the
         # backend's own answer instead of inferring "usable?" from whether
@@ -846,11 +916,20 @@ async def _settle_session_model(
         # that, and the frontend fails open on it.
         verdict = _pinned_model_verdict(client, slot.model, provider_name)
         slot.record_model_withheld(verdict)
+    if (
+        slot.model == "auto"
+        and (is_new or resumed)
+        and not slot._active_fallback_model
+        and not slot._refusal_fallback_primary
+    ):
+        await _reassert_explicit_auto(slot, client)
+    # Every turn passes here, so a generation past this stamp is a pick made since
+    # the session last ran a turn (``_reassert_explicit_auto``).
+    slot._turn_pick_gen = getattr(slot, "_model_pick_gen", 0)
     if is_new or resumed:
-        # Record what this fresh/reloaded session actually RUNS on, for both
-        # branches above: the inheriting slot (no pin — the first branch,
-        # whose backfill leaves `slot.model` empty on purpose) is the one
-        # whose chip has nothing else to name, and a withheld pin runs on
+        # Record what this fresh/reloaded session actually RUNS on, pinned or
+        # not: the inheriting slot (no pick, so `slot.model` stays empty on
+        # purpose) is the one whose chip has nothing else to name, and a withheld pin runs on
         # the same served default. `client` here is the AcpProvider
         # wrapper (see _sync_served_model for why its PUBLIC accessor is
         # the only readable source).
@@ -1287,7 +1366,7 @@ async def _on_acp_model_access(turn: _ChatTurn, exc, _rejected_id, _access_fb_ca
         slot.purge_chunks()
         slot.append(
             "error",
-            f"❌ {_entitle_text}",
+            f"Error: {_entitle_text}",
             "msg msg-err",
             meta=_terminal_error_meta(exc),
         )
@@ -1344,7 +1423,7 @@ async def _on_acp_model_access(turn: _ChatTurn, exc, _rejected_id, _access_fb_ca
                 slot.purge_chunks()
                 slot.append(
                     "error",
-                    f"❌ {_entitle_text}",
+                    f"Error: {_entitle_text}",
                     "msg msg-err",
                     meta=_terminal_error_meta(exc),
                 )
@@ -1376,7 +1455,7 @@ async def _on_acp_model_access(turn: _ChatTurn, exc, _rejected_id, _access_fb_ca
                     slot.purge_chunks()
                     slot.append(
                         "error",
-                        f"❌ {_entitle_text}",
+                        f"Error: {_entitle_text}",
                         "msg msg-err",
                         meta=_terminal_error_meta(exc),
                     )
@@ -1473,8 +1552,9 @@ async def _on_acp_model_access(turn: _ChatTurn, exc, _rejected_id, _access_fb_ca
                     # ``slot._stop_state`` (whose setter bumps ``_stop_generation``
                     # on the idle→active edge) ON THE SLOT and only then routes the
                     # cancel to the linked session key; the link changes which
-                    # session the cancel ADDRESSES, not which counter moves
-                    # (asserted by test_stop_addresses_linked_session.py). So there
+                    # session the cancel ADDRESSES (asserted by
+                    # test_stop_addresses_linked_session.py), not which counter
+                    # moves. So there
                     # is no session-scoped stop counter this guard could miss — the
                     # slot counter is the one every Stop advances.
                     if _replay_owes_delivery(turn):

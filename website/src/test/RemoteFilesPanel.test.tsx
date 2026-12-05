@@ -490,7 +490,7 @@ describe('RemoteFilesPanel', () => {
 
 describe('RemoteGitPanel', () => {
   // Each hand-off stages a draft in the composer; nothing is sent by the click.
-  const DRAFT_TITLE = 'Opens the chat with this request drafted. Nothing is sent until you send it.'
+  const DRAFT_TITLE = 'Opens the chat with this request drafted.'
 
   it('parses NUL porcelain with literal filenames and rename/copy source records', () => {
     expect(parsePorcelain('## main...origin/main\0 M space name.py\0?? é.txt\0R  new\nname.py\0old.py\0 C copied.py\0source.py\0 M arrow -> name\0')).toEqual({
@@ -536,6 +536,24 @@ describe('RemoteGitPanel', () => {
     await u.click(await screen.findByRole('button', { name: 'Modified run.sh' }))
     expect((await screen.findByTestId('patch', {}, { timeout: 5000 })).textContent).toBe(patch)
     expect(screen.queryByText(/no difference from the last commit/i)).not.toBeInTheDocument()
+  })
+
+  it('shows a cut-off commit subject in the bubble on keyboard focus, not in a native title', async () => {
+    const subject = 'fix: keep the end of a very long commit subject readable in the history list'
+    vi.spyOn(api, 'chatSlotEnvironmentGit').mockImplementation(async (_slot, op) => {
+      if (op === 'git_status') return { root: '/w', git: true, output: '## main\0' }
+      if (op === 'git_log') return { root: '/w', git: true, output: `abc1234\tme\t1700000000\t${subject}\n` }
+      return { root: '/w', git: true, output: '' }
+    })
+    wrap(<RemoteGitPanel slot="chat-1" name="Remote" />)
+    // The history read waits on the status read's success, so the subject lands
+    // after two chained query answers: bound that chain explicitly.
+    const CHAINED_READS_MS = 5000
+    const line = await screen.findByText(subject, {}, { timeout: CHAINED_READS_MS })
+    expect(line).toHaveAttribute('title', '')
+    expect(line).toHaveAttribute('tabindex', '0')
+    fireEvent.focus(line)
+    expect(screen.getByRole('tooltip')).toHaveTextContent(subject)
   })
 
   it('re-reads a file diff when it is reopened, under the app query defaults', async () => {

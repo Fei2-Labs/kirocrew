@@ -34,7 +34,9 @@ What is flagged, found through ``ast``:
   A closure sees the names its enclosing function bound, so
   ``state = _read(); def persist(): save(state)`` is reported as ``persist``.
 
-A reader is resolved in its own module (a bare call, or ``self.`` / ``cls.``),
+A reader is resolved in its own module (a bare call, or ``self.`` / ``cls.``,
+which names the enclosing class's own method when it defines one and any reader
+of that name otherwise, as for an inherited method),
 through ``from <module> import <reader>``, or as ``<module>.<reader>()`` for an
 imported project module. A call that passes ``strict=True``,
 ``fail_closed=True``, ``for_update=True`` or ``required=True`` asks the reader
@@ -57,6 +59,12 @@ import functools
 import re
 from pathlib import Path
 
+import pytest
+import source_corpus
+
+# The tree-wide tests share one cached scan, so they run on one worker per run.
+pytestmark = pytest.mark.xdist_group(name="tree_scan_lenient_read_rewrite_ratchet")
+
 _SRC = Path(__file__).resolve().parent.parent / "src"
 
 #: Caught by a handler, these mean "a read error other than a missing file".
@@ -68,7 +76,6 @@ _WRITER = re.compile(r"^_?(?:atomic_)?(?:write|save|persist|dump)(?!s$)")
 _EMPTY_CALLS = frozenset({"dict", "list", "set", "tuple"})
 _FUNCS = (ast.FunctionDef, ast.AsyncFunctionDef)
 
-_UNAUDITED = "matches the shape; not audited"
 _PRESERVES = "an unreadable store is copied aside by _preserve_if_unreadable before the write"
 _FOUND_ONLY = (
     "writes only after changing an entry the read found, so an unreadable store writes nothing"
@@ -78,22 +85,18 @@ _FOUND_ONLY = (
 #: Remove an entry when its site is fixed; ``test_every_known_site_still_matches``
 #: fails on a stale one so the list cannot outlive the code.
 _KNOWN: dict[str, str] = {
-    "kiro_crew/apps/backend_runtime/pidfile.py::_forget_app_pid": _UNAUDITED,
-    "kiro_crew/apps/backend_runtime/pidfile.py::_forget_app_pid_if": _UNAUDITED,
-    "kiro_crew/apps/backend_runtime/pidfile.py::_record_app_pid": _UNAUDITED,
-    "kiro_crew/apps/backend_runtime/stale_reap.py::_reap_stale_app_backends": _UNAUDITED,
-    "kiro_crew/apps/builtins/meetings/backend/providers/tasks.py::"
-    "LocalTaskProvider._create_locked": _UNAUDITED,
+    "kiro_crew/apps/backend_runtime/pidfile.py::_forget_app_pid": _FOUND_ONLY,
+    "kiro_crew/apps/backend_runtime/pidfile.py::_forget_app_pid_if": _FOUND_ONLY,
     "kiro_crew/apps/builtins/ops_mission_control/backend/ledger_index.py::import_pending": (
         "union write: an empty base re-checks ids on the next import (see _read_cursor)"
     ),
-    "kiro_crew/apps/builtins/pptx_maker/backend/routes.py::_write_deck_root": _UNAUDITED,
-    "kiro_crew/apps/builtins/spec_builder/backend/repository.py::_forget_deleted": _UNAUDITED,
     "kiro_crew/apps/dependency_ledger.py::record_uninstall": _FOUND_ONLY,
-    "kiro_crew/apps/dev_mode.py::remove_dev_app": _UNAUDITED,
-    "kiro_crew/apps/dev_mode.py::set_dev_mode": _UNAUDITED,
-    "kiro_crew/autonudge_selfarm.py::forget_self_arm": _UNAUDITED,
-    "kiro_crew/autonudge_selfarm.py::record_self_arm": _UNAUDITED,
+    "kiro_crew/apps/dev_mode.py::remove_dev_app": _FOUND_ONLY,
+    "kiro_crew/autonudge_selfarm.py::forget_self_arm": _FOUND_ONLY,
+    "kiro_crew/autonudge_selfarm.py::record_self_arm": (
+        "an unopenable record reads as empty so an arm never fails on it; a damaged"
+        " one is set aside to a .corrupt- file before the rewrite"
+    ),
     "kiro_crew/aws_consent.py::record_grant": _PRESERVES,
     "kiro_crew/aws_consent.py::revoke": _PRESERVES,
     "kiro_crew/aws_consent.py::revoke_if_matches": (
@@ -101,13 +104,14 @@ _KNOWN: dict[str, str] = {
     ),
     "kiro_crew/aws_consent.py::record_source_attestation": _PRESERVES,
     "kiro_crew/builtin_skills/kirocrew-dev/kirocrew-prepare-pr/scripts/push_guard_record.py::"
-    "record_built": _UNAUDITED,
+    "record_built": (
+        "an unreadable record is rewritten with the new paths only, and _unrecorded only"
+        " subtracts a record's paths, so a dropped one is listed to be named again"
+    ),
     "kiro_crew/connections/mint.py::_forget_mint_spec": _FOUND_ONLY,
     "kiro_crew/connections/mint.py::_sweep_mint_specs": _FOUND_ONLY,
-    "kiro_crew/dashboard/handlers/mcp_config_entries.py::_replace_kirocrew_spec": _UNAUDITED,
-    "kiro_crew/dashboard/handlers/mcp_config_entries.py::_rmw_remove_entry": _UNAUDITED,
-    "kiro_crew/dashboard/handlers/mcp_config_entries.py::_set_kirocrew_entry": _UNAUDITED,
-    "kiro_crew/dashboard/handlers/mcp_config_entries.py::_set_tool_overrides": _UNAUDITED,
+    "kiro_crew/dashboard/handlers/mcp_config_entries.py::_replace_kirocrew_spec": _FOUND_ONLY,
+    "kiro_crew/dashboard/handlers/mcp_config_entries.py::_rmw_remove_entry": _FOUND_ONLY,
     "kiro_crew/irq.py::run.persist": "load_state documents a lost state as one duplicate wake",
     "kiro_crew/ledger_wake.py::forget_items": "_read_rate documents a lost map as one extra wake",
     "kiro_crew/ledger_wake.py::note_wake": "_read_rate documents a lost map as one extra wake",
@@ -143,29 +147,31 @@ def _is_empty(value: ast.expr) -> bool:
 class _Function:
     """One function's own nodes (nested functions and classes excluded)."""
 
-    def __init__(self, qual: str, parent: _Function | None) -> None:
+    def __init__(self, qual: str, parent: _Function | None, cls: str) -> None:
         self.qual = qual
         self.parent = parent
+        #: Qualified name of the class whose ``self`` / ``cls`` it sees ("" outside one).
+        self.cls = cls
         self.nodes: list[ast.AST] = []
 
 
 def _index(tree: ast.Module) -> list[_Function]:
     """Every function with a qualified name, methods and nested ones included, in one pass."""
     functions: list[_Function] = []
-    stack: list[tuple[ast.AST, _Function | None, str]] = [(tree, None, "")]
+    stack: list[tuple[ast.AST, _Function | None, str, str]] = [(tree, None, "", "")]
     while stack:
-        node, owner, prefix = stack.pop()
+        node, owner, prefix, cls = stack.pop()
         for child in ast.iter_child_nodes(node):
             if isinstance(child, _FUNCS):
-                fn = _Function(f"{prefix}{child.name}", owner)
+                fn = _Function(f"{prefix}{child.name}", owner, cls)
                 functions.append(fn)
-                stack.append((child, fn, f"{fn.qual}."))
+                stack.append((child, fn, f"{fn.qual}.", cls))
             elif isinstance(child, ast.ClassDef):
-                stack.append((child, owner, f"{prefix}{child.name}."))
+                stack.append((child, owner, f"{prefix}{child.name}.", f"{prefix}{child.name}"))
             else:
                 if owner is not None:
                     owner.nodes.append(child)
-                stack.append((child, owner, prefix))
+                stack.append((child, owner, prefix, cls))
     return functions
 
 
@@ -205,15 +211,21 @@ class _Module:
         self.package = self.name if path.name == "__init__.py" else self.name.rpartition(".")[0]
         self.tree: ast.Module | None = None
         self.functions: list[_Function] = []
+        #: Qualified names of the lenient readers, and their bare names.
+        self.lenient: set[str] = set()
         self.readers: set[str] = set()
 
     def parse(self) -> None:
         if self.tree is None and self.text is not None:
             self.tree = ast.parse(self.text, filename=self.rel)
             self.functions = _index(self.tree)
-            self.readers = {
-                fn.qual.rpartition(".")[2] for fn in self.functions if is_lenient_reader(fn)
-            }
+            self.lenient = {fn.qual for fn in self.functions if is_lenient_reader(fn)}
+            self.readers = {qual.rpartition(".")[2] for qual in self.lenient}
+
+    def release(self) -> None:
+        """Drop the parsed tree and keep the readers, the one result other modules read."""
+        self.tree = None
+        self.functions = []
 
 
 def _imports(module: _Module, modules: dict[str, _Module]) -> tuple[dict[str, str], set[str]]:
@@ -245,8 +257,9 @@ def _imports(module: _Module, modules: dict[str, _Module]) -> tuple[dict[str, st
 
 def _scan_module(module: _Module, modules: dict[str, _Module]) -> dict[str, list[int]]:
     aliases, imported = _imports(module, modules)
+    defined = {fn.qual for fn in module.functions}
 
-    def is_reader(call: ast.Call) -> bool:
+    def is_reader(call: ast.Call, cls: str) -> bool:
         if any(
             k.arg in _STRICT_FLAGS and isinstance(k.value, ast.Constant) and k.value.value is True
             for k in call.keywords
@@ -258,6 +271,9 @@ def _scan_module(module: _Module, modules: dict[str, _Module]) -> dict[str, list
         if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
             owner = func.value.id
             if owner in {"self", "cls"}:
+                method = f"{cls}.{func.attr}"
+                if method in defined:
+                    return method in module.lenient
                 return func.attr in module.readers
             if owner in aliases:
                 return func.attr in modules[aliases[owner]].readers
@@ -271,7 +287,7 @@ def _scan_module(module: _Module, modules: dict[str, _Module]) -> dict[str, list
         bound = set(bound_by.get(id(fn.parent), ())) if fn.parent is not None else set()
         for node in fn.nodes:
             if isinstance(node, (ast.Assign, ast.AnnAssign)) and isinstance(node.value, ast.Call):
-                if is_reader(node.value):
+                if is_reader(node.value, fn.cls):
                     targets = node.targets if isinstance(node, ast.Assign) else [node.target]
                     bound |= {
                         sub.id for t in targets for sub in ast.walk(t) if isinstance(sub, ast.Name)
@@ -283,7 +299,7 @@ def _scan_module(module: _Module, modules: dict[str, _Module]) -> dict[str, list
             args = [*node.args, *(k.value for k in node.keywords)]
             if any(
                 (isinstance(sub, ast.Name) and sub.id in bound)
-                or (isinstance(sub, ast.Call) and is_reader(sub))
+                or (isinstance(sub, ast.Call) and is_reader(sub, fn.cls))
                 for arg in args
                 for sub in ast.walk(arg)
             ):
@@ -305,12 +321,15 @@ def rewrites_from_lenient_reads(modules: dict[str, _Module]) -> dict[str, list[i
     """``<rel path>::<function>`` -> lines of each write fed by a lenient read.
 
     Two passes: modules that can define a reader are parsed first, then only the
-    modules that both call a writer and name one of the readers found.
+    modules that both call a writer and name one of the readers found. Each tree is
+    released once it is read: about a thousand parsed modules held at once cost a
+    worker over a GiB that the allocator keeps after they are freed.
     """
     for module in modules.values():
         text = module.text
         if text is not None and _HANDLER_GATE.search(text) and _EMPTY_GATE.search(text):
             module.parse()
+            module.release()
     names = sorted({name for module in modules.values() for name in module.readers})
     if not names:
         return {}
@@ -322,6 +341,7 @@ def rewrites_from_lenient_reads(modules: dict[str, _Module]) -> dict[str, list[i
             continue
         module.parse()
         found.update(_scan_module(module, modules))
+        module.release()
     return {key: sorted(lines) for key, lines in found.items()}
 
 
@@ -341,8 +361,13 @@ def load_modules(root: Path, sources: dict[str, str] | None = None) -> dict[str,
 @functools.cache
 def _src_scan() -> tuple[dict[str, _Module], dict[str, list[int]]]:
     """``src/`` is read once per worker for every tree-wide test."""
-    modules = load_modules(_SRC)
-    return modules, rewrites_from_lenient_reads(modules)
+    with source_corpus.untraced():
+        modules = load_modules(_SRC)
+        found = rewrites_from_lenient_reads(modules)
+    # The cache outlives this module's tests on the worker; keep the readers, not the text.
+    for module in modules.values():
+        module.text = None
+    return modules, found
 
 
 def test_no_new_rewrite_starts_from_a_lenient_read() -> None:
@@ -382,6 +407,12 @@ def test_the_scan_still_sees_the_real_lenient_readers() -> None:
         ),
     ):
         assert reader not in modules[module].readers, f"{module}.{reader} is strict"
+
+
+def test_the_scan_keeps_no_parsed_tree() -> None:
+    """The cached scan outlives this module's tests, so it must release every tree it parsed."""
+    held = [m.rel for m in _src_scan()[0].values() if m.tree is not None or m.functions]
+    assert not held
 
 
 _LENIENT = """
@@ -446,6 +477,26 @@ def test_a_method_reader_and_a_nested_function_are_named_by_qualname() -> None:
         "    persist()\n"
     )
     assert set(_planted(body)) == {"pkg/store.py::Store.add.inner", "pkg/store.py::run.persist"}
+
+
+def test_a_self_call_reads_the_method_of_its_own_class() -> None:
+    # Two classes share a method name; only the lenient one's rewrite is flagged,
+    # and a subclass that inherits it is still flagged.
+    def cls(name: str, caught: str) -> str:
+        return (
+            f"class {name}:\n"
+            "    def _read(self):\n        try:\n            return load()\n"
+            f"        except {caught}:\n            return {{}}\n"
+            "    def put(self):\n        self._write(self._read())\n"
+        )
+
+    source = (
+        cls("Lenient", "OSError")
+        + cls("Strict", "FileNotFoundError")
+        + "class Child(Lenient):\n    def put(self):\n        self._write(self._read())\n"
+    )
+    found = _planted("", {"pkg/two.py": source})
+    assert set(found) == {"pkg/two.py::Lenient.put", "pkg/two.py::Child.put"}
 
 
 def test_a_reader_imported_from_another_module_is_resolved() -> None:

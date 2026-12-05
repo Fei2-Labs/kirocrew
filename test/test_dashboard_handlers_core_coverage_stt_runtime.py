@@ -10,6 +10,8 @@ import asyncio
 import json
 import os
 import platform
+import re
+import tempfile
 import threading
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -19,6 +21,7 @@ from aiohttp import web
 from dashboard_handlers_core_coverage_helpers import fake_sel_fixture  # noqa: F401
 from dashboard_handlers_core_coverage_helpers import seeded_config_fixture  # noqa: F401
 from dashboard_handlers_core_coverage_helpers import _json_req, _req, _seed_stt
+from redaction_structured_cases import github_classic
 
 from kiro_crew import transcribe as transcribe_mod
 from kiro_crew.dashboard.handlers import core as core_mod
@@ -64,11 +67,33 @@ def stt_background(monkeypatch) -> set:
     return tasks
 
 
+@pytest.fixture
+def as_the_owner(_floor_monkeypatch) -> None:
+    """Every request is the owner's own: status, prepare, prewarm and the decoder
+    fetch ask the owner gate, which reads the caller's subject against the gateway's
+    owner."""
+    import sys
+
+    module = sys.modules[__name__]
+
+    def owner(build):
+        def request(*args, **kwargs):
+            kwargs.setdefault("user", "local-app")
+            kwargs.setdefault("app", {"state": SimpleNamespace(owner_id="")})
+            return build(*args, **kwargs)
+
+        return request
+
+    _floor_monkeypatch.setattr(module, "_req", owner(_req))
+    _floor_monkeypatch.setattr(module, "_json_req", owner(_json_req))
+
+
 def _availability(ok: bool, code: str = "", detail: str = ""):
     """Build the shape ``availability_detail`` returns, without probing the host."""
     return core_mod.stt.Availability(ok, code, detail)
 
 
+@pytest.mark.usefixtures("as_the_owner")
 class TestSttStatus:
     """``GET /api/stt/status`` is the runtime half of the settings surface.
 
@@ -305,6 +330,7 @@ class TestSttStatus:
         assert resp.status == 403
 
 
+@pytest.mark.usefixtures("as_the_owner")
 class TestSttPrepare:
     """``POST /api/stt/prepare`` starts, or joins, the one-time model download."""
 
@@ -412,6 +438,7 @@ class TestSttPrepare:
         assert self.requested == []
 
 
+@pytest.mark.usefixtures("as_the_owner")
 class TestSttResolveStaysOffTheLoop:
     """Neither STT handler may resolve a model name on the gateway's event loop.
 
@@ -468,6 +495,7 @@ class TestSttResolveStaysOffTheLoop:
         assert all(t is not loop_thread for t in resolved_on), resolved_on
 
 
+@pytest.mark.usefixtures("as_the_owner")
 class TestSttFfmpegDownload:
     """``POST /api/stt/ffmpeg/download`` fetches the audio decoder into the store.
 
@@ -595,6 +623,7 @@ class TestSttFfmpegDownload:
         assert ("POST", "/api/stt/ffmpeg/download") in paths
 
 
+@pytest.mark.usefixtures("as_the_owner")
 class TestSttPrewarm:
     """``POST /api/stt/prewarm`` pays the load while the user is still speaking."""
 
@@ -701,6 +730,22 @@ class TestSttTranscribe:
         )
         _floor_monkeypatch.setattr(core_mod, "audio_exceeds_secs", AsyncMock(return_value=False))
 
+    @pytest.fixture(autouse=True)
+    def _as_the_owner(self, _floor_monkeypatch):
+        """Every request here is the owner's own: transcription asks the owner gate
+        first, which reads the caller's subject against the gateway's owner."""
+        import sys
+
+        module = sys.modules[__name__]
+        plain = _req
+
+        def owner_req(**kwargs):
+            kwargs.setdefault("user", "local-app")
+            kwargs.setdefault("app", {"state": SimpleNamespace(owner_id="")})
+            return plain(**kwargs)
+
+        _floor_monkeypatch.setattr(module, "_req", owner_req)
+
     @pytest.mark.asyncio
     async def test_unavailable_backend_is_503_naming_the_reason(self, monkeypatch) -> None:
         """The provider's own code and prose are forwarded rather than flattened:
@@ -729,6 +774,23 @@ class TestSttTranscribe:
         body = json.loads(resp.body)
         assert body["code"] == "stt_unavailable"
         assert body["error"] == "STT not available"
+
+    @pytest.mark.asyncio
+    async def test_a_body_that_is_not_multipart_is_400(self) -> None:
+        req = _req()
+        req.content_type = "application/json"
+        resp = await core_mod.api_stt_transcribe(req)
+        assert resp.status == 400
+        assert json.loads(resp.body)["code"] == "not_multipart"
+
+    @pytest.mark.asyncio
+    async def test_a_multipart_type_with_no_boundary_is_400(self) -> None:
+        req = _req()
+        req.content_type = "multipart/form-data"
+        req.multipart = AsyncMock(side_effect=ValueError("boundary missing"))
+        resp = await core_mod.api_stt_transcribe(req)
+        assert resp.status == 400
+        assert json.loads(resp.body)["code"] == "not_multipart"
 
     @pytest.mark.asyncio
     async def test_missing_audio_field_is_400(self) -> None:
@@ -802,9 +864,11 @@ class TestSttTranscribe:
         """A dictated credential must not come back in the response body: speech
         reaches this endpoint from a microphone, so nothing upstream of it has had
         a chance to screen what was said."""
+        # An AWS key ID is an Identifier with the structured detectors on.
+        secret = github_classic(seed=27)
         monkeypatch.setattr(
             "kiro_crew.transcribe.transcribe_audio",
-            AsyncMock(return_value="the key is AKIAIOSFODNN7EXAMPLE thanks"),
+            AsyncMock(return_value=f"the key is {secret} thanks"),
         )
         field = SimpleNamespace(
             name="audio",
@@ -814,7 +878,7 @@ class TestSttTranscribe:
         resp = await core_mod.api_stt_transcribe(_multipart_req(field))
         assert resp.status == 200
         text = json.loads(resp.body)["text"]
-        assert "AKIAIOSFODNN7EXAMPLE" not in text
+        assert secret not in text
         # The surrounding speech survives: redaction replaces the secret, it does
         # not discard the transcript the user is waiting for.
         assert text.startswith("the key is ")
@@ -850,6 +914,57 @@ class TestSttTranscribe:
         await core_mod.api_stt_transcribe(_multipart_req(field))
 
         assert len(seen) == 1
+        assert not os.path.exists(seen[0])
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("filename", "suffix"),
+        [
+            ("rec.webm:x", ".webmx"),
+            ("rec.webm::$DATA", ".webmDATA"),
+            ("rec.ogg:x.part", ".part"),
+            ("..\\..\\evil.exe", ".exe"),
+            ("../../evil.webm", ".webm"),
+            ("rec.WEBM", ".WEBM"),
+            ("rec.mp4", ".mp4"),
+            ("rec.ogg", ".ogg"),
+            ("rec.wav", ".wav"),
+            ("rec.wave", ".wave"),
+            ("rec.caf", ".caf"),
+            ("rec.mkv", ".mkv"),
+            ("rec.3gp", ".3gp"),
+            ("rec.m4b", ".m4b"),
+            ("rec.abcdefghi", ".abcdefghi"),
+            ("rec.wébm", ".wbm"),
+            ("rec", ".webm"),
+            ("rec.", ".webm"),
+            (".webm", ".webm"),
+            ("rec.web m", ".webm"),
+        ],
+    )
+    async def test_temp_name_takes_only_a_plain_suffix(self, monkeypatch, filename, suffix) -> None:
+        """The client's filename must not shape the temp path: on Windows a colon
+        in the suffix names an NTFS stream, the publish rename fails with a 500,
+        and a zero-byte base file is left in the temp folder."""
+        seen: list[str] = []
+
+        async def transcribe(path, _cfg):
+            seen.append(path)
+            return "hello"
+
+        monkeypatch.setattr("kiro_crew.transcribe.transcribe_audio", transcribe)
+        field = SimpleNamespace(
+            name="audio",
+            filename=filename,
+            read_chunk=AsyncMock(side_effect=[b"audio-bytes", b""]),
+        )
+
+        resp = await core_mod.api_stt_transcribe(_multipart_req(field))
+
+        assert resp.status == 200
+        name = os.path.basename(seen[0])
+        assert os.path.dirname(seen[0]) == tempfile.gettempdir()
+        assert re.fullmatch(r"kc_stt_[0-9a-f]{32}" + re.escape(suffix), name)
         assert not os.path.exists(seen[0])
 
     @pytest.mark.asyncio

@@ -16,8 +16,11 @@ from kiro_crew.apps.builtin_host_grants import (
 
 # Strict internal API paths — exact paths that ONLY internal processes
 # (mcp-core, doctor, cron) call, never the browser. Access requires loopback
-# AND a matching ``X-Internal-Secret`` header; non-loopback is always denied and
-# there is no cookie fall-through (see token_auth.token_auth_middleware).
+# AND a matching ``X-Internal-Secret`` header; non-loopback is always denied. A
+# loopback request with no secret falls through to cookie auth, which admits only
+# the owner's or a teammate's dashboard session (an app token stays under its own
+# scope); every other dashboard session is refused 403 ``owner_only`` (see
+# token_auth.token_auth_middleware).
 #
 # Module-level and shared by BOTH ``start_dashboard`` and ``start_api_server``
 # so the two entrypoints can never drift: the ``--slack-only`` headless server
@@ -43,6 +46,13 @@ _STRICT_INTERNAL_API_PATHS = frozenset(
         # handler re-asserts ``internal_auth`` and hands it to the declaring app's own
         # route. One fixed core path for every app, so no app route is admitted here.
         "/api/app-tools/call",
+        # The ``app_store_search`` tool's read of the store listing; no browser page
+        # calls it (the store reads ``/api/apps/registry``). A loopback cookie still
+        # reaches it, as it does every strict path, and sees the same rows there.
+        "/api/app-store/search",
+        # Its listing twin: the ``kirocrew-core`` server reads the third-party tools
+        # the owner approved, which the session sandbox cannot read itself.
+        "/api/app-tools/list",
         # External terminal grant redemption. Its only caller is the desktop
         # shell's main process, loopback + internal-secret; the browser holds
         # the grant but must never redeem it, so
@@ -70,6 +80,10 @@ _STRICT_INTERNAL_API_PATHS = frozenset(
         # Crew-owned Connection proxy: its only caller is the in-session stdio
         # bridge over the Unix socket, which adds no token; the gateway injects it.
         "/api/connection-proxy",
+        # The ``aws_access`` tool's gateway leg (``aws_vend.access``). MCP-only: it
+        # marks an AWS identity confirmed for the caller's attested session, so a
+        # dashboard cookie must not reach it. No browser caller.
+        "/api/aws-access",
         # Computer use: the live-view (PiP) frame ingress. STRICT for the same
         # reason as ``invoke`` — its body is a frame of the operator's own desktop
         # and its only caller is this gateway's own capture thread, so no browser
@@ -136,6 +150,9 @@ _STRICT_INTERNAL_API_PATHS = frozenset(
         "/api/slack-profile",  # MCP-only (slack_profile tool); no browser caller
         "/api/slack-history",  # MCP-only (read_slack_history tool); no browser caller
         "/api/sessions/summarize",  # MCP-only (list_sessions summarize leg); internal-secret, no browser caller
+        # MCP-only: the three conversation tools ask it before a transcript read
+        # (dashboard/shared_turn.py). No browser caller.
+        "/api/sessions/history-access",
         # MCP-only crew-scoped session reads (crew= scope on search_chat_history
         # / list_sessions / get_chat_session). Prefix matching covers
         # "/api/crew-sessions/search|list|read". No browser caller — the
@@ -149,6 +166,12 @@ _STRICT_INTERNAL_API_PATHS = frozenset(
         # cookie auth and are refused before the handler's own session
         # recognition can run.
         "/api/session-ledger",
+        # MCP-only (the three resource-subscription tools) and the
+        # `kirocrew resource-subs` CLI; no browser caller. Prefix matching covers
+        # "/remove" and "/operator". Without this entry the internal-secret calls
+        # fall through to cookie auth and are refused before the handler's own
+        # session recognition can run.
+        "/api/resource-subscriptions",
         # MCP-only (the four kirocrew-work tools); no browser caller. Prefix
         # matching covers "/record", "/brief" and "/report". Without this entry
         # the tools' internal-secret calls fall through to cookie auth and are
@@ -248,6 +271,10 @@ _STRICT_INTERNAL_API_PATHS = frozenset(
         "/api/session-control/release",
         "/api/session-control/read",
         "/api/session-control/summary",
+        "/api/session-control/queue",
+        "/api/session-control/crews",
+        "/api/session-control/worker-capabilities",
+        "/api/session-control/run-queued",
         # MCP-only structured monitor inspection. The caller selects its
         # session identity through X-Session-Key, so cookie authentication can
         # never authorize this leaf.
@@ -257,6 +284,8 @@ _STRICT_INTERNAL_API_PATHS = frozenset(
     # (``strict_internal_paths``): leaf paths under that app's own namespace. The seam
     # refuses any path outside it, so a built-in cannot claim a core route or another
     # app's; each entry still admits its children here, so a row names leaf verbs only.
+    # The middleware chains read this set again through ``_strict_internal_api_paths``
+    # once the boot's adoption pass has run, for a pin row's frozen grants.
     | _builtin_strict_internal_paths()
 )
 
@@ -308,14 +337,18 @@ _MIXED_INTERNAL_API_PATHS = frozenset(
         # X-Internal-Secret. EXACT path — a sibling of the STRICT
         # `/api/update/approve`, never its prefix: token_auth matches `p` or
         # `p + "/"`, so `/api/update` here would turn a host-only approval into
-        # a cookie-reachable one. Arming grants nothing (the record carries no
-        # nonce and no endpoint installs from it), so a mixed admission widens
-        # nothing.
+        # a cookie-reachable one. An X-Internal-Secret arm grants nothing (the
+        # record carries no nonce and no endpoint installs from it), so a mixed
+        # admission widens nothing: only the dashboard owner's own session gets
+        # the one-click install (`updates_step_up._one_click_hold`).
         "/api/update/arm",
         "/api/chat",
         "/api/lessons",
         # MCP recall still requires the handler's protected member/session proof.
         "/api/memory/recall",
+        # The terminal memory-provider conformance kit. With the internal secret
+        # the handler runs only the read-only checks; the owner's browser runs all.
+        "/api/memory/provider/conformance",
         "/api/crons",  # CLI cron trigger; prefix covers all sub-routes (consistent with spawn/taskrunner)
         # The cron_add/cron_update MCP tools resolve-or-create Schedule-page
         # folders via X-Internal-Secret. Same trap as "/api/artifact-folders"
@@ -324,6 +357,9 @@ _MIXED_INTERNAL_API_PATHS = frozenset(
         # the "/api/crons" entry above — without this entry those MCP calls
         # fall through to cookie auth and fail with "Token required".
         "/api/cron-folders",
+        # The model picker's read-only list (GET only) and ``kirocrew models``,
+        # which sends X-Internal-Secret after proving the gateway peer.
+        "/api/models",
         "/api/taskrunner",
         "/api/artifacts",
         # The sandboxed MCP server's Bedrock remote leg: consent must be

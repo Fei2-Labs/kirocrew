@@ -23,10 +23,12 @@ import logging
 from pathlib import Path
 
 import pytest
+from redaction_structured_cases import github_classic
 
 from kiro_crew import acp_backends
 from kiro_crew.acp import client as acp_client
 from kiro_crew.acp.client import AcpClient, AcpToolGateUnroutable
+from kiro_crew.acp.transport_errors import AcpError
 from kiro_crew.agent_sdk import backends as sdk_backends
 from kiro_crew.agent_sdk import tool_gate as gate
 
@@ -133,14 +135,15 @@ def test_goose_serves_session_load_so_it_needs_no_load_workaround() -> None:
 
 
 def _stub(backend: str = GOOSE) -> AcpClient:
-    """An ``AcpClient`` whose backend answers, without a spawn or a transport.
+    """The client class that serves *backend*, without a spawn or a transport.
 
     Built through ``__new__`` because the real ``__init__`` resolves a binary and builds
     a transport, and the method under test reads neither -- it reads one response dict
     and the backend id. ``backend`` is a read-only property over ``_acp_backend``, so the
-    attribute it reads is what gets set.
+    attribute it reads is what gets set. goose's own members live on ``GooseAcpClient``.
     """
-    client = AcpClient.__new__(AcpClient)
+    cls = AcpClient._client_class_by_backend.get(backend, AcpClient)
+    client = cls.__new__(cls)
     client._acp_backend = backend
     client._available_mode_ids = []
     client._modes_advertised = False
@@ -224,7 +227,26 @@ def test_the_read_back_is_scoped_to_goose() -> None:
     refused by a rule that is not about it.
     """
     for other in (acp_backends.ACP_BACKEND_KIRO, acp_backends.ACP_BACKEND_OPENCODE):
-        _stub(other)._verify_goose_routing(_session_response("auto"))
+        client = _stub(other)
+        assert client._reads_back_session_mode is False, other
+        assert not hasattr(client, "_verify_goose_routing"), other
+        client._verify_session_mode(_session_response("auto"))
+    assert _stub()._reads_back_session_mode is True
+
+
+def test_a_class_that_reads_no_mode_back_refuses_goose() -> None:
+    """goose's session contract is its client class: a class without it refuses.
+
+    An edition's subclass of ``AcpClient``, or the goose class not imported, would
+    otherwise start a goose session whose mode nothing reads back.
+    """
+
+    class _Edition(AcpClient):
+        pass
+
+    with pytest.raises(AcpError, match="reads back the session mode"):
+        _Edition(acp_backend=GOOSE)
+    assert type(AcpClient(acp_backend=GOOSE)).__name__ == "GooseAcpClient"
 
 
 @pytest.mark.parametrize("path", ["session/new", "session/load"])
@@ -246,7 +268,7 @@ def test_both_session_paths_call_the_read_back(path: str) -> None:
         for node in ast.walk(tree)
         if isinstance(node, ast.Call)
         and isinstance(node.func, ast.Attribute)
-        and node.func.attr == "_verify_goose_routing"
+        and node.func.attr == "_verify_session_mode"
     ]
     assert len(calls) == 2, (
         "the routing read-back must run on the session/new response AND on the "
@@ -287,7 +309,7 @@ def test_the_restore_read_back_is_not_inside_the_load_try() -> None:
         return any(
             isinstance(n, ast.Call)
             and isinstance(n.func, ast.Attribute)
-            and n.func.attr == "_verify_goose_routing"
+            and n.func.attr == "_verify_session_mode"
             for n in ast.walk(node)
         )
 
@@ -330,9 +352,12 @@ def test_goose_gets_its_own_mcp_array_at_both_session_call_sites() -> None:
     import inspect
     import textwrap
 
-    # Three arrays are composed across two methods: the initial session/new and
-    # its substitution retry live in ``_new_session_following_substitution``;
-    # session/load lives in ``_initialize_session``.
+    # Two arrays are composed for a goose session: the initial session/new in
+    # ``_new_session_following_substitution`` and session/load in
+    # ``_initialize_session``. Each splices the client class's own servers
+    # (``_harness_session_mcp_servers``), which ``GooseAcpClient`` fills.
+    from kiro_crew.acp.client import GooseAcpClient
+
     splices = 0
     for method in (
         AcpClient._new_session_following_substitution,
@@ -344,13 +369,23 @@ def test_goose_gets_its_own_mcp_array_at_both_session_call_sites() -> None:
             for node in ast.walk(tree)
             if isinstance(node, ast.Call)
             and isinstance(node.func, ast.Attribute)
-            and node.func.attr in ("_goose_session_mcp_servers", "_gated_session_mcp_servers")
+            and node.func.attr
+            in (
+                "_goose_session_mcp_servers",
+                "_gated_session_mcp_servers",
+                "_harness_session_mcp_servers",
+            )
         )
-    assert splices == 3, (
-        "goose is in ACP_BACKENDS_SESSION_MCP_ARRAY, so its array must be spliced into "
-        "the initial session/new, the substitution retry, and session/load; "
-        f"found {splices}"
+    assert splices == 2, (
+        "goose is in ACP_BACKENDS_SESSION_MCP_ARRAY, so its client class's array must be "
+        f"spliced into the initial session/new and session/load; found {splices}"
     )
+    # The goose client class answers that hook with goose's own array.
+    client = GooseAcpClient.__new__(GooseAcpClient)
+    placed = [{"name": "kirocrew-core", "command": "x", "args": [], "env": []}]
+    client._goose_session_mcp_servers = lambda: placed  # type: ignore[method-assign]
+    assert client._harness_session_mcp_servers() == placed
+    assert AcpClient.__new__(AcpClient)._harness_session_mcp_servers() == []
 
 
 def test_the_model_channel_matches_what_the_mirror_rules() -> None:
@@ -1182,9 +1217,9 @@ def test_the_mode_tripwire_is_gated_on_the_read_back_predicate() -> None:
     for backend in sorted(acp_backends.ACP_BACKENDS_KNOWN - {GOOSE}):
         client = _stub(backend)
         client._kill_process = AsyncMock()  # type: ignore[method-assign]
-        assert client._is_goose is False, backend
+        assert client._reads_back_session_mode is False, backend
         asyncio.run(
-            client._tripwire_goose_mode(
+            client._tripwire_session_mode(
                 JsonRpcMessage(**{k: auto[k] for k in ("method", "params")})
             )
         )
@@ -1197,7 +1232,7 @@ def test_the_mode_tripwire_log_scrubs_the_reported_mode(caplog) -> None:
 
     from kiro_crew.acp.types import JsonRpcMessage
 
-    secret = "AKIAIOSFODNN7EXAMPLE"
+    secret = github_classic(seed=16)
     client = _stub()
     client._session_id = "goose-session-1"
 
@@ -1325,14 +1360,47 @@ def test_the_credential_declaration_is_internally_consistent() -> None:
     from kiro_crew.agent_sdk.host_auth import declaration_for
 
     decl = declaration_for(GOOSE)
-    assert decl.credential_leaves == (".config/goose/secrets.yaml",)
+    assert decl.credential_leaves == (
+        ".config/goose/secrets.yaml",
+        "AppData/Roaming/Block/goose/config/secrets.yaml",
+    )
     assert set(decl.adapter_own_leaves) <= set(decl.credential_leaves)
-    assert decl.home_override_env_vars == ("XDG_CONFIG_HOME",)
+    assert decl.home_override_env_vars == ("XDG_CONFIG_HOME", "APPDATA")
     # The override replaces the ``.config`` PREFIX, so the relocated file keeps two
     # segments -- an override spelling of the final segment alone would fence a path
     # the harness never writes and leave the real one readable.
-    assert decl.override_relative_leaves == ("goose/secrets.yaml",)
+    assert decl.override_relative_leaves == (
+        "goose/secrets.yaml",
+        "Block/goose/config/secrets.yaml",
+    )
     assert decl.host_logout_retires_children is False
+
+
+def test_the_windows_config_folder_is_fenced_like_the_posix_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """goose keeps its config in ``%APPDATA%\\Block\\goose\\config`` on Windows.
+
+    There, and at that folder's default under the home, the file tools may not read
+    ``secrets.yaml`` or edit any of the three files, and the two permission files
+    stay readable: the same answers ``~/.config/goose`` gets. The tables are
+    platform-independent data, so this runs on every host.
+    """
+    from kiro_crew.security.paths import sensitive_path_refusal, sensitive_write_path_refusal
+
+    home, roaming = tmp_path / "home", tmp_path / "roaming"
+    home.mkdir()
+    # Path.home() reads HOME on POSIX and USERPROFILE on Windows.
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setenv("APPDATA", str(roaming))
+    default = home / "AppData" / "Roaming"
+    for folder in (roaming / "Block" / "goose" / "config", default / "Block" / "goose" / "config"):
+        assert sensitive_path_refusal(str(folder / "secrets.yaml")), folder
+        for name in ("secrets.yaml", "permission.yaml", "config.yaml"):
+            assert sensitive_write_path_refusal(str(folder / name)), folder / name
+        for name in ("permission.yaml", "config.yaml"):
+            assert sensitive_path_refusal(str(folder / name)) is None, folder / name
 
 
 def test_every_declared_home_override_is_scrubbed_from_a_child_env() -> None:
@@ -1411,14 +1479,21 @@ class TestAReleaseOutsideTheVerifiedRangeIsNamedAtHandshake:
 
     def test_other_harnesses_are_untouched(self, tmp_path, caplog):
         with caplog.at_level(logging.WARNING, logger="kiro_crew.acp.client"):
-            self._client(tmp_path, "9.9.9", sdk_backends.ACP_BACKEND_PI)._note_goose_version()
-            self._client(tmp_path, "9.9.9", sdk_backends.ACP_BACKEND_KIRO)._note_goose_version()
-        assert not caplog.records
+            for backend in (sdk_backends.ACP_BACKEND_PI, sdk_backends.ACP_BACKEND_KIRO):
+                client = self._client(tmp_path, "9.9.9", backend)
+                assert not hasattr(client, "_note_goose_version"), backend
+                client._note_harness_adapter_version()
+        assert not [r for r in caplog.records if r.name == "kiro_crew.acp.client"]
 
     def test_it_runs_at_the_handshake(self):
+        from kiro_crew.acp import client_goose_session
+
         source = inspect.getsource(AcpClient._initialize_session)
         assert "self._agent_version = agent_version_from_init(init_resp)" in source
-        assert "self._note_goose_version()" in source
+        assert "self._note_harness_adapter_version()" in source
+        assert acp_client.GooseAcpClient._note_harness_adapter_version is (
+            client_goose_session._note_harness_adapter_version
+        )
 
     def test_the_verified_prefix_is_the_recorded_handshake(self):
         """The range is anchored on the version the corpus binary actually reported."""
@@ -1805,155 +1880,3 @@ def test_a_keyring_only_goose_is_told_how_to_store_its_key_where_it_can_read_it(
     assert "GOOSE_DISABLE_KEYRING=true goose configure" in text
     assert "keyring" in text
     assert "secrets.yaml" in text
-
-
-# ── Reasoning effort, per model ──────────────────────────────────────────────
-
-
-def _effort_frames() -> list[dict]:
-    """Every frame of ``effort-live.jsonl``, header excluded."""
-    lines = (CORPUS / "effort-live.jsonl").read_text(encoding="utf-8").splitlines()
-    return [json.loads(line) for line in lines[1:]]
-
-
-def _config_option_sets() -> list[list[dict]]:
-    """Each ``configOptions`` array the capture carries, in wire order."""
-    sets = []
-    for frame in _effort_frames():
-        result = frame.get("result") or {}
-        update = (frame.get("params") or {}).get("update") or {}
-        options = result.get("configOptions") or update.get("configOptions")
-        if options:
-            sets.append(options)
-    return sets
-
-
-def _thinking_effort(options: list[dict]) -> tuple[str, list[str]]:
-    for option in options:
-        if option.get("id") == "thinking_effort":
-            return option["currentValue"], [v["value"] for v in option["options"]]
-    raise AssertionError("no thinking_effort option in this configOptions array")
-
-
-def _goose_provider(tmp_path, options: list[dict]):
-    """An ``AcpProvider`` on goose with one captured ``configOptions`` array stored."""
-    from kiro_crew.providers.acp import AcpProvider
-
-    provider = AcpProvider(acp_backend=GOOSE, work_dir=tmp_path, model="claude-sonnet-4")
-    provider._client._acp_config_options = options
-    return provider
-
-
-class TestGooseEffortReachesAThinkingModel:
-    """The capture is one live session: thinking model, a write, then a model switch."""
-
-    def test_the_capture_shows_the_option_following_the_model(self) -> None:
-        """The premise: goose offers levels on a thinking model and ``off`` alone otherwise."""
-        sets = [_thinking_effort(options) for options in _config_option_sets()]
-        full = ["off", "low", "medium", "high", "max"]
-        assert sets[0] == ("off", full)
-        # The write of ``high`` on the thinking model, as update then result.
-        assert sets[1] == ("high", full)
-        assert sets[2] == ("high", full)
-        # The switch to a model with no extended thinking, and a write there.
-        assert sets[3:] == [("off", ["off"])] * 4
-
-    def test_a_thinking_session_offers_the_control(self, tmp_path) -> None:
-        provider = _goose_provider(tmp_path, _config_option_sets()[0])
-
-        assert provider.supports_effort() is True
-        assert provider.get_valid_effort_levels() == ["off", "low", "medium", "high", "max"]
-        assert provider.accepts_effort_level("high") is True
-        # Absent from goose's vocabulary, so hidden rather than folded.
-        assert provider.accepts_effort_level("xhigh") is False
-
-    @pytest.mark.asyncio
-    async def test_the_level_is_written_under_thinking_effort(self, tmp_path) -> None:
-        from unittest.mock import AsyncMock, call
-
-        provider = _goose_provider(tmp_path, _config_option_sets()[0])
-        provider._client.set_config_option = AsyncMock()
-
-        await provider._set_effort_config_option("high")
-
-        # goose's own option id, and only the requested level: no ladder walk.
-        assert provider._client.set_config_option.await_args_list == [
-            call("thinking_effort", "high")
-        ]
-
-    def test_a_non_thinking_model_offers_no_control(self, tmp_path) -> None:
-        """``off`` alone: every write reads back ``off``, so no dropdown is offered."""
-        provider = _goose_provider(tmp_path, _config_option_sets()[-1])
-
-        assert provider.supports_effort() is False
-
-    def test_a_model_switch_update_withdraws_the_control(self, tmp_path) -> None:
-        """The live update after the switch is what moves the answer, not a re-spawn."""
-        from kiro_crew.acp.types import JsonRpcMessage
-
-        provider = _goose_provider(tmp_path, _config_option_sets()[0])
-        assert provider.supports_effort() is True
-        switch = [
-            frame
-            for frame in _effort_frames()
-            if ((frame.get("params") or {}).get("update") or {}).get("sessionUpdate")
-            == "config_option_update"
-        ][1]
-
-        provider._client._handle_config_option_update(
-            JsonRpcMessage(method=switch["method"], params=switch["params"])
-        )
-
-        assert provider.supports_effort() is False
-
-    @pytest.mark.asyncio
-    async def test_a_live_set_model_withdraws_the_control(self, tmp_path) -> None:
-        """``AcpProvider.set_model`` reads goose's answer to the ``model`` write itself.
-
-        The real path, not the notification handler: the switch goes through
-        ``AcpClient.set_config_option``, whose wait only buffers the
-        ``config_option_update`` that arrives first, so the answer must come from
-        the result's own ``configOptions``. The wire frames are the capture's.
-        """
-        from kiro_crew.acp.types import JsonRpcMessage
-
-        frames = _effort_frames()
-        # The model switch: goose's update, then the result of request id 5.
-        switch_update, switch_result = frames[4], frames[5]
-        assert switch_result["id"] == 5
-        assert _thinking_effort(switch_result["result"]["configOptions"]) == ("off", ["off"])
-        provider = _goose_provider(tmp_path, _config_option_sets()[0])
-        client = provider._client
-        client._session_id = "goose-session-1"
-        assert provider.supports_effort() is True
-
-        sent: list[tuple[str, dict]] = []
-        wire = [JsonRpcMessage.from_dict(switch_update), JsonRpcMessage.from_dict(switch_result)]
-
-        async def _send_request(method, params, **_kwargs):
-            sent.append((method, params))
-            return 5
-
-        async def _read_message(timeout=None):
-            return wire.pop(0) if wire else None
-
-        client._send_request = _send_request
-        client._read_message = _read_message
-
-        await provider.set_model("llama3.2:3b")
-
-        assert sent[0] == (
-            "session/set_config_option",
-            {"sessionId": "goose-session-1", "configId": "model", "value": "llama3.2:3b"},
-        )
-        assert provider.supports_effort() is False
-        # The off-only model takes no effort write after the switch.
-        assert [params["configId"] for _method, params in sent] == ["model"]
-
-    def test_the_knowledge_pool_sends_nothing_on_an_off_only_option(self) -> None:
-        from kiro_crew.knowledge.llm_pool import _select_effort_level
-
-        assert _select_effort_level("high", ["off"]) is None
-        assert _select_effort_level("high", ["off", "low", "medium", "high", "max"]) == "high"
-        # An option with no recognisable level at all keeps the lazy-backend attempt.
-        assert _select_effort_level("high", ["minimal"]) == "high"

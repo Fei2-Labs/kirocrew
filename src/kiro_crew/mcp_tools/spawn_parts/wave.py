@@ -22,7 +22,7 @@ from collections.abc import Callable, Mapping
 from typing import Any
 
 from kiro_crew import mcp_core
-from kiro_crew.constants import LEAKED_TOOL_CALL_NOTE, NO_TOOL_CALLS_NOTE
+from kiro_crew.constants import LEAKED_TOOL_CALL_NOTE, NO_TOOL_CALLS_NOTE, UNVERIFIED_MODEL_NOTE
 from kiro_crew.context_management import COMPLETION_KEEP_DEFAULT_CHARS
 from kiro_crew.mcp_caller import heartbeat_fields
 from kiro_crew.mcp_shared import DEFERRED_STEP_WORKERS, DeferredTool
@@ -235,6 +235,9 @@ def spawn_sub_agents(name: str, args: dict[str, Any]) -> "str | DeferredTool":
     posts one member, so a large batch never holds the shared worker for its
     cumulative submission time (see ``mcp_shared.DeferredTool``).
     """
+    raw = mcp_core.current_call_raw_args() or (args if isinstance(args, dict) else {})
+    # Same rule as spawn_run: an unset include_memory follows agent.subagent_memory.
+    memory_default = not isinstance(raw.get("include_memory"), bool)
     args = validate_tool_args(args, SPAWN_SUB_AGENTS_SCHEMA)
     agents_input = args.get("agents")
     if not agents_input or not isinstance(agents_input, list):
@@ -247,6 +250,9 @@ def spawn_sub_agents(name: str, args: dict[str, Any]) -> "str | DeferredTool":
         for k in ("include_memory", "include_lessons", "include_project")
         if args.get(k, True) is False
     }
+    if memory_default:
+        # Rides with the context flags into every member's body (``api_spawn``).
+        sa_groups["memory_default"] = True
     parent_session = mcp_core._resolve_session_key()
 
     def _redact_sa(text: str) -> str:
@@ -704,6 +710,11 @@ class _SubAgentsStep(DeferredTool):
                     record["unverified"] = f"This agent {NO_TOOL_CALLS_NOTE}"
                 if sa_st.get("leaked_tool_call") is True:
                     record["leaked_tool_call"] = f"This agent {LEAKED_TOOL_CALL_NOTE}"
+                if sa_st.get("served_model_unverified") is True:
+                    record["served_model_unverified"] = f"This agent {UNVERIFIED_MODEL_NOTE}"
+                withheld = sa_st.get("crew_tools_withheld")
+                if isinstance(withheld, str) and withheld:
+                    record["crew_tools_withheld"] = f"This agent {withheld}"
                 _block_of[aid] = len(sa_results)
                 sa_results.append(json.dumps(record))
         if _unsettled:

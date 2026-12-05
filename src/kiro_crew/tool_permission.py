@@ -13,7 +13,8 @@ The ladder, in order:
 
 1. each floor may refuse;
 2. the gate may refuse; otherwise its auto-approve becomes a :class:`Hit`;
-3. the grants are walked in order, the gate's hit standing at
+3. the grants are walked in order (none for a call only a person may approve:
+   a held Bot limit, or an organisation's ``ask`` on a web call, ``web_ask_rule``), the gate's hit standing at
    :data:`GATE_GRANT`'s position. A low-fidelity child request under an enforced
    :class:`ChildRule` walks the rule's own grants instead and admits a hit only on
    evidence that reads no agent-authored event data. Otherwise the gate's
@@ -22,7 +23,8 @@ The ladder, in order:
    blocks. The first admitted hit is held;
 4. the interject may tear the request down;
 5. a held hit is approved; otherwise the first attended responder asks the
-   person; otherwise the unattended refusal answers.
+   person (a prompt whose window closes with nobody answering is the host's
+   refusal, ``approval_expired``); otherwise the unattended refusal answers.
 
 A policy with :attr:`Policy.stopping` reads it live before the first stage,
 before a person is asked, and at the commit point of an approval, with nothing
@@ -61,6 +63,7 @@ notice is built and scrubbed by ``llm_helpers._steer_host_deny``.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
@@ -70,11 +73,16 @@ from types import MappingProxyType
 from typing import Any, ClassVar, Literal, Protocol
 
 from kiro_crew import name_grant
-from kiro_crew.constants import DENY_CAUSE_BATCH_READ_WRITE, DENY_CAUSE_POLICY
+from kiro_crew.constants import (
+    DENY_CAUSE_APPROVAL_TIMEOUT,
+    DENY_CAUSE_BATCH_READ_WRITE,
+    DENY_CAUSE_POLICY,
+)
 from kiro_crew.executors import run_in_tool_gate_pool
 from kiro_crew.hooks import TOOL_AUTO_APPROVE, TOOL_DENY, identity_grant_covers_child
-from kiro_crew.llm_helpers import _steer_host_deny
+from kiro_crew.llm_helpers import _steer_host_deny, approval_expiry_watch
 from kiro_crew.permission_floor import OUTCOME_REJECTED_TRANSPORT_FLOOR, ApprovalWithdrawn
+from kiro_crew.subagent_host_decision import HostSpawnDecision
 from kiro_crew.tool_gate_busy import TOOL_GATE_BUSY_REASON
 
 #: An empty, read-only mapping: the default for every ``meta``.
@@ -144,8 +152,10 @@ class Refusal:
             raise ValueError(f"only a host refusal carries a deny cause (rung={self.rung!r})")
 
     @classmethod
-    def host(cls, rung: str, reason: str, cause: str) -> Refusal:
-        return cls("host", rung, reason, cause)
+    def host(
+        cls, rung: str, reason: str, cause: str, meta: Mapping[str, object] = EMPTY
+    ) -> Refusal:
+        return cls("host", rung, reason, cause, meta)
 
     @classmethod
     def person(cls, rung: str) -> Refusal:
@@ -166,9 +176,14 @@ class Notice:
 
 @dataclass(frozen=True)
 class Answer:
-    """A responder's answer: whether the person approved."""
+    """A responder's answer: whether the person approved.
+
+    *expired* is set when the prompt's window closed with nobody answering, so
+    the refusal is the host's, not the person's.
+    """
 
     approved: bool
+    expired: bool = False
 
 
 Outcome = Literal["approved", "auto_approved", "refused", "rejected", "floor_refused", "bailed"]
@@ -207,10 +222,13 @@ class Ask:
     The fidelity facts are read from the event once, on first use.
     """
 
-    def __init__(self, event: Any, wire: Wire, session_key: str) -> None:
+    def __init__(self, event: Any, wire: Wire, session_key: str, agent: str = "") -> None:
         self.event = event
         self.wire = wire
         self.session_key = session_key
+        #: The agent the session runs, when the caller knows it: a session key
+        #: with no execution record (a task-runner step) names its Bot this way.
+        self.agent = agent
 
     @property
     def request_id(self) -> Any:
@@ -408,6 +426,12 @@ def _gate_unjudged(waited: float) -> Refusal:
     return Refusal.host("hook_deny", TOOL_GATE_BUSY_REASON, DENY_CAUSE_POLICY)
 
 
+#: A person's prompt that closed with nobody answering: the host declined.
+_APPROVAL_EXPIRED = Refusal.host(
+    "approval_expired", "the approval prompt went unanswered", DENY_CAUSE_APPROVAL_TIMEOUT
+)
+
+
 async def settle(ask: Ask, policy: Policy) -> Settled:
     """Decide, audit and answer *ask* under *policy*; see the module docstring."""
     if _stopping(policy):
@@ -424,7 +448,19 @@ async def settle(ask: Ask, policy: Policy) -> Settled:
         return await _refuse(ask, policy, verdict)
     low = _low_fidelity(ask, policy)
     held: Hit | None = None
-    for grant in policy.child.grants if low else policy.grants:
+    # A moved Bot's limit its worker could not carry exactly (``mate_held_rules``):
+    # no grant answers a call it covers; only a person can.
+    # An LTS organisation's ``ask`` on a KAS web call (``web_ask_rule``) is held the
+    # same way: KAS asks so a person answers.
+    from kiro_crew import mate_held_rules, person_ask
+
+    bot_held = (
+        mate_held_rules.current_held()
+        or await asyncio.to_thread(
+            mate_held_rules.held_for, ask.event, session_key=ask.session_key, agent=ask.agent
+        )
+    ) + await person_ask.held_phrases(ask.event)
+    for grant in () if bot_held else (policy.child.grants if low else policy.grants):
         hit = verdict if grant is GATE_GRANT else await grant.offer(ask)
         if hit is not None and await _admitted(ask, policy, hit, low):
             held = hit
@@ -441,9 +477,17 @@ async def settle(ask: Ask, policy: Policy) -> Settled:
             return await bail(ask, policy, "stopped")
         if low and policy.child.annotate is not None:
             ask.event.title = policy.child.annotate(ask.event.title)
-        answer = await responder.ask(ask)
+        if bot_held:
+            # The responder is asked as a person's: an approver that would answer
+            # on its own (``turn_approvals._interactive_approval``) reads this.
+            with mate_held_rules.held_call(bot_held):
+                answer = await responder.ask(ask)
+        else:
+            answer = await responder.ask(ask)
         if answer.approved:
             return await _allow(ask, policy, responder.name, "approved", "person")
+        if answer.expired:
+            return await _refuse(ask, policy, _APPROVAL_EXPIRED)
         return await _refuse(ask, policy, Refusal.person(responder.name))
     if low:
         assert policy.child.unattended is not None  # Policy.__post_init__
@@ -541,7 +585,13 @@ async def _allow(
         take = getattr(ask.wire, "batch_refusal", None)
         reason = take(ask) if take is not None else None
         if reason:
-            return Settled("refused", rung, "host", DENY_CAUSE_BATCH_READ_WRITE, reason)
+            # The guard's cause rides its audit labels; read through the SDK, the
+            # one way application code reaches the ACP layer.
+            from kiro_crew import agent_sdk
+
+            _outcome, labels = agent_sdk.batch_guard_refusal_outcome(reason)
+            cause = (labels or {}).get("cause") or DENY_CAUSE_BATCH_READ_WRITE
+            return Settled("refused", rung, "host", cause, reason)
     settled = Settled(outcome if sent else "floor_refused", rung, by)
     policy.audit.approved(ask, settled)
     return settled
@@ -608,7 +658,8 @@ class HookGate:
     def judge(self, ask: Ask) -> Refusal | Hit | None:
         result = self._consult(ask.event)
         if result.action == TOOL_DENY:
-            return Refusal.host("hook_deny", result.reason or "", DENY_CAUSE_POLICY)
+            meta = {"rule_id": result.tier} if result.tier else EMPTY
+            return Refusal.host("hook_deny", result.reason or "", DENY_CAUSE_POLICY, meta)
         if result.action != TOOL_AUTO_APPROVE:
             return None
         if identity_grant_covers_child(result, ask.event):
@@ -661,6 +712,7 @@ class SpecHooks:
                 mcp_server=event.mcp_server_name,
                 harness_tool_id=event.harness_tool_id,
                 acp_session_id=sid if self._spec.hooks and isinstance(sid, str) and sid else None,
+                raw_tool_params=getattr(event, "raw_tool_params", None),
                 **self._identity,
             )
         if reason is None:
@@ -717,12 +769,15 @@ class ApprovalWatch(Protocol):
     """Observes a person being asked: :meth:`opened` before the wait, :meth:`closed` after.
 
     *by* is ``""`` when a person answered and ``"host"`` when the wait ended with
-    no answer (the approver raised, or the wait was cancelled).
+    no answer (the approver raised, the wait was cancelled, or its prompt's
+    window closed unanswered) or the approver answered alone (it returned a
+    :class:`HostSpawnDecision`). *cause* is the host's reason code
+    (``approval_timeout`` for a closed window), ``""`` when it has none.
     """
 
     def opened(self, ask: Ask) -> object: ...
 
-    def closed(self, token: object, decision: str, by: str) -> None: ...
+    def closed(self, token: object, decision: str, by: str, cause: str) -> None: ...
 
 
 class CallbackResponder:
@@ -730,7 +785,8 @@ class CallbackResponder:
 
     *approver* is looked up once per request, before the watch opens, and gives
     the callable to await with the event; the truthiness of what it returns is
-    the decision. *attended* says whether anyone is attached. When the callable
+    the decision, and a :class:`HostSpawnDecision` is one the host made with
+    nobody asked. *attended* says whether anyone is attached. When the callable
     raises, *on_error* (when given) is called and the request is the person's
     rejection; without it the exception propagates, as a cancellation does, and
     the request is left to the caller's teardown.
@@ -758,20 +814,29 @@ class CallbackResponder:
     async def ask(self, ask: Ask) -> Answer:
         approve = self._approver()
         token = self._watch.opened(ask) if self._watch is not None else None
-        decision, by = "rejected", "host"
+        decision, by, cause = "rejected", "host", ""
         try:
             try:
-                approved = bool(await approve(ask.event))
+                with approval_expiry_watch() as expired:
+                    answer = await approve(ask.event)
             except Exception:
                 if self._on_error is None:
                     raise
                 self._on_error()
                 return Answer(approved=False)
-            decision, by = ("approved" if approved else "rejected"), ""
+            approved = bool(answer)
+            if not approved and expired:
+                cause = DENY_CAUSE_APPROVAL_TIMEOUT
+                return Answer(approved=False, expired=True)
+            decision = "approved" if approved else "rejected"
+            if isinstance(answer, HostSpawnDecision):
+                cause = answer.cause
+            else:
+                by = ""
             return Answer(approved=approved)
         finally:
             if self._watch is not None:
-                self._watch.closed(token, decision, by)
+                self._watch.closed(token, decision, by, cause)
 
 
 class RowCodec(Protocol):
@@ -844,6 +909,7 @@ _SUBAGENT_REFUSALS: Mapping[str, tuple[str, str]] = MappingProxyType(
         "child": ("child_interactive_rejected", ""),
         "factory": ("", "factory_rejected"),
         "callback": ("", ""),
+        "approval_expired": ("", "approval_expired"),
         "headless": ("", "no_policy_deny_default"),
         "turn_limit": ("turn_limit", ""),
         "child_escalation_limit": ("child_escalation_limit", ""),
@@ -881,6 +947,7 @@ class SubagentRows:
 
     def refusal(self, ask: Ask, refusal: Refusal) -> dict[str, Any]:
         error, reason = _SUBAGENT_REFUSALS[refusal.rung]
+        meta = {"reason": reason, **refusal.meta} if reason else dict(refusal.meta)
         return {
             "session_key": ask.session_key,
             "source": self.source,
@@ -889,7 +956,7 @@ class SubagentRows:
             "outcome": "denied" if error else "rejected",
             "request_id": ask.request_id,
             "error": error,
-            "metadata": {"subagent_id": self.subagent_id, "reason": reason} if reason else None,
+            "metadata": {"subagent_id": self.subagent_id, **meta} if meta else None,
         }
 
     def approval(self, ask: Ask, settled: Settled) -> dict[str, Any]:
@@ -929,6 +996,7 @@ _TASKRUNNER_REFUSALS: Mapping[str, tuple[str, str, str]] = MappingProxyType(
         "hook_deny": ("denied", "hook_deny", ""),
         "context_overflow": ("rejected", "", "context_overflow"),
         "responder": ("rejected", "", ""),
+        "approval_expired": ("rejected", "", "approval_expired"),
         "headless": ("rejected", "", "headless_no_authorization"),
     }
 )
@@ -971,8 +1039,9 @@ class TaskrunnerRows:
         }
         if error:
             row["error"] = error
-        if reason:
-            row["metadata"] = {"reason": reason, **refusal.meta}
+        meta = {"reason": reason, **refusal.meta} if reason else dict(refusal.meta)
+        if meta:
+            row["metadata"] = meta
         return row
 
     def approval(self, ask: Ask, settled: Settled) -> dict[str, Any]:

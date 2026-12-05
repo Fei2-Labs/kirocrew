@@ -1,8 +1,9 @@
 """Argparse definitions for the ``Start here``, ``Run the gateway`` and ``Set it up`` commands.
 
 One registrar per command of those ``cli_help.COMMAND_GROUPS`` sections: doctor, service,
-status, restart, stop, gateway-pid, logs, token, logout, ledger-sweep, tmp, update, setup,
-config, sandbox, kas and manifest. ``kiro_crew.cli.main`` builds the top-level parser and
+status, usage, restart, stop, gateway-pid, mcp, logs, token, logout, ledger-sweep, tmp,
+update, setup, config, sandbox, kas and manifest. ``kiro_crew.cli.main`` builds the top-level
+parser and
 calls every registrar in the command line's registration order, so a new command of these
 sections gets a registrar here and a call there. The ``gateway`` command's own arguments
 stay in ``cli.py``: ``pod.runtime_boot.target_supports_flag`` reads them from that file.
@@ -15,10 +16,11 @@ here reads a name a test patches through ``kiro_crew.cli``
 from __future__ import annotations
 
 import argparse
+from datetime import date
 from typing import TYPE_CHECKING
 
 from kiro_crew import cli_help
-from kiro_crew.cli_arg_types import non_negative_int
+from kiro_crew.cli_arg_types import non_negative_int, positive_int
 
 if TYPE_CHECKING:
     _Commands = argparse._SubParsersAction[argparse.ArgumentParser]
@@ -33,6 +35,11 @@ def register_doctor_parser(sub: _Commands) -> None:
         "--bundle",
         action="store_true",
         help="Collect logs + crash reports into a redacted diagnostics zip",
+    )
+    _doctor_parser.add_argument(
+        "--reconcile-memory",
+        action="store_true",
+        help="Re-check every memory row's record metadata now (the full pass a start skips)",
     )
 
 
@@ -157,6 +164,19 @@ def register_update_parser(sub: _Commands) -> None:
             "upstream (git installs only)"
         ),
     )
+    # A plain string, never validated here: argparse's exit 2 is what tells the
+    # hub's "Update remote" this CLI predates the option, so a bad value must be
+    # refused by the update itself (exit 1), never by the parser.
+    update_parser.add_argument(
+        "--release",
+        metavar="VERSION",
+        default=None,
+        help=(
+            "For a git checkout detached at a release tag, move to the release tag "
+            "of VERSION (never an older one) instead of origin's main branch; "
+            "other installs ignore it"
+        ),
+    )
 
 
 def register_stop_parser(sub: _Commands) -> None:
@@ -183,12 +203,16 @@ def register_stop_parser(sub: _Commands) -> None:
             "that already identified the gateway they mean to stop."
         ),
     )
+    # The desktop's "Stop and restart" of an older gateway: a restart, not a stop the
+    # user chose, so the grants kept across other exits are kept (``kept_grants``).
+    stop_parser.add_argument("--keeps-grants", action="store_true", help=argparse.SUPPRESS)
 
 
 def register_restart_parser(sub: _Commands) -> None:
     # restart — service-aware: restarts the systemd/launchd service if active,
-    # otherwise SIGTERMs the foreground gateway and respawns it detached so the
-    # shell returns immediately. Mirrors `stop`.
+    # otherwise asks the foreground gateway to restart itself in place (POSIX),
+    # falling back to a stop and a detached spawn, so the shell returns
+    # immediately. Mirrors `stop`.
     restart_parser = cli_help.add_command(sub, "restart")
     restart_parser.add_argument(
         "--port",
@@ -223,6 +247,30 @@ def register_restart_parser(sub: _Commands) -> None:
     )
 
 
+def register_resume_parser(sub: _Commands) -> None:
+    resume_parser = cli_help.add_command(sub, "resume")
+    resume_parser.add_argument(
+        "sessions",
+        nargs="*",
+        metavar="SESSION",
+        help=(
+            "Session ids to resume (the ?sid= value), as each tab's Resume button. "
+            "Without any, resume the chats the last gateway stop cut."
+        ),
+    )
+    resume_parser.add_argument(
+        "--all",
+        action="store_true",
+        help='Resume every interrupted session, as the sidebar\'s "Resume N sessions".',
+    )
+    resume_parser.add_argument(
+        "--port",
+        type=int,
+        default=None,
+        help="Dashboard port (default: resolved from KIROCREW_PORT env or dashboard.url config).",
+    )
+
+
 def register_gateway_pid_parser(sub: _Commands) -> None:
     # gateway-pid — read-only: print the PID holding this home's gateway.lock as
     # JSON, resolved through the same socket-independent lock_holder oracle that
@@ -242,6 +290,23 @@ def register_gateway_pid_parser(sub: _Commands) -> None:
     )
 
 
+def register_mcp_parser(sub: _Commands) -> None:
+    # mcp reload <server> -- retire one MCP server's pooled backends on the
+    # running MCP gateway daemon, so the next session to attach boots a fresh
+    # process. For a boot-time input the pool key cannot see (a token file, an
+    # env key left out of the identity hash); config edits already apply live.
+    mcp_parser = cli_help.add_command(sub, "mcp")
+    mcp_sub = mcp_parser.add_subparsers(dest="mcp_action")
+    reload_parser = mcp_sub.add_parser(
+        "reload",
+        help="Recycle one server's running backends; idle ones stop now, busy ones finish first",
+    )
+    reload_parser.add_argument(
+        "server",
+        help="MCP server name, as it appears in mcp.json (its slash-free alias also works)",
+    )
+
+
 def register_service_parser(sub: _Commands) -> None:
     # service — install/uninstall/status as a system-level systemd unit (Linux,
     # /etc/systemd/system/, requires sudo) or launchd LaunchAgent (macOS,
@@ -249,7 +314,21 @@ def register_service_parser(sub: _Commands) -> None:
     # auto-restarts on crash, and auto-starts on boot.
     svc_parser = cli_help.add_command(sub, "service")
     svc_sub = svc_parser.add_subparsers(dest="service_action")
-    svc_sub.add_parser("install", help="Install and start the gateway service (sudo on Linux)")
+    install = svc_sub.add_parser(
+        "install", help="Install and start the gateway service (sudo on Linux)"
+    )
+    # No default mode: with neither flag the install keeps what the installed
+    # service already starts with (service.controller.install_service).
+    install.add_argument(
+        "--headless",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Start the service's gateway with `gateway --headless`: no dashboard, "
+            "loopback only. Kept by a later `service install` run without the flag; "
+            "--no-headless installs the service with the dashboard again."
+        ),
+    )
     svc_sub.add_parser("uninstall", help="Stop and remove the gateway service (sudo on Linux)")
     svc_sub.add_parser("status", help="Show service status (systemctl/launchctl)")
 
@@ -305,7 +384,7 @@ def register_kas_parser(sub: _Commands) -> None:
         epilog="""
 Examples:
   kirocrew kas install                   # latest pinned engine + Node, from agent.kas_bundle_url
-  kirocrew kas install --version 0.66.33
+  kirocrew kas install --version 0.66.117
   kirocrew kas install --from ./bundle   # offline: manifest.json + artifacts in a directory
   kirocrew kas status
   kirocrew kas remove
@@ -354,6 +433,15 @@ def register_token_parser(sub: _Commands) -> None:
     )
     token_parser.add_argument("--ttl", default="20h", help="Token TTL, e.g. 1h, 30m (default: 20h)")
     token_parser.add_argument(
+        "--bearer",
+        action="store_true",
+        help=(
+            "Print the credential alone, instead of a dashboard link, for a client "
+            "to send in 'Authorization: Bearer' to the Crew API paths under /v1/. "
+            "POST /v1/chat/completions does not read that header."
+        ),
+    )
+    token_parser.add_argument(
         "--embed-parent-port",
         type=int,
         default=None,
@@ -373,6 +461,17 @@ def register_logout_parser(sub: _Commands) -> None:
         type=int,
         default=None,
         help="Dashboard port (default: resolved from KIROCREW_PORT env or dashboard.url config)",
+    )
+    # ``None`` is "no --link was given", which is a different ask from a given
+    # value: omitting it revokes every session, so an empty default would make
+    # ``--link ""`` indistinguishable from omitting it and sign everyone out.
+    logout_parser.add_argument(
+        "--link",
+        default=None,
+        help=(
+            "Revoke only this dashboard link (the URL or its token): the link, every "
+            "session it opened and their refresh chains. Other sessions stay signed in."
+        ),
     )
 
 
@@ -411,6 +510,53 @@ def register_status_parser(sub: _Commands) -> None:
     )
 
 
+def _iso_day(raw: str) -> date:
+    try:
+        return date.fromisoformat(raw)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"must be a day as YYYY-MM-DD, got {raw!r}") from None
+
+
+def register_usage_parser(sub: _Commands) -> None:
+    usage_parser = cli_help.add_command(
+        sub,
+        "usage",
+        formatter_class=_fmt,
+        epilog="""
+Reads this install's usage store directly; no running gateway is needed.
+
+Examples:
+  kirocrew usage                     # spend per day, last 7 days
+  kirocrew usage --by model          # the same window, one row per model
+  kirocrew usage --since 2026-11-01  # from that local day through today
+  kirocrew usage --days 1 --json     # today, as one JSON document
+""",
+    )
+    window = usage_parser.add_mutually_exclusive_group()
+    window.add_argument(
+        "--days",
+        type=positive_int,
+        default=7,
+        help="Last N local days, today included (default: 7; at most 30)",
+    )
+    window.add_argument(
+        "--since",
+        type=_iso_day,
+        default=None,
+        metavar="YYYY-MM-DD",
+        help="From this local day through today (at most the last 30 days, today included)",
+    )
+    usage_parser.add_argument(
+        "--by",
+        choices=("model", "agent", "channel", "session"),
+        default=None,
+        help="Group the window's totals by this field instead of by day",
+    )
+    usage_parser.add_argument(
+        "--json", action="store_true", help="Print one JSON document instead of a table"
+    )
+
+
 def register_config_parser(sub: _Commands) -> None:
     cfg_parser = cli_help.add_command(
         sub,
@@ -425,6 +571,7 @@ Examples:
   kirocrew config defaults              # Stored values holding a superseded default
   kirocrew config defaults --adopt      # Take the current defaults for all of them
   kirocrew config defaults --keep session.autocompact_pct   # Affirm one as intentional
+  kirocrew config pending               # Files changed outside Kiro Crew, held for review
 
 The dashboard port comes from the port in dashboard.url; the KIROCREW_PORT
 env var overrides it.
@@ -475,3 +622,16 @@ env var overrides it.
         action="store_true",
         help="Record the stored values as intentional and stop reporting them",
     )
+    cfg_pending = cfg_sub.add_parser(
+        "pending",
+        help="Apply or discard a settings file changed outside Kiro Crew (no dashboard needed)",
+    )
+    pending_sub = cfg_pending.add_subparsers(dest="pending_action")
+    pending_sub.add_parser("list", help="Show each file held for review and what changed (default)")
+    for action, text in (
+        ("apply", "Keep the outside change"),
+        ("discard", "Put the saved version back"),
+    ):
+        resolve = pending_sub.add_parser(action, help=text)
+        resolve.add_argument("file", help="The file name, e.g. config.json")
+        resolve.add_argument("signature", help="The version `kirocrew config pending` printed")

@@ -428,13 +428,20 @@ def _is_anchored(path: str, *, require_drive: bool = False, pathmod: ModuleType 
     different files, and it is not anchored there. ``pathmod`` is the path module
     the check reads (``os.path`` in production; a test passes ``ntpath`` to pin
     the Windows reading on any host).
+
+    Every reading must be anchored: this host's, and the tool's, which keeps a
+    Windows ``%VAR%`` literal (``paths_resolver._tool_expandvars``). A
+    ``%USERPROFILE%\\..\\x`` the host reads as absolute is relative to the tool,
+    which writes it under the session's cwd, a file no gate here judges.
     """
-    expanded = pathmod.expanduser(pathmod.expandvars(path))
-    if not pathmod.isabs(expanded):
-        return False
-    if require_drive and pathmod is ntpath:
-        drive, _ = ntpath.splitdrive(expanded)
-        return bool(drive)
+    from kiro_crew.security.paths_resolver import _tool_expandvars
+
+    for expand in (pathmod.expandvars, _tool_expandvars):
+        expanded = pathmod.expanduser(expand(path))
+        if not pathmod.isabs(expanded):
+            return False
+        if require_drive and pathmod is ntpath and not ntpath.splitdrive(expanded)[0]:
+            return False
     return True
 
 
@@ -582,6 +589,18 @@ MCP_DOCUMENT_BODY_FIELDS: Mapping[tuple[str, str], frozenset[str]] = MappingProx
     }
 )
 
+#: Top-level arguments of a proven web fetch, besides its ``url``, that are never
+#: opened as a local file, by ``harness_tool_id``. A row is added only for an
+#: argument set a captured frame vets: claude's WebFetch sends exactly ``url`` and
+#: ``prompt`` (``test/fixtures/acp_frames/claude/builtins-bash-edit-webfetch-live.jsonl``,
+#: its ``session/request_permission`` frame), and the prompt goes to a model that
+#: answers over the fetched page (the ``toolResponse`` on the frame after it). The
+#: resolver reads a row only once ``hooks.proven_fetch_url`` proves the call. Additive
+#: only: a fetch with no row spares its ``url`` alone.
+FETCH_PATH_FREE_FIELDS: Mapping[str, frozenset[str]] = MappingProxyType(
+    {"claude#WebFetch": frozenset({"prompt"})}
+)
+
 #: The path step that means "each item of the list under the previous key".
 _EACH_ITEM = "[]"
 
@@ -589,6 +608,19 @@ _EACH_ITEM = "[]"
 #: qualified tool id: kiro-cli spells ``<server>___<tool>``, the canonical MCP
 #: prefix form is ``mcp__<server>__<tool>``.
 _MCP_QUALIFIER_SEPARATOR_RE = re.compile(r"_{2,}")
+
+
+def strip_server_qualifier(tool_name: str, mcp_server_name: str) -> str | None:
+    """*tool_name* without a qualifier that names *mcp_server_name*, else ``None``.
+
+    ``<server>___<tool>`` and ``mcp__<server>__<tool>`` resolve to ``<tool>`` only
+    when the qualifier is that same server; a bare name, or a qualifier naming
+    another server, gives ``None``.
+    """
+    parts = _MCP_QUALIFIER_SEPARATOR_RE.split(tool_name)
+    if len(parts) >= 2 and parts[-2] == mcp_server_name:
+        return parts[-1]
+    return None
 
 
 def mcp_document_body_keys(
@@ -615,9 +647,9 @@ def mcp_document_body_keys(
     bare = tool_name
     keys = MCP_DOCUMENT_BODY_FIELDS.get((mcp_server_name, tool_name))
     if keys is None:
-        parts = _MCP_QUALIFIER_SEPARATOR_RE.split(tool_name)
-        if len(parts) >= 2 and parts[-2] == mcp_server_name:
-            bare = parts[-1]
+        stripped = strip_server_qualifier(tool_name, mcp_server_name)
+        if stripped is not None:
+            bare = stripped
             keys = MCP_DOCUMENT_BODY_FIELDS.get((mcp_server_name, bare))
     if not keys:
         return frozenset()

@@ -3,6 +3,11 @@ const { createUpdateArm } = require("./update-arm");
 const { createRelaunch, runArmedApply } = require("./armed-apply");
 const { isGatewayStillRunning: gatewayStillRunning } = require("../../gateway-stop");
 
+// A checkCommand version on its own (`1.2.3`, `1.2.3.4`, `1.2.3-4`,
+// `1.2.3-insider.5`). From a longer line (`kirocrew 1.2.3.4`) semver keeps
+// `1.2.3` and drops the build, so that line is not ranked.
+const BARE_VERSION = /^v?\d+\.\d+\.\d+(?:\.\d+|-[0-9A-Za-z.]+)?$/;
+
 /**
  * The marker-driven update lane: an EXTERNALLY-MANAGED marker that carries an
  * `updateCommand` (and a required `checkCommand`) owns this install's
@@ -47,6 +52,13 @@ function createManagedLane({
   gatewayArm = null,
   // A start-time apply that failed (armed-apply.js): shown once, as an install error.
   startupApplyError = null,
+  // Is the first version strictly newer than the second? null when it cannot tell.
+  isNewerVersion = () => null,
+  // Is the gateway behind `gatewayArm` the one this app runs on this machine? The
+  // arm sync judges an arm against THIS app's version, which only means something
+  // for that gateway; a remote crew's arm is its own business. A host that injects
+  // none owns nothing, so the sync leaves every arm alone.
+  isOwnGateway = async () => false,
 }) {
   // Whether a security policy provider owns this install's updates right now.
   // A live verdict is also recorded in the app's store, so a start-time apply
@@ -242,10 +254,43 @@ function createManagedLane({
     // A governed install's arm belongs to the policy provider; main would never
     // apply it, so it does not adopt (or withdraw) one.
     if (governed()) return;
+    // Another crew's gateway is neither adopted from nor disarmed.
+    let own = false;
+    try { own = (await isOwnGateway()) === true; } catch { own = false; }
+    if (!own) return;
     let v = null;
-    try { v = await gatewayArm.armedVersion(); } catch { v = null; }
+    let armedAt = null;
+    try {
+      if (typeof gatewayArm.armedRecord === "function") {
+        const rec = await gatewayArm.armedRecord();
+        if (rec) { v = rec.version; armedAt = rec.armedAt; }
+      } else {
+        v = await gatewayArm.armedVersion();
+      }
+    } catch { v = null; }
     if (v === null) return;
     if (v) {
+      // An apply of this version was given up on at start: the gateway's arm is stale
+      // (the old version still runs), so it is disarmed, not adopted.
+      // The same holds for an arm the running app already reached or passed (armed
+      // 2.0.0, then 3.0.0 landed and the quit installed it): equality is not enough.
+      let runningVersion = "";
+      try { runningVersion = String(app.getVersion() || ""); } catch { runningVersion = ""; }
+      const stale = isNewerVersion(v, runningVersion) === false;
+      // A give-up is about the arm that existed then. An arm the gateway recorded
+      // after it (a fresh click on the same version) is a new ask and is adopted.
+      const failed = updateArm.failedRecord();
+      const failedArm = failed !== null && failed.version === v && !(armedAt !== null && armedAt * 1000 > failed.atMs);
+      if (stale || failedArm) {
+        log.info(`[update] the gateway holds ${v}, which is stale or failed - disarming it instead of adopting it`);
+        // Compare-and-cancel: a click that re-armed the gateway since the read above
+        // carries a new armed_at (or version), and is not this stale record.
+        try {
+          const again = typeof gatewayArm.armedRecord === "function" ? await gatewayArm.armedRecord() : { version: v, armedAt };
+          if (again && again.version === v && again.armedAt === armedAt) await gatewayArm.cancel(armedAt);
+        } catch { /* the next poll retries */ }
+        return;
+      }
       if (!updateArm.read()) {
         try { updateArm.arm(v); } catch (err) {
           log.error("[update] could not record the gateway's armed version", err);
@@ -326,13 +371,16 @@ function createManagedLane({
     // Same rule as managedInstallOnQuit: say so only when a quit would apply it.
     const pending = versionToApplyOnQuit();
     if (!pending || governed()) return;
+    // The next app start also tries an armed update (startup-apply.js); a found
+    // but unarmed one it does not.
+    const armed = !!updateArm.read();
+    const body = armed
+      ? `An update (version ${pending}) was not installed, because Windows was closing. Kiro Crew tries to install it when it next starts, or quit Kiro Crew from the tray to install it now.`
+      : `An update (version ${pending}) was found but not installed, because Windows was closing. Quit Kiro Crew from the tray to install it.`;
     try {
-      new Notification({
-        title: "Kiro Crew update ready",
-        body: `An update (version ${pending}) was found but not installed, because Windows was closing. Quit Kiro Crew from the tray to install it.`,
-      }).show();
+      new Notification({ title: "Kiro Crew update ready", body }).show();
     } catch { /* notifications optional */ }
-    log.info("[update] managed session-end — notified user of pending update (install on next quit)");
+    log.info(`[update] managed session-end — notified user of pending update (install on next ${armed ? "quit or start" : "quit"})`);
   }
 
   // ONE check at a time. The launch timer, the poll and the renderer's Check
@@ -435,6 +483,21 @@ function createManagedLane({
       checkFailed(new Error("managed check command produced no version"));
       return;
     }
+    // A command that prints the version already installed (a package manager's
+    // "latest" query rather than "newer than mine") offers nothing: offering it
+    // would show "Update available" for the build the person is running. An
+    // unrankable pair or a line that is not a bare version stays offered, so a
+    // version we cannot compare is not hidden.
+    let runningVersion = "";
+    try { runningVersion = String(app.getVersion() || ""); } catch { runningVersion = ""; }
+    if (BARE_VERSION.test(version) && isNewerVersion(version, runningVersion) === false) {
+      log.info(`[update] managed check: ${version} is not newer than running ${runningVersion} — up to date`);
+      disarmManagedQuit();
+      emit("not-available");
+      // The gateway may still hold an arm for a version this app has passed.
+      syncArmFromGateway().catch(() => {});
+      return;
+    }
     foundVersion = version;
     // Re-check governance: if the policy provider became active while the
     // check command was running, discard the result so two update paths do
@@ -503,7 +566,7 @@ function createManagedLane({
     emit("downloaded", downloadedPayload(version));
     if (gatewayArm) {
       try {
-        const told = await gatewayArm.arm();
+        const told = await gatewayArm.arm(version);
         log.info(told ? "[update] the running gateway recorded the arm" : "[update] no running gateway recorded the arm - main holds it");
       } catch (err) {
         log.info(`[update] telling the gateway about the arm failed: ${(err && err.message) || err}`);

@@ -3,7 +3,6 @@ back a steer the running turn has not read yet."""
 
 from __future__ import annotations
 
-import json
 from typing import TYPE_CHECKING, Any
 
 from aiohttp import web
@@ -13,6 +12,7 @@ if TYPE_CHECKING:
         DashboardState,
         _edit_queued_by_id,
         _remove_queued_by_id,
+        _reorder_queued_rows,
         attachment_meta,
         deny_app_slot_access,
         queue_entry_is_user_origin,
@@ -104,6 +104,8 @@ async def api_chat_slot_queue_edit(request: web.Request) -> web.Response:
     Accepts ``{"content": "new text"}`` and replaces the content of the
     matching queue item in place (order preserved).  Broadcasts a
     ``queue_edit`` WebSocket event so all connected clients update in sync.
+    An optional ``holder`` names the saving editor, whose hold alone the save
+    releases (400 when it is not a string or is too long).
     """
     state: DashboardState = request.app["state"]
     name = request.match_info["slot"]
@@ -121,6 +123,11 @@ async def api_chat_slot_queue_edit(request: web.Request) -> web.Response:
     content = body.get("content")
     if not isinstance(content, str) or not content.strip():
         return web.json_response({"error": "content must be a non-empty string"}, status=400)
+    from kiro_crew.dashboard.queue_edit_hold import holder_of, release_and_drain
+
+    holder, holder_err = holder_of(body)
+    if holder_err is not None:
+        return holder_err
     queued = next((i for i in slot._queue if i.get("id") == queue_id), None)
     from kiro_crew.dashboard import responsive_chat
 
@@ -164,12 +171,14 @@ async def api_chat_slot_queue_edit(request: web.Request) -> web.Response:
     _edit_attachments = attachment_meta(entry.get("meta")) if entry is not None else {}
     if _edit_attachments:
         frame["meta"] = _edit_attachments
+    edit_rev = entry.get("edit_rev") if entry is not None else None
+    if isinstance(edit_rev, int):
+        frame["editRev"] = edit_rev
     state.broadcast_ws("queue_edit", frame)
     # The edit is stored, so the hold its open editor placed can go: a turn
-    # that ended while the person typed starts now, with these words.
-    from kiro_crew.dashboard.queue_edit_hold import release_and_drain
-
-    release_and_drain(state, slot, entry)
+    # that ended while the person typed starts now, with these words. Only
+    # this editor's hold: another tab may still have the card open.
+    release_and_drain(state, slot, entry, holder)
     state.push_slots_update()
     sel().log_tool_invocation(
         session_key=f"dashboard:{name}",
@@ -205,6 +214,9 @@ async def api_chat_slot_queue_reorder(request: web.Request) -> web.Response:
     order = body.get("order")
     if not isinstance(order, list) or not all(isinstance(x, str) for x in order):
         return web.json_response({"error": "order must be a list of queue id strings"}, status=400)
+    # A repeated id names one entry once, at its first place: kept twice, the
+    # same prompt would run as two turns.
+    order = list(dict.fromkeys(order))
     # Build lookup of current queue items by id
     by_id = {item["id"]: item for item in slot._queue}
     # Validate all ids exist
@@ -216,18 +228,7 @@ async def api_chat_slot_queue_reorder(request: web.Request) -> web.Response:
     remaining = [item for item in slot._queue if item["id"] not in set(order)]
     slot._queue[:] = reordered + remaining
     # Reorder the queued messages in the messages list to match
-    queued_msgs = [m for m in slot.messages if m.get("role") == "queued"]
-    other_msgs = [m for m in slot.messages if m.get("role") != "queued"]
-    queued_by_id: dict[str | None, dict] = {}
-    for m in queued_msgs:
-        try:
-            cls = json.loads(m.get("cls", "{}"))
-            queued_by_id[cls.get("queue_id")] = m
-        except (json.JSONDecodeError, TypeError):
-            pass
-    reordered_msgs = [queued_by_id[qid] for qid in order if qid in queued_by_id]
-    remaining_msgs = [m for m in queued_msgs if m not in reordered_msgs]
-    slot.messages[:] = other_msgs + reordered_msgs + remaining_msgs
+    _reorder_queued_rows(slot.messages, order)
     slot.invalidate_source_links()
     state.broadcast_ws(
         "queue_reorder", {"slot": name, "order": [item["id"] for item in slot._queue]}

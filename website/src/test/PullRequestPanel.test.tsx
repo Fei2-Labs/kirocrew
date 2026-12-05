@@ -1277,6 +1277,15 @@ describe('PullRequestPanel actions', () => {
     expect(screen.queryByRole('button', { name: /Ready for review/i })).not.toBeInTheDocument()
   })
 
+  it('gives the merge-blocker hand-off a resting fill and a strong edge on its tint', async () => {
+    renderSource({ ...github, mergeable: 'conflicting', mergeStateStatus: 'dirty' })
+    const blocker = (await screen.findByText(/Merge conflicts/i)).closest('[role="alert"]') as HTMLElement
+    const handoff = within(blocker).getByRole('button', { name: 'Add to chat' })
+    expect(handoff).toHaveClass('bg-bg-elevated', 'border-border-strong')
+    expect(handoff).not.toHaveClass('bg-transparent')
+    expect(handoff).not.toHaveClass('border-border')
+  })
+
   it('requires a confirming click before arming auto-merge', async () => {
     renderSource(github)
     const enable = await screen.findByRole('button', { name: /Enable auto-merge/i })
@@ -1363,6 +1372,35 @@ describe('PullRequestPanel actions', () => {
     await screen.findByText('GitLab source')
     expect(screen.queryByRole('button', { name: /auto-merge/i })).not.toBeInTheDocument()
     expect(screen.queryByRole('button', { name: /Ready for review/i })).not.toBeInTheDocument()
+  })
+
+  it('clears a failed ready notice once a later auto-merge succeeds', async () => {
+    // The ready click fails, then the pull request leaves draft elsewhere and
+    // auto-merge is armed from here: the old refusal must not stay beside it.
+    let current: PullRequestSource = { ...github, draft: true }
+    mockApi.pullRequestSource.mockImplementation(() => Promise.resolve(current))
+    mockApi.markPullRequestReady.mockRejectedValue(new Error(JSON.stringify({ error: 'zz-ready-refused' })))
+    mockApi.enablePullRequestAutoMerge.mockResolvedValue({ ok: true, mergeMethod: 'squash' })
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    render(
+      <QueryClientProvider client={client}>
+        <PullRequestPanel
+          sources={[{ url: github.url, provider: github.provider, number: github.number, repo: 'widgets' }]}
+          selectedUrl={github.url}
+          onSelect={() => {}}
+          onAddToChat={() => {}}
+        />
+      </QueryClientProvider>,
+    )
+    fireEvent.click(await screen.findByRole('button', { name: /Ready for review/i }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('zz-ready-refused')
+
+    current = { ...github, draft: false }
+    await act(async () => { await client.invalidateQueries() })
+    fireEvent.click(await screen.findByRole('button', { name: /Enable auto-merge/i }))
+    fireEvent.click(await screen.findByRole('button', { name: /Confirm auto-merge/i }))
+    await waitFor(() => expect(mockApi.enablePullRequestAutoMerge).toHaveBeenCalled())
+    await waitFor(() => expect(screen.queryByText(/zz-ready-refused/)).toBeNull())
   })
 
   it('surfaces the provider reason inline when an action fails', async () => {

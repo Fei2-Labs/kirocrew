@@ -453,12 +453,34 @@ class TestNoteShape:
         assert "acked" not in note
         assert note["job_id"] == "j1"
 
+    def test_no_sound_drops_only_the_sound_and_meta_cannot_set_it(self):
+        bus, _ = _make_bus()
+        soundless = bus.push(
+            NotificationPayload(
+                source="system", channel="system.cron", title="t", body="b", no_sound=True
+            )
+        )
+        # The priority stays the channel's, so the badge and banner are unchanged.
+        assert (soundless["no_sound"], soundless["priority"]) == (True, "default")
+        plain = bus.push(
+            NotificationPayload(
+                source="system", channel="system.cron", title="t", body="b", meta={"no_sound": True}
+            )
+        )
+        assert "no_sound" not in plain
+
+    def test_non_boolean_no_sound_rejected(self):
+        with pytest.raises(NotificationValidationError):
+            NotificationPayload(
+                source="system", channel="system.cron", title="t", body="b", no_sound="yes"  # type: ignore[arg-type]
+            ).validate()
+
     def test_optional_fields_omitted_when_unset(self):
         bus, _ = _make_bus()
         note = bus.push(
             NotificationPayload(source="system", channel="system.cron", title="t", body="b")
         )
-        for key in ("group_key", "actions", "url", "icon", "ttl"):
+        for key in ("group_key", "actions", "url", "icon", "ttl", "no_sound"):
             assert key not in note
 
     def test_optional_fields_present_when_set(self):
@@ -500,7 +522,7 @@ class TestPayloadFromLegacy:
         assert p.channel == "system.agent"
 
     def test_unknown_kind_preserved_in_note(self):
-        # Regression: notify("secretary_alert", ...) must keep its kind for
+        # notify("secretary_alert", ...) must keep its kind for
         # frontend filters even though it delivers on the fallback channel.
         bus, delivered = _make_bus()
         bus.push(payload_from_legacy("secretary_alert", "t", "b"))
@@ -508,7 +530,7 @@ class TestPayloadFromLegacy:
         assert delivered[0]["channel"] == "system.agent"
 
     def test_oversized_body_truncated_not_dropped(self):
-        # Regression: legacy notify() never dropped — cron results and
+        # Legacy notify() never drops — cron results and
         # send_message text can exceed the schema body cap.
         bus, delivered = _make_bus()
         bus.push(payload_from_legacy("cron", "t", "x" * 30000))
@@ -523,14 +545,14 @@ class TestPayloadFromLegacy:
         assert len(delivered[0]["title"]) == 500
 
     def test_empty_title_gets_placeholder(self):
-        # Regression: send_message with title="" must still deliver.
+        # send_message with title="" must still deliver.
         bus, delivered = _make_bus()
         bus.push(payload_from_legacy("agent", "", "b"))
         assert len(delivered) == 1
         assert delivered[0]["title"] == "Notification"
 
     def test_non_string_inputs_coerced_not_raised(self):
-        # Regression: legacy notify() never raised — a None/int body must be
+        # Legacy notify() never raises — a None/int body must be
         # coerced, not TypeError out of the adapter.
         bus, delivered = _make_bus()
         bus.push(payload_from_legacy("agent", None, 42))  # type: ignore[arg-type]

@@ -1,6 +1,7 @@
-/** Folder state the lanes render from: the sort mode (server config), visibility
- *  (hide-when-empty, the reveal override, filter-menu hides), the subtree index and
- *  ancestor expansion, the filter-menu rows, and the folder writes. */
+/** Folder state the lanes render from: the sort mode and the unfiled-sessions
+ *  placement (server config), visibility (hide-when-empty, the reveal override,
+ *  filter-menu hides), the subtree index and ancestor expansion, the filter-menu
+ *  rows, and the folder writes. */
 import { useMemo, useState, useRef, useCallback, useEffect, type Dispatch, type SetStateAction } from 'react'
 import { useMutation, type QueryClient } from '@tanstack/react-query'
 import { useOptimisticConfigPaths, setConfigPathValue } from '../settings/useOptimisticConfigPaths'
@@ -147,11 +148,60 @@ export function useFolderSort({ queryClient, mcCfg, mcCfgStatus, mcCfgError, mcC
   }
 }
 
+/** Config path of the sidebar's unfiled-sessions placement. */
+export const UNFILED_ABOVE_FOLDERS_CONFIG_PATH = 'dashboard.unfiled_sessions_above_folders'
+
+/** The slice of the `['kirocrewConfig']` body the placement read looks at. */
+export type UnfiledAboveFoldersConfigBody = { dashboard?: { unfiled_sessions_above_folders?: unknown } }
+
+/**
+ * Where the lanes draw the sessions filed in no folder: above the folder list
+ * when `dashboard.unfiled_sessions_above_folders` is on, below it otherwise.
+ *
+ * Read from the shared config body. Anything but `true` is off, so an older
+ * gateway without the field, or a hand-edited value, draws the layout every
+ * earlier build drew. Drawn optimistically, as the session sort is. Nothing
+ * outside the dashboard reads this key, so a toggle reorders the lane at once.
+ * A refused save puts the stored value back (the overlay's own settle). It
+ * also sets `unfiledAboveFoldersError` to the failure's text for the setting's
+ * own notice. The next toggle or a dismiss clears it. Saves go out one at a
+ * time in pick order, so the last toggle is what the gateway keeps.
+ */
+export function useUnfiledAboveFolders({ queryClient, mcCfg }: {
+  queryClient: QueryClient
+  mcCfg: UnfiledAboveFoldersConfigBody | undefined
+}) {
+  const cfgOverlay = useOptimisticConfigPaths(queryClient)
+  const stored = mcCfg?.dashboard?.unfiled_sessions_above_folders === true
+  const unfiledAboveFolders = cfgOverlay.shown(UNFILED_ABOVE_FOLDERS_CONFIG_PATH, stored)
+  const [unfiledAboveFoldersError, setUnfiledAboveFoldersError] = useState('')
+  const unfiledAboveFoldersMut = useMutation({
+    ...cfgOverlay.mutationOpts<boolean>({
+      queryKey: ['kirocrewConfig'],
+      mutationFn: (on: boolean) => api.patchConfig(UNFILED_ABOVE_FOLDERS_CONFIG_PATH, on),
+      path: () => UNFILED_ABOVE_FOLDERS_CONFIG_PATH,
+      displayValue: v => v,
+      applyToCache: (cached, on) => setConfigPathValue(cached, UNFILED_ABOVE_FOLDERS_CONFIG_PATH, on),
+      onFailure: e => setUnfiledAboveFoldersError(errMessage(e) || i18nT('components.errorBoundary.something_went_wrong')),
+      onSupersede: () => setUnfiledAboveFoldersError(''),
+    }),
+    scope: { id: UNFILED_ABOVE_FOLDERS_CONFIG_PATH },
+  })
+  const { mutate } = unfiledAboveFoldersMut
+  // Negates the SHOWN value. A second toggle during an in-flight save then
+  // sends the opposite of the first, not the same value twice.
+  const toggleUnfiledAboveFolders = useCallback(() => mutate(!unfiledAboveFolders), [mutate, unfiledAboveFolders])
+  const dismissUnfiledAboveFoldersError = useCallback(() => setUnfiledAboveFoldersError(''), [])
+  return { unfiledAboveFolders, toggleUnfiledAboveFolders, unfiledAboveFoldersError, dismissUnfiledAboveFoldersError }
+}
+
 /** Which folders each slot sits in and which folders are hidden. */
-export function useFolderVisibility({ folders, localSlots, filterHiddenFolders }: {
+export function useFolderVisibility({ folders, localSlots, filterHiddenFolders, hideEmptyFolders }: {
   folders: ChatFolder[]
   localSlots: Slot[]
   filterHiddenFolders: Set<string>
+  /** Hide every folder whose subtree holds no active session (`ChatConfig.hideEmptyFolders`). */
+  hideEmptyFolders: boolean
 }) {
   const slotFolders = useMemo(() => {
     const valid = new Set(folders.map(f => f.id))
@@ -168,9 +218,10 @@ export function useFolderVisibility({ folders, localSlots, filterHiddenFolders }
     return computeActiveSubtree(folders, direct)
   }, [folders, localSlots, slotFolders])
 
-  // A folder drops out of the active list only when the user hid it AND it is
-  // currently empty (no active session in its subtree). Re-engaging a session
-  // clears `hidden` server-side, so visibility is `!hidden || hasActive`.
+  // A folder drops out of the active list only when the user hid it (or hides
+  // every empty folder) AND it is currently empty (no active session in its
+  // subtree). Re-engaging a session clears `hidden` server-side, so visibility
+  // is `hasActive || !(hidden || hideEmptyFolders)`.
   //
   // A reveal adds its target's ancestor chain to `revealForcedVisible`, which
   // overrides the hide for as long as this component lives. That is the whole
@@ -180,8 +231,8 @@ export function useFolderVisibility({ folders, localSlots, filterHiddenFolders }
   // so the override cannot outlive the visit it was needed for.
   const [revealForcedVisible, setRevealForcedVisible] = useState<Set<string>>(new Set())
   const isFolderHidden = useCallback(
-    (f: ChatFolder) => !revealForcedVisible.has(f.id) && folderIsHidden(f, foldersWithActiveSubtree),
-    [foldersWithActiveSubtree, revealForcedVisible],
+    (f: ChatFolder) => !revealForcedVisible.has(f.id) && folderIsHidden(f, foldersWithActiveSubtree, hideEmptyFolders),
+    [foldersWithActiveSubtree, revealForcedVisible, hideEmptyFolders],
   )
 
   // Folder IDs covered by a folder pin (the pinned folders and everything under
@@ -419,12 +470,13 @@ export function useFolderMutations({ queryClient, setFolderActionError, setFolde
 }) {
   // Folder mutations
   const createFolderMutation = useMutation({
-    mutationFn: (v: { name: string; parentId?: string; projectDir?: string; defaultAgent?: string; defaultDestinationCrew?: string; defaultPrompt?: string; color?: string; icon?: string; tags?: string[]; steeringDirs?: string[] }) =>
+    mutationFn: (v: { name: string; parentId?: string; projectDir?: string; defaultAgent?: string; defaultDestinationCrew?: string; defaultPrompt?: string; chatExpiryHours?: number; color?: string; icon?: string; tags?: string[]; steeringDirs?: string[] }) =>
       api.createChatFolder(v.name.trim(), v.parentId, {
         project_dir: v.projectDir || undefined,
         default_agent: v.defaultAgent || undefined,
         default_destination_crew: v.defaultDestinationCrew || undefined,
         default_prompt: v.defaultPrompt || undefined,
+        chat_expiry_hours: v.chatExpiryHours,
         color: v.color || undefined,
         icon: v.icon || undefined,
         tags: v.tags && v.tags.length > 0 ? v.tags : undefined,

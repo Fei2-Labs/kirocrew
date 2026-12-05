@@ -125,7 +125,9 @@ so nothing re-endorses a tampered `enabled: true`; while the keystone is pending
 ordinary save of it is refused (`file_pending_review`) until the owner applies or discards. Where the
 sandbox seals the keystone, a copy that cannot be written aborts the save, and an
 unreadable copy reads as an unreadable keystone (disabled). A keystone with no endorsed copy
-yet is read as written until the gateway's first save of it endorses it. A keystone that
+yet is endorsed as it is by the gateway's next start (`adopt_unendorsed`, a JSON object stored
+as Kiro Crew writes one); any other is read as written until the gateway's first save of it
+endorses it or a later start adopts it. A keystone that
 differs from its copy (a hand edit, or an in-sandbox write) is PENDING: `is_enabled()` keeps
 reading the endorsed copy until the dashboard owner applies or discards the change in
 Settings > Security (owner-gated, CSRF-guarded, never an agent or MCP tool), so writing
@@ -255,7 +257,7 @@ sessions are genuinely separate — in the 1:1 shim topology. On a POOLED backen
 process serves many sessions, so the pid separates only what the injected caller
 block does not already name: co-tenants gatewayd CAN name get real per-session keys,
 and the ones it cannot are separated by the **per-connection nonce** gatewayd injects
-alongside the caller block (`_meta."kirocrew.tenant".nonce`, #5322). The nonce is
+alongside the caller block (`_meta."kirocrew.tenant".nonce`). The nonce is
 gateway-minted and stripped on every inbound frame like the caller block, so a stub
 cannot choose to share a peer's namespace; it carries no session key, so
 `CallerContext.from_meta` still finds no identity and nothing is laundered into
@@ -286,9 +288,9 @@ claim: on the AF_UNIX leg `token_auth._verify_unix_peer` resolves the peer pid's
 `session_pid_<pid>` ancestry and denies `403 peer_session_mismatch` when the recovered
 key differs from the declared one, which is the same-uid impersonation case that check
 exists to close. A placeholder names no session, so it can never equal a recovered key,
-and declaring it made every Computer Use call from a dashboard-launched kiro-cli fail
-with a bare `Error: Forbidden` on macOS, where the ancestry file always resolves
-(#9841; `kirocrew computer apps` worked because the CLI never takes that leg). The
+and declaring it would make every Computer Use call from a dashboard-launched kiro-cli
+fail with a bare `Error: Forbidden` on macOS, where the ancestry file always resolves
+(`kirocrew computer apps` is not affected because the CLI never takes that leg). The
 shim therefore decides by the key's own prefix (`mcp_computer._declares_identity`):
 a strictly-resolved key is declared in the header and kernel-verified as before; an
 `unresolved:` key is carried in the body only, and the request has no `X-Session-Key`,
@@ -431,13 +433,15 @@ ring trim orders by name. If descriptor adoption or the write fails, each writer
 removes its invocation-owned partial frame before degrading; it never sweeps a
 neighbouring capture owned by another call or process.
 
-**`computer_list_apps` only omits an app it cannot name.** It used to carry a
-per-app governance filter (`gate.app_is_disclosable` against the `computer_use.apps`
-/ `.app_names` axes) because it is the one verb that names every application and
-resolves no target, so `require_computer_use` could not see them. With those axes
-gone the function survives as a shape check: an app with neither a bundle id nor a
-display name is dropped because there is nothing to show. Terminals and password
-managers now appear in the list like everything else.
+**`computer_list_apps` omits only what the target policy refuses and what it cannot
+name.** `policy.check_app` drops Kiro Crew, any window titled Kiro Crew (or titled
+like the dashboard tab of a renamed bot), and the apps
+the operator's `extra_denied_apps` and `allowed_apps` exclude. There is no per-app
+governance axis, so `gate.app_is_disclosable` is a shape check: an app with neither a
+bundle id nor a display name is dropped because there is nothing to show. Terminals
+and password managers appear in the list like everything else. Every listing ends
+with `UNLISTED_APPS_NOTE`, so neither a short list nor an empty one reads as every
+app that is open; the note names no hidden app and counts none.
 
 ### Result shape: text only, by construction
 
@@ -448,9 +452,10 @@ Exactly what `validation.build_tool_response` emits:
 ```
 
 Text only, capped at `MAX_RESPONSE_LEN`. **There is no `isError` field and no
-image block** — an image block is not expressible on this transport, so
-"tree-first, relay the screenshot as a path" is a property of the transport
-rather than a policy someone can regress. An error is the literal string
+image block** — `build_tool_response` adds an image block only to an answer that
+is a `validation.TextWithImage`, and no computer-use handler returns one (the one
+producer is the browser `screenshot` op with `inline: true`), so "tree-first,
+relay the screenshot as a path" holds for every computer-use result. An error is the literal string
 `"Error: …"`; `mcp_shared.call_tool_with_logging` classifies that prefix as SEL
 `outcome="failed"`, so the prefix is load-bearing.
 
@@ -481,17 +486,14 @@ separately — deliberately, and neither is optional.**
 The tree half is redacted inside `render_tree`; the header was concatenated *after*
 that pass, and `detail` is not our prose — every driver confirmation interpolates
 app-supplied text (`_click_text` embeds `app.name`, the process name macOS reports,
-which is attacker-controlled). A process named `Notes key=AKIA…` therefore put a raw
+which is attacker-controlled). A process named `Notes key=ghp_…` therefore put a raw
 credential directly in front of a fully redacted tree. Fixed by redacting `detail` at
 the interpolation.
 
 Redacting the *joined* string instead would put the image note through the redactor,
 and `render_tree` appends that note after its own redaction on purpose: it is
 machine-generated, and the model must receive the spool path byte-exact to open it or
-hand it to the user. A path is one base64-alphabet run to the bare-secret-key
-heuristic, which withholds only this host's macOS per-user directory id
-(`redaction._host_darwin_user_dir_id`), not every temp root a spool can land under; see
-`render._render_image_note`. Hence: header redacted on its own, already-redacted body
+hand it to the user; see `render._render_image_note`. Hence: header redacted on its own, already-redacted body
 passed through untouched. Both halves of
 that rule are pinned by tests, the second one structurally — a mutating tool's refresh
 walk is `want_image=False`, so no behavioural test in that file would notice a
@@ -523,7 +525,12 @@ forms (`is_sensitive_bash_command`, including `cat`, `>`, `tee`, and
 Mechanics:
 
 - Every read fails soft to `{}` → **DISABLED**. Absent, unreadable, truncated or
-  hand-mangled must never mean "enabled".
+  hand-mangled must never mean "enabled". One leading UTF-8 byte-order mark is not
+  content (`user_json.loads_user_json`, as for `denied_commands.json`). A file that
+  is present but unusable logs one WARNING per file version naming
+  `computer_use.json` and the error type, never its contents, and
+  `kirocrew computer doctor` lists the same sentence under errors from one read
+  (`enable_state.load_state_for_report`).
 - `is_enabled()` is strict identity against `True`: a hand-edited
   `"enabled": "false"` (a truthy string) or `"enabled": 1` does not enable
   desktop control.
@@ -531,7 +538,9 @@ Mechanics:
   ([rfc-crew-lts-edition](../../request-for-change/rfc-crew-lts-edition.md)
   appendix row "Desktop control"; `enable_state.locked_by_policy`, policy layer
   only, fail-closed). When the policy keeps it off, `is_enabled()` answers `False`,
-  the config GET carries `locked_by_policy: true`, and a PUT with `enabled: true`
+  the config GET carries `locked_by_policy: true` (plus `locked_by_edition: true`
+  when no policy term can turn the key on, `enable_state.locked_by_edition`, so the
+  page names the edition instead of a policy), and a PUT with `enabled: true`
   answers 409 `locked_by_policy`. An LTS build is off until a policy turns
   the key on (D3: the baseline row is off). An `oss` build with no policy naming
   the key is unchanged. Nothing finer (apps, actions, approval) is governed.
@@ -550,20 +559,25 @@ there is deliberate; see [config.md](config.md).
 
 ## HTTP surface
 
-Four routes in `dashboard/handlers/computer_use.py`, and the split in their auth
-models is the point.
+Four routes in `dashboard/handlers/computer_use.py` and two in
+`dashboard/handlers/computer_use_setup.py`, and the split in their auth models is
+the point.
 
 | Route | Auth | Caller |
 |---|---|---|
 | `GET /api/computer-use/config` | cookie (browser) | Settings panel |
 | `PUT /api/computer-use/config` | cookie (browser), owner only | Settings panel |
+| `GET /api/computer-use/setup` | cookie (browser), owner only | Settings setup card and dialog |
+| `POST /api/computer-use/setup` | cookie (browser), owner only, CSRF | Settings setup dialog |
 | `POST /api/computer-use/invoke` | loopback + `X-Internal-Secret` | the stdio shim ONLY |
 | `POST /api/computer-use/frame` | loopback + `X-Internal-Secret` | this gateway's own capture thread ONLY |
 
-`invoke` is in `server._STRICT_INTERNAL_API_PATHS` — no cookie fall-through, and
-non-loopback is denied outright. It is the entry point to accessibility reads and
-input synthesis, so it is the one route where a cookie fall-through would be a
-genuinely new attack path rather than a convenience. It is registered in
+`invoke` is in `server._STRICT_INTERNAL_API_PATHS`, and non-loopback is denied
+outright. A loopback request with no `X-Internal-Secret` falls through to cookie
+auth, where a dashboard session must be the owner's or a teammate's
+(`require_owner_dashboard_request`; any other session gets 403 `owner_only`) and
+an app token stays under its own scope (`token_auth.token_auth_middleware`). It is
+the entry point to accessibility reads and input synthesis. It is registered in
 `_register_mcp_routes` so the headless `--slack-only` server exposes it too (kiro-cli
 spawns the shim on both entrypoints). The config pair is deliberately NOT in that
 set: it is browser-called, like the browser-config pair.
@@ -638,12 +652,8 @@ notification push; the two machine routes are covered instead by their
 `request["internal_auth"]` assertion, which an app token can never satisfy.
 
 **There is no `409` and no `read_only` field**, because there is no ceiling: no
-`computer_use*` row exists in `SCOPE_CATALOG`. An earlier revision of this spec (and
-of the handler's own docstring and a 16-line comment) described a `409` for a widening
-request under a forbidding ceiling and a `forbidden`-only `read_only` the panel would
-key `disabled` on. Both belonged to the governance model that was removed by product
-decision, and the prose outlived the code — there is no `status=409` in the module at
-all. Do not re-document either without re-implementing it.
+`computer_use*` row exists in `SCOPE_CATALOG`, and there is no `status=409` in the
+module at all. Do not document either without implementing it.
 
 On `PUT`, a corrupt keystone or `config.json` is `500` and is left byte-identical
 rather than clobbered (`StateCorruptError`, the `ConfigCorruptError` precedent). Every mutation
@@ -795,6 +805,15 @@ then verifies what came back:
    `C:\Program Files` → "Access is denied"), which is what makes the prefix test
    meaningful in both directions.
 
+   The refusal names the half that failed (`_protection_refusal`). Only a target
+   outside every root, or one whose path cannot be resolved, is told it is outside the
+   protected install directories. One inside a root whose directory this user can
+   write, or whose file this user can replace, or where either could not be verified,
+   names that directory or file instead, as the macOS refusal does. A gateway running
+   with administrator rights can write every root, so every application inside one gets
+   the second text there, where the first would send the user after a reinstall that
+   cannot help.
+
    **The root LIST is read from `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion`, never
    from `os.environ`**, and that is the single most load-bearing line in the module. An
    earlier draft read `%ProgramFiles%`, which is an ordinary environment variable — so
@@ -880,7 +899,7 @@ place. A target has to fail both questions to be trusted:
 immediate parent.** Write access to any single level is enough to substitute the code that
 runs: an agent owning an intermediate `C:\Program Files\Vendor` renames its `App` child aside
 and recreates it with its own binary inside, and a parent-only probe then reports the leaf it
-just created as unwritable. `_any_directory_is_writable` walks from the executable's directory
+just created as unwritable. `_first_writable_directory` walks from the executable's directory
 up to and including the root and stops there — everything above is off the caller's path by
 construction, since the prefix test already placed the target inside it. `launch_macos`'
 `_writable_component` does the same for a bundle's four levels (three under a stock
@@ -952,6 +971,15 @@ work from a subsequent keystroke, so launching one and then using
 `computer_type_text` would reach a shell with none of the command-deny floor.
 
 ### A launch is confirmed by finding the WINDOW
+
+On the upstream driver both window lookups in `run_launch` (already running, and
+the post-spawn wait) go through `find_launched`, which matches the RESOLVED
+identity the policy just cleared (`LaunchIdentity.key`: the vetted program's
+basename on Linux, also compared with the process's `/proc/<pid>/exe`; the
+executable on Windows; the bundle id on macOS), never the display name. A
+window of another app whose name or title equals "Calculator" is not taken for
+the launched one; a key-less identity matches nothing. The native drivers keep
+their own lookup.
 
 `backend.await_launched_window` polls the on-screen window list; it does **not** read
 the spawned process's exit status. That is not defensiveness — a launcher exits
@@ -1314,7 +1342,9 @@ answers "where is this app's caret", including for a background app. Identity is
 compared with `CFEqual`, never pointer equality: `AXFocusedUIElement` is a
 Copy-Rule read returning a fresh reference to a node the walk reaches under a
 different one, so an address comparison would answer "not focused" for every element
-and the marker would silently never appear.
+and the marker would silently never appear. The selection is flattened and clipped
+to `text_limit` with `render._clip` when it is read, so `Snapshot.selected_text`
+never holds more than the caller asked for, whoever consumes it.
 
 **Alternate child collections** (`AXRows`, `AXVisibleChildren`, merged with
 `AXChildren`). `AXChildren` alone is not the whole tree: a table, outline or list
@@ -1490,7 +1520,7 @@ type-check `CFGetTypeID(v)` against `CFStringGetTypeID()`/`CFArrayGetTypeID()`
 **before** using a value — a wrong-type read is another segfault, not an
 exception.
 
-**2. Electron/Chromium apps need an explicit opt-in.** Chrome returned
+**2. Electron apps need an explicit opt-in.** A cold-started Chrome once returned
 `kAXErrorCannotComplete = -25204` for every attribute read. Setting
 `AXManualAccessibility = kCFBooleanTrue` on the app element and waiting ~2s
 unlocked **1431 nodes in 0.07s**. Without this, Slack, VS Code, Obsidian and
@@ -1500,10 +1530,32 @@ create the app element, immediately
 mandatory, because ctypes releases the GIL around the C call and a genuinely hung
 target app would otherwise park the worker thread indefinitely — read
 `AXWindows`, and on `-25204` set the opt-in, poll for up to
-`ELECTRON_OPT_IN_WAIT_SECS` in 0.25s steps, retry **once**, then raise naming the
+`ELECTRON_OPT_IN_WAIT_SECS` in 0.25s steps, retry **once** (the largest walk is kept,
+but a secure field that any walk saw still sets `has_secure`), then raise naming the
 raw AX code so a support thread is diagnosable. The first `computer_get_state`
 on an Electron app is inherently slow; the skill says so, so a model does not
 read it as a hang.
+
+Chromium browsers need a second attribute. On macOS 14+ a client that just reads
+from Chrome gets the browser's tabs, toolbar and bookmarks with no page in the tree.
+That window is far above the stub threshold, so the `AXManualAccessibility` retry
+never runs. Chrome's own `accessibilitySetValue:forAttribute:` handles
+`AXEnhancedUserInterface`, so for a bundle id in `CHROMIUM_BROWSER_BUNDLE_IDS` a
+walk with no `AXWebArea` sets `AXEnhancedUserInterface`, waits out Chrome's 2s
+debounce, and re-walks for up to `CHROMIUM_OPT_IN_WAIT_SECS`. If the page never
+appears, the browser-UI walk stands. Once the write is accepted or a page appears,
+the opt-in never runs again for that browser process (pid plus start time), so a window that has no page (Task
+Manager, picture-in-picture) does not pay the wait on every snapshot and every
+pre-action fingerprint walk. A refused write that shows no page is retried after
+`CHROMIUM_OPT_IN_RETRY_SECS`, and a walk cut short by its time budget does not trigger
+the opt-in. Chrome keeps the mode on until the attribute is set back
+to false or VoiceOver toggles, so only the first snapshot after an accepted opt-in
+pays the wait; after a VoiceOver toggle the page stays out until the browser restarts.
+Nothing sets it back to false: once opted in, that Chrome process stays in enhanced
+accessibility mode for the rest of its life, as it would with a screen reader running.
+The cost is Chrome's, not Computer Use's: every renderer in that process builds and
+updates its accessibility tree on each page change, which uses more CPU and memory
+and can slow heavy pages, until the browser quits.
 
 **3. `pgrep` is the wrong way to resolve an app to a pid.**
 `pgrep -n "Google Chrome"` returned 47492 — a short-lived helper that vanished
@@ -1575,41 +1627,74 @@ redaction that missed would be worse than none.
 
 **Every walk cutoff sets a flag, and the capture gate treats "unknown" as
 "present".** `MAX_CHILDREN_PER_NODE = 512` bounds one pathological container (a
-table with 100k rows) before the global node budget notices — but it used to drop
-the tail *silently*, so `saw_secure` reflected only the first 512 children while
-`truncated` stayed False. The walk then reported itself complete and non-secure and
-`capture_snapshot_image` had nothing to refuse on, leaving a password field as child
-513 with the whole window's pixels capturable (reviewer finding). A capped read now
-sets `truncated`, which already means "there is more of this tree than you were
+table with 100k rows) before the global node budget notices. Dropping the tail
+silently would leave `saw_secure` reflecting only the first 512 children with
+`truncated` False, so `capture_snapshot_image` would have nothing to refuse on and a
+password field at child 513 would leave the whole window's pixels capturable. A
+capped read therefore sets `truncated`, which already means "there is more of this tree than you were
 shown". Detected as `len(children) >= limit` rather than by re-reading the array for
 a real count (that would reintroduce the cost the cap exists to avoid), so a node
 with exactly the cap many children is treated as truncated too — a false positive
 costs one suppressed screenshot, a false negative is the disclosure.
 
 **And that suppression ANNOUNCES itself** (`TRUNCATED_WINDOW_NOTE`, emitted by
-`render._render_image_note`). It did not: the renderer special-cased only
-`has_secure` and returned `""` for every other empty `image_path`, so a truncated
-walk produced no image and no reason. Truncation is the NORMAL state for a
-Chromium/Electron window at the shipped 1200-node default (Chrome measured 1475
-nodes), so `screenshot: true` on Chrome, Slack or VS Code silently returned nothing
-— the retry loop `SECURE_WINDOW_NOTE` and `OBS_SUPPRESSED_NOTE` exist to prevent.
+`render._render_image_note`). Truncation is the NORMAL state for a Chromium/Electron
+window at the shipped 1200-node default (Chrome measured 1475 nodes), so without the
+note `screenshot: true` on Chrome, Slack or VS Code would silently return nothing —
+the retry loop `SECURE_WINDOW_NOTE` and `OBS_SUPPRESSED_NOTE` exist to prevent.
 The note names the remedy (raise `max_tree_nodes` / `max_tree_depth`), because
 unlike the secure case this one is fixable by the caller, and it is checked AFTER
 `has_secure` so a window that is both keeps the more specific reason. The shipped
-`FakeComputerUseBackend` mirrors the refusal too — it previously attached pixels to
-a truncated walk, so deleting the production branch left the suite green.
+`FakeComputerUseBackend` mirrors the refusal too, so deleting the production branch
+turns the suite red.
 
 **It fires only when an image was actually REQUESTED** (`walk_budget.want_image`;
 `None` — an unstamped, backend-built snapshot — still announces, since there the
 request is unknown and a spurious note is cheaper than a silent omission). Without
-that condition the fix inverts into the same defect: every mutating action's refresh
+that condition the note inverts into the same defect: every mutating action's refresh
 walk forces `want_image=False` by design, so a successful click on a browser window
-came back announcing the suppression of an image nobody asked for and telling the
+would come back announcing the suppression of an image nobody asked for and telling the
 model to "re-run with a higher `max_tree_nodes`" — an argument mutating tools do not
-accept (reviewer finding on the first version of this fix). Both directions are
+accept. Both directions are
 pinned by `test_computer_use_snapshot.py::TestASuppressedScreenshotAlwaysSaysSoWhy`,
 including one case through the real `dispatch_tool` path, because neither is visible
 to a `render_tree` unit test on its own.
+
+**A capture that RAN and attached nothing says why too** (`Snapshot.image_omitted`,
+read by `render._render_image_note`). The two notes above are refusals decided before
+any capture. After them a capture can still attach nothing: on Windows the blank-frame
+gate in `_capture_window_bitmap` drops a `PrintWindow` frame that drew no distinct pixels
+(a swapchain window such as WindowsTerminal; the gate raises `BlankFrame` so the caller
+can tell the drop from a failed GDI call, which returns `None`) and a minimized window is
+refused up front; wherever a backend captures, a native call, the encoder or the spool can fail
+(`capture_macos`'s empty-encode and failed-persist exits, the driver-runtime backend's
+missing or unconvertible PNG, `service._persist_image`'s spool failure). A snapshot
+returned unchanged from any of them renders as the tree, no screenshot and no reason —
+the retry loop again. The exits that know why stamp a specific `OMITTED_*` code
+(`OMITTED_BLANK_FRAME`, `OMITTED_MINIMIZED`, `OMITTED_CAPTURE_FAILED`) on the snapshot
+they return, and `service.snapshot` fills in `OMITTED_CAPTURE_FAILED` at the seam every
+backend passes when a requested, permitted capture arrives with no image and no code,
+so a backend that stamps nothing cannot produce the silent shape for a permitted
+capture (a frame withheld for `WITHHELD_NO_WINDOW` is still unannounced). The renderer
+maps
+the code through
+`IMAGE_OMITTED_NOTES` to `BLANK_FRAME_NOTE`, `MINIMIZED_WINDOW_NOTE` or
+`CAPTURE_FAILED_NOTE` where the other notes go. The field carries a code and never the
+text: the note is appended after the redaction pass, so every line that can appear there
+must be one `render` owns, and an unrecognised code falls back to the generic failure
+note rather than to silence or to the stamped string. The note appears after the secure
+and truncated notes (which keep precedence, so each note's "the tree above is complete"
+holds by construction), only when the walk requested an image, and only when no image is
+attached. The blank-frame note states only what the gate measured, not a diagnosis: a
+uniform frame is what a swapchain surface produces, and also what an unprobed minimized
+window or an empty window produces. The notes carry no path and no pixel data, and there
+is still no `BitBlt` fallback. Pinned by
+`test_computer_use_snapshot.py::TestADroppedCaptureSaysWhy` (render, including the
+unknown-code fallback), `test_computer_use_capture_windows.py::TestCaptureSnapshotImageEndToEnd`
+(each Windows exit), the degradation cases in `test_computer_use_capture.py` (macOS),
+`TestScreenshotSpoolNamesAreUnique::test_a_spool_failure_still_degrades_to_a_tree_only_result`
+(the spool) and `test_computer_use_floors.py::TestCaptureFloor` (the seam stamp, a
+backend's own code kept, and no stamp for an unwanted or withheld image).
 
 **Every refusal is audited, including exits before the audit-only gate.** There are
 two audited exits and no third: `_refusal` handles failures that can quote the
@@ -1630,6 +1715,18 @@ refusal above exists to protect (reviewer finding). `type_text` and `press_key` 
 return a failed `DriverResult` naming what did *not* happen ("the keystrokes were
 NOT sent"), because a model told only "focus failed" would assume the input landed
 and go verify a change that never occurred.
+
+**A Cmd shortcut to a background app is sent with a caveat on macOS.** macOS hands a
+Cmd shortcut to the frontmost app's menu bar and key window, so one posted to a
+background app can do nothing while a bare "sent" reads as success. Measured: Cmd+A
+posted to a background TextEdit left the selection unchanged, pressing Edit > Select
+All through `AXPress` did nothing either, and the same Cmd+A selected all the text
+once TextEdit was frontmost. Other apps and shortcuts were not measured, and the key
+goes to the target app's pid either way, so it is never delivered to the wrong app.
+So the macOS driver still posts the key, then reads the app's `AXFrontmost` for any
+key carrying the Cmd modifier and, when it is not `true` (an unreadable value counts
+as background), keeps `ok=True` but says macOS may have ignored it and names the
+element routes. Plain keys get no caveat.
 
 ### Threading
 
@@ -1872,7 +1969,7 @@ that actually talks to AppKit.
 These are the protections that survive the governance removal, and they survive
 BECAUSE they were never governance keys. Each is unconditional code — no policy
 file, no profile, no toggle — which is exactly why removing the ceiling did not
-touch them. They sit with `_SENSITIVE_HOME_DIRS` and the AKIA redaction:
+touch them. They sit with `_SENSITIVE_HOME_DIRS` and the credential redaction:
 
 - **Secure-field value redaction** — `render` emits `<secure>`; the value bytes
   are never rendered, not truncated, not masked-with-a-hint.
@@ -1910,14 +2007,108 @@ values.**
 
 | Platform | State |
 |---|---|
-| macOS | Supported. ApplicationServices AX + CoreGraphics + ImageIO via ctypes. |
-| Windows | **Full tool set.** UIAutomationCore over raw ctypes COM (no `comtypes`) + `PrintWindow`/GDI+. Element-addressed actions go through UIA control patterns and move neither the pointer nor focus; the pointer and keyboard routes exist but are opt-in by name, because Windows has no per-process input delivery. See [The Windows driver](#the-windows-driver). |
-| Linux | `LinuxBackend(UnsupportedBackend)` — typed refusal. The plan is AT-SPI over D-Bus; Wayland has no unprivileged window capture (it needs xdg-desktop-portal), so a first cut may be tree-only, which `SnapshotRequest.want_image` already accommodates. |
+| macOS | Supported. ApplicationServices AX + CoreGraphics + ImageIO via ctypes. The upstream driver is not offered on macOS yet: `driver: upstream` there selects an `UnsupportedBackend` (`backend.MACOS_UPSTREAM_REASON`) and setup reports `unsupported`; `auto` and `native` are the native driver. |
+| Windows | **Full tool set.** UIAutomationCore over raw ctypes COM (no `comtypes`) + `PrintWindow`/GDI+. Element-addressed actions go through UIA control patterns and move neither the pointer nor focus; the pointer and keyboard routes exist but are opt-in by name, because Windows has no per-process input delivery. See [The Windows driver](#the-windows-driver). `auto` stays on this driver even with the upstream one installed; only `driver: upstream` in the owner-only `computer_use.json` selects the upstream driver ([The upstream driver](#the-upstream-driver)), which delivers in the background only and refuses `global`. |
+| Linux | **Upstream driver** (`driver_runtime.backend.CuaBackend`, see [The upstream driver](#the-upstream-driver)). X11, or apps under XWayland on a Wayland desktop; a Wayland session with no X server refuses. Element actions run over AT-SPI in the background; raw background keys and coordinate gestures need a writable `/dev/uinput`, otherwise they refuse with `background_unavailable`; `global` is refused, so nothing has a foreground path. `LinuxBackend(UnsupportedBackend)` remains only for `driver: native`. |
 
 Every unimplemented path **refuses rather than raises**, mirroring how
 `dashboard/handlers/terminal.py` handles the Windows PTY, and names what is
 missing so a user learns something and a maintainer finds the next step. When
 `supported` is false the Settings panel renders the reason and no toggle.
+
+### The upstream driver
+
+`computer_use/driver_runtime/` runs the open-source `cua-driver` (MIT, Cua AI, Inc.)
+behind the same seam. No upstream code ships in the wheel.
+
+- **Pin** (`pin.py`): one release (`0.47.8`), and for each (os, arch) the archive
+  name, byte size, archive sha256 and the sha256 of the driver binary inside it.
+  Linux and Windows use the `-binary` archives; there is no macOS entry.
+- **Install** (`install.py`), from the setup action only: HTTPS download whose
+  redirects must stay HTTPS, a streaming size cap, size and sha256 checked before
+  extraction, extraction that refuses absolute paths, `..`, devices, zip symlinks and
+  links leaving the tree, the extracted binary checked against its pinned hash, then
+  `--version`. Atomic rename into `<data-home>/computer-use/driver/<version>/`,
+  read-only, record written last. Every start re-hashes the binary against the PIN
+  (not the record) before executing it. Upstream's own installers, `update`,
+  `connect`, `mcp-config`, `skills`, `autostart` and install telemetry never run.
+- **Environment** (`env.py`): built from an allowlist (display, session bus, locale,
+  Windows system dirs, toolkit a11y switches). Telemetry and the update check are
+  forced off, the permission mode is pinned to `standard`, and both upstream homes
+  point at `<data-home>/computer-use/home`.
+- **Supervisor** (`supervisor.py`): one `cua-driver mcp` stdio child per gateway, a
+  closed allowlist of 13 upstream tools (network, installer, script, browser,
+  clipboard, recording and launch tools are unreachable), one call at a time, a
+  per-call deadline that kills the process group on a stall, capped-backoff restart
+  with `initialize` + `tools/list`, a crash-loop latch, and **no replay** of a call
+  whose outcome is unknown (only pure reads retry once). No pid is ever killed by
+  number: a gateway that dies closes the child's stdin and `mcp` exits on EOF;
+  `driver_runtime/lifecycle.py` stops the child on cleanup and before an in-place
+  restart.
+- **Backend** (`backend.py`): element tokens kept per window for the latest walk and
+  scoped to the driver generation; coordinate gestures are grounded in a screenshot
+  read and converted to window-local pixels; every gesture is sent with
+  `delivery_mode: "background"`. `global` is refused for a click and a drag before
+  any capture or driver call (`ERR_GLOBAL_POINT`): the driver's foreground route
+  injects at the SCREEN point, an always-on-top window there (Kiro Crew's own
+  included) takes the input, and nothing this backend reads proves which window is
+  on top, as the native drivers' topmost-owner check does. The refusal names
+  `element_index` or the default `click_method`. `sky_click` is refused by name;
+  `background_unavailable` → a typed refusal naming `element_index` for a coordinate
+  click (a drag and an element action have no alternative); an effect other
+  than `confirmed` is reported as unverified and `none` as not done. Launch uses Kiro
+  Crew's own catalogs through `run_launch` (Linux: `driver_runtime/linux_apps.py`,
+  root-owned `.desktop` entries in system directories only), never upstream's
+  `launch_app`.
+- **Secure fields**: Linux `password text`, or a text entry offering no copy/cut
+  action (a GTK 4 password entry reports a plain `text box`); Windows treats every `Edit` as secure unless Kiro Crew's own
+  UIA walk proves the window has no password field, because the upstream tree does
+  not carry `IsPassword`. The driver is sent no depth cap, because it reports a
+  depth-capped walk as complete; `max_tree_depth` is applied to the report, and any
+  element below it marks the walk as cut off (a secure one also counts as a secure
+  field), so the window is not captured.
+- **Blocked at launch**: a driver the system kills or refuses as it starts (a
+  signal on POSIX, the access-denied and blocked-by-policy codes on Windows; first
+  seen with endpoint security software) raises `install.DriverBlocked`, reported as
+  itself (`install_failed`, or `temporarily_unavailable` on a later start), and
+  latched in the supervisor's memory with no automatic retry until an explicit
+  restart (Restart driver, Reset setup, a new install, or a gateway restart): one
+  attempt per gateway life. Nothing about the block is persisted for driver
+  selection; Windows `auto` never selects the upstream driver, so a block cannot
+  take Computer Use away from it. So after a gateway restart a launch-blocked
+  `upstream` driver reads `ready` until its first call meets the block and
+  latches it again; that call is refused with the named reason, so the gap fails
+  closed. An install's failure or block is reported from memory for the gateway's
+  life: after a gateway restart setup reads Install again, and one owner click
+  re-runs the install and shows the reason again (on Windows, with **Use the
+  built-in driver** when the block recurs). Kiro Crew never tries to get around
+  the block.
+- **macOS**: the upstream driver is not offered on macOS yet. The work that ran it
+  there (an `/Applications` app copy and a fenced per-user daemon) was split out of
+  this change by the owner's decision and lives on the branch
+  `feat/computer-use-upstream-driver-macos-preview`.
+- **Install dir protection**: `<data-home>/computer-use/` is a READONLY crew-home
+  leaf and a protected path, like the keystone and the Browser Harness prefix, so a
+  sandboxed process cannot replace the driver, rewrite its record or edit setup
+  progress.
+- **Selection** (`backend.select_default_backend`): the keystone's `driver` key
+  (`auto` / `native` / `upstream`). Linux `auto` is upstream; Windows `auto` and
+  `native` are the native driver, and only `upstream` (set in the owner-only
+  `computer_use.json`) selects the open-source driver there; macOS `auto` and
+  `native` are the native driver, and macOS `upstream` is refused with a plain
+  reason. A changed `driver` takes effect on the next call, without a restart:
+  `get_shared_backend` drops a backend built for an earlier choice as
+  `reset_shared_backend` does (which also stops the upstream driver's child when
+  the dropped backend ran it), and keeps the one it has while the keystone cannot
+  be read.
+
+The floors that used to live in driver files now run in `computer_use/floors.py`
+from `service.py` for every backend: screenshot suppression (secure element,
+truncated walk, unknown window), secure values dropped, the live-view frame emitted
+once after the spool, pointer confinement to the window bounds (fail closed when
+unknown; native drivers keep their own hit test via `confines_points_natively`),
+keystrokes only to an addressed element, the self-window title preference and
+name-only launch queries.
 
 ### The Windows driver
 
@@ -2303,19 +2494,25 @@ return-code check catches. Two interfaces here did exactly that:
   slot is 3, anchored by slot 8 returning `20.13` (a ViewSize FRACTION, so not a
   percent) and slot 10 returning `1` for `VerticallyScrollable` (a `VARIANT_BOOL`,
   so not a double).
-- `LegacyIAccessiblePattern.DoDefaultAction` at slot 4 is `Select`. The correct slot
-  is 3, anchored by `get_CurrentRole` (slot 10) returning `ROLE_SYSTEM_PUSHBUTTON`
-  on a real Button and `get_CurrentDefaultAction` (slot 15) returning `'Press'` on
-  the same element.
+- `LegacyIAccessiblePattern.DoDefaultAction` at slot 3 is `Select`, which needs a
+  `SELFLAG` argument the call never passes, so it answers `E_INVALIDARG` and presses
+  nothing. The correct slot is 4: the interface's order is `Select` (3),
+  `DoDefaultAction` (4), `SetValue` (5), then the getters from `get_CurrentChildId`
+  (6). `get_CurrentRole` (slot 10, `ROLE_SYSTEM_PUSHBUTTON` on a real Button) and
+  `get_CurrentDefaultAction` (slot 15, `'Press'`) sit after the action slots, so they
+  anchor the getters only. Measured on a real push button: slot 3 returned
+  `0x80070057` with no click, slot 4 returned `S_OK` and raised `BN_CLICKED`.
 
-`test_computer_use_windows_input.py` pins both as numbers with their anchors, so a
-future edit that "tidies" a slot back to the header's apparent order fails.
+`test_computer_use_windows_input.py` pins both as numbers, and checks every bound
+`LegacyIAccessible` slot against the declared member order.
 
 A minimized window is refused up front with its own reason. It is still `IsWindow`
 and still `IsWindowVisible` (that flag means "not explicitly hidden"), and its rect
 is parked off-screen at `-32000, -32000`, so the capture SUCCEEDS over a uniform
-buffer and the blank-frame gate rejects it with no cause anyone can report. The
-tree is still returned — the UIA tree of a minimized window reads perfectly well.
+buffer and the blank-frame gate would reject it as a blank frame rather than for the
+real cause. The tree is still returned — the UIA tree of a minimized window reads
+perfectly well — and the result carries `MINIMIZED_WINDOW_NOTE` so the model is told
+why there is no image.
 
 The gateway reads the Settings permission rows from a short-lived child,
 `python -m kiro_crew.computer_use.permission_probe`, deliberately NOT an
@@ -2348,6 +2545,107 @@ the title tier the already-running check never fires (the model opens a second c
 the post-launch poll burns its whole timeout reporting "no window appeared" for a window
 that is on screen.
 
+### Setup: the setup document and the first-use dialog
+
+`GET /api/computer-use/setup` returns the setup document; `POST` with
+`{"action": "install" | "verify" | "restart_driver" | "reset" |
+"use_builtin_driver"}` runs one step and returns the document that step
+left behind. The work is `kiro_crew.computer_use.setup`
+(`get_setup_status()`, `run_setup_action(action)`); the handler owns only three
+things:
+
+- **Who.** An app token is refused `403 dashboard_user_required` before anything
+  else (the PUT's order), then a non-owner gets the shared `owner_only` refusal.
+  The POST is a mutating method, so the dashboard CSRF barrier applies to it like
+  every other one; it is not in `CSRF_EXEMPT_EXACT_METHODS`.
+- **How long.** Each call runs on the bounded subprocess pool under a deadline
+  (`STATUS_TIMEOUT_SECS`, `ACTION_TIMEOUT_SECS`). Past an action's deadline the
+  response is the current status (an install that outlasts its 30 s reads
+  `installing`, and the dialog polls from there). A pool thread cannot be
+  cancelled, so the handler keeps the running action in one slot and a second
+  POST while it runs reads status instead of starting another install. A wedged
+  status read becomes `temporarily_unavailable`.
+- **What leaves.** `shape_document` keeps only the documented keys, maps every
+  enumeration outside its vocabulary to a neutral value (an invented `state`
+  becomes `error`), whitespace-collapses and caps every string, and keeps a step
+  as its `id` and `status` only. A raised exception, including a missing setup module, becomes a
+  shaped `error` document whose sentence is the handler's own, never the
+  exception text.
+
+**Failure reasons travel in `problem`, never in `limitations`.** Every state in `setup.FAILURE_STATES`
+(`install_failed`, `temporarily_unavailable`, `unsupported`, `error`) carries
+`problem: {code, message, recoverable}`; every other state carries
+`problem: null`. `code` is one of `setup.PROBLEM_CODES` (the handler allowlists
+the same set and pins it with a parity test), `message` is the specific reason
+(the install error, the check's detail, the driver's last error, the session
+limit that blocks it) or, without one, the state's sentence, and `recoverable`
+is false only where no action here can help (no native driver, no desktop
+driver for this OS, a session the driver cannot use). `user_action` stays the
+next step. `limitations` holds standing platform limits only (no uinput), and a
+session limit that is itself the failure is moved out of it so it is shown once. The card and the dialog render the problem, with
+the next step appended, through `ErrorNotice`; a plain `user_action` line is
+shown only when there is no problem. A launch the system blocked
+(`install_blocked`, `launch_blocked`) shows the localized blocked reason (in the
+dialog under its own heading, "Something on this computer stopped the driver",
+never "The driver is not answering") and, on Windows, a **Use the built-in
+driver** button; macOS `driver: upstream`
+(`unsupported_platform`) shows the same button. The `use_builtin_driver` action
+sets the keystone's `driver` back to `auto` (the built-in driver there) and
+uninstalls nothing; on Linux, where no built-in driver exists, it does nothing.
+
+The setup document carries no grant readings at all: the native macOS driver
+walks `verify`, `ready`, and nothing in the setup read calls `permissions.probe()`
+in the gateway, where a ctypes fault cannot be caught. The Settings card's two
+advisory grant rows, the `responsible_hint` line and the two **Open … Settings**
+buttons read the config payload's `permissions` (the out-of-process probe of
+`GET /api/computer-use/config`), and so does the card's Needs permission badge;
+the panel's config query re-polls that probe every 5 s for at most 3 minutes
+while Accessibility reads `missing`, so a grant made in System Settings shows
+without a reload. `kirocrew computer setup` prints the same document, so it has
+no `permissions` key either; `kirocrew computer doctor` keeps its own report.
+Check again in the dialog re-reads the document (every read re-detects the
+session and the driver), or posts `verify` after a failed desktop check.
+
+None of the actions turns the feature on. The intro's Turn on Computer Use is the existing
+keystone PUT (`{"enabled": true}`), and `ready` is the setup module's verdict,
+which requires both the keystone and a passed verify.
+
+The UI is three pieces under `website/src/pages/settings/`:
+
+- `computerUseSetup.ts`, pure: `viewFor(doc)` maps every contract state to one
+  view (Session 0 and a missing desktop on macOS, Windows or Linux, both reported
+  as `temporarily_unavailable`, get their own views rather than "The driver is not
+  answering"; on macOS the no-desktop view has no body of its own and the problem
+  notice carries the backend's reason; `unsupported` always reads as unsupported),
+  `readinessFor(doc, permissions)` derives the card's badge, `stepsFor` falls back to the platform's
+  walk (macOS: verify, ready, with no install step; Windows and Linux: install,
+  session, verify, ready, never a permission step),
+  `setupPollInterval` / `waitExpired` bound every wait, and
+  `openSystemSettings` is the only opener of the two panes (used by the card).
+- `ComputerUseSetupDialog.tsx`: the progressive dialog. Progress is the server's
+  document, so closing it loses nothing and reopening lands on the same step.
+  Rules, each pinned in `ComputerUseSetupDialog.test.tsx`: a moving state
+  (`installing`, `validating`) polls every 2 s for at most 2 minutes (5 for
+  install), then shows "taking longer than expected" with Check again, so no
+  spinner runs forever; the Ready view renders only for `state == "ready"`.
+  Focus moves to the new
+  view's heading on every view change, and the step rail marks the current step
+  with `aria-current="step"`.
+- `ComputerUseSetupStatus.tsx`: the Settings card. Readiness, OS support, driver,
+  the two permissions (macOS, from the config payload's `permissions` prop), the
+  desktop session (Windows, Linux), the backend's limitations, one primary action
+  (Set up / Continue setup, none while the page is locked by policy, where every
+  setup step is refused), Restart driver, and a folded diagnostics list of wire
+  values.
+
+The chat entry point is `pages/chat/ComputerUseSetupLink.tsx`: a finished
+`computer_*` row (identified by the trusted `mcp_server` / `tool_name` fields,
+never the title) whose output starts with `Error:` and names
+`Settings -> Computer Use` gets a Set up Computer Use button that routes to
+`/settings/computer-use?setup=1`; the panel opens the dialog for that parameter
+once and drops it with a replace navigation. A backend refusal that setup can
+clear therefore has to name that page, as `REFUSAL_DISABLED` does.
+
 ### Permission probes are ADVISORY, never a gate
 
 `AXIsProcessTrusted()` + `CGPreflightScreenCaptureAccess()` only. Never
@@ -2364,12 +2662,12 @@ permanently broke the reference bundle's Accessibility 3/3 times — so
 
 ### The grant shortcuts MUST use `window.open`, not `location.href`
 
-Each non-granted permission row offers an **Open System Settings** button that
+Each missing macOS grant row on the Settings card offers an **Open … Settings** button that
 targets a macOS System Settings deep link (`SETTINGS_URL_*` in `permissions.py`;
 the frontend mirrors the two constants). It must be handed off with
-`window.open(pane, '_blank', 'noopener,noreferrer')` —
-`openSystemSettings()` in `ComputerUsePanel.tsx` — never by assigning
-`window.location.href`.
+`window.open(pane, '_blank', 'noopener,noreferrer')`, through
+`openSystemSettings()` in `pages/settings/computerUseSetup.ts`, never by
+assigning `window.location.href`.
 
 The reason is CSP, and it is invisible in a browser tab: the dashboard renders
 inside an **instance `<iframe>`** (`InstancesViewport`), and a *frame* navigation
@@ -2407,8 +2705,8 @@ class: the verdict is computed from `new URL(...)` (WHATWG lowercases the scheme
 strips tabs/newlines inside it, resolves `..`) while the **raw** string is what
 `shell.openExternal` re-parses with NSURL/CFURL; requiring raw equality means the
 validated and forwarded values cannot diverge. Because it is exact-match, the
-constant must stay byte-identical to `permissions.py` and the panel's `PANE_*`
-mirrors — `external-scheme.test.js` reads both real files and asserts agreement,
+constant must stay byte-identical to `permissions.py` and the `PANE_URL`
+mirror in `computerUseSetup.ts` — `external-scheme.test.js` reads both real files and asserts agreement,
 since a drift is a silent dead button.
 
 `file:` is excluded by construction (handing an arbitrary local path to the OS is
@@ -2434,9 +2732,17 @@ never appear in the external allowlist, so `blob:` can never reach
 asserting that every pre-existing URL shape keeps its old verdict and that the
 System Settings deep link is the *only* changed one.
 
-Both halves are pinned by tests (`ComputerUsePanel.test.tsx`,
+Both halves are pinned by tests (`ComputerUseSetupDialog.test.tsx`,
 `electron/test/external-scheme.test.js`) because the failure mode is a silent
 dead button that only reproduces in a packaged build.
+
+The window the handler creates for such a same-origin `blob:` loads it through
+the dashboard's navigation guard (`createNavigationGuard`, attached on `did-create-window` in
+`window-lifecycle.js`), which admits only `http:` and `https:`. So a window
+opened on a `blob:` URL gets the guard with `allowOwnBlob`, which also admits a
+`blob:` the app origin minted; every other window, the dashboard's own
+included, refuses every `blob:` navigation. `window-lifecycle.test.js` pins
+both.
 
 Editor links that name a file get a fourth verdict, `confirm`:
 `vscode://file/<path>`, `vscode://file/<drive>:/<path>` (a Windows drive letter,
@@ -2445,8 +2751,12 @@ local files only) and `vscode://vscode-remote/ssh-remote+<host>/<path>`
 native dialog with the full URL and hands it to the OS only if the user picks
 Open, one dialog at a time. Its "Don't ask again" box skips the dialog for
 later links to the same editor and machine (one SSH host, or local files) until
-the app quits; the choice is held in memory only. `isEditorLink` checks the raw string, requires the
-host to pass `HOSTNAME_RE`, and refuses a `..` segment after decoding. Every
+the app quits; the choice is held in memory only. A local link whose decoded
+path starts with two slashes and has no drive letter
+(`vscode://file//<host>/<share>/<path>`) names a share on another machine, so it
+is remembered for that one path and no other choice covers it. `isEditorLink`
+checks the raw string, requires the host to pass `HOSTNAME_RE`, and refuses a
+`..` segment after decoding. Every
 other editor URL, such as an extension URI handler
 (`vscode://<extension-id>/…`), stays `block`.
 
@@ -2462,7 +2772,7 @@ subparsers (the parent CLI forwards `REMAINDER`). Full command reference in
 |---|---|---|
 | `doctor [--json]` | platform support + enable state + the advisory TCC probe, and with the feature on, whether the configured chat backend loads the tools | no: it *reports* the enable, and returns no desktop content |
 | `apps` | the on-screen application list | **yes** — see below |
-| `call <tool> [k=v …]` / `call --calls '[…]'` | run one tool, or a sequence in ONE process | **yes**, and everything else too |
+| `call <tool> [k=v …]` / `call --calls '[…]'` / `call --calls-file <path>` | run one tool, or a sequence in ONE process | **yes**, and everything else too |
 
 `apps` is gated, and used not to be. The original reasoning — "this is the operator
 running a diagnostic in their own terminal, and the enable exists to stop the
@@ -2523,7 +2833,9 @@ relative to the `computer_get_state` that produced them, and that mapping lives 
 a per-process `SnapshotIndex` with a 90s TTL. Two separate `kirocrew computer call`
 invocations therefore cannot share indices at all — the second refuses with "no
 state for …". `--calls '[{"tool": …, "args": {…}}, …]'` exists so a
-snapshot-then-act sequence is reproducible from one command line. It runs
+snapshot-then-act sequence is reproducible from one command line;
+`--calls-file <path>` (`-` for standard input) reads the same array from a file, for
+a Windows shell that strips the JSON's inner quotes. It runs
 sequentially and does **not** abort at the first error: a reproduction is more
 useful whole, since "step 2 was refused and step 3 then hit a stale index" is the
 actual story. `--json` emits `[{tool, text}, …]`; the exit code is non-zero if any
@@ -2568,9 +2880,14 @@ The lock matters because the rebuild READS the keystone and WRITES the spec. Out
 it, two overlapping PUTs interleave: an enable's slower rebuild can land its spec
 *after* a later disable's, leaving a spec that mounts — and therefore spawns — the
 server the keystone now forbids. Holding `_get_config_lock()` makes read-decide-write
-atomic against every keystone writer, so whichever rebuild finishes last is the one
-that read the final state. It is a plain reacquisition: the write block has already
-exited its own, and `rebuild_agent_config` never takes this lock.
+atomic against every keystone writer in the gateway, so whichever rebuild finishes last
+is the one that read the final state. It is a plain reacquisition: the write block has
+already exited its own, and `rebuild_agent_config` never takes this lock.
+`kirocrew config pending` writes the keystone from another process and asks for a
+restart instead of rebuilding. The PUT's write (`_write_state`) refuses a pending
+keystone before it reads it, so it cannot publish a stale copy over that command's
+Apply; what remains is the window `refuse_save_if_pending` documents, an outside edit
+and its Apply both landing inside one save.
 
 App agents are rewritten in the same step, after the host rebuild and before the
 reset. An app agent that references `@kirocrew-computer` gets the entry in its
@@ -2632,28 +2949,41 @@ ONLY one, and the consequences should be stated rather than discovered:
   the app identity is Chrome's or Safari's and a bundle/name rule cannot fire at all
   (reviewer finding). `DeniedApp.title_substrings` matches the resolved window title,
   as a substring — the tab title takes a badge prefix (`(3) Kiro Crew`) and popouts a
-  `… — Kiro Crew` suffix. And because input is delivered per-PID
+  `… — Kiro Crew` suffix. The main tab shows `dashboard.bot_name` instead once the
+  operator renames the bot, so the same rule also matches that name where the tab puts
+  it: after the ` — ` every catalog's `app.tab_title` places before the product (ending
+  the title or followed by a space), or, on a title with no page label (after the
+  badge), as the whole title or followed by ` - `, ` — ` or ` and `. Not as a bare
+  substring, so "Atlas notes - Notepad" stays drivable under a bot named Atlas. Name
+  and title are compared lowercased, with whitespace collapsed and invisible format
+  characters (the direction marks a right-to-left browser adds) dropped.
+  `load_policy_config` carries the name on `PolicyConfig.bot_name`, and the
+  enumeration layer reads it through the same `enable_state.dashboard_bot_name`. And
+  because input is delivered per-PID
   (`CGEventPostToPid`), `apps_macos.list_apps` prefers a DENIED title over an
   innocuous one when one process owns several windows: a dashboard in a background
   tab must refuse the whole browser, not just that window.
 
   Accepted false positive, stated rather than discovered: any window whose title
   merely contains "kiro crew" is refused — an editor with this repo open, a browser
-  reading this PR. The failure directions are not symmetric. Refusing an unrelated
+  reading its source — and, with a renamed bot, any window titled `… — <bot name>` or
+  holding `— <bot name> `, and, after an optional `(N) ` badge, titled `<bot name>` or
+  starting `<bot name> - `, `<bot name> — ` or `<bot name> and `, and a
+  `computer_launch_app` of an app with that name (the launch probe carries the name as
+  its title). The failure directions are not symmetric. Refusing an unrelated
   window is visible and recoverable (the refusal names the target); failing to refuse
   our own dashboard silently hands the agent its own security settings. A title is
   also the only signal available: the driver reads no page URL, and `AXURL` is not
   bound anywhere in the package;
 * an agent that can write `~/.kiro/agents/*.json` can stop kiro-cli sending
   permission requests, so the interactive prompt is not a guarantee either. That is
-  a pre-existing gap affecting every capability, hardening deferred to its own PR;
+  a gap affecting every capability, not hardened here;
 * **typing into a terminal window reaches a shell without passing the command deny
   floor.** The `BUILTIN_DENIED_RULES` table's rules are matched against a `bash` tool call's
   command string; a `computer_type_text` into Terminal.app is not one, so
-  `security.py` sees none of it. The terminal denylist entry that used to cover this
-  was removed with the rest of the per-app model (it was incomplete by construction —
-  an IDE's embedded terminal never matched it — and it blocked legitimate use on the
-  operator's own machine). The sensitive-text scan still inspects what is typed, but
+  `security.py` sees none of it. There is no per-app terminal denylist entry: one
+  is incomplete by construction (an IDE's embedded terminal never matches it) and
+  blocks legitimate use on the operator's own machine. The sensitive-text scan still inspects what is typed, but
   it is a credential/secret filter, not the command floor. Stated here because it is
   the sharpest edge of the one-opt-in posture.
 
@@ -2674,7 +3004,7 @@ computer use.
   leaked real paths, window titles and bundle ids in live probes, and a document
   path inside an `AXTitle` is not a credential so redaction will not catch it.
   `window_titles`, `file_paths` and `element_values` are **not** separately
-  governable — the `observations` scope was removed, `apply_observation_ceiling` is
+  governable — there is no `observations` scope, `apply_observation_ceiling` is
   a pass-through and `permitted_observation_channels` returns every channel — so
   there is no `computer_use.apps` (or any other) row left to narrow. A deployment
   that needs a real bound on what the tree may disclose should not enable the
@@ -2710,7 +3040,8 @@ computer use.
   its own `tool_kind`, but when it does, the agent can aim the operator's physical
   cursor at anything on screen — including UI the app-scoped path deliberately cannot
   reach. That reach is the point of the path; there is no longer a separate opt-in
-  gating it.
+  gating it. The open-source driver refuses `global` (see
+  [The upstream driver](#the-upstream-driver)).
 - **A drag cannot be verified either, and it is coordinate-only.** No accessibility
   action expresses a sweep between two points, so `click_method: "accessibility"` is
   refused for it rather than approximated.
@@ -2755,7 +3086,17 @@ computer use.
 | `computer_use/capture_windows.py` | `PW_RENDERFULLCONTENT` into a 32bpp DIB sized to what the window renders + GDI+ JPEG encode, with pixel validation because a blank capture reports success. No `BitBlt` fallback: it reads the screen |
 | `computer_use/launch_windows.py` | `computer_launch_app`'s Windows resolver: the `App Paths` catalog (read including the writable hive) verified against protected install roots + a basename match, the shell-target refusal, and the no-arguments spawn |
 | `computer_use/launch_macos.py` | The macOS resolver: `.app` bundles under the conventional roots, handed to `/usr/bin/open -a` (pinned absolute) with no document and no arguments |
-| `computer_use/linux_driver.py` | Typed refusal + the implementation plan |
+| `computer_use/linux_driver.py` | Typed refusal for `driver: native` on Linux |
+| `computer_use/floors.py` | The always-on floors, platform-free, applied by `service.py` to every backend |
+| `computer_use/setup.py` | The setup state machine: `get_setup_status()` / `run_setup_action()` over install, session and the non-destructive check |
+| `computer_use/driver_runtime/pin.py` | The upstream driver pin: version, archive and binary digests per (os, arch) |
+| `computer_use/driver_runtime/install.py` | Download, verify, safe extraction, install record, start-time verification |
+| `computer_use/driver_runtime/env.py` | The driver's allowlisted environment with telemetry and update checks forced off |
+| `computer_use/driver_runtime/supervisor.py` | The one stdio driver child: allowlist, serialization, deadlines, restart, no replay, no orphan (child exits on stdin EOF) |
+| `computer_use/driver_runtime/backend.py` | `CuaBackend`: the `computer_*` verbs on the upstream driver |
+| `computer_use/driver_runtime/session.py` | Desktop session detection (X11, Wayland compositors, Windows Session 0, macOS console) and honest capabilities |
+| `computer_use/driver_runtime/linux_apps.py` | The Linux launch catalog: root-owned system desktop entries only |
+| `computer_use/driver_runtime/lifecycle.py` | Stops the driver child on gateway cleanup and before an in-place restart |
 | `computer_use/macos_skylight.py` | The quarantined private SkyLight ABI behind `click_method: "sky_click"` (a click on a window behind others, without raising it or moving the pointer); the only module allowed to touch undocumented Apple ABI, never reached from `auto`, and reported unavailable (`available()`) when a symbol is missing |
 | `computer_use/macos_ffi.py` | The in-gateway macOS ctypes surface's import path and patch surface (a `_facade_mirror` facade over the four owners below), and key/scroll/mouse event synthesis |
 | `computer_use/macos_ffi_bind.py` | ABI constants, structs, `_FN_SPECS` and the one bind pass, the cached framework handles, type ids and private event source |
@@ -2763,7 +3104,7 @@ computer use.
 | `computer_use/macos_ffi_ax.py` | Accessibility reads, actions and settable writes, with the messaging timeout and the Create Rule |
 | `computer_use/macos_ffi_window.py` | The CoreGraphics window list, `executable_path`, in-process window capture and the JPEG size check |
 | `computer_use/apps_macos.py` | Window-list app enumeration + pid resolution (never `pgrep`). Bundle `Info.plist` reads honour `security.is_sensitive_path`, so a bundle planted under a protected directory resolves to "identity unknown" rather than being opened |
-| `computer_use/snapshot_macos.py` | Iterative AX walk, `AXManualAccessibility` retry, secure detection |
+| `computer_use/snapshot_macos.py` | Iterative AX walk, `AXManualAccessibility` and Chromium `AXEnhancedUserInterface` retries, secure detection |
 | `computer_use/capture_macos.py` | In-process capture + ImageIO encode + `0o700` persistence + ring trim |
 | `computer_use/screencast.py` | Live-view (PiP) relay: `frame_scope`, the three suppressions, `build_frame_payload`, the loopback POST |
 | `computer_use/cursor_motion.py` | Cursor Motion PATH MODEL — pure geometry (Bezier + arc + progress spring), plus `drag_points` for a multi-point drag. No ctypes, no AppKit, no config |
@@ -2776,7 +3117,12 @@ computer use.
 | `mcp_computer.py` | The thin stdio shim (`kirocrew mcp-computer`) |
 | `testing/fake_computer_use.py` | `FakeComputerUseBackend`, shipped in the wheel |
 | `dashboard/handlers/computer_use.py` | `/api/computer-use/{config,invoke,frame}` |
+| `dashboard/handlers/computer_use_setup.py` | `/api/computer-use/setup` (GET, POST): gate, deadline, document shaping |
 | `website/src/pages/settings/ComputerUsePanel.tsx` | Settings → Computer Use |
+| `website/src/pages/settings/ComputerUseSetupStatus.tsx` | the Setup card on that page |
+| `website/src/pages/settings/ComputerUseSetupDialog.tsx` | the first-use setup dialog |
+| `website/src/pages/settings/computerUseSetup.ts` | state → view, step walk, bounded poll, the System Settings opener |
+| `website/src/pages/chat/ComputerUseSetupLink.tsx` | the chat's Set up Computer Use button under a refused call |
 | `website/src/components/ComputerUseLiveView.tsx` | The floating live view (PiP) panel |
 | `website/src/hooks/useComputerUseFrame.ts` | Frame-stream subscription + session-title lookup |
 | `src/kiro_crew/builtin_skills/computer-use/SKILL.md` | The agent-facing workflow. **Bundled**, not in the top-level `skills/` dir: `kirocrew-computer`'s MCP instructions (`mcp_instructions.COMPUTER`) and the agent prompt's closed-gate pointer (`context_assembly/sections.py::computer_use_block`) tell the model to read it by name, so per AGENTS.md it is load-bearing and must reach every pip/DMG install |
