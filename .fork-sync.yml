@@ -1514,6 +1514,46 @@ divergences:
       selected or constructed, grep the fork for subclasses of it and check
       each still reaches upstream's selection.
 
+  - id: emoji-ok-comments-in-frontend-pattern-tables
+    what: |
+      Lines in frontend source that carry an emoji or pictograph glyph take an
+      `emoji-ok: <whose text>` trailing comment because the fork's
+      `scripts/check_emoji_icons.py` gate requires it (upstream has no such
+      gate). `website/src/pages/chat/gatewayNotice.ts`'s LEGACY table carries
+      them on the two rows whose patterns match the gateway's own emoji-led
+      notice text (`model_server_error_fallback`, `agent_switch_blocked_*`).
+      A scanner that reads those rows must skip the comment:
+      `test/test_transient_notice_parity.py`'s LEGACY parser does.
+    why: |
+      The merge took upstream's rows verbatim and the fork gate then failed
+      the tree; the comments are the fork's documented way of saying "this
+      glyph is someone else's text we match, not an icon". Removing them is
+      not an option while the gate exists, and upstream will never add them.
+    pinned_by: "scripts/check_emoji_icons.py (the gate), test/test_transient_notice_parity.py (the parser that skips them)"
+    decided: 2026-12-05
+
+  - id: kirocrew-token-rule-text-quote-inert
+    what: |
+      The fork's hardened `credential-exfil-kirocrew-token` pattern writes its
+      quote characters as hex escapes (`\x22`/`\x27`) instead of literal
+      `"`/`'`. Matching semantics are byte-for-byte identical; the difference
+      exists only so the pattern's own TEXT, quoted in a shell command,
+      produces no quote characters for the shell to misalign on.
+    why: |
+      Upstream's 0.14-0.16 ssh/git-tar self-floor hardened glob-host detection
+      (#34056: a glob verb/host still counts as self). The fork's longer
+      pattern text, echoed as a shell argument, mangles through the broken
+      quoting into fragments the floor reads as a scp-like `host:path` whose
+      glob host can match this machine -- a false denial for merely QUOTING
+      the rule, pinned impossible by
+      `test_rule_does_not_fire_on_its_own_pattern_text`. Pure upstream passes
+      vacuously: its shorter pattern text produces no such fragments. The
+      hex-escaped spelling keeps the fork's hardening intact while making the
+      rule text inert to quote-mangling. NOT a spelling-chase: nothing the
+      rule matches or refuses changed.
+    pinned_by: "test/test_denied_commands_security_stdin.py::TestStdinProgramTextScoping::test_rule_does_not_fire_on_its_own_pattern_text"
+    decided: 2026-12-05
+
 toolchain:
   python: ".venv/bin/python3"
   node: "npm"

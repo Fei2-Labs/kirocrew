@@ -43,7 +43,7 @@
   },
   {
     "id": "credential-exfil-kirocrew-token",
-    "pattern": "(?:\\A|[;&|\\n`]|\\$\\()[\\s\"'(]*(?:[\\w.:+/\\\\-]*[/\\\\])?kiro[-.]?crew(?:\\.\\w+)?\\b[\"']*(?:[^\\S\\n][^;&|#>/*\\n]*)?[^\\S\\n]\\$?[\"']?token\\b",
+    "pattern": "(?:\\A|[;&|\\n`]|\\$\\()[\\s\\x22\\x27(]*(?:[\\w.:+/\\\\-]*[/\\\\])?kiro[-.]?crew(?:\\.\\w+)?\\b[\\x22\\x27]*(?:[^\\S\\n][^;&|#>/*\\n]*)?[^\\S\\n]\\$?[\\x22\\x27]?token\\b",
     "category": "credential-exfil",
     "description": "Blocks the `kirocrew token` CLI, which mints a signed dashboard access token an attacker could use to authenticate to the gateway. Matches the CLI name in command position -- optionally path-qualified, including the hyphenated `kiro-crew` spelling -- followed on the SAME LINE by the token verb, with a gap that admits anything except a command separator, comment, redirect, glob, or path character, covering forms such as `kirocrew --port 6777 pod token`. An identifier that merely contains the name (a rule id, or a product-named file path) is not a mint, and a mention on a different line of a multi-line text no longer matches. The argv floor additionally covers `python -m kiro_crew ... token`, which mints the same token through the interpreter rather than the console script."
   },
