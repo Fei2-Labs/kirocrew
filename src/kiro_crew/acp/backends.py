@@ -613,7 +613,13 @@ _ANTIGRAVITY = BackendDescriptor(
         ".gemini/antigravity-acp/acp_token.json",
         ".gemini/antigravity-acp/acp_business_token.json",
     ),
-    process_markers=("antigravity",),
+    # The binary Crew launches is ``agy_acp_server`` (``.par`` on POSIX,
+    # ``.exe`` on Windows — acp/harness/antigravity.py and
+    # ACP_BACKEND_PROCESS_NAMES share this stem). No process is ever named
+    # "antigravity": that spelling is the product, whose desktop IDE is NOT
+    # Crew's child, and a substring marker on it would recognise the IDE as a
+    # managed agent.
+    process_markers=("agy_acp_server",),
     permission_config_id="",
     permission_config_value="",
     capabilities={

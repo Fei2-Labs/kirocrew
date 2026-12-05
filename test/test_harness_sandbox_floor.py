@@ -191,6 +191,14 @@ def test_a_scratch_cwd_is_judged_by_the_floor_of_the_sessions_own_harness(
 async def test_a_knowledge_worker_on_a_floored_harness_starts_at_the_floored_tier(
     monkeypatch: pytest.MonkeyPatch, floors: dict, expected: str
 ) -> None:
+    """Through the real ``start()``, the path production builds workers on.
+
+    A pool's workers share the one config read ``start`` stores on the pool —
+    deliberate, so a Settings save mid-startup cannot split worker security
+    state (pinned in ``test_llm_pool.py``) — so the floor is exercised where
+    the snapshot is in place, not on a bare ``_create_worker`` that production
+    never runs.
+    """
     from kiro_crew.knowledge import llm_pool
 
     built: list[dict] = []
@@ -202,6 +210,9 @@ async def test_a_knowledge_worker_on_a_floored_harness_starts_at_the_floored_tie
         async def start(self) -> None:
             return None
 
+        async def shutdown(self) -> None:
+            return None
+
     monkeypatch.setattr(
         llm_pool, "_read_config", lambda: {"agent": {"sandbox": "off", "harness_sandbox": floors}}
     )
@@ -210,9 +221,12 @@ async def test_a_knowledge_worker_on_a_floored_harness_starts_at_the_floored_tie
     )
     monkeypatch.setattr(llm_pool, "AcpWorker", _Worker)
 
-    await llm_pool.LLMPool(pool_size=1)._create_worker()
-
-    assert built and built[0]["sandbox_mode"] == expected
+    pool = llm_pool.LLMPool(pool_size=1)
+    await pool.start()
+    try:
+        assert built and built[0]["sandbox_mode"] == expected
+    finally:
+        await pool.shutdown()
 
 
 def _off_config(monkeypatch: pytest.MonkeyPatch, floors: dict) -> KiroCrewConfig:

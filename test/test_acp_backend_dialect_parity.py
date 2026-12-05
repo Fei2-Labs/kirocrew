@@ -29,6 +29,7 @@ from kiro_crew.acp.types import (
     ACP_BACKEND_PI,
     ACP_BACKENDS_ACP_RUNTIME,
     ACP_BACKENDS_KNOWN,
+    ACP_BACKENDS_SESSION_SHARING,
     ACP_BACKENDS_STEER,
     ACP_BACKENDS_STEER_CONCURRENT_PROMPT,
     ACP_BACKENDS_STEERING_REQUEST,
@@ -201,13 +202,16 @@ class TestRuntimeCapabilityGate:
     """AcpRuntime serves the backends routed to it, and refuses the rest.
 
     The gate asks about membership in ACP_BACKENDS_ACP_RUNTIME, NOT about
-    CAP_SESSION_SHARING. Those are different questions and the sets differ on
-    purpose: KAS runs on this runtime while being held out of session sharing
-    until keep-aware teardown lands. Gating on the capability took KAS out
-    entirely — `is_acp_runtime_backend` routed it here and the guard then refused
-    it — so the tests below pin membership, and the KAS case is called out
-    explicitly because a capability-shaped guard passes every other backend and
-    fails only that one.
+    CAP_SESSION_SHARING. Those are different questions: one is the transport a
+    backend is routed to, the other is whether one process may multiplex
+    sessions. They disagree whenever a harness runs on the shared runtime but
+    may not share it — KAS was exactly that case until keep-aware teardown
+    landed upstream and it joined ACP_BACKENDS_SESSION_SHARING. Gating on the
+    capability took KAS out entirely back then — `is_acp_runtime_backend` routed
+    it here and the guard then refused it — so the tests below pin membership,
+    and the source shape is pinned because the two data sources can disagree
+    again the next time a harness is graduated onto the runtime before its
+    teardown is measured.
     """
 
     @pytest.mark.parametrize(
@@ -222,19 +226,29 @@ class TestRuntimeCapabilityGate:
         with pytest.raises(AcpRuntimeError, match="not served by AcpRuntime"):
             await runtime.spawn()
 
-    def test_kas_is_not_refused_despite_lacking_session_sharing(self) -> None:
+    def test_the_spawn_gate_asks_membership_not_a_capability(self) -> None:
         """The regression this gate caused, pinned without side effects.
 
-        KAS is in ACP_BACKENDS_ACP_RUNTIME and NOT in ACP_BACKENDS_SESSION_SHARING,
-        so it is the one backend a capability-shaped guard gets wrong — every other
-        backend gives the same answer either way, which is why this went unnoticed.
-        Asserted by source inspection because exercising spawn() would exec a real
-        process.
+        KAS was in ACP_BACKENDS_ACP_RUNTIME while being held out of
+        ACP_BACKENDS_SESSION_SHARING, so it was the one backend a
+        capability-shaped guard got wrong — every other backend gave the same
+        answer either way, which is why it went unnoticed. Keep-aware teardown
+        has since landed upstream and KAS shares sessions now, so today the set
+        and the capability agree on every backend — but they remain two separate
+        data sources (``test_acp_capability_sets_leaf.py`` pins the sets,
+        ``test_acp_backend_registry.py`` pins their agreement), and the spawn
+        question stays the transport one. Asserted by source inspection because
+        exercising spawn() would exec a real process.
         """
         import inspect
 
         assert ACP_BACKEND_KAS in ACP_BACKENDS_ACP_RUNTIME
-        assert not backends.supports(ACP_BACKEND_KAS, CAP_SESSION_SHARING)
+        # The agreement the guard must NOT rely on: it holds today because KAS
+        # graduated into sharing, and a harness graduated onto the runtime
+        # before its teardown is measured breaks it again.
+        assert backends.supports(ACP_BACKEND_KAS, CAP_SESSION_SHARING) is (
+            ACP_BACKEND_KAS in ACP_BACKENDS_SESSION_SHARING
+        )
 
         source = inspect.getsource(AcpRuntime._spawn_admitted)
         assert (
@@ -244,7 +258,7 @@ class TestRuntimeCapabilityGate:
         # precisely to explain why it is the wrong question.
         assert (
             "supports(" not in source
-        ), "gating spawn on a capability lookup refuses KAS, which is routed here"
+        ), "gating spawn on a capability lookup refuses a backend routed here the moment its sharing capability lags its runtime membership"
 
     @pytest.mark.asyncio
     async def test_gate_refuses_before_touching_the_filesystem(self, tmp_path: Any) -> None:
@@ -286,18 +300,31 @@ class TestStartArmAgreesWithEligibility:
         eligible = AcpProvider.is_session_sharing_eligible.fget(  # type: ignore[attr-defined]
             _StubProvider(client)
         )
-        assert eligible is backends.supports(backend, CAP_SESSION_SHARING)
+        if backend == ACP_BACKEND_KAS:
+            # For KAS the capability is necessary, not sufficient: its own
+            # process must also qualify (``kas_subagent_sharing.runtime_hosts_subagents``
+            # — close verb advertised, engine at the sharing floor, not machine
+            # mode, not chat-shared, sandbox tier not tightened). A bare stub
+            # client carries no qualifying runtime, so eligibility reads False
+            # even though the capability graduated to SUPPORTED when keep-aware
+            # teardown landed upstream. The per-process half is exercised
+            # against real runtimes in ``test_kas_subagent_sharing.py``.
+            assert backends.supports(backend, CAP_SESSION_SHARING) is True
+            assert eligible is False
+        else:
+            assert eligible is backends.supports(backend, CAP_SESSION_SHARING)
 
     def test_start_routes_on_a_named_set_not_a_negation(self) -> None:
         """start() must route on positive membership, never on "not claude".
 
         This REPLACES an earlier assertion that start() had to read
-        ``is_session_sharing_eligible`` itself. That coupling is wrong: main
-        documents ``ACP_BACKENDS_ACP_RUNTIME`` as a deliberate SUPERSET of
-        ``ACP_BACKENDS_SESSION_SHARING`` — running on the shared runtime is
-        necessary for sharing but not sufficient, and KAS runs there while being
-        held out of sharing until keep-aware teardown lands. Forcing the two
-        expressions to agree would stop KAS starting on the shared runtime.
+        ``is_session_sharing_eligible`` itself. That coupling is wrong:
+        ``ACP_BACKENDS_ACP_RUNTIME`` answers the transport question, while the
+        eligibility property answers the multiplexing one — and for KAS that
+        answer is per-PROCESS (``kas_subagent_sharing.runtime_hosts_subagents``),
+        so a KAS chat whose own process cannot host sub-agents still must start
+        on the shared runtime. Forcing the two expressions to agree would stop
+        exactly that process from starting.
 
         What must still hold is harness parity H5: the arm is chosen by a named
         set, so a backend added later cannot inherit the kiro-family path by

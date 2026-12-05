@@ -490,6 +490,13 @@ def test_ci_blocking_scans_are_covered_by_the_floor():
         # Resolves the diff base inside Actions (it lives under .github/scripts).
         # The floor resolves the same base with `git merge-base` inline.
         "scripts/resolve-i18n-base.sh",
+        # Fetches the git objects code-review.yml's jobs read and resolves their
+        # diff base from BASE_TIP/HEAD_SHA in the Actions event payload (it
+        # lives under .github/scripts). It judges no code -- the verdicts are
+        # the rule jobs that consume its sha -- and its inputs exist only once
+        # a pull request event fires, so there is no pre-push analogue. The
+        # floor resolves its own base with `git merge-base` inline.
+        "scripts/code-review-history.sh",
         # Polls the GitHub API for the Fast Gate run's verdict on the commit
         # under test (it lives under .github/scripts). It produces no verdict of
         # its own -- it reads another workflow's result over the network -- so it

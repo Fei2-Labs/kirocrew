@@ -988,35 +988,16 @@ async def reject_if_kiro_unverified(
     (:func:`live_key_sign_in`). A live bundle process the turn will not keep (exited,
     or retired by the identity sweep on a key or sign-in change) is judged as its
     cold start.
-    **Backend scope.** The probe asks whether ``kiro-cli`` is installed and
-    signed in. It governs every backend in
-    ``host_auth.backends_retired_by_host_logout()``: KAS is reached through the
-    authenticated Kiro relay and therefore becomes unusable after the same
-    external logout as the Kiro backend. Other adapters own different identity
-    stores, and ``kiro-cli`` may not exist on their hosts, so the gate opens for
-    them. A slot with a live provider answers for ITS backend, not the
-    configured default — a live kiro session still needs the latch after the
-    default switched away, and a live adapter session must not be blocked by a
-    kiro latch it never consults.
 
-    Checked BEFORE ``kiro_verified_ready`` on purpose: the point is to skip the
-    probe, not to run it and ignore the answer. The probe spawns a subprocess.
+    The probe asks whether ``kiro-cli`` is installed and signed in, so it is only
+    ever meaningful for a turn that runs on a harness in
+    ``host_auth.backends_retired_by_host_logout()``. Whether THIS call's turn
+    does is the caller's question, not this gate's: the answer differs per
+    endpoint (a completion reuses the live session, an edit-resend discards it),
+    so it is scoped before the call, per slot and per endpoint shape, by
+    :func:`rerun_signs_in_via_kiro_cli` — never here, where the slot's crewmate
+    pin, member route and live provider cannot all be read correctly.
     """
-    from kiro_crew.agent_sdk.host_auth import backends_retired_by_host_logout
-
-    live_backend = _request_live_acp_backend(request)
-    applied_backend = _request_applied_acp_backend(request)
-    effective_backend = (
-        live_backend
-        if live_backend is not None
-        else (
-            applied_backend
-            if applied_backend is not None
-            else await asyncio.to_thread(_configured_acp_backend)
-        )
-    )
-    if effective_backend not in backends_retired_by_host_logout():
-        return None
 
     state = request.app.get("state")
     live_route = None
@@ -1069,66 +1050,6 @@ async def reject_if_kiro_unverified(
         body = _KIRO_PROBE_TIMED_OUT_RESPONSE if timed_out else _KIRO_NOT_READY_RESPONSE
     _warn_refused_once(_log_safe_path(request), body["code"])
     return web.json_response(body, status=503)
-
-
-def _request_applied_acp_backend(request: web.Request) -> str | None:
-    """The backend the session manager would allocate on NOW, if readable.
-
-    ``config.json`` runs ahead of the session manager until the config watcher
-    applies a write, and a rerun's fresh session starts from the APPLIED
-    factory: reading the file here would open the kiro gate for a turn that
-    still starts on kiro-cli. ``None`` when no session manager or no applied
-    config is held, so the caller falls back to the file's answer.
-    """
-    try:
-        state = request.app.get("state")
-        sessions = getattr(state, "sessions", None)
-        cfg = getattr(sessions, "_cfg", None)
-        backend = getattr(getattr(cfg, "agent", None), "acp_backend", None)
-        return backend if isinstance(backend, str) else None
-    except Exception:
-        logger.debug("Could not read the applied acp backend", exc_info=True)
-        return None
-
-
-def _request_live_acp_backend(request: web.Request) -> str | None:
-    """Return the named slot's live backend, if this request names one."""
-    try:
-        route_slot = request.match_info.get("slot")
-        query_slot = request.query.get("slot")
-        raw_slot = route_slot if isinstance(route_slot, str) and route_slot else query_slot
-        slot_name = raw_slot.strip() if isinstance(raw_slot, str) else ""
-        state = request.app.get("state")
-        if not slot_name or state is None:
-            return None
-        resolver = getattr(state, "resolve_slot", None)
-        slot = resolver(slot_name) if callable(resolver) else None
-        if slot is None:
-            getter = getattr(state, "get_slot", None)
-            slot = getter(slot_name) if callable(getter) else None
-        if slot is None:
-            return None
-        live_backend = state._live_slot_acp_backend(slot)
-        return live_backend if isinstance(live_backend, str) else None
-    except Exception:
-        logger.debug("Could not resolve the request slot's live ACP backend", exc_info=True)
-        return None
-
-
-def _configured_acp_backend() -> str:
-    """The configured non-default ACP backend, or ``""`` for kiro-cli.
-
-    Fails closed to ``""`` — an unreadable config keeps the kiro gate in force
-    rather than opening it, since opening it is the permissive direction.
-    """
-    try:
-        from kiro_crew.config.loader import KiroCrewConfig
-
-        backend = KiroCrewConfig.load().agent.acp_backend
-        return backend if isinstance(backend, str) else ""
-    except Exception:
-        logger.debug("Could not read agent.acp_backend for the readiness gate", exc_info=True)
-        return ""
 
 
 async def kiro_latched_ready(request: web.Request) -> bool:
