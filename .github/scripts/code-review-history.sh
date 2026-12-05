@@ -26,7 +26,7 @@
 # a rule grep would pass.
 #
 # Inputs, environment variables: BASE_TIP, HEAD_SHA and GITHUB_OUTPUT, which
-# receives `sha=<merge-base>`.
+# receives `sha=<merge-base>` and `upstream_sha=<upstream sync point or empty>`.
 set -euo pipefail
 
 : "${BASE_TIP:?BASE_TIP is required}" "${HEAD_SHA:?HEAD_SHA is required}"
@@ -112,3 +112,53 @@ fi
 
 echo "Diff base: $merge_base"
 echo "sha=$merge_base" >> "$GITHUB_OUTPUT"
+
+# ── Upstream-aware scan base (fork sync pull requests) ─────────────────────
+# A fork sync PR merges upstream main wholesale, so its merge-base diff holds
+# every upstream commit since the last sync - here thousands of files that
+# upstream's own lanes already scanned when upstream merged them. Scanning
+# them again in one aggregate neither finishes nor adds coverage: the only
+# unreviewed content is the fork's delta on top of upstream. When the PR moves
+# the upstream sync point forward, this outputs ``upstream_sha`` naming the
+# upstream merge-base of the head, and the Semgrep step scans against it.
+# Ordinary pull requests never move the sync point, so the output stays empty
+# and every consumer keeps the standard base. On upstream itself the two
+# sync points are always the same commit, so this is inert there too.
+#
+# The probe fetches are single-shot on purpose: the probe removes redundant
+# coverage, so its failure only costs the pre-existing behavior, and retried
+# sleeps would be billed to a lane that then scans the whole diff anyway.
+#
+# Best-effort: a failed upstream fetch leaves the output empty and the scan
+# falls back to the standard, pre-existing behavior rather than failing a lane
+# that would have run before this block existed.
+upstream_sha=""
+# The override exists so the script's own test harness can point the probe at a
+# local remote; nothing else should set it.
+upstream_url="${CODE_REVIEW_UPSTREAM_URL:-https://github.com/kirodotdev/KiroCrew.git}"
+if git fetch --no-tags --no-recurse-submodules --quiet --filter=blob:none \
+    "$upstream_url" refs/heads/main; then
+  upstream_tip="$(git rev-parse FETCH_HEAD)"
+  base_sync_point="$(git merge-base "$upstream_tip" "$BASE_TIP" 2>/dev/null || true)"
+  head_sync_point="$(git merge-base "$upstream_tip" "$HEAD_SHA" 2>/dev/null || true)"
+  if [ -n "$head_sync_point" ] && [ "$head_sync_point" != "$base_sync_point" ]; then
+    # Semgrep diffs the baseline against the working tree, so the baseline's
+    # blobs must be local. The blobless fetch above is enough for merge-base;
+    # this depth-1 fetch of the one commit completes its tree without pulling
+    # the rest of upstream's blobs.
+    if git fetch --no-tags --no-recurse-submodules --quiet --depth 1 \
+        "$upstream_url" "$head_sync_point"; then
+      upstream_sha="$head_sync_point"
+      echo "::notice::This pull request moves the upstream sync point forward" \
+        "($base_sync_point -> $head_sync_point); upstream_sha=$upstream_sha" \
+        "is the scan base, so the scan covers only the fork's delta on upstream."
+    else
+      echo "::notice::Upstream sync point moved but its tree could not be fetched; scanning against the standard base."
+    fi
+  fi
+else
+  # Not an annotation: an ordinary pull request has no upstream merge to find,
+  # so a failed probe is log detail, not a deviation a reader should act on.
+  echo "Could not fetch upstream main; scanning against the standard base." >&2
+fi
+echo "upstream_sha=$upstream_sha" >> "$GITHUB_OUTPUT"

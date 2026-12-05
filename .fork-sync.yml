@@ -401,6 +401,24 @@ conflict_policy:
       missing there, the fix is an upstream PR, not a fork edit.
 
 divergences:
+  - id: wheel-copy-check-sync-base
+    what: |
+      `.github/scripts/code-review-history.sh` emits `upstream_sha` when a fork
+      pull request moves the upstream sync point forward. PR Hygiene's adopted
+      wheel-copy check then uses that commit as the name-status diff base, the
+      first pin-table revision, and the drift/ships probe reference instead of
+      the fork merge-base or base tip. Ordinary pull requests leave the output
+      empty and keep the pre-existing references.
+    why: |
+      A sync pull request's fork merge-base reaches thousands of upstream-gated
+      commits. Judging that aggregate again makes the gate demand app-repo
+      evidence for upstream's own history, while the fork's ancient pre-sync
+      base tip is not an honest drift reference. The upstream sync point is the
+      only reference that isolates the fork-authored delta; on upstream itself
+      the two sync points never differ, so the probe is inert there.
+    pinned_by: "test/test_adopted_wheel_copy_check.py (sync-mode replacement, drift-reference and fail-closed tests; PR Hygiene wiring test)"
+    decided: 2026-12-05
+
   - id: client-native-resume-capability-gate
     what: |
       `AcpClient._initialize_session` attempts native resume only when the
