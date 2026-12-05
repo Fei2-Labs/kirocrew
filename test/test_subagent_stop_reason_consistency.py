@@ -9,6 +9,7 @@ The real paths (``SubagentManager.spawn`` -> ``_run`` -> ``_run_inner_impl`` and
 session provider faked. The mapping lives in ``acp.types.classify_stop_reason``.
 """
 
+# guard-tier: not a member -- the source-tree scan is in test_subagent_stop_reason_taskrunner.py
 from __future__ import annotations
 
 import asyncio
