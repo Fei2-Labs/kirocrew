@@ -385,7 +385,7 @@ _MAX_COORDINATOR_WORKERS = 2
 
 _lock = threading.Lock()
 _pool: ThreadPoolExecutor | None = None
-_coordinator_pool: ThreadPoolExecutor | None = None
+_coordinator_pool: ThreadPoolExecutor | None = None  # process-cache-ok: worker threads, no per-test data
 _subprocess_pool: ThreadPoolExecutor | None = None
 _kiro_spawn_pool: ThreadPoolExecutor | None = None
 _mcp_probe_pool: ThreadPoolExecutor | None = None
@@ -905,7 +905,7 @@ def coordinator_executor() -> ThreadPoolExecutor:
     if _coordinator_pool is None:
         with _lock:
             if _coordinator_pool is None:
-                _coordinator_pool = ThreadPoolExecutor(
+                _coordinator_pool = EnqueueOnlyThreadPoolExecutor(
                     max_workers=_MAX_COORDINATOR_WORKERS,
                     thread_name_prefix="mc-coordinator",
                 )

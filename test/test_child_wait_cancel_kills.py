@@ -130,7 +130,7 @@ async def test_blob_clone_cancel_kills_child(child, monkeypatch, tmp_path):
 
 @pytest.mark.asyncio
 async def test_model_list_cancel_kills_child(child, monkeypatch):
-    from kiro_crew.dashboard.handlers import agents
+    from kiro_crew.dashboard.handlers import agents, agents_kiro_catalog
 
     async def fake_kiro_bin():
         return "/usr/bin/kiro-cli"
@@ -138,11 +138,14 @@ async def test_model_list_cancel_kills_child(child, monkeypatch):
     async def fake_spawn(argv, **kwargs):
         return child
 
-    monkeypatch.setattr(agents, "kill_and_reap", platform_compat.kill_and_reap)
-    monkeypatch.setattr(agents, "resolve_kiro_bin_for_spawn", fake_kiro_bin)
+    # The catalog fetch is a plain sibling module outside the agents facade's
+    # owner composition. Patch the names it reads from its own globals there,
+    # and the names it deliberately looks up through `_agents` on the facade.
+    monkeypatch.setattr(agents_kiro_catalog, "kill_and_reap", platform_compat.kill_and_reap)
+    monkeypatch.setattr(agents_kiro_catalog, "resolve_kiro_bin_for_spawn", fake_kiro_bin)
     monkeypatch.setattr(agents, "_wrap_list_models_argv", lambda argv: (argv, None))
     monkeypatch.setattr(agents, "cgroup_scope_argv", lambda argv: argv)
-    monkeypatch.setattr(agents, "resolve_ssh_auth_sock", lambda env: None)
-    monkeypatch.setattr(agents, "inject_kiro_cli_api_key", lambda env: None)
+    monkeypatch.setattr(agents_kiro_catalog, "resolve_ssh_auth_sock", lambda env: None)
+    monkeypatch.setattr(agents_kiro_catalog, "inject_kiro_cli_api_key", lambda env: None)
     monkeypatch.setattr(agents, "spawn_supervised_oneshot", fake_spawn)
     await _cancel_while_awaited(agents._fetch_kiro_catalog(), child)
