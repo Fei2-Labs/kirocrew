@@ -799,7 +799,14 @@ class TestNoCredentialedScopeJobMaterializesTheChangeUnderReview:
         for lane in ("security-scope-review.yml", "fork-security-scope-review.yml"):
             body = str(_step_by_name(lane, "generate", "Resolve review scope")["run"])
             assert "could not diff" in body, f"{lane}: a failed surface diff is not reported"
-            assert 'git diff --name-only "$BASE_SHA...$HEAD_SHA"' in body, lane
+            if lane == "security-scope-review.yml":
+                # The variable is the ordinary base unless the base-owned probe
+                # named a moved upstream sync point; with that output empty the
+                # measured range is byte-for-byte the pre-existing one.
+                assert 'diff_base="$BASE_SHA"' in body, lane
+                assert 'git diff --name-only "$diff_base...$HEAD_SHA"' in body, lane
+            else:
+                assert 'git diff --name-only "$BASE_SHA...$HEAD_SHA"' in body, lane
             assert "rc=$?" in body, f"{lane}: the surface diff's exit status is not captured"
             assert '2>/dev/null || true)"' not in body, (
                 f"{lane}: the surface diff still swallows its own failure into an "
@@ -813,3 +820,87 @@ class TestNoCredentialedScopeJobMaterializesTheChangeUnderReview:
             _step_by_name("security-scope-review.yml", "generate", "Resolve review scope")["run"]
         )
         assert "is not present after fetching it" in same_repo
+
+
+class TestTheSameRepoUpstreamSyncBase:
+    """The sync base is a base-owned measurement, not pull-request-controlled input."""
+
+    def test_the_probe_is_the_base_commit_blob_and_fails_back_to_the_wide_review(self) -> None:
+        step = _step_by_name(
+            "security-scope-review.yml", "diffbase", "Resolve the upstream sync base"
+        )
+        assert step["id"] == "probe"
+        assert step["env"] == {
+            "BASE_TIP": "${{ github.event.pull_request.base.sha }}",
+            "HEAD_SHA": "${{ github.event.pull_request.head.sha }}",
+            "UPSTREAM_PROBE_ONLY": "1",
+        }
+        body = str(step["run"])
+        assert "probe=.github/scripts/code-review-history.sh" in body
+        assert 'git ls-tree --name-only "$BASE_TIP" -- "$probe"' in body
+        assert 'git show "$BASE_TIP:$probe" > "$staged"' in body
+        assert "UPSTREAM_PROBE_ONLY" in body
+        # The script writes into a private output file first. The step emits a
+        # commit-shaped object id only after checking it is local; a probe that
+        # is absent, old, unreadable or wrong answers empty, which is the wide
+        # pre-existing review rather than a skipped one.
+        assert 'GITHUB_OUTPUT="$probe_output" CODE_REVIEW_UPSTREAM_URL= bash "$staged"' in body
+        assert "malformed upstream_sha" in body
+        assert "is not readable in this checkout" in body
+        assert 'echo "upstream_sha=" >> "$GITHUB_OUTPUT"' in body
+        for line in body.splitlines():
+            assert not line.strip().startswith("cp "), line
+
+    def test_the_probe_job_has_no_credential_and_generate_still_orders_the_diff(self) -> None:
+        jobs = yaml.safe_load(_workflow("security-scope-review.yml"))["jobs"]
+        diffbase = jobs["diffbase"]
+        assert diffbase["permissions"] == {"contents": "read"}
+        assert diffbase["continue-on-error"] is True
+        assert "id-token" not in diffbase["permissions"]
+        assert "secrets." not in yaml.safe_dump(diffbase)
+        assert "GH_TOKEN" not in yaml.safe_dump(diffbase)
+        checkout = next(
+            step
+            for step in diffbase["steps"]
+            if str(step.get("uses", "")).startswith("actions/checkout@")
+        )
+        assert checkout["with"] == {
+            "ref": "${{ github.event.pull_request.base.sha }}",
+            "fetch-depth": 0,
+            "filter": "blob:none",
+            "persist-credentials": False,
+        }
+        names = [str(step.get("name", "")) for step in diffbase["steps"]]
+        assert names.index("Resolve the upstream sync base (base-owned probe)") == 1
+
+        generate = jobs["generate"]
+        assert generate["needs"] == "diffbase"
+        assert generate["if"] == "${{ !cancelled() }}"
+        steps = generate["steps"]
+        names = [str(step.get("name", "")) for step in steps]
+        assert "Resolve the upstream sync base (base-owned probe)" not in names
+        scope = names.index("Resolve review scope")
+        prefetch = names.index("Prefetch the diff as a data file (never applied, never executed)")
+        credential = next(
+            index
+            for index, step in enumerate(steps)
+            if str(step.get("uses", "")).startswith("aws-actions/configure-aws-credentials@")
+        )
+        assert scope < prefetch < credential
+
+    def test_the_scope_and_patch_steps_share_the_probe_answer_and_keep_the_cap(self) -> None:
+        expression = "${{ needs.diffbase.outputs.upstream_sha }}"
+        for fragment in ("Resolve review scope", "Prefetch the diff as a data file"):
+            step = _step_by_name("security-scope-review.yml", "generate", fragment)
+            assert (step.get("env") or {}).get("UPSTREAM_SYNC_SHA") == expression
+            body = str(step["run"])
+            assert 'diff_base="$BASE_SHA"' in body
+            assert 'if [ -n "$UPSTREAM_SYNC_SHA" ]; then' in body
+            assert '"$diff_base...$HEAD_SHA"' in body
+        prefetch = str(
+            _step_by_name(
+                "security-scope-review.yml", "generate", "Prefetch the diff as a data file"
+            )["run"]
+        )
+        assert "-gt 1000000" in prefetch
+        assert "diff exceeds 1 MB; failing closed" in prefetch

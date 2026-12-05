@@ -4133,14 +4133,30 @@ and the fork lane reads that one array from the base commit, so the two lanes
 scope one surface rather than two that drift. A change that touches nothing on the
 surface and carries no label resolves "nothing to scope" and passes.
 
-### Four jobs, split by what each may hold
+A fork-sync pull request is the one exception to where the same-repo lane starts
+that measurement. Before the scope diff, the lane stages the base commit's
+`.github/scripts/code-review-history.sh` and runs its probe-only mode. When the
+probe proves the pull request moves the upstream sync point forward, the surface
+diff and the model's patch start at that upstream commit rather than at the fork
+merge-base, so upstream's already-reviewed aggregate cannot hit the lane's 1 MB
+fail-closed cap. An absent, failed, malformed or unreadable probe answer leaves
+the ordinary wider base unchanged, as it does on every non-sync pull request and
+on upstream itself. This is a diff base only: it is not a trust root, and the
+adjudication refs are unchanged. The fork lane is unchanged: it is a different
+trust and trigger path for outside contributors, not the maintainer-owned
+same-repo sync path this adaptation covers, so it keeps the standard base.
 
-The job graph is `generate` → `validate` → `adjudicate` → `publish`, and the split
-is a trust boundary: the job that holds the Bedrock credential runs no repository
-Python, and the job that can write a comment runs only base-committed harness.
+### The diff-base job and four review jobs, split by what each may hold
+
+The job graph is `diffbase` → `generate` → `validate` → `adjudicate` →
+`publish`, and the split is a trust boundary: the job that measures the sync
+base has no credential, the job that holds the Bedrock credential runs no
+repository Python, and the job that can write a comment runs only
+base-committed harness.
 
 | Job | Holds | Runs | Platform |
 |---|---|---|---|
+| `diffbase` | `contents: read` | the base commit's `code-review-history.sh` in probe-only mode | ubuntu |
 | `generate` | the Bedrock credential (`id-token: write`) | Opus 5.5, which proposes `candidates.json` reading with `Read` / `Grep` / `Glob` | ubuntu |
 | `validate` | `contents: read` | `scope_candidates.py validate`, which proves the model's file is a corpus the differential can consume | ubuntu |
 | `adjudicate` | `contents: read` | `deny_diff.py`, classifying each candidate at the base ref and the head ref | ubuntu, macOS, windows |
@@ -4148,7 +4164,9 @@ Python, and the job that can write a comment runs only base-committed harness.
 
 The model is `us.anthropic.claude-opus-5-5`, with `us.anthropic.claude-sonnet-5-5` as
 the overload fallback. `generate` mints the credential but runs no repository
-Python, so a prompt injection reaches no product code. `validate` and `adjudicate`
+Python, so a prompt injection reaches no product code. The sync probe is a
+base-owned shell program in `diffbase`, whose whole permission set is
+`contents: read`; nothing from the pull request supplies it. `validate` and `adjudicate`
 execute the change's own harness — `adjudicate` materializes each ref's own
 `kiro_crew.security` into its own directory and classifies against it in a child
 process — but hold no credential and no write token, so a judge supplied by the
