@@ -2,7 +2,10 @@
 
 The first property pinned is the one the gate is for: two real wheel-copy-only
 fixes to a pinned app (one on papyrus's backend, one on file-explorer's server)
-are flagged, so each must name its app-repo commit.
+are flagged, so each must name its app-repo commit. The second is the pin
+drift guard: a PR that adds or changes a pin row fails when the app's wheel
+copy moved after the base its app-repo port names, and holds a row whose app
+ships no wheel copy at the base tip to nothing.
 Owning spec: docs/system-specs/modules/app-kit-platform.md § Former built-in
 adoption.
 """
@@ -167,6 +170,200 @@ class TestMarker:
                 mod.check(ns, [bad], "")
 
 
+def _row(name: str, commit: str = "a" * 40) -> dict:
+    return {
+        "name": name,
+        "repository": f"https://github.com/KiroCrewCaptain/kirocrew-app-{name}",
+        "commit": commit,
+    }
+
+
+def _table(*rows: dict) -> str:
+    return json.dumps({"schemaVersion": 1, "pins": list(rows)})
+
+
+class _Compare:
+    """A fake comparer: the drift it reports per (base, name), and every call it saw."""
+
+    def __init__(self, drift: dict[tuple[str, str], list[str]] | None = None) -> None:
+        self.drift = drift or {}
+        self.calls: list[tuple[str, str]] = []
+
+    def __call__(self, base: str, name: str) -> list[str]:
+        self.calls.append((base, name))
+        return self.drift.get((base, name), [])
+
+
+class TestPinDriftGuard:
+    def test_an_added_row_without_a_base_line_fails(self) -> None:
+        errors = mod.check_bases(["", _table(_row("papyrus"))], "", _Compare())
+        assert len(errors) == 1 and errors[0].startswith("papyrus:"), errors
+        assert "Wheel-copy base: papyrus@<commit>" in errors[0]
+
+    def test_a_changed_row_without_a_base_line_fails(self) -> None:
+        texts = [_table(_row("papyrus")), _table(_row("papyrus", "b" * 40))]
+        assert len(mod.check_bases(texts, "", _Compare())) == 1
+
+    def test_an_unchanged_or_dropped_row_needs_no_base(self) -> None:
+        same = _table(_row("papyrus"))
+        compare = _Compare()
+        assert mod.check_bases([same, same, same], "", compare) == []
+        assert mod.check_bases([same, _table()], "", compare) == []
+        assert mod.check_bases([same], "", compare) == []
+        assert compare.calls == []
+
+    def test_a_row_changed_only_on_the_base_tip_needs_no_base(self) -> None:
+        old, new = _table(_row("papyrus")), _table(_row("papyrus", "b" * 40))
+        assert mod.check_bases([old, new, old], "", _Compare()) == []
+
+    def test_a_wheel_copy_change_after_the_base_fails(self) -> None:
+        drift = ["src/kiro_crew/apps/builtins/papyrus/server.py"]
+        compare = _Compare({(SHA, "papyrus"): drift})
+        body = f"Wheel-copy base: papyrus@{SHA}\n"
+        errors = mod.check_bases(["", _table(_row("papyrus"))], body, compare)
+        assert compare.calls == [(SHA, "papyrus")]
+        assert len(errors) == 1 and drift[0] in errors[0] and PAPYRUS in errors[0], errors
+
+    def test_an_unmoved_wheel_copy_passes(self) -> None:
+        body = f"- Wheel-copy base: papyrus@{SHA[:7]}.\r\n"
+        assert mod.check_bases(["", _table(_row("papyrus"))], body, _Compare()) == []
+
+    def test_every_changed_row_needs_its_own_base(self) -> None:
+        texts = ["", _table(_row("papyrus"), _row("file-explorer"))]
+        errors = mod.check_bases(texts, f"Wheel-copy base: papyrus@{SHA}", _Compare())
+        assert len(errors) == 1 and errors[0].startswith("file-explorer:"), errors
+
+    def test_two_different_bases_for_one_app_fail(self) -> None:
+        body = f"Wheel-copy base: papyrus@{SHA}\nWheel-copy base: papyrus@{'c' * 40}\n"
+        errors = mod.check_bases(["", _table(_row("papyrus"))], body, _Compare())
+        assert len(errors) == 1 and "differ" in errors[0]
+
+    def test_a_malformed_base_line_does_not_count(self) -> None:
+        texts = ["", _table(_row("papyrus"))]
+        for bad in (
+            "Wheel-copy base: papyrus@<commit>",
+            "Wheel-copy base: papyrus@abc12",
+            f"Wheel-copy base: papyrus@{SHA.upper()}",
+            f"Wheel-copy base: papyrus@{SHA}0",
+            f"Wheel-copy base: papyrus {SHA}",
+            f"Wheel-copy base: file-explorer@{SHA}",
+            f"see Wheel-copy base: papyrus@{SHA}",
+            f"    Wheel-copy base: papyrus@{SHA}",
+        ):
+            assert len(mod.check_bases(texts, bad, _Compare())) == 1, bad
+
+    def test_an_unreadable_table_fails_closed(self) -> None:
+        with pytest.raises(ValueError):
+            mod.check_bases(["", "{not json"], "", _Compare())
+
+    def test_a_row_whose_app_ships_no_wheel_copy_needs_no_base(self) -> None:
+        """A copy deleted with its row kept: nothing is left for the pin to fall behind."""
+        compare = _Compare({(SHA, "papyrus"): ["src/kiro_crew/apps/builtins/papyrus/server.py"]})
+        texts = [_table(_row("papyrus")), _table(_row("papyrus", "b" * 40))]
+        for body in ("", f"Wheel-copy base: papyrus@{SHA}"):
+            assert mod.check_bases(texts, body, compare, lambda _name: False) == []
+        assert compare.calls == []
+        texts = ["", _table(_row("papyrus"), _row("file-explorer"))]
+        errors = mod.check_bases(texts, "", compare, lambda name: name == "file-explorer")
+        assert len(errors) == 1 and errors[0].startswith("file-explorer:"), errors
+
+
+def _git(cwd: Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", *args],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=True,
+    ).stdout.strip()
+
+
+@pytest.fixture
+def wheel_repo(tmp_path: Path) -> Path:
+    """A repository whose first commit holds papyrus's wheel copy on both sides."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "main")
+    _git(repo, "config", "user.email", "t@example.com")
+    _git(repo, "config", "user.name", "t")
+    _git(repo, "config", "commit.gpgsign", "false")
+    backend, frontend = mod.wheel_copy_dirs("papyrus")
+    for path in (f"{backend}server.py", f"{frontend}Page.tsx", "README.md"):
+        (repo / path).parent.mkdir(parents=True, exist_ok=True)
+        (repo / path).write_text("v1\n", encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "base")
+    return repo
+
+
+def _commit(repo: Path, path: str, text: str | None) -> str:
+    target = repo / path
+    if text is None:
+        target.unlink()
+    else:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text, encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", path)
+    return _git(repo, "rev-parse", "HEAD")
+
+
+class TestGitCompare:
+    @pytest.fixture
+    def repo(self, wheel_repo: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+        """The comparer runs git in the working directory; enter the repo, revert on teardown."""
+        monkeypatch.chdir(wheel_repo)
+        return wheel_repo
+
+    def _drift(self, base: str, revision: str) -> list[str]:
+        return mod.git_wheel_copy_drift(revision)(base, "papyrus")
+
+    def test_a_wheel_copy_change_after_the_base_is_reported(self, repo: Path) -> None:
+        base = _git(repo, "rev-parse", "HEAD")
+        backend, frontend = mod.wheel_copy_dirs("papyrus")
+        _commit(repo, f"{frontend}Page.tsx", "v2\n")
+        merge = _commit(repo, f"{backend}server.py", None)
+        assert self._drift(base, merge) == [
+            f"{backend}server.py",
+            f"{frontend}Page.tsx",
+        ]
+        assert self._drift(merge, merge) == []
+
+    def test_test_files_and_other_paths_are_not_drift(self, repo: Path) -> None:
+        base = _git(repo, "rev-parse", "HEAD")
+        backend, frontend = mod.wheel_copy_dirs("papyrus")
+        _commit(repo, f"{backend}tests/test_server.py", "t\n")
+        _commit(repo, f"{frontend}Page.test.tsx", "t\n")
+        _commit(repo, "website/src/apps/papyrus-extra/x.ts", "x\n")
+        head = _commit(repo, "README.md", "v2\n")
+        assert self._drift(base, head) == []
+
+    def test_a_base_missing_from_the_checkout_fails_closed(self, repo: Path) -> None:
+        head = _git(repo, "rev-parse", "HEAD")
+        with pytest.raises(mod.CannotCompare):
+            self._drift("d" * 40, head)
+
+    def test_no_revision_to_compare_fails_closed(self, repo: Path) -> None:
+        with pytest.raises(mod.CannotCompare):
+            self._drift(_git(repo, "rev-parse", "HEAD"), "")
+
+    def test_the_probe_sees_a_deleted_wheel_copy(self, repo: Path) -> None:
+        def ships(revision: str) -> bool:
+            return mod.git_wheel_copy_ships(revision)("papyrus")
+
+        backend, frontend = mod.wheel_copy_dirs("papyrus")
+        assert ships(_git(repo, "rev-parse", "HEAD"))
+        assert ships(_commit(repo, f"{backend}server.py", None)), "the page still ships"
+        _commit(repo, f"{backend}tests/test_server.py", "t\n")
+        assert not ships(_commit(repo, f"{frontend}Page.tsx", None)), "a test file is no copy"
+        assert ships(""), "with no base tip the row is still held"
+
+    def test_an_unreadable_base_tip_fails_closed(self, repo: Path) -> None:
+        with pytest.raises(mod.CannotCompare):
+            mod.git_wheel_copy_ships("d" * 40)("papyrus")
+
+
 class TestShippedTable:
     def test_every_pinned_wheel_package_sits_where_the_check_looks(self) -> None:
         """A pinned app's backend package must be ``builtins/<name with _>``, or the gate misses it."""
@@ -180,9 +377,8 @@ class TestShippedTable:
 
 
 class TestCli:
-    def _run(
-        self, tmp_path: Path, ns: str, pins: list[str], body: str
-    ) -> subprocess.CompletedProcess[str]:
+    @staticmethod
+    def _argv(tmp_path: Path, ns: str, pins: list[str]) -> list[str]:
         ns_file = tmp_path / "ns.txt"
         ns_file.write_text(ns, encoding="utf-8")
         pin_files = []
@@ -190,14 +386,45 @@ class TestCli:
             path = tmp_path / f"pins{i}.json"
             path.write_text(text, encoding="utf-8")
             pin_files.append(str(path))
+        return [str(SCRIPT), str(ns_file), *pin_files]
+
+    @classmethod
+    def _main(
+        cls,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        tmp_path: Path,
+        pins: list[str],
+        cwd: Path,
+        base_tip: str,
+    ) -> tuple[int, str]:
+        """Run the script's ``main`` in this interpreter; env and cwd revert on teardown."""
+        argv = cls._argv(tmp_path, "", pins)
+        monkeypatch.setenv("PR_BODY", "")
+        monkeypatch.setenv("BASE_TIP", base_tip)
+        monkeypatch.chdir(cwd)
+        code = mod.main(argv)
+        return code, capsys.readouterr().out
+
+    def _run(
+        self,
+        tmp_path: Path,
+        ns: str,
+        pins: list[str],
+        body: str,
+        cwd: Path | None = None,
+        revs: dict[str, str] | None = None,
+    ) -> subprocess.CompletedProcess[str]:
         env = {**os.environ, "PR_BODY": body}
+        env.pop("BASE_TIP", None)
+        env.update(revs or {})
         return subprocess.run(
-            [sys.executable, str(SCRIPT), str(ns_file), *pin_files],
+            [sys.executable, *self._argv(tmp_path, ns, pins)],
             capture_output=True,
             text=True,
             encoding="utf-8",
             env=env,
-            cwd=tmp_path,
+            cwd=cwd or tmp_path,
             check=False,
         )
 
@@ -213,6 +440,84 @@ class TestCli:
     def test_unreadable_table_fails(self, tmp_path: Path) -> None:
         r = self._run(tmp_path, PR30438, ["{not json"], "")
         assert r.returncode == 1 and "unreadable" in r.stdout
+
+    def test_a_pin_pr_with_a_moved_wheel_copy_fails(self, tmp_path: Path, wheel_repo: Path) -> None:
+        base = _git(wheel_repo, "rev-parse", "HEAD")
+        head = _commit(wheel_repo, f"{mod.wheel_copy_dirs('papyrus')[0]}server.py", "v2\n")
+        pins = ["", "", _table(_row("papyrus"))]
+        revs = {"BASE_TIP": head}
+        body = f"Wheel-copy base: papyrus@{base}"
+        r = self._run(tmp_path, "", pins, body, cwd=wheel_repo, revs=revs)
+        assert r.returncode == 1 and "::error::" in r.stdout and "server.py" in r.stdout, r.stdout
+        body = f"Wheel-copy base: papyrus@{head[:12]}"
+        r = self._run(tmp_path, "", pins, body, cwd=wheel_repo, revs=revs)
+        assert r.returncode == 0, r.stdout
+
+    def test_the_pin_prs_own_wheel_copy_change_is_not_drift(
+        self, tmp_path: Path, wheel_repo: Path
+    ) -> None:
+        """A first pin bumps the wheel ``app.json`` itself; its ``App repo:`` line covers that."""
+        base = _git(wheel_repo, "rev-parse", "HEAD")
+        manifest = f"{mod.wheel_copy_dirs('papyrus')[0]}app.json"
+        head = _commit(wheel_repo, manifest, '{"version": "0.2.3"}\n')
+        ns = _git(wheel_repo, "diff", "--name-status", "--no-renames", base, head) + "\n"
+        body = f"App repo: {PAPYRUS}@{SHA}\nWheel-copy base: papyrus@{base}\n"
+        pins = ["", "", _table(_row("papyrus"))]
+        r = self._run(tmp_path, ns, pins, body, cwd=wheel_repo, revs={"BASE_TIP": base})
+        assert r.returncode == 0, r.stdout
+
+    def test_a_pin_pr_for_an_app_with_no_wheel_copy_needs_no_base(
+        self,
+        tmp_path: Path,
+        wheel_repo: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        backend, frontend = mod.wheel_copy_dirs("papyrus")
+        pins = [_table(_row("papyrus"))] * 2 + [_table(_row("papyrus", "b" * 40))]
+        tip = _git(wheel_repo, "rev-parse", "HEAD")
+        code, out = self._main(monkeypatch, capsys, tmp_path, pins, wheel_repo, tip)
+        assert code == 1 and "Wheel-copy base: papyrus@" in out, out
+        _commit(wheel_repo, f"{backend}server.py", None)
+        tip = _commit(wheel_repo, f"{frontend}Page.tsx", None)
+        code, out = self._main(monkeypatch, capsys, tmp_path, pins, wheel_repo, tip)
+        assert code == 0, out
+
+    def test_the_sync_points_pin_table_replaces_the_merge_base_table(
+        self, tmp_path: Path, wheel_repo: Path
+    ) -> None:
+        """A row upstream added is not a fork-authored pin change on a sync PR."""
+        row = _row("papyrus")
+        sync_sha = _commit(wheel_repo, mod.PINS_PATH, _table(row))
+        pins = ["", "", _table(row)]
+        revs = {"BASE_TIP": sync_sha, "UPSTREAM_SYNC_SHA": sync_sha}
+        r = self._run(tmp_path, "", pins, "", cwd=wheel_repo, revs=revs)
+        assert r.returncode == 0, r.stdout
+
+    def test_sync_drift_compares_to_the_sync_point_not_the_base_tip(
+        self, tmp_path: Path, wheel_repo: Path
+    ) -> None:
+        """Post-sync base-tip history is upstream-gated, not drift a sync PR must re-port."""
+        wheel = f"{mod.wheel_copy_dirs('papyrus')[0]}server.py"
+        base = _git(wheel_repo, "rev-parse", "HEAD")
+        sync_sha = _commit(wheel_repo, mod.PINS_PATH, _table(_row("papyrus")))
+        base_tip = _commit(wheel_repo, wheel, "v2\n")
+        pins = ["", "", _table(_row("papyrus", "b" * 40))]
+        body = f"Wheel-copy base: papyrus@{base}"
+        revs = {"BASE_TIP": base_tip, "UPSTREAM_SYNC_SHA": sync_sha}
+        r = self._run(tmp_path, "", pins, body, cwd=wheel_repo, revs=revs)
+        assert r.returncode == 0, r.stdout
+
+    def test_an_unreadable_sync_point_fails_closed(self, tmp_path: Path, wheel_repo: Path) -> None:
+        revs = {"BASE_TIP": "unused", "UPSTREAM_SYNC_SHA": "d" * 40}
+        r = self._run(tmp_path, "", ["", "", _table(_row("papyrus"))], "", cwd=wheel_repo, revs=revs)
+        assert r.returncode == 1 and "upstream sync point" in r.stdout, r.stdout
+
+    def test_a_pin_pr_without_a_base_tip_fails(self, tmp_path: Path) -> None:
+        r = self._run(
+            tmp_path, "", ["", _table(_row("papyrus"))], f"Wheel-copy base: papyrus@{SHA}"
+        )
+        assert r.returncode == 1 and "cannot be compared" in r.stdout, r.stdout
 
     def test_body_is_data_not_code(self, tmp_path: Path) -> None:
         body = '$(touch pwned) `touch pwned` "; import os; os.system("touch pwned")'
@@ -237,13 +542,21 @@ class TestWiring:
         assert step["env"]["PR_BODY"] == "${{ github.event.pull_request.body }}"
         assert "pull_request.body" not in step["run"]
 
-    def test_every_revisions_table_and_the_merge_base_diff_are_passed(self) -> None:
+    def test_every_revisions_table_and_the_diff_base_are_passed(self) -> None:
         step = self._step()
         assert step["env"]["MERGE_BASE"] == "${{ steps.diffbase.outputs.sha }}"
+        assert step["env"]["UPSTREAM_SYNC_SHA"] == "${{ steps.diffbase.outputs.upstream_sha }}"
         run = step["run"]
-        assert 'git diff --name-status --no-renames "$MERGE_BASE" "$HEAD_SHA"' in run
+        assert 'diff_base="$MERGE_BASE"' in run
+        assert 'if [ -n "$UPSTREAM_SYNC_SHA" ]; then' in run
+        assert 'diff_base="$UPSTREAM_SYNC_SHA"' in run
+        assert 'git diff --name-status --no-renames "$diff_base" "$HEAD_SHA"' in run
         assert 'for rev in "$MERGE_BASE" "$BASE_TIP" "$HEAD_SHA"' in run
         assert "src/kiro_crew/apps/adoption-pins.json" in run
+
+    def test_the_base_tip_reaches_the_script(self) -> None:
+        """The drift guard compares the named base with the base tip it reads from env."""
+        assert self._step()["env"]["BASE_TIP"] == "${{ github.event.pull_request.base.sha }}"
 
     def test_the_script_is_read_from_the_base_ref(self) -> None:
         run = self._step()["run"]
