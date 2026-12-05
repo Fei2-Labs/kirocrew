@@ -51,6 +51,8 @@ import threading
 from collections.abc import MutableMapping
 from pathlib import Path
 
+from kiro_crew.atomic_write import rename_with_retry
+
 logger = logging.getLogger(__name__)
 
 __all__ = ["apply_node_compile_cache", "ensure_engine_bundle_cache"]
@@ -255,8 +257,10 @@ def _relocate_prewarm_cache(cache_build: str, cache: str) -> bool:
     tag directory but produces new content-hashed entry files, so moving only when
     the tag dir is absent would discard the updated build's cache. An entry whose
     name is already present is identical (Node names each by content hash), so it
-    is left as is. ``os.rename`` is atomic and same-filesystem (scratch and cache
-    both sit under the data home).
+    is left as is. The move is :func:`kiro_crew.atomic_write.rename_with_retry` --
+    an ``os.rename``, atomic and same-filesystem (scratch and cache both sit under
+    the data home), retried against the Windows window where an indexer or scanner
+    holding the just-written scratch file would otherwise fail the relocation.
     """
     names = _validated_cache_entry(cache_build)
     if not names:
@@ -275,7 +279,7 @@ def _relocate_prewarm_cache(cache_build: str, cache: str) -> bool:
                         present = True
                         continue  # identical: Node names each entry by content hash
                     os.makedirs(dest_root, mode=0o700, exist_ok=True)
-                    os.rename(os.path.join(root, fname), dest_file)
+                    rename_with_retry(os.path.join(root, fname), dest_file)
                     present = True
         except OSError:
             logger.info("node compile cache: could not relocate %s", name, exc_info=True)

@@ -27,7 +27,7 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import BinaryIO
 
-from kiro_crew.atomic_write import atomic_write
+from kiro_crew.atomic_write import atomic_write, replace_with_retry
 from kiro_crew.bounded_read import bounded_read
 from kiro_crew.history_derivation import TRANSCRIPT_HEADER_MAX_BYTES
 from kiro_crew.user_json import exceeds_nesting, strip_utf8_bom
@@ -334,7 +334,7 @@ def _replace_header(transcript: Path, fields: dict, old_size: int) -> None:
                     out.write(chunk)
             src.close()  # Windows cannot replace a file while its read handle is open.
             os.utime(tmp, ns=(st.st_atime_ns, st.st_mtime_ns))
-            os.replace(tmp, transcript)
+            replace_with_retry(tmp, transcript)
         except BaseException:
             Path(tmp).unlink(missing_ok=True)
             raise

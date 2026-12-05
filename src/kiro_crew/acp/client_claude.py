@@ -36,6 +36,7 @@ from kiro_crew.acp import client_new_conversation as _client_new_conversation
 from kiro_crew.acp import client_seed_ownership as _client_seed_ownership
 from kiro_crew.acp.client_class import AcpClient, logger
 from kiro_crew.acp.types import ACP_BACKEND_CLAUDE
+from kiro_crew.atomic_write import replace_with_retry
 
 
 class ClaudeAcpClient(AcpClient, serves=ACP_BACKEND_CLAUDE):
@@ -245,6 +246,13 @@ class ClaudeAcpClient(AcpClient, serves=ACP_BACKEND_CLAUDE):
         holds a file that is not Crew's. A crash between the move and the caller's
         follow-up leaves at most one such ``.crew-gc`` temp beside the target, which
         the next session's fresh seed ignores.
+
+        The move is :func:`kiro_crew.atomic_write.replace_with_retry`: the file at
+        *path* is the user's own settings, which an editor or indexer can hold open
+        on Windows, and a bare ``os.replace`` would read that transient as "cannot
+        be moved" and abandon the capture. The retry changes nothing else -- each
+        attempt is still the ONE atomic step above, and a hold that outlasts it
+        takes the same ``OSError`` path.
         """
         try:
             fd, tmp_name = tempfile.mkstemp(
@@ -256,7 +264,7 @@ class ClaudeAcpClient(AcpClient, serves=ACP_BACKEND_CLAUDE):
         os.close(fd)
         aside = Path(tmp_name)
         try:
-            os.replace(path, aside)
+            replace_with_retry(path, aside)
         except OSError:
             # Nothing to capture (path gone, or it cannot be moved): drop the empty
             # temp so a refusal never litters a stray file beside the target.

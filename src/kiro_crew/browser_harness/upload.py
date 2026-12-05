@@ -71,6 +71,7 @@ from pathlib import Path
 from typing import Any
 
 from kiro_crew import browser_host_trust
+from kiro_crew.atomic_write import replace_with_retry
 from kiro_crew.browser_harness import ops as _ops
 from kiro_crew.browser_harness.frames import split_frame_ref
 from kiro_crew.platform_compat import lstat_is_name_surrogate
@@ -573,7 +574,7 @@ def stage(
                         "file_too_large",
                         f"the files come to more than {UPLOAD_MAX_BYTES // 2**20} MiB",
                     )
-                os.replace(copy, target)
+                replace_with_retry(copy, target)
                 files.append((source, target, size))
             deliver.append(own / group.name)
     except BaseException:

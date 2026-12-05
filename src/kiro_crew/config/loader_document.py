@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from kiro_crew import __version__, platform_compat, windows_acl
-from kiro_crew.atomic_write import atomic_write, on_event_loop, text_bytes
+from kiro_crew.atomic_write import atomic_write, on_event_loop, replace_with_retry, text_bytes
 from kiro_crew.aws_project_profiles import PROJECT_PROFILES_KEY, project_profile_refusals
 from kiro_crew.config import loosening_provenance
 from kiro_crew.config import migration as _migration
@@ -1172,7 +1172,7 @@ def _replace_keeping_unreadable(
             staged.unlink()
         raise
     try:
-        os.replace(staged, kept)
+        replace_with_retry(staged, kept)
     except OSError:
         # The bytes are safe under the staged name; say where they are.
         kept = staged

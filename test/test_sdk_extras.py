@@ -377,14 +377,14 @@ def test_the_old_install_is_put_back_when_the_new_one_cannot_take_its_place(
     (target / "old_pin.py").write_text("", encoding="utf-8")
     (target / sdk_extras.MARKER_FILE).write_text("{}", encoding="utf-8")
     monkeypatch.setattr(sdk_extras.subprocess, "run", _fake_pip(0, []))
-    real_rename = Path.rename
+    real_rename = sdk_extras.rename_with_retry
 
-    def _rename(self, new):
-        if self.name.endswith(".partial"):
+    def _rename(src, dst):
+        if Path(src).name.endswith(".partial"):
             raise PermissionError("access denied")
-        return real_rename(self, new)
+        return real_rename(src, dst)
 
-    monkeypatch.setattr(Path, "rename", _rename)
+    monkeypatch.setattr(sdk_extras, "rename_with_retry", _rename)
     with pytest.raises(sdk_extras.InstallError, match="access denied"):
         sdk_extras.install_extra("feishu", tmp_path)
     assert (target / "old_pin.py").is_file()
@@ -404,7 +404,7 @@ def test_a_disk_error_is_an_install_error_and_leaves_no_partial(
     target.parent.mkdir(parents=True)
     monkeypatch.setattr(sdk_extras.subprocess, "run", _fake_pip(0, []))
     if step == "rename":
-        monkeypatch.setattr(sdk_extras.Path, "rename", _raise_oserror)
+        monkeypatch.setattr(sdk_extras, "rename_with_retry", _raise_oserror)
     else:
         real_mkdir = Path.mkdir
 
@@ -709,7 +709,7 @@ def test_the_route_maps_a_disk_error_to_502_and_audits_it(tmp_path: Path, monkey
     monkeypatch.setattr(mod.sdk_extras, "install_supported", lambda extra: True)
     monkeypatch.setattr(sdk_extras, "config_dir", lambda: tmp_path)
     monkeypatch.setattr(sdk_extras.subprocess, "run", _fake_pip(0, []))
-    monkeypatch.setattr(sdk_extras.Path, "rename", _raise_oserror)
+    monkeypatch.setattr(sdk_extras, "rename_with_retry", _raise_oserror)
     audits: list[dict] = []
 
     class _Sel:

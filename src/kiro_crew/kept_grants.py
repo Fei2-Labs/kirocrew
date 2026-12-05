@@ -49,7 +49,7 @@ from pathlib import Path
 from typing import Any
 
 from kiro_crew import platform_compat
-from kiro_crew.atomic_write import atomic_write, fsync_dir
+from kiro_crew.atomic_write import atomic_write, fsync_dir, replace_with_retry
 from kiro_crew.bounded_read import bounded_read_fd
 from kiro_crew.config.loader import config_dir
 
@@ -295,7 +295,7 @@ def _write_then_commit(
     with lock:
         committed = still_current()
         if committed:
-            os.replace(tmp, path)
+            replace_with_retry(tmp, path)
             if on_commit is not None:
                 on_commit()
     if not committed:

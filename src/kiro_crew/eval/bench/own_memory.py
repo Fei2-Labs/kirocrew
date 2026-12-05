@@ -35,6 +35,7 @@ from pathlib import Path
 from typing import Any
 
 from kiro_crew._sqlite_compat import sqlite3
+from kiro_crew.atomic_write import replace_with_retry
 
 from .item_corpus import BenchItem, ItemCorpus, ItemQuery, ItemUnit
 from .suites import SuiteInfo
@@ -520,7 +521,7 @@ def _write_owner_only(path: Path, text: str) -> None:
     tmp = path.with_name(f".{path.name}.{secrets.token_hex(4)}")
     tmp.write_text(text, encoding="utf-8")
     platform_compat.restrict_to_owner(tmp)
-    tmp.replace(path)
+    replace_with_retry(tmp, path)
 
 
 def _remove_tree(root: Path) -> None:

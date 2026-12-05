@@ -1719,7 +1719,7 @@ async def _bound_op(
             if any(limits):
                 sess = hub.get(key)
                 if sess is not None:
-                    counted = (sess, dataclasses.replace(sess.run))
+                    counted = (sess, dataclasses.replace(sess.run))  # rename-ok: not a path rename
                     stopped = run_budget.check(
                         sess.run,
                         op,
