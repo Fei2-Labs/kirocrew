@@ -665,6 +665,7 @@ def test_the_scope_lane_reads_a_rebased_branch_from_its_base_branch(tmp_path: Pa
         "BASE_SHA": stale,
         "BASE_REF": "main",
         "HEAD_SHA": head,
+        "UPSTREAM_SYNC_SHA": "",
         "FORCED": "false",
         "GITHUB_OUTPUT": str(output),
         "PATCH": str(patch),
@@ -686,6 +687,129 @@ def test_the_scope_lane_reads_a_rebased_branch_from_its_base_branch(tmp_path: Pa
     assert output.read_text(encoding="utf-8").splitlines() == ["in_scope=false"]
     headers = [s.split("\n", 1)[0] for s in _sections(patch.read_text(encoding="utf-8"))]
     assert headers == ["diff --git a/docs/rebased.md b/docs/rebased.md"]
-    # One range start for both, so the scope cannot skip what the patch shows.
-    starts = [[ln for ln in _code(s["run"]) if ln.startswith("diff_base=")] for s in steps]
+    # One wide-base range start for both, so the scope cannot skip what the
+    # patch shows. Each step may then conditionally narrow that one variable to
+    # the validated upstream sync point; the indented override is not a second
+    # independent resolution of the base branch.
+    starts = [[ln for ln in _code(s["run"]) if ln.startswith("diff_base=")][:1] for s in steps]
     assert len(starts[0]) == 1 and starts[0] == starts[1], starts
+    for step in steps:
+        body = str(step["run"])
+        assert 'if [ -n "$UPSTREAM_SYNC_SHA" ]; then' in body
+        assert 'diff_base="$UPSTREAM_SYNC_SHA"' in body
+
+
+@_real_git
+def test_the_scope_diff_build_narrows_to_a_validated_upstream_sync_point(tmp_path: Path) -> None:
+    """The Stage-0 builder reads `upstream_sha...HEAD` when the probe emits one.
+
+    The fixture has the sync shape the wide base cannot represent: fork main and
+    upstream diverge after the builder commit, the topic merges the upstream
+    commit, and only then adds the fork delta. From fork main's ordinary
+    merge-base the upstream security edit is inside the diff; from the upstream
+    sync point it is not.
+    """
+    origin = _Repo(tmp_path / "origin-sync")
+    origin.commit({".github/scripts/review_diff.py": BUILDER.read_text(encoding="utf-8")})
+    origin.git("switch", "-q", "-c", "upstream")
+    sync = origin.commit({"src/kiro_crew/security/upstream.py": "upstream = 1\n"})
+    origin.git("switch", "-q", "main")
+    base = origin.commit({"fork_base.txt": "base\n"})
+    origin.git("switch", "-q", "-c", "topic")
+    origin.git("merge", "-q", "--no-ff", "-m", "sync upstream", sync)
+    head = origin.commit({"fork_delta.txt": "delta\n"})
+    origin.git("switch", "-q", "main")
+
+    work = tmp_path / "work-sync"
+    origin.git("clone", "-q", str(origin.path), str(work))
+    origin.git("-C", str(work), "checkout", "-q", "--detach", base)
+    patch = tmp_path / "sync.patch"
+    env = {
+        **origin.env,
+        "PATH": f"{Path(sys.executable).parent}{os.pathsep}{os.environ['PATH']}",
+        "BASE_SHA": base,
+        "BASE_REF": "main",
+        "HEAD_SHA": head,
+        "PATCH": str(patch),
+        "RUNNER_TEMP": str(tmp_path),
+    }
+    step = _diff_step(SCOPE_LANE)
+
+    def build(upstream_sha: str) -> str:
+        patch.unlink(missing_ok=True)
+        res = subprocess.run(
+            ["bash", "-c", str(step["run"])],
+            cwd=work,
+            env={**env, "UPSTREAM_SYNC_SHA": upstream_sha},
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=FALLBACK_TIMEOUT_SECS,
+        )
+        assert res.returncode == 0, (res.stdout, res.stderr)
+        return patch.read_text(encoding="utf-8")
+
+    wide = build("")
+    assert "src/kiro_crew/security/upstream.py" in wide
+    assert "fork_delta.txt" in wide
+    narrow = build(sync)
+    assert "src/kiro_crew/security/upstream.py" not in narrow
+    assert "fork_delta.txt" in narrow
+
+
+@_real_git
+@pytest.mark.parametrize(
+    ("emitted", "expect_base"),
+    [
+        ("not-a-sha", False),
+        ("d" * 40, False),
+        ("VALID_BASE", True),
+        (None, False),
+    ],
+    ids=["malformed", "unreadable-commit", "valid", "script-absent"],
+)
+def test_the_scope_probe_step_falls_back_on_malformed_or_absent_upstream_output(
+    tmp_path: Path, emitted: str | None, expect_base: bool
+) -> None:
+    """The workflow's own validation, executed: only a 40-hex local commit crosses."""
+    origin = _Repo(tmp_path / f"origin-probe-{emitted or 'absent'}")
+    files: dict[str, str | bytes | None] = {"README.md": "r\n"}
+    if emitted is not None:
+        if emitted == "VALID_BASE":
+            write = 'printf \'upstream_sha=%s\\n\' "$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"\n'
+        else:
+            write = f'printf \'upstream_sha=%s\\n\' "{emitted}" >> "$GITHUB_OUTPUT"\n'
+        files[".github/scripts/code-review-history.sh"] = (
+            "# UPSTREAM_PROBE_ONLY UPSTREAM_PROBE_MATERIALIZE\n" + write
+        )
+    base = origin.commit(files)
+    output = tmp_path / "probe-github-output"
+    output.write_text("", encoding="utf-8")
+    step = next(
+        s
+        for s in yaml.safe_load((WORKFLOWS / SCOPE_LANE).read_text(encoding="utf-8"))["jobs"]["diff"][
+            "steps"
+        ]
+        if s.get("name") == "Resolve the upstream sync base (base-owned probe)"
+    )
+    res = subprocess.run(
+        ["bash", "-c", str(step["run"])],
+        cwd=origin.path,
+        env={
+            **origin.env,
+            "BASE_SHA": base,
+            "BASE_REF": "main",
+            "HEAD_SHA": base,
+            "GITHUB_OUTPUT": str(output),
+            "RUNNER_TEMP": str(tmp_path),
+        },
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=FALLBACK_TIMEOUT_SECS,
+    )
+    assert res.returncode == 0, (res.stdout, res.stderr)
+    got = dict(
+        line.split("=", 1) for line in output.read_text(encoding="utf-8").splitlines() if "=" in line
+    ).get("upstream_sha")
+    assert got == (base if expect_base else ""), (got, output.read_text(encoding="utf-8"))

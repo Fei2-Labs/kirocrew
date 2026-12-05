@@ -3892,6 +3892,23 @@ checkout that is not a merge commit of the PR head, and the base-owned scripts
 PR Hygiene runs (`proof_line_check.py`, `adopted_wheel_copy_check.py`,
 `sibling_list_check.py`) are still read from it.
 
+The same step also probes whether the pull request moves the fork's upstream
+sync point forward. It fetches upstream `main` without credentials, compares
+upstream's merge-base with the base the merge was built on (`base_now`, not a
+stale event `base.sha`) and with the head, and emits `upstream_sha` only when
+the head's upstream merge-base descends from the base's. Direction matters: a
+branch merely behind the base's newest sync has a different but older upstream
+merge-base and keeps the ordinary scan base. Ordinary pull requests, an
+unreachable upstream, a shallow input checkout and every probe failure emit an
+empty `upstream_sha`, which is exactly the pre-existing wide-base behavior.
+When the output is nonempty the ordinary lanes fetch that one sync-point tree
+before anyone diffs against it; the fetch uses `--refetch --no-filter` because
+the commit is usually already present through the head history and because the
+earlier blobless probe records its filter for the upstream URL. The shallow
+boundary the depth-one object fetch introduces is unwound before the output is
+accepted. Consumers therefore scan the fork delta above upstream rather than
+re-reading upstream's already-reviewed wholesale merge.
+
 A title or body edit starts no Code Review run, so the last scan stays the
 lane's verdict, a failed one included. A base retarget is an `edited` event too,
 and it moves the diff the scans read. So each run records the base it scanned in
@@ -3943,10 +3960,17 @@ run came from a `code-review.yml` that still hears `edited`, so it counts.
   warning: a red run there files a `scheduled-failure` issue (see
   [A new advisory](#a-new-advisory-upgrade-if-a-fix-ships-otherwise-add-a-dated-exception)).
 - **`pr-hygiene`** (`pr-hygiene.yml`) enforces a Conventional-Commits PR title (it
-  becomes the squash-merge message) and a
+  becomes the squash-merge message), at most two commits on an ordinary PR, and a
   `## Pattern harvest` section on `fix`/`revert` PRs containing either
-  `Rule candidate:` or `Not generalizable:`. It does not count the PR's commits:
-  a squash merge, the default, lands one commit on `main` whatever the branch carries. It also runs
+  `Rule candidate:` or `Not generalizable:`. One commit remains the norm; the
+  second exists so a mechanical follow-up can stay separable. Anything beyond
+  that is review-round noise to squash before pushing, and the remedy says to
+  rebase rather than merge the base branch. The one exemption is narrow and
+  inside the step: when `steps.diffbase.outputs.upstream_sha` is nonempty the
+  pull request is an upstream sync, which is merge-not-rebase by design, so the
+  count does not apply. No fork-side commit count is invented as a replacement
+  blocker, and no other event, label or branch shape skips the two-commit gate.
+  It also runs
   `.github/scripts/pr-description-check.sh`, the same rules `fork-pr-description.yml`
   applies to forks: the template's required headings, `## Not a goal` included, and
   a filled `**Goal:**` line under Problem / Motivation. On failure its error
@@ -3966,7 +3990,14 @@ row, naming the core commit the pinned app-repo commit was ported from, and fail
 while that app's non-test wheel copy at the base tip differs from the one at the
 base; a row whose app ships no wheel copy at the base tip needs no line. The base tip is the one at the PR's last event: nothing re-runs the check when
 main moves, so whoever approves a pin PR edits its body (or pushes) right before
-approving, which re-runs it against the current tip. Last, a
+approving, which re-runs it against the current tip. On an upstream-sync pull
+request the same step narrows its name-status diff to `upstream_sha...HEAD` and
+the script reads the merge-base pin table and the drift-comparison tip at the
+sync point instead: the fork base predates the upstream content being merged,
+so comparing there would charge upstream's own wheel-copy history to the sync
+PR. The base-tip pin table still participates in the union that prevents a pin
+deletion at the head from evading the check. An ordinary PR sets no `UPSTREAM_SYNC_SHA`
+and the check is byte-for-byte the pre-existing one. Last, a
   `fix`/`revert` PR is checked for a `## Sibling sweep` section listing the other
   places with the same defect (`.github/scripts/sibling_list_check.py`, run from the
   base ref so a branch cannot weaken it; shape and path existence only, never
@@ -4143,7 +4174,23 @@ artifact. Both ranges start at the base branch as the checkout fetched it
 (`refs/remotes/origin/<base.ref>`), not at the event's `base.sha`, which can be older
 than the commit a rebased branch sits on; `base.sha` stays the commit every base-owned
 file is read from (`test_the_scope_lane_reads_a_rebased_branch_from_its_base_branch`
-runs both steps on such a branch). `generate` downloads
+runs both steps on such a branch).
+
+That `diff` job is also where the same-repo lane resolves an upstream sync base.
+There is no separate `diffbase` job: the probe and the diff consume one object
+graph, so the base commit's `code-review-history.sh` is staged with `git show`,
+run in `UPSTREAM_PROBE_ONLY=1` mode, and deliberately given
+`UPSTREAM_PROBE_MATERIALIZE=1`. Probe-only mode skips the ordinary merge-base
+object preload this job does not need; the materializing modifier fetches the
+one proven sync-point tree with `--refetch --no-filter` and unwinds the shallow
+boundary before the builder reads it. The output is accepted only as exactly 40
+lowercase hex digits naming a commit readable in that checkout. An absent or
+too-old base script, a probe failure, malformed output and an unreadable object
+all write an empty `upstream_sha`, so the lane falls back to the wide base it
+always used rather than turning a best-effort probe into a new failure. When
+the value exists it narrows BOTH the patch build and `generate`'s scope diff to
+the same `upstream_sha...HEAD` range; the artifact, the credential boundary and
+the 1,000,000-byte fail-closed cap are otherwise unchanged. `generate` downloads
 it under `runner.temp` only where it reads a diff (in scope, not Dependabot, no
 accepted override) and applies the 1,000,000-byte and empty-diff refusals to the
 downloaded file. `generate` runs whatever `diff` concluded (`!cancelled()`), and `diff`
@@ -5230,7 +5277,7 @@ comment runs only base-committed harness.
 
 | Job | Holds | Runs | Platform |
 |---|---|---|---|
-| `diff` (same-repo lane only) | `contents: read` | the base commit's `review_diff.py`, building the diff `generate` downloads ([The diff a review lane reads](#the-diff-a-review-lane-reads)) | ubuntu |
+| `diff` (same-repo lane only) | `contents: read` | the base commit's `code-review-history.sh` probe and `review_diff.py`, resolving any upstream sync base and building the diff `generate` downloads ([The diff a review lane reads](#the-diff-a-review-lane-reads)) | ubuntu |
 | `generate` | the Bedrock credential (`id-token: write`) | Opus 5.5, which proposes `candidates.json` reading with `Read` / `Grep` / `Glob` | ubuntu |
 | `validate` | `contents: read` | `scope_candidates.py validate`, which proves the model's file is a corpus the differential can consume | ubuntu |
 | `adjudicate` | `contents: read` | `deny_diff.py`, classifying each candidate at the head's fork point on the base branch and at the head ref ([denial-differential](denial-differential.md#how-it-answers)) | ubuntu, macOS, windows |

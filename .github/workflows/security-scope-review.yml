@@ -82,6 +82,8 @@ jobs:
     permissions:
       contents: read
     continue-on-error: true
+    outputs:
+      upstream_sha: ${{ steps.probe.outputs.upstream_sha }}
     # A full-history checkout on the runner fleet can take most of fifteen
     # minutes even with the blobless filter below; 20 leaves headroom.
     timeout-minutes: 20
@@ -99,6 +101,79 @@ jobs:
           filter: blob:none
           persist-credentials: false
 
+      # The upstream sync point is a BASE-owned probe too: the script that
+      # decides it comes out of the base commit, never the checkout's copy.
+      # Unlike the old diffbase shape, this probe runs in the job that consumes
+      # the diff, so probe-only mode is deliberately run with materialization
+      # on: once a moved sync point is proven, the script fetches that one
+      # tree and unwinds the shallow boundary it introduces before this job
+      # diffs against it. Every failure path writes an empty output, which is
+      # the pre-existing wide-base behavior rather than a lane failure.
+      - name: Resolve the upstream sync base (base-owned probe)
+        id: probe
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -uo pipefail
+          probe=.github/scripts/code-review-history.sh
+          standard_base() {
+            echo "upstream_sha=" >> "$GITHUB_OUTPUT"
+          }
+          if ! listed="$(git ls-tree --name-only "$BASE_SHA" -- "$probe")"; then
+            echo "::warning::Could not read the base commit's tree ($BASE_SHA) for $probe; scanning against the standard base."
+            standard_base
+            exit 0
+          fi
+          if [ -z "$listed" ]; then
+            echo "::warning::$probe is absent on the base commit ($BASE_SHA); scanning against the standard base."
+            standard_base
+            exit 0
+          fi
+          staged="$(mktemp -d "$RUNNER_TEMP/upstream-probe.XXXXXX")/code-review-history.sh"
+          if ! git show "$BASE_SHA:.github/scripts/code-review-history.sh" > "$staged"; then
+            echo "::warning::Could not stage the base commit's $probe; scanning against the standard base."
+            standard_base
+            exit 0
+          fi
+          if ! grep -q 'UPSTREAM_PROBE_ONLY' "$staged" || ! grep -q 'UPSTREAM_PROBE_MATERIALIZE' "$staged"; then
+            echo "::warning::The base commit's $probe has no probe-only materializing mode; scanning against the standard base."
+            standard_base
+            exit 0
+          fi
+          # The probe compares the base branch this range actually starts at,
+          # not base.sha, which can predate a rebased branch's base. base.sha
+          # remains the source of the trusted script.
+          diff_base="$(git rev-parse --verify -q "refs/remotes/origin/$BASE_REF^{commit}")" || diff_base="$BASE_SHA"
+          probe_output="$(mktemp "$RUNNER_TEMP/upstream-probe-output.XXXXXX")"
+          # The empty URL assignment is deliberate: the script's test-only
+          # override cannot be inherited from the runner, so its canonical
+          # default upstream is the only remote this credentialless lane reads.
+          if ! BASE_TIP="$diff_base" HEAD_SHA="$HEAD_SHA" UPSTREAM_PROBE_ONLY=1 UPSTREAM_PROBE_MATERIALIZE=1 \
+              CODE_REVIEW_UPSTREAM_URL= GITHUB_OUTPUT="$probe_output" bash "$staged"; then
+            echo "::warning::The upstream sync probe failed; scanning against the standard base."
+            standard_base
+            exit 0
+          fi
+          upstream_sha="$(sed -n 's/^upstream_sha=//p' "$probe_output" | tail -n 1)"
+          if [ -z "$upstream_sha" ]; then
+            standard_base
+            exit 0
+          fi
+          if ! [[ "$upstream_sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::warning::The upstream sync probe emitted a malformed revision; scanning against the standard base."
+            standard_base
+            exit 0
+          fi
+          if ! git cat-file -e "$upstream_sha^{commit}" 2>/dev/null; then
+            echo "::warning::The upstream sync probe named an object this checkout cannot read; scanning against the standard base."
+            standard_base
+            exit 0
+          fi
+          echo "upstream_sha=$upstream_sha" >> "$GITHUB_OUTPUT"
+          echo "Upstream sync scan base: $upstream_sha"
+
       # The same three-dot range `generate` resolves the review scope over, read
       # as data and never applied or executed.
       - name: Build the review diff (base-owned builder, data only)
@@ -107,6 +182,7 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           BASE_REF: ${{ github.event.pull_request.base.ref }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          UPSTREAM_SYNC_SHA: ${{ steps.probe.outputs.upstream_sha }}
           PATCH: ${{ runner.temp }}/authentic.patch
         run: |
           set -uo pipefail
@@ -124,6 +200,11 @@ jobs:
           # From the base branch the checkout fetched, not base.sha, which can predate
           # a rebased branch's base; base.sha stays the builder's source.
           diff_base="$(git rev-parse --verify -q "refs/remotes/origin/$BASE_REF^{commit}")" || diff_base="$BASE_SHA"
+          # A validated upstream sync point narrows the same range the standard
+          # base would have started, because it is an ancestor of the head.
+          if [ -n "$UPSTREAM_SYNC_SHA" ]; then
+            diff_base="$UPSTREAM_SYNC_SHA"
+          fi
           rm -f "$PATCH"
           builder=.github/scripts/review_diff.py
           if ! listed="$(git ls-tree --name-only "$BASE_SHA" -- "$builder")"; then
@@ -313,6 +394,7 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           BASE_REF: ${{ github.event.pull_request.base.ref }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          UPSTREAM_SYNC_SHA: ${{ needs.diff.outputs.upstream_sha }}
           FORCED: ${{ contains(github.event.pull_request.labels.*.name, 'security-scope-review') }}
         run: |
           set -uo pipefail
@@ -377,6 +459,11 @@ jobs:
           # The range starts where `diff`'s build starts it, at the base branch as
           # the checkout fetched it, for the reason given there.
           diff_base="$(git rev-parse --verify -q "refs/remotes/origin/$BASE_REF^{commit}")" || diff_base="$BASE_SHA"
+          # The upstream sync point is produced and validated by the credentialless
+          # diff job. An empty output is the ordinary wide-base fallback.
+          if [ -n "$UPSTREAM_SYNC_SHA" ]; then
+            diff_base="$UPSTREAM_SYNC_SHA"
+          fi
           rc=0
           touched="$(git diff --name-only "$diff_base...$HEAD_SHA" -- \
             ${surface[@]+"${surface[@]}"} 2>&1)" || rc=$?

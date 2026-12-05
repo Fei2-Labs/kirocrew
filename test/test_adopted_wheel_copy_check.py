@@ -363,6 +363,17 @@ class TestGitCompare:
         with pytest.raises(mod.CannotCompare):
             mod.git_wheel_copy_ships("d" * 40)("papyrus")
 
+    def test_pin_table_at_reads_the_git_object_and_treats_an_absent_table_as_empty(
+        self, repo: Path
+    ) -> None:
+        before = _git(repo, "rev-parse", "HEAD")
+        assert mod.pin_table_at(before) == ""
+        table = _table(_row("papyrus"))
+        rev = _commit(repo, mod.PINS_PATH, table)
+        assert mod.pin_table_at(rev) == table
+        with pytest.raises(ValueError):
+            mod.pin_table_at("d" * 40)
+
 
 class TestShippedTable:
     def test_every_pinned_wheel_package_sits_where_the_check_looks(self) -> None:
@@ -489,6 +500,47 @@ class TestCli:
         )
         assert r.returncode == 1 and "cannot be compared" in r.stdout, r.stdout
 
+    def test_the_sync_points_table_is_the_merge_base_reference(
+        self, tmp_path: Path, wheel_repo: Path
+    ) -> None:
+        """UPSTREAM_SYNC_SHA replaces the base-side table the changed-row diff starts from."""
+        row = _row("papyrus")
+        sync = _commit(wheel_repo, mod.PINS_PATH, _table(row))
+        pins = ["", "", _table(row)]
+        revs = {"BASE_TIP": sync, "UPSTREAM_SYNC_SHA": sync}
+        r = self._run(tmp_path, "", pins, "", cwd=wheel_repo, revs=revs)
+        assert r.returncode == 0, r.stdout
+        r = self._run(tmp_path, "", pins, "", cwd=wheel_repo, revs={"BASE_TIP": sync})
+        assert r.returncode == 1 and "Wheel-copy base: papyrus@" in r.stdout, r.stdout
+
+    def test_the_base_tip_pin_table_still_stops_a_pin_drop_in_sync_mode(
+        self, tmp_path: Path, wheel_repo: Path
+    ) -> None:
+        """Sync mode replaces the merge-base reference, not the pin-drop union guard."""
+        sync = _commit(wheel_repo, mod.PINS_PATH, _table())
+        ns = _ns(("M", "src/kiro_crew/apps/builtins/papyrus/server.py"))
+        pins = ["", _table(_row("papyrus")), ""]
+        revs = {"BASE_TIP": sync, "UPSTREAM_SYNC_SHA": sync}
+        r = self._run(tmp_path, ns, pins, "", cwd=wheel_repo, revs=revs)
+        assert r.returncode == 1 and f"App repo: {PAPYRUS}@<commit>" in r.stdout, r.stdout
+
+    def test_the_sync_point_is_also_the_drift_comparison_tip(
+        self, tmp_path: Path, wheel_repo: Path
+    ) -> None:
+        """The same sync revision replaces BASE_TIP for the wheel-copy drift guard."""
+        old_row = _row("papyrus")
+        sync = _commit(wheel_repo, mod.PINS_PATH, _table(old_row))
+        backend, _frontend = mod.wheel_copy_dirs("papyrus")
+        fork_base = _commit(wheel_repo, f"{backend}server.py", "v2\n")
+        new_row = _row("papyrus", "b" * 40)
+        pins = ["", "", _table(new_row)]
+        body = f"Wheel-copy base: papyrus@{sync}"
+        revs = {"BASE_TIP": fork_base, "UPSTREAM_SYNC_SHA": sync}
+        r = self._run(tmp_path, "", pins, body, cwd=wheel_repo, revs=revs)
+        assert r.returncode == 0, r.stdout
+        r = self._run(tmp_path, "", pins, body, cwd=wheel_repo, revs={"BASE_TIP": fork_base})
+        assert r.returncode == 1 and "server.py" in r.stdout, r.stdout
+
     def test_body_is_data_not_code(self, tmp_path: Path) -> None:
         body = '$(touch pwned) `touch pwned` "; import os; os.system("touch pwned")'
         r = self._run(tmp_path, PR30438, [_pins("papyrus")], body)
@@ -516,9 +568,18 @@ class TestWiring:
         step = self._step()
         assert step["env"]["MERGE_BASE"] == "${{ steps.diffbase.outputs.sha }}"
         run = step["run"]
-        assert 'git diff --name-status --no-renames "$MERGE_BASE" "$HEAD_SHA"' in run
+        assert 'git diff --name-status --no-renames "$diff_base" "$HEAD_SHA"' in run
+        assert 'diff_base="$MERGE_BASE"' in run
         assert 'for rev in "$MERGE_BASE" "$BASE_TIP" "$HEAD_SHA"' in run
         assert "src/kiro_crew/apps/adoption-pins.json" in run
+
+    def test_the_upstream_sync_point_narrows_the_diff_and_reaches_the_script(self) -> None:
+        step = self._step()
+        assert step["env"]["UPSTREAM_SYNC_SHA"] == "${{ steps.diffbase.outputs.upstream_sha }}"
+        run = step["run"]
+        override = run.index('diff_base="$UPSTREAM_SYNC_SHA"')
+        diff = run.index('git diff --name-status --no-renames "$diff_base" "$HEAD_SHA"')
+        assert override < diff
 
     def test_the_base_tip_reaches_the_script(self) -> None:
         """The drift guard compares the named base with the base tip it reads from env."""

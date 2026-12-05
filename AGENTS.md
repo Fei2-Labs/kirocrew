@@ -287,8 +287,11 @@ seams: [app-kit-platform](docs/system-specs/modules/app-kit-platform.md).
 
 Types the PR-title gate in `pr-hygiene.yml` accepts: `feat`, `fix`, `docs`,
 `style`, `refactor`, `perf`, `test`, `chore`, `ci`, `build`, `revert`. **One
-logical change per commit**. PRs are squash-merged by default (auto-merge uses
-`--squash`), and PR Hygiene does not count a branch's commits.
+logical change per commit**, and at most two commits per ordinary PR. PRs are
+squash-merged by default (auto-merge uses `--squash`). An upstream-sync pull
+request is the deliberate exception: its integration branch is merge-not-rebase
+by design, so PR Hygiene exempts it only when the diff-base probe proves that
+the pull request moves the upstream sync point forward.
 
 ### PR description
 
