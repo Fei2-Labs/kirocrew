@@ -1172,6 +1172,7 @@ from kiro_crew.dashboard.handlers.safety_switches import (  # noqa: E402, F401
     api_safety_switches_get,
     api_safety_switches_put,
 )
+
 # SSH_AUTH_SOCK forward consent -- owner-gated, the ONLY in-tree writer of
 # ``ssh_auth_sock_consent.json``. Grant is one owner POST, revoke one DELETE.
 from kiro_crew.dashboard.handlers.ssh_auth_sock_consent import (  # noqa: E402, F401

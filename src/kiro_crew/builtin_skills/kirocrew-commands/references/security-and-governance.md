@@ -53,6 +53,16 @@ already-running app record -- restart it.
 | `kirocrew bench compare A B` | Diff two saved JSON reports; refuses to attribute a delta when the runs disagree on corpus |
 | `kirocrew acceptance-check --json CHECK REF` | Answer a goal acceptance check that an installed edition provides; prints the report as one JSON object (`CHECK` names the edition's check, `REF` the item it is about) |
 
+## Handoff (an outside tool hands work over)
+
+| Command | Description |
+|---------|-------------|
+| `kirocrew handoff 'finish the migration in ~/repo'` | Hand a work item to a new Kiro Crew session; external handoff must be ON (Settings > Security > Rules), it is off by default, and the session runs under the approval grants already in place |
+| `kirocrew handoff --origin claude_code 'task'` | Say which tool is handing over (`claude_code`, `openclaw`, `codex` or `external`; shown as the session's source) |
+| `kirocrew handoff --project ~/repo --title 'DNS sync' 'task'` | Set the directory to work in and the session's sidebar title |
+| `kirocrew handoff --agent NAME --model ID 'task'` | Pick the Kiro Crew agent that answers and the model id |
+| `kirocrew handoff --no-start 'review this later'` | Create the session parked instead of starting its turn |
+
 ## Governance Policy
 
 Inspects the two-level security model (`effective = POLICY ∩ PROFILE`,

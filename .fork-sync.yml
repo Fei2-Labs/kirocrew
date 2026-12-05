@@ -1475,6 +1475,10 @@ divergences:
   - id: flake-ratchet-base-follows-upstream-on-sync
     what: fast-gate.yml's Flake Pattern Ratchet job runs the code-review-history.sh probe (pull_request only) and exports FLAKE_RATCHET_BASE=upstream_sha when the pull request moves the upstream sync point forward. Without it the merge commit's first parent is the fork's own main, so every flake shape the upstream merge carries (K20/K22 counts in upstream-written tests) reads as newly added and the lane can never go green on a sync. Ordinary pull requests leave the variable unset and the resolver's first-parent precedence is unchanged. Same class as sast-scan-base-follows-upstream-on-sync.
     pinned_by: test/test_code_review_history_fetch.py
+  - id: fast-gate-source-timeout-covers-sync-aggregate
+    what: fast-gate.yml's source-gates job cap is 25 minutes, not upstream's 15. The job still runs every gate; the larger cap only lets the sync aggregate scan and the whole-tree documentation lint finish instead of cancelling an unmeasured run.
+    why: The 2026-12 sync diff covers about 17.7k files. The diff-scoped gates completed green but consumed the 15-minute cap before docs-lint could finish, so the lane failed closed without measuring the documentation tree. Ordinary pull requests remain far below the cap.
+    pinned_by: .github/workflows/fast-gate.yml
   - id: review-lane-fork-guard-every-step
     what: |
       Every step of the five AI review lanes (claude/codex/design/
