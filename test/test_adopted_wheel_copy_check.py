@@ -510,7 +510,9 @@ class TestCli:
 
     def test_an_unreadable_sync_point_fails_closed(self, tmp_path: Path, wheel_repo: Path) -> None:
         revs = {"BASE_TIP": "unused", "UPSTREAM_SYNC_SHA": "d" * 40}
-        r = self._run(tmp_path, "", ["", "", _table(_row("papyrus"))], "", cwd=wheel_repo, revs=revs)
+        r = self._run(
+            tmp_path, "", ["", "", _table(_row("papyrus"))], "", cwd=wheel_repo, revs=revs
+        )
         assert r.returncode == 1 and "upstream sync point" in r.stdout, r.stdout
 
     def test_a_pin_pr_without_a_base_tip_fails(self, tmp_path: Path) -> None:
