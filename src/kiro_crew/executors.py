@@ -385,7 +385,9 @@ _MAX_COORDINATOR_WORKERS = 2
 
 _lock = threading.Lock()
 _pool: ThreadPoolExecutor | None = None
-_coordinator_pool: ThreadPoolExecutor | None = None  # process-cache-ok: worker threads, no per-test data
+_coordinator_pool: ThreadPoolExecutor | None = (
+    None  # process-cache-ok: worker threads, no per-test data
+)
 _subprocess_pool: ThreadPoolExecutor | None = None
 _kiro_spawn_pool: ThreadPoolExecutor | None = None
 _mcp_probe_pool: ThreadPoolExecutor | None = None

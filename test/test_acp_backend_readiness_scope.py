@@ -131,9 +131,7 @@ class TestReadinessGateBackendScope:
             is False
         )
 
-    def test_a_dead_provider_is_judged_by_the_config(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_a_dead_provider_is_judged_by_the_config(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """``get_or_create`` replaces a dead provider from the config, so the scope does too."""
         _patch_configured(monkeypatch, "codex")
         sessions = _sessions(provider=_provider_with_backend(""), alive=False)
