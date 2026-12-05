@@ -385,6 +385,7 @@ from conftest_resets_acp import (  # noqa: E402,F401 -- bound for pytest and imp
     _reset_kas_secret_storage_unknown_kind_warnings,
     _reset_kas_skill_facts,
     _reset_live_requested_auto_clients,
+    _reset_npm_root_cache,
     _reset_user_rate_limit_pause,
 )
 from conftest_resets_agent_turn_pool import (  # noqa: E402,F401 -- bound for pytest and importers
@@ -429,6 +430,7 @@ from conftest_resets_crewmate import (  # noqa: E402,F401 -- bound for pytest an
 )
 from conftest_resets_dashboard import (  # noqa: E402,F401 -- bound for pytest and importers
     _no_full_chat_lapse_timers,
+    _no_repo_scan_cache_entries,
 )
 from conftest_resets_decisions import (  # noqa: E402,F401 -- bound for pytest and importers
     _fresh_decision_provider_error_warnings,

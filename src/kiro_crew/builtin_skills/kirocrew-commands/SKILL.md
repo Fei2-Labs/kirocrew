@@ -155,6 +155,16 @@ Browsing is not a `kirocrew` subcommand.
 | `kirocrew spawn run --model ID "task"` | Run on a model id; it outranks the member's and the template's pin |
 | `kirocrew spawn list` | List subagents that no session started (CLI and app runs) |
 
+## Handoff (an outside tool hands work over)
+
+| Command | Description |
+|---------|-------------|
+| `kirocrew handoff 'finish the migration in ~/repo'` | Hand a work item to a new Kiro Crew session; external handoff must be ON (Settings > Security > Rules), it is off by default, and the session runs under the approval grants already in place |
+| `kirocrew handoff --origin claude_code 'task'` | Say which tool is handing over (`claude_code`, `openclaw`, `codex` or `external`; shown as the session's source) |
+| `kirocrew handoff --project ~/repo --title 'DNS sync' 'task'` | Set the directory to work in and the session's sidebar title |
+| `kirocrew handoff --agent NAME --model ID 'task'` | Pick the Kiro Crew agent that answers and the model id |
+| `kirocrew handoff --no-start 'review this later'` | Create the session parked instead of starting its turn |
+
 ## Cron Jobs
 
 | Command | Description |

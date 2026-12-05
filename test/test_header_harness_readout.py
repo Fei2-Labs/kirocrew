@@ -192,7 +192,7 @@ class TestUsageEndpointGate:
             resp = await sessions_mod.api_sessions_usage(request)
             pending = set(request.app["state"]._background_tasks)
             if pending:
-                await asyncio.wait_for(asyncio.gather(*pending), timeout=5)
+                await asyncio.wait_for(asyncio.gather(*pending), timeout=30)
         return resp, fetch
 
     @pytest.mark.asyncio

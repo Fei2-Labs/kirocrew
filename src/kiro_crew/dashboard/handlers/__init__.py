@@ -1172,25 +1172,6 @@ from kiro_crew.dashboard.handlers.safety_switches import (  # noqa: E402, F401
     api_safety_switches_get,
     api_safety_switches_put,
 )
-from kiro_crew.dashboard.handlers.security import (  # noqa: E402, F401
-    api_denied_command_builtin_toggle,
-    api_denied_command_user_add,
-    api_denied_command_user_delete,
-    api_denied_command_user_toggle,
-    api_denied_commands_disable_all,
-    api_denied_commands_list,
-    api_governance_policy,
-    api_trusted_app_grant,
-    api_trusted_app_revoke,
-    api_trusted_apps_allow_all,
-    api_trusted_apps_list,
-    api_trusted_registries_list,
-    api_trusted_registry_grant,
-    api_trusted_registry_revoke,
-    api_workflow_policy_get,
-    api_workflow_policy_patch,
-)
-
 # SSH_AUTH_SOCK forward consent -- owner-gated, the ONLY in-tree writer of
 # ``ssh_auth_sock_consent.json``. Grant is one owner POST, revoke one DELETE.
 from kiro_crew.dashboard.handlers.ssh_auth_sock_consent import (  # noqa: E402, F401
@@ -1239,6 +1220,24 @@ if TYPE_CHECKING:
         api_portability_export,
         api_portability_import,
         api_portability_preview,
+    )
+    from kiro_crew.dashboard.handlers.security import (  # noqa: F401
+        api_denied_command_builtin_toggle,
+        api_denied_command_user_add,
+        api_denied_command_user_delete,
+        api_denied_command_user_toggle,
+        api_denied_commands_disable_all,
+        api_denied_commands_list,
+        api_governance_policy,
+        api_trusted_app_grant,
+        api_trusted_app_revoke,
+        api_trusted_apps_allow_all,
+        api_trusted_apps_list,
+        api_trusted_registries_list,
+        api_trusted_registry_grant,
+        api_trusted_registry_revoke,
+        api_workflow_policy_get,
+        api_workflow_policy_patch,
     )
     from kiro_crew.dashboard.handlers.session_storage import (  # noqa: F401
         api_session_inventory,
@@ -1328,6 +1327,8 @@ _LAZY: dict[str, tuple[str, ...]] = {
         "api_trusted_registries_list",
         "api_trusted_registry_grant",
         "api_trusted_registry_revoke",
+        "api_workflow_policy_get",
+        "api_workflow_policy_patch",
     ),
     "kiro_crew.dashboard.handlers.session_storage": (
         "api_session_inventory",

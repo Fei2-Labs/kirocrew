@@ -187,6 +187,7 @@ _FACADE_DEFS = (
     "_advertised_backend_models",
     "_wrap_list_models_argv",
     "_scoped_default",
+    "_AdvertisedModelsProvider",
     "_models_from_provider",
     "_models_list_scope",
     "_advertised_alt_backend_models",

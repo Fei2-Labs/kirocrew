@@ -66,7 +66,7 @@ class ByokError(ValueError):
 
 def is_valid_key_name(name: str) -> bool:
     """True when *name* is a usable environment variable name."""
-    return bool(_ENV_NAME_RE.match(name))
+    return bool(_ENV_NAME_RE.fullmatch(name))
 
 
 def byok_path() -> Path:

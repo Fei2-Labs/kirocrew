@@ -343,7 +343,14 @@ def _pin_fork_revision(_floor_monkeypatch):
         build_info = types.ModuleType("kiro_crew._build_info")
         build_info.FORK_STAMPED = False
         _floor_monkeypatch.setitem(sys.modules, "kiro_crew._build_info", build_info)
-        _floor_monkeypatch.delattr(crew_package, "_build_info", raising=False)
+        # Bound on the parent, not merely present in sys.modules: the import system
+        # keeps the two consistent, and the package-attribute floor reads a module
+        # that is in one but not the other as a leak a test must answer for. Binding
+        # the stub pins the same answer -- ``from kiro_crew import _build_info``
+        # resolves the parent attribute first, so an inherited real module must not
+        # shadow the stub either -- and the undo still drops the attribute, which a
+        # mid-test rebind would otherwise leak past the test.
+        _floor_monkeypatch.setattr(crew_package, "_build_info", build_info, raising=False)
     _floor_monkeypatch.setattr(fork_version, "_cached", ("", False))
 
 

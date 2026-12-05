@@ -308,3 +308,22 @@ def _reset_live_requested_auto_clients():
         yield
     finally:
         clear()
+
+
+@per_test_guard
+def _reset_npm_root_cache():
+    """No npm global root resolved yet: ``acp.registry._NPM_ROOT_CACHE`` keeps each
+    successful root query process-wide, so a root resolved under a test's patched
+    toolchain discovery would answer the tests after it on the worker."""
+
+    def clear():
+        module = sys.modules.get("kiro_crew.acp.registry")
+        if module is not None:
+            with module._NPM_ROOT_CACHE_LOCK:
+                module._NPM_ROOT_CACHE.clear()
+
+    clear()
+    try:
+        yield
+    finally:
+        clear()

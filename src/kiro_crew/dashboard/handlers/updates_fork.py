@@ -41,7 +41,7 @@ _SHA256_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 
 def _parse_tag(tag: str) -> tuple[str, str] | None:
     """Extract (version, short_sha) from a fork release tag."""
-    m = _TAG_RE.match(tag)
+    m = _TAG_RE.fullmatch(tag)
     return (m.group("version"), m.group("sha")) if m else None
 
 

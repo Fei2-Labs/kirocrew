@@ -160,6 +160,13 @@ def _bake(monkeypatch, **attrs) -> None:
     for key, value in attrs.items():
         setattr(module, key, value)
     monkeypatch.setitem(sys.modules, "kiro_crew._build_info", module)
+    # Bound on the parent package too, the state the import system itself keeps:
+    # ``from kiro_crew import _build_info`` resolves the parent attribute before
+    # it ever reads sys.modules, so a sys.modules-only stub is shadowed by the
+    # floor pin's binding and the baked answer never reaches the derivation.
+    import kiro_crew
+
+    monkeypatch.setattr(kiro_crew, "_build_info", module, raising=False)
 
 
 def test_a_baked_revision_wins_and_never_spawns_git(monkeypatch):

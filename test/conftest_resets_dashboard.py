@@ -28,3 +28,21 @@ def _no_full_chat_lapse_timers():
         yield
     finally:
         clear()
+
+
+@per_test_guard
+def _no_repo_scan_cache_entries():
+    """No repository scan cached yet: ``handlers.files._repo_scan_cache`` keeps each
+    base's discovered repositories for a minute, so the repos one test scanned in its
+    own data home would answer a later test's scan of the same base on the worker."""
+
+    def clear():
+        module = sys.modules.get("kiro_crew.dashboard.handlers.files")
+        if module is not None:
+            module._repo_scan_cache.clear()
+
+    clear()
+    try:
+        yield
+    finally:
+        clear()

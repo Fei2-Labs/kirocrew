@@ -120,6 +120,21 @@ def runner(tmp_path: Path) -> Runner:
 
 
 FORK_GUARD = "github.event.pull_request.head.repo.full_name == github.repository"
+#: The five AI review lanes are upstream's same-repo lanes; this fork's own lanes
+#: are the fork-*-review.yml workflows, so upstream's lanes must never run here.
+#: Their guard therefore also names the canonical repository -- the fork decision
+#: recorded in .fork-sync.yml as review-lane-fork-guard-every-step.
+#: security-scope-review keeps the bare same-repo guard, its shape in both
+#: upstream and this fork.
+CANONICAL_REPO_GUARD = f"github.repository == 'kirodotdev/KiroCrew' && {FORK_GUARD}"
+_STEP_GUARD = {
+    "design-review.yml": CANONICAL_REPO_GUARD,
+    "ux-review.yml": CANONICAL_REPO_GUARD,
+    "first-principles-review.yml": CANONICAL_REPO_GUARD,
+    "codex-review.yml": CANONICAL_REPO_GUARD,
+    "claude-review.yml": CANONICAL_REPO_GUARD,
+    "security-scope-review.yml": FORK_GUARD,
+}
 
 
 def test_every_job_that_calls_gh_carries_identical_steps_first_and_last() -> None:
@@ -146,10 +161,12 @@ def test_every_job_that_calls_gh_carries_identical_steps_first_and_last() -> Non
                 assert "if" not in first
                 assert report["if"] == "always()"
             else:
-                # Same-repo lanes gate every step on the fork guard.
+                # Same-repo lanes gate every step on the fork guard -- extended
+                # past the fork in the five AI lanes, bare in security-scope-review.
+                guard = _STEP_GUARD[workflow]
                 assert names[-1] == REPORT, (workflow, job_name)
-                assert first["if"] == FORK_GUARD
-                assert report["if"] == f"always() && {FORK_GUARD}"
+                assert first["if"] == guard
+                assert report["if"] == f"always() && {guard}"
             assert first["continue-on-error"] is True and report["continue-on-error"] is True
             # Neither step needs a token: the counter reads and writes local files only.
             assert "env" not in first and "env" not in report

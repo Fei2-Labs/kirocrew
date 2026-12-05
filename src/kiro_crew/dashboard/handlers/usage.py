@@ -785,9 +785,9 @@ _OWNERS = (
     "kiro_crew.dashboard.handlers.usage_store",
     "kiro_crew.dashboard.handlers.usage_spend",
     "kiro_crew.dashboard.handlers.usage_context",
+    "kiro_crew.dashboard.handlers.usage_history",
     "kiro_crew.dashboard.handlers.usage_sessions",
     "kiro_crew.dashboard.handlers.usage_cost",
-    "kiro_crew.dashboard.handlers.usage_history",
 )
 for _owner in _OWNERS:
     _importlib.import_module(_owner)

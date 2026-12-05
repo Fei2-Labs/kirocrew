@@ -283,7 +283,7 @@ def split_model_id(model_id: str) -> tuple[str, str]:
     suffix. A malformed id is returned unchanged as the base, because guessing at
     a repair would send something the adapter never advertised.
     """
-    match = _COMPOSITE_MODEL_RE.match(model_id.strip())
+    match = _COMPOSITE_MODEL_RE.fullmatch(model_id.strip())
     if not match:
         return (model_id.strip(), "")
     return (match.group("base").strip(), match.group("effort").strip())
@@ -324,7 +324,7 @@ def is_composite_advertisement(model_ids: list[str]) -> bool:
     shape, so any future backend advertising the same shape silently inherited
     codex's entitlement comparison.
     """
-    return any(_COMPOSITE_MODEL_RE.match(model_id or "") for model_id in model_ids)
+    return any(_COMPOSITE_MODEL_RE.fullmatch(model_id or "") for model_id in model_ids)
 
 
 def codex_home() -> Path:

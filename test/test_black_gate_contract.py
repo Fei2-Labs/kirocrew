@@ -128,8 +128,10 @@ def test_only_this_changes_files_can_be_its_offenders() -> None:
     # the working tree: the gates scan the tree, and a scope computed against HEAD
     # instead would judge a file the run never read -- on CI's clean checkout the
     # two are identical, and locally the tree is the one that matches the scan.
+    # `-z` prints each path verbatim -- line output C-quotes a non-ASCII name, and
+    # the quoted spelling matches no file a gate then reads.
     assert (
-        '"diff", "--name-only", "HEAD^1"]' in scope_source
+        '"diff", "--name-only", "-z", "HEAD^1"]' in scope_source
     ), "the merge diff no longer runs from the first parent to the working tree"
     assert '"HEAD^1", "HEAD^2"' in scope_source
     assert "{base}...HEAD" in scope_source

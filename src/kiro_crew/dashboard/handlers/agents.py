@@ -35,10 +35,7 @@ import time
 import uuid
 from collections.abc import Sequence  # noqa: F401
 from pathlib import Path  # noqa: F401
-from typing import TYPE_CHECKING, Any, cast  # noqa: F401  (cast: crew_records reads it)
-
-if TYPE_CHECKING:
-    from kiro_crew.providers.base import LLMProvider
+from typing import Any, Protocol, cast  # noqa: F401  (cast: crew_records reads it)
 
 from aiohttp import BodyPartReader, web  # noqa: F401
 
@@ -46,7 +43,6 @@ from kiro_crew import agent_state  # noqa: F401
 from kiro_crew import crew_teams as teams_mod  # noqa: F401
 from kiro_crew import model_registry, model_scope, workload_identity
 from kiro_crew._facade_compose import compose as _facade_compose
-from kiro_crew.acp.client import advertised_model_ids, model_is_unusable
 from kiro_crew.agent import (  # noqa: F401
     AGENT_FILENAME,
     OWNED_KIRO_AGENT_FILES,
@@ -95,7 +91,9 @@ from kiro_crew.agent_sdk.backends import (  # noqa: F401 - selectable_backend_va
 from kiro_crew.agent_sdk.capabilities import capabilities_for, capabilities_of
 from kiro_crew.agent_sdk.drivers.acp import (  # noqa: F401 - facade names
     EntitlementRevalidating,
+    advertised_model_ids,
     catalog_row_would_drop,
+    model_is_unusable,
     resolve_kiro_bin_for_spawn,
     resolve_pin_spelling,
     resolve_ssh_auth_sock,
@@ -863,7 +861,21 @@ def _cc_models(request: web.Request, configured_default: str = "") -> list[dict]
     return merged
 
 
-def _models_from_provider(provider: LLMProvider) -> list[dict[str, str]]:
+class _AdvertisedModelsProvider(Protocol):
+    """The slice of a live session provider the ``/api/models`` reads consume.
+
+    Declared as a Protocol rather than importing ``LLMProvider`` so this facade
+    holds no edge into ``kiro_crew.providers``: that package re-exports the ACP
+    layer's shapes, and the agent-SDK boundary gate
+    (``scripts/check_agent_sdk_boundary.py``) refuses application code that names
+    it. The only capability these helpers read is the advertised-model list, and
+    the concrete providers satisfy the shape structurally.
+    """
+
+    def available_models(self) -> list[dict[str, str]]: ...
+
+
+def _models_from_provider(provider: _AdvertisedModelsProvider) -> list[dict[str, str]]:
     """Verbatim advertised rows from one live provider, or ``[]``."""
     try:
         rows = provider.available_models()
@@ -886,7 +898,9 @@ def _models_from_provider(provider: LLMProvider) -> list[dict[str, str]]:
     return models
 
 
-def _models_list_scope(request: web.Request) -> tuple[str | None, LLMProvider | None]:
+def _models_list_scope(
+    request: web.Request,
+) -> tuple[str | None, _AdvertisedModelsProvider | None]:
     """Return ``(backend, scoped_provider_or_None)`` for GET /api/models.
 
     A ``?slot=`` with a live provider uses that session's harness — an open chat
