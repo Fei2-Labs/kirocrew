@@ -360,6 +360,7 @@ async def test_reads_in_the_same_modules_stay_open(gate_recorder) -> None:
         "/api/security/denied-commands",
         "/api/security/tool-grants",
         "/api/security/posture",
+        "/api/security/workflow-policy",
         "/api/governance/policy",
     }
     unexpected = [

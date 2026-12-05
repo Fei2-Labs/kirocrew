@@ -271,7 +271,8 @@ def test_a_masked_child_with_no_hidden_path_does_not_fall_back_to_the_plain_wrap
         launch_mod.wrap_harness_child(wrap, ACP_BACKEND_CODEX, ["codex", "--version"], mode="auto")
     )
     assert calls == []
-    assert argv[3] == str(Path(launcher.__file__).resolve())
+    launcher_at = 1 + len(sandbox_argv._LAUNCHER_INTERPRETER_FLAGS)
+    assert argv[launcher_at] == str(Path(launcher.__file__).resolve())
     with pytest.raises(launcher.Refusal, match="hides nothing"):
         launcher.load_plan(plan_path)
 
@@ -405,9 +406,11 @@ def test_mask_argv_writes_a_plan_the_launcher_accepts(monkeypatch, tmp_path) -> 
         grant=[],
         project=str(tmp_path / "proj"),
     )
-    assert argv[:3] == [sys.executable, "-I", "-S"]
-    assert argv[3] == str(Path(launcher.__file__).resolve())
-    assert argv[4] == plan_path and argv[5:] == ["codex-acp", "--flag"]
+    prefix = [sys.executable, *sandbox_argv._LAUNCHER_INTERPRETER_FLAGS]
+    assert argv[: len(prefix)] == prefix
+    launcher_at = len(prefix)
+    assert argv[launcher_at] == str(Path(launcher.__file__).resolve())
+    assert argv[launcher_at + 1] == plan_path and argv[launcher_at + 2 :] == ["codex-acp", "--flag"]
     name = os.path.basename(plan_path)
     assert name.startswith(f"kirocrew_sandbox_{os.getpid()}_")
     assert any(
