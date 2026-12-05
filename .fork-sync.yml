@@ -1554,6 +1554,33 @@ divergences:
     pinned_by: "test/test_denied_commands_security_stdin.py::TestStdinProgramTextScoping::test_rule_does_not_fire_on_its_own_pattern_text"
     decided: 2026-12-05
 
+  - id: pod-boot-windows-group-fork-fallback
+    what: |
+      ci.yml's `pod-boot-windows` job keeps upstream's
+      `runs-on: {group: kirocrew-runners-windows}` object behind the
+      repository check, as the single line
+      `runs-on: ${{ github.repository == 'kirodotdev/KiroCrew' && fromJSON('{"group":"kirocrew-runners-windows"}') || 'windows-latest' }}`:
+      in the upstream repository the canary still dispatches to the org
+      larger-runner group; anywhere else it takes the hosted Windows image.
+    why: |
+      A runner GROUP resolves only inside the kirodotdev organization, so a
+      fork's copy of the lane would queue until GitHub cancelled it. The
+      canary needs an uncontainerized Windows VM because the fleet container
+      cannot create a scheduled task (the fact the canary exists to
+      establish), and `windows-latest` is an uncontainerized VM on the same
+      image family, so the fork loses nothing by falling back. Same shape as
+      the `_GROUP_FORK_EXPR` hosted exceptions the review lanes already carry
+      in test_ci_fleet_routing_expression_parity.py.
+    pinned_by: "test/test_ci_windows_canary.py::test_shard_selection_and_checks_stay_intact (evaluates pod-boot-windows runs-on to the group object in kirodotdev/KiroCrew and to windows-latest in a fork)"
+    decided: 2026-12-05
+    note: |
+      Sync rule: `.github/workflows/**` is upstream_wins, so every sync
+      re-presents upstream's bare `runs-on: {group: ...}` two-line form here.
+      Re-apply the conditional in the same resolution -- it is the ONE
+      group-object runs-on upstream's ci.yml carries; the other Windows lanes
+      route through `needs.changes.outputs.windows_runner`, whose resolver
+      already falls back to `windows-latest` outside the org.
+
 toolchain:
   python: ".venv/bin/python3"
   node: "npm"
