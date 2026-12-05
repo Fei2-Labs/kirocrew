@@ -841,34 +841,21 @@ divergences:
     decided: 2026-08-23
 
   - id: copilot-selectable
-    what: "The fork ships copilot as selectable IN ADDITION TO upstream's set."
-    why: |
-      The fork's core resolves and spawns `copilot --acp` directly and it was
-      driven end to end here, so a build that serves it must let an operator
-      select it.
-
-      NARROWED at the 2026-09-15 sync (was `opencode-copilot-selectable`):
-      opencode is upstream's now (divergences/upstream-owned-harnesses), so the
-      remaining divergence is purely additive -- upstream {kiro, kas, claude,
-      codex, opencode} plus the fork's {copilot}. `BASELINE_SELECTABLE_BACKENDS`
-      stays DERIVED as `ACP_BACKENDS_KNOWN - NOT_SHIPPED_SELECTABLE`, and
-      `NOT_SHIPPED_SELECTABLE` is {goose, pi}: each has no install probe in
-      `agent_sdk/backend_install.py`, so its readiness verdict is UNKNOWN with
-      nothing an operator could act on. codex left that set when upstream gave
-      it a probe.
-
-      The fork's `ACP_BACKENDS_MODEL_NAMESPACE` adds copilot beside upstream's
-      {kiro, kas}; every other capability set is upstream's, copilot opts into
-      none of them.
-
-      At the 2026-09-23 sync copilot gained its own install probe
-      (`_probe_copilot` in `agent_sdk/backend_install.py` plus the `copilot`
-      branch in `dashboard/handlers/acp_backends._probe_installed`), so its
-      readiness verdict is `installed`/`missing` rather than UNKNOWN; fork-only,
-      upstream has no copilot.
+    status: retired
+    what: |
+      RETIRED 2026-12-05. Upstream 0.16.0 ships copilot in
+      `ACP_BACKENDS_KNOWN` and `BASELINE_SELECTABLE_BACKENDS`, with its own
+      install probe and `Routing.SESSION_CONFIG` row. The fork no longer carries
+      an additive selectable-backend divergence for copilot.
+    superseded_what: |
+      The fork shipped copilot as selectable in addition to upstream's set, and
+      derived its selectable baseline by removing only the harnesses with no
+      install probe. That premise stopped holding when upstream adopted copilot
+      and gave it the probe/routing evidence required for selection.
     pinned_by: "test/test_harness_parity.py::test_initial_adapter_selection_is_limited_to_reviewed_backends, test/test_agent_backend_editable.py::test_baseline_ships_the_reviewed_backends_only, test/test_agent_sdk_capabilities.py (KNOWN list), test/test_provider_dispatch.py::TestKiroDialectSet"
     decided: 2026-08-31
     revised: 2026-09-23
+    retired: 2026-12-05
 
   - id: copilot-any-release
     resolved: 2026-12-03 — user elected upstream’s verified-version gate; `client_copilot.py` and `test_acp_copilot_backend.py` restored byte-identical to upstream (206/206 pass). The bypass rationale is kept below for history but no longer applies.
@@ -888,13 +875,20 @@ divergences:
     decided: 2026-11-16
 
   - id: copilot-backend-identity
-    what: "is_copilot_backend predicate + 'copilot' in session_pid._MANAGED_AGENT_MARKERS."
-    why: |
-      Any backend the fork admits beyond upstream's set needs BOTH: a positive
-      identity predicate (harness parity H5) and a process marker, or its
-      processes become unreapable orphans. The marker was missed once already.
+    status: retired
+    what: |
+      RETIRED 2026-12-05. Upstream now carries both halves itself:
+      `providers/acp.py::is_copilot_backend` and copilot's process marker through
+      the managed-agent marker projection. The fork has no separate identity
+      predicate or marker list to preserve.
+    superseded_what: |
+      The fork added copilot beyond upstream's backend set and therefore needed
+      its own positive identity predicate plus a process marker so copilot
+      runtimes could not become unreapable orphans. Once upstream adopted the
+      backend, upstream's own predicate and marker derivation became the owner.
     pinned_by: "test/test_acp_backend_kas.py::test_exactly_one_predicate_holds_for_every_known_backend, test/test_acp_backend_labels.py::TestManagedAgentMarkers"
     decided: 2026-08-31
+    retired: 2026-12-05
 
   - id: copilot-permission-request-row
     status: retired
@@ -981,17 +975,21 @@ divergences:
     decided: 2026-10-29
 
   - id: registry-mirror-projection
+    status: retired
     what: |
-      `providers/mirrors/registry.py` PROJECTIONS carries a `McpProjection` for
-      copilot, goose and pi (`kind=NO_CHANNEL`, tracking
-      `docs/request-for-change/rfc-agent-config-mirror.md#5-migration`).
-    why: |
-      Upstream's registry requires every known id to declare how Crew's MCP
-      servers reach it; a missing entry fails at import. NO_CHANNEL is the
-      truthful answer until one of these adapters grows an MCP channel. Add the
-      row beside the id, never widen the set the registry iterates.
+      RETIRED 2026-12-05. Upstream's `providers/mirrors/registry.py` now owns a
+      projection for copilot, goose and pi. Copilot and goose have measured
+      `MIRROR` projections; pi has upstream's `BROKER_ONLY` projection. The
+      fork's former additive `NO_CHANNEL` rows are gone rather than merged beside
+      upstream's rows.
+    superseded_what: |
+      The fork had to add `McpProjection` rows for copilot, goose and pi because
+      upstream's registry required every known id to declare a projection but
+      did not know those harnesses. Upstream's adoption of the harnesses removed
+      that gap.
     pinned_by: "test/test_provider_mirrors.py"
     decided: 2026-09-15
+    retired: 2026-12-05
 
   - id: registry-adapter-vocabulary
     status: retired
