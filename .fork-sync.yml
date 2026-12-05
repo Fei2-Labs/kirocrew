@@ -447,8 +447,10 @@ divergences:
     what: |
       Security Scope Review's credential-less Stage-0 `diff` job stages
       `.github/scripts/code-review-history.sh` from the base commit and runs its
-      `UPSTREAM_PROBE_ONLY=1` mode with `UPSTREAM_PROBE_MATERIALIZE=1`. A valid,
-      locally readable `upstream_sha` replaces the current base-branch tip as
+      `UPSTREAM_PROBE_ONLY=1` mode, requesting `UPSTREAM_PROBE_MATERIALIZE=1`
+      when the base script is new enough to honor it. Probe-only base scripts
+      remain valid because this job consumes the same object graph it probes.
+      A valid, locally readable `upstream_sha` replaces the current base-branch tip as
       the left side of the artifact patch built by `diff` and the surface-arming
       diff re-resolved by `generate`; it never replaces `review_diff.py`'s
       `--base-commit` trust root. An absent, old, failed, malformed or

@@ -851,6 +851,10 @@ class TestTheSameRepoUpstreamSyncProbe:
         assert "cp .github/scripts/code-review-history.sh" not in body
         assert "UPSTREAM_PROBE_ONLY=1" in body
         assert "UPSTREAM_PROBE_MATERIALIZE=1" in body
+        # Materialize is requested when the base script knows it, but is not a
+        # hard requirement: PR #130's base generation is probe-only, and this
+        # Stage-0 job consumes the same object graph it probes.
+        assert "has no probe-only materializing mode" not in body
         # The probe compares the base branch the range really starts at, while
         # base.sha remains the trusted source of the script.
         assert (
@@ -862,7 +866,7 @@ class TestTheSameRepoUpstreamSyncProbe:
         # wide base; only exactly 40 lowercase hex that names a local commit crosses.
         for fragment in (
             "is absent on the base commit",
-            "has no probe-only materializing mode",
+            "has no probe-only mode",
             "upstream sync probe failed",
             "malformed revision",
             "cannot read",

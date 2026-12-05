@@ -962,6 +962,17 @@ def test_probe_only_unshallow_failure_fails_after_restoring_the_input_graph(worl
     # The pre-probe state is restored even though the probe itself refuses to
     # continue: Security Scope can then fall back to its ordinary wide diff.
     assert o.git("rev-parse", "--is-shallow-repository", cwd=work).strip() == "false"
+    # "false" is not asserted on trust: the merge-base and commit-range reads the
+    # wide fallback would make still resolve with lazy fetching disabled.
+    merged = o.git("merge-base", u3, case["head"], cwd=work, env={"GIT_NO_LAZY_FETCH": "1"}).strip()
+    assert merged == u3
+    o.git(
+        "rev-list",
+        "--count",
+        f"{case['base_tip']}..{case['head']}",
+        cwd=work,
+        env={"GIT_NO_LAZY_FETCH": "1"},
+    )
 
 
 def test_a_backward_upstream_sync_point_is_not_a_scan_base(world) -> None:

@@ -759,17 +759,24 @@ def test_the_scope_diff_build_narrows_to_a_validated_upstream_sync_point(tmp_pat
 
 @_real_git
 @pytest.mark.parametrize(
-    ("emitted", "expect_base"),
+    ("emitted", "expect_base", "materialize"),
     [
-        ("not-a-sha", False),
-        ("d" * 40, False),
-        ("VALID_BASE", True),
-        (None, False),
+        ("not-a-sha", False, True),
+        ("d" * 40, False, True),
+        ("VALID_BASE", True, True),
+        ("VALID_BASE", True, False),
+        (None, False, True),
     ],
-    ids=["malformed", "unreadable-commit", "valid", "script-absent"],
+    ids=[
+        "malformed",
+        "unreadable-commit",
+        "valid-materialize",
+        "valid-probe-only",
+        "script-absent",
+    ],
 )
 def test_the_scope_probe_step_falls_back_on_malformed_or_absent_upstream_output(
-    tmp_path: Path, emitted: str | None, expect_base: bool
+    tmp_path: Path, emitted: str | None, expect_base: bool, materialize: bool
 ) -> None:
     """The workflow's own validation, executed: only a 40-hex local commit crosses."""
     origin = _Repo(tmp_path / f"origin-probe-{emitted or 'absent'}")
@@ -779,17 +786,16 @@ def test_the_scope_probe_step_falls_back_on_malformed_or_absent_upstream_output(
             write = 'printf \'upstream_sha=%s\\n\' "$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"\n'
         else:
             write = f'printf \'upstream_sha=%s\\n\' "{emitted}" >> "$GITHUB_OUTPUT"\n'
-        files[".github/scripts/code-review-history.sh"] = (
-            "# UPSTREAM_PROBE_ONLY UPSTREAM_PROBE_MATERIALIZE\n" + write
-        )
+        marker = " UPSTREAM_PROBE_MATERIALIZE" if materialize else ""
+        files[".github/scripts/code-review-history.sh"] = f"# UPSTREAM_PROBE_ONLY{marker}\n" + write
     base = origin.commit(files)
     output = tmp_path / "probe-github-output"
     output.write_text("", encoding="utf-8")
     step = next(
         s
-        for s in yaml.safe_load((WORKFLOWS / SCOPE_LANE).read_text(encoding="utf-8"))["jobs"]["diff"][
-            "steps"
-        ]
+        for s in yaml.safe_load((WORKFLOWS / SCOPE_LANE).read_text(encoding="utf-8"))["jobs"][
+            "diff"
+        ]["steps"]
         if s.get("name") == "Resolve the upstream sync base (base-owned probe)"
     )
     res = subprocess.run(
@@ -810,6 +816,8 @@ def test_the_scope_probe_step_falls_back_on_malformed_or_absent_upstream_output(
     )
     assert res.returncode == 0, (res.stdout, res.stderr)
     got = dict(
-        line.split("=", 1) for line in output.read_text(encoding="utf-8").splitlines() if "=" in line
+        line.split("=", 1)
+        for line in output.read_text(encoding="utf-8").splitlines()
+        if "=" in line
     ).get("upstream_sha")
     assert got == (base if expect_base else ""), (got, output.read_text(encoding="utf-8"))

@@ -104,11 +104,14 @@ jobs:
       # The upstream sync point is a BASE-owned probe too: the script that
       # decides it comes out of the base commit, never the checkout's copy.
       # Unlike the old diffbase shape, this probe runs in the job that consumes
-      # the diff, so probe-only mode is deliberately run with materialization
-      # on: once a moved sync point is proven, the script fetches that one
-      # tree and unwinds the shallow boundary it introduces before this job
-      # diffs against it. Every failure path writes an empty output, which is
-      # the pre-existing wide-base behavior rather than a lane failure.
+      # the diff, so probe-only mode is enough even when the base script predates
+      # materialization: the probe's own blobless head fetch makes the sync
+      # commit and its trees local, and any missing blob the narrowed diff needs is fetched
+      # by the same credentialless object graph or fails the base-owned builder
+      # closed. When the base script does know UPSTREAM_PROBE_MATERIALIZE, the
+      # extra variable is meaningful; when it does not, the variable is inert.
+      # Every failure path writes an empty output, which is the pre-existing
+      # wide-base behavior rather than a lane failure.
       - name: Resolve the upstream sync base (base-owned probe)
         id: probe
         env:
@@ -137,8 +140,8 @@ jobs:
             standard_base
             exit 0
           fi
-          if ! grep -q 'UPSTREAM_PROBE_ONLY' "$staged" || ! grep -q 'UPSTREAM_PROBE_MATERIALIZE' "$staged"; then
-            echo "::warning::The base commit's $probe has no probe-only materializing mode; scanning against the standard base."
+          if ! grep -q 'UPSTREAM_PROBE_ONLY' "$staged"; then
+            echo "::warning::The base commit's $probe has no probe-only mode; scanning against the standard base."
             standard_base
             exit 0
           fi

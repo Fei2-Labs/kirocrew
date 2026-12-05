@@ -3899,8 +3899,11 @@ stale event `base.sha`) and with the head, and emits `upstream_sha` only when
 the head's upstream merge-base descends from the base's. Direction matters: a
 branch merely behind the base's newest sync has a different but older upstream
 merge-base and keeps the ordinary scan base. Ordinary pull requests, an
-unreachable upstream, a shallow input checkout and every probe failure emit an
-empty `upstream_sha`, which is exactly the pre-existing wide-base behavior.
+unreachable upstream, a shallow input checkout and a failed sync-tree fetch
+emit an empty `upstream_sha`, which is exactly the pre-existing wide-base
+behavior. A failed unshallow is the one fatal probe failure: the checkout's
+pre-probe shallow state is restored first, but the sync tree must never be
+consumed across a truncated graph.
 When the output is nonempty the ordinary lanes fetch that one sync-point tree
 before anyone diffs against it; the fetch uses `--refetch --no-filter` because
 the commit is usually already present through the head history and because the
@@ -3991,13 +3994,14 @@ while that app's non-test wheel copy at the base tip differs from the one at the
 base; a row whose app ships no wheel copy at the base tip needs no line. The base tip is the one at the PR's last event: nothing re-runs the check when
 main moves, so whoever approves a pin PR edits its body (or pushes) right before
 approving, which re-runs it against the current tip. On an upstream-sync pull
-request the same step narrows its name-status diff to `upstream_sha...HEAD` and
-the script reads the merge-base pin table and the drift-comparison tip at the
-sync point instead: the fork base predates the upstream content being merged,
-so comparing there would charge upstream's own wheel-copy history to the sync
+request the same step narrows its name-status diff to the endpoints
+`upstream_sha` and `HEAD`, and the script reads the merge-base pin table and
+the drift-comparison tip at the sync point instead: the fork base predates
+the upstream content being merged, so comparing there would charge upstream's
+own wheel-copy history to the sync
 PR. The base-tip pin table still participates in the union that prevents a pin
-deletion at the head from evading the check. An ordinary PR sets no `UPSTREAM_SYNC_SHA`
-and the check is byte-for-byte the pre-existing one. Last, a
+deletion at the head from evading the check. An ordinary PR sets no
+`UPSTREAM_SYNC_SHA` and the check is byte-for-byte the pre-existing one. Last, a
   `fix`/`revert` PR is checked for a `## Sibling sweep` section listing the other
   places with the same defect (`.github/scripts/sibling_list_check.py`, run from the
   base ref so a branch cannot weaken it; shape and path existence only, never
@@ -4178,19 +4182,25 @@ runs both steps on such a branch).
 
 That `diff` job is also where the same-repo lane resolves an upstream sync base.
 There is no separate `diffbase` job: the probe and the diff consume one object
-graph, so the base commit's `code-review-history.sh` is staged with `git show`,
-run in `UPSTREAM_PROBE_ONLY=1` mode, and deliberately given
-`UPSTREAM_PROBE_MATERIALIZE=1`. Probe-only mode skips the ordinary merge-base
-object preload this job does not need; the materializing modifier fetches the
-one proven sync-point tree with `--refetch --no-filter` and unwinds the shallow
-boundary before the builder reads it. The output is accepted only as exactly 40
-lowercase hex digits naming a commit readable in that checkout. An absent or
-too-old base script, a probe failure, malformed output and an unreadable object
-all write an empty `upstream_sha`, so the lane falls back to the wide base it
-always used rather than turning a best-effort probe into a new failure. When
-the value exists it narrows BOTH the patch build and `generate`'s scope diff to
-the same `upstream_sha...HEAD` range; the artifact, the credential boundary and
-the 1,000,000-byte fail-closed cap are otherwise unchanged. `generate` downloads
+graph, so the base commit's `code-review-history.sh` is staged with `git show`
+and run in `UPSTREAM_PROBE_ONLY=1` mode. The job also passes
+`UPSTREAM_PROBE_MATERIALIZE=1`, which newer base scripts honor by fetching the
+one proven sync-point tree with `--refetch --no-filter` and unwinding the
+shallow boundary before the builder reads it. That materialization is NOT a
+hard prerequisite: the first base generation that carried the probe was
+probe-only, and in this Stage-0 shape the probe's own blobless head fetch
+already makes the sync commit and trees local while any missing blob the
+narrowed diff needs is read through the same credentialless object graph or
+fails the builder closed.
+Probe-only mode still skips the ordinary merge-base object preload this job
+does not need. The output is accepted only as exactly 40 lowercase hex digits
+naming a commit readable in that checkout. An absent or too-old base script, a
+probe failure, malformed output and an unreadable object all write an empty
+`upstream_sha`, so the lane falls back to the wide base it always used rather
+than turning a best-effort probe into a new failure. When the value exists it
+narrows BOTH the patch build and `generate`'s scope diff to the same
+`upstream_sha...HEAD` range; the artifact, the credential boundary and the
+1,000,000-byte fail-closed cap are otherwise unchanged. `generate` downloads
 it under `runner.temp` only where it reads a diff (in scope, not Dependabot, no
 accepted override) and applies the 1,000,000-byte and empty-diff refusals to the
 downloaded file. `generate` runs whatever `diff` concluded (`!cancelled()`), and `diff`
