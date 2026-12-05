@@ -20,26 +20,28 @@
       "expansion": {"p-dollar": "Y", "p-envprefix": "Y"},
       "ambient": ["codex-project", "codex-user"],
       "toolless_ambient": [],
-      "crew_tool_bytes_ceiling": 140000
+      "crew_tool_bytes_ceiling": 141058,
+      "note": "141058 bytes measured on sync/upstream-20261202 at 6303a21e3c. Pure upstream a950d39809 measures 138676 bytes on the same pinned harness, so the +2382 bytes are the measured wire cost of the deliberate fork-only session_handoff tool (the raw advertised MCP catalog delta is 2383 bytes; codex frames the servers one byte differently). Still above the 40000-byte target, dropping back once tool specs are deferred (#30603)."
     },
     "opencode": {
       "literal": "Y",
       "expansion": {"p-dollar": "Y", "p-envprefix": "Y"},
       "ambient": ["opencode-project", "opencode-user"],
-      "crew_tool_bytes_ceiling": 161636,
-      "note": "160000 plus the 486 bytes the app_store_search tool adds on this harness (#41498: 159403 bytes without it, 159889 with it, same base) and the bytes the aws_access tool adds (#44032: 161779 bytes measured with a description 449 bytes longer than the one that ships) and the 306 bytes monitor_stop's re-arm sentence adds (#44296), dropping back to the target once tool specs are deferred (#30603)."
+      "crew_tool_bytes_ceiling": 164058,
+      "note": "160000 plus the 486 bytes the app_store_search tool adds on this harness (#41498: 159403 bytes without it, 159889 with it, same base) and the bytes the aws_access tool adds (#44032: 161779 bytes measured with a description 449 bytes longer than the one that ships) and the 306 bytes monitor_stop's re-arm sentence adds (#44296), dropping back to the target once tool specs are deferred (#30603). Re-measured on sync/upstream-20261202 at 6303a21e3c: pure upstream a950d39809 measures 161636 bytes and this fork measures 164058 bytes, so the +2422 bytes are the measured wire cost of the deliberate fork-only session_handoff tool."
     },
     "goose": {
       "literal": "Y",
       "expansion": {"p-dollar": "L", "p-envprefix": "L"},
       "ambient": [],
-      "crew_tool_bytes_ceiling": 160000
+      "crew_tool_bytes_ceiling": 161948,
+      "note": "161948 bytes measured on sync/upstream-20261202 at 6303a21e3c. Pure upstream a950d39809 measures 159556 bytes on the same pinned harness, so the +2392 bytes are the measured wire cost of the deliberate fork-only session_handoff tool. Still above the 40000-byte target, dropping back once tool specs are deferred (#30603)."
     },
     "pi": {
       "literal": "-",
       "ambient": ["pi-user"],
-      "crew_tool_bytes_ceiling": 171000,
-      "note": "171000: an ordinary pi session carries Kiro Crew's core and cron servers since #42217's fix (170788 and 170788 bytes measured on main 23f72347dfba with the fix merged), dropping back to the target once tool specs are deferred (#30603)."
+      "crew_tool_bytes_ceiling": 173305,
+      "note": "171000: an ordinary pi session carries Kiro Crew's core and cron servers since #42217's fix (170788 and 170788 bytes measured on main 23f72347dfba with the fix merged), dropping back to the target once tool specs are deferred (#30603). Re-measured on sync/upstream-20261202 at 6303a21e3c: pure upstream a950d39809 still measures 170788 bytes and this fork measures 173305 bytes, so the +2517 bytes are the measured wire cost of the deliberate fork-only session_handoff tool."
     },
     "deepseek": {
       "literal": "Y",

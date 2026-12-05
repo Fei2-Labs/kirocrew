@@ -401,6 +401,30 @@ conflict_policy:
       missing there, the fix is an upstream PR, not a fork edit.
 
 divergences:
+  - id: real-adapter-session-handoff-byte-ceilings
+    what: |
+      `test/real_adapters/harness_probe/expectations.json` carries exact
+      per-harness `crew_tool_bytes_ceiling` measurements for the fork: codex
+      141058, opencode 164058, goose 161948 and pi 173305. These are exact
+      measurements with no added slack; `crew_tool_bytes_target` stays 40000
+      and the harnesses still xfail above that target.
+    why: |
+      The fork deliberately adds `session_handoff` to the `kirocrew-core` MCP
+      catalog (88 tools versus upstream's 87). Measured against the same pinned
+      harnesses, pure upstream `a950d39809` fits the old ceilings while the
+      fork's advertised wire cost rises by 2382 bytes on codex, 2422 on
+      opencode, 2392 on goose and 2517 on pi; each harness serializes the same
+      tool spec slightly differently. Lowering the ceilings would hide the real
+      fork surface; leaving upstream's values makes the Real Adapter Contract
+      lane red without any adapter regression.
+    pinned_by: "test/test_real_adapter_harness_probe.py (byte-ceiling probes), test/test_real_adapter_gate.py, test/test_real_adapter_fixture_pins.py"
+    decided: 2026-12-05
+    note: |
+      Re-measure at every upstream sync instead of inheriting either side's
+      number blindly. The upstream control must run with upstream's own
+      `kirocrew` launcher/PYTHONPATH; a fork launcher contaminates the control
+      by advertising `session_handoff` there too.
+
   - id: client-native-resume-capability-gate
     what: |
       `AcpClient._initialize_session` attempts native resume only when the
