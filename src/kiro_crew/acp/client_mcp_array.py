@@ -1263,8 +1263,19 @@ def _claude_session_mcp_servers(self: AcpClient) -> list:
     In-memory only. The spawn path warms ``_session_mcp_cache`` off the loop, so
     this accessor adds no scheduling or failure point to a call site shared with
     kiro-cli (harness-parity H13).
+
+    It also records the mounted server names as the spec roster. claude is a
+    spec adapter, so its ``mcp__server__tool`` titles are resolved against
+    ``_spec_mcp_server_names``. An empty roster turns every Crew tool call into
+    ``identity_ambiguous``, and the gate denies it.
     """
-    return self._session_mcp_servers()
+    servers = self._session_mcp_servers()
+    self._spec_mcp_server_names = frozenset(
+        server["name"]
+        for server in servers
+        if isinstance(server, dict) and isinstance(server.get("name"), str) and server["name"]
+    )
+    return servers
 
 
 def _opencode_session_mcp_servers(self: AcpClient) -> list:
