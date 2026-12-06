@@ -1152,7 +1152,9 @@ def change_risen(root: Path, base: str) -> dict[tuple[str, str], tuple[int, int]
                 if len(parts) >= 3 and parts[1] == "blob":
                     size = int(parts[2])
                     raw = remainder[:size]
-                    batch_texts[path] = raw.decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n")
+                    batch_texts[path] = (
+                        raw.decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n")
+                    )
                     rest = remainder[size + 1 :]
                 else:
                     batch_texts[path] = None
@@ -1229,6 +1231,7 @@ def test_no_changed_file_gains_a_flaky_shape() -> None:
         "`# flake-ok: <reason>` on its line when the shape is deliberate."
     )
 
+
 def test_the_scan_skips_when_fast_gate_owns_it(monkeypatch) -> None:
     """ci.yml sets ``KIROCREW_FLAKE_RATCHET_COVERED_BY_FAST_GATE`` workflow-wide because
     the scan's enforced home is fast-gate.yml's dedicated job; a product-test shard
@@ -1237,7 +1240,6 @@ def test_the_scan_skips_when_fast_gate_owns_it(monkeypatch) -> None:
     monkeypatch.setenv("KIROCREW_FLAKE_RATCHET_COVERED_BY_FAST_GATE", "1")
     with pytest.raises(pytest.skip.Exception):
         test_no_changed_file_gains_a_flaky_shape()
-
 
 
 def _write_job_summary(line: str) -> None:
