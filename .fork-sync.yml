@@ -425,6 +425,32 @@ divergences:
       `kirocrew` launcher/PYTHONPATH; a fork launcher contaminates the control
       by advertising `session_handoff` there too.
 
+  - id: windows-ci-upstream-exposure-fixes
+    what: |
+      Three Windows-only exposures in the upstream test matrix are corrected
+      without weakening their subjects. A KAS `file://` prompt whose original
+      reference text is a POSIX pseudo-filesystem root (`/proc`, `/sys` or
+      `/dev`) is refused before Windows path semantics can reinterpret it as a
+      drive-relative file. The pod-child viability fixture carries
+      `KIROCREW_HOME`, matching the environment `build_pod_env` really builds.
+      The bytecode-flag unit test for the Linux namespace probe is marked with
+      the file's existing `_linux_only` marker.
+    why: |
+      Windows interprets a drive-less `/proc/self/environ` under the current
+      drive, so a resolved-path-only pseudo-filesystem check classifies the
+      intended refusal as an ordinary unreadable file. The pod-child probe
+      swaps the whole process environment while preparing a spawn; a fixture
+      with POSIX `HOME` but no `KIROCREW_HOME` is unlike a real pod and leaves
+      Windows no home variable from which config resolution can work. The
+      namespace probe internals use Linux-only APIs by construction, so their
+      unit tests are meaningful only where those APIs exist.
+    pinned_by: "test/test_kas_prompt_file.py::test_a_posix_pseudo_root_ref_is_refused_before_windows_path_semantics; test/test_kas_prompt_paths.py::test_a_posix_pseudo_root_is_refused_from_the_reference_text; test/test_pod_child_viability.py; test/test_sandbox_probe.py::test_spawned_probe_disables_bytecode_writes"
+    decided: 2026-12-05
+    note: |
+      Keep the reference-text check lexical and narrow. It must not turn
+      `/proc/../x` into a pseudo-root refusal: kernel path resolution leaves
+      `/proc` there, so the resolved-path check remains the correct judge.
+
   - id: wheel-copy-check-sync-base
     what: |
       `.github/scripts/code-review-history.sh` emits `upstream_sha` when a fork

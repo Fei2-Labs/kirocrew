@@ -17,11 +17,18 @@ import sys
 import pytest
 
 from kiro_crew.acp.kas_agents import KasAgentTranslationError, resolve_prompt
-from kiro_crew.acp.kas_prompt_paths import is_unsafe_prompt_path
+from kiro_crew.acp.kas_prompt_paths import is_unsafe_prompt_path, is_unsafe_prompt_ref
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="POSIX home layout")
 
 _HOME_CREDENTIALS = [".ssh/id_rsa", ".aws/credentials", ".config/gh/hosts.yml", ".netrc"]
+
+
+@pytest.mark.parametrize("root", ["/proc", "/sys", "/dev"])
+def test_a_posix_pseudo_root_is_refused_from_the_reference_text(root):
+    assert is_unsafe_prompt_ref(root)
+    assert is_unsafe_prompt_ref(f"{root}/self/environ")
+    assert not is_unsafe_prompt_ref(f"{root}/../ordinary-file")
 
 
 @pytest.fixture

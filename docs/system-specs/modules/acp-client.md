@@ -3468,7 +3468,10 @@ spec the same way kiro-cli v2 does where the wire allows it:
   may use `..` (`file://../prompts/x.md` loads, as on kiro-cli); relative or
   absolute, the resolved path (symlinks followed) is refused when it is a
   sensitive location, `~/.config/gh`, the data home's `app_receipt_secret` or `session_token_*.sig`,
-  or a pseudo-filesystem (`acp/kas_prompt_paths.py`). A spec from
+  or a pseudo-filesystem (`acp/kas_prompt_paths.py`). The POSIX pseudo-root
+  spelling is also judged from the original reference text, because Windows path
+  conversion reinterprets a drive-less `/proc/...` under the current drive before
+  the resolved-path check can see what the URI named. A spec from
   a project checkout is untrusted, and its relative ref must stay inside that
   checkout's `.kiro/agents` (`acp.harness.kas.resolve_projected_spec`); a leading
   `$` counts as rooted there. A relative ref expands `$VAR` and `~` first

@@ -1506,6 +1506,7 @@ print(before, after, spawned)
                 assert "kiro_crew" not in line, line
 
 
+@_linux_only
 def test_spawned_probe_disables_bytecode_writes(monkeypatch):
     """Isolated mode ignores PYTHONPYCACHEPREFIX, so the child also needs -B."""
     captured: dict[str, object] = {}

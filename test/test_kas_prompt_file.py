@@ -106,6 +106,23 @@ def test_a_disallowed_prompt_path_still_refuses(tmp_path):
     assert not isinstance(raised.value, kas_agents.KasPromptFileUnreadable)
 
 
+def test_a_posix_pseudo_root_ref_is_refused_before_windows_path_semantics(monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        kas_agents,
+        "prompt_file_path",
+        lambda _ref, _agents_dir: Path("C:/proc/self/environ"),
+    )
+
+    with pytest.raises(KasAgentTranslationError) as raised:
+        resolve_prompt(
+            {"prompt": "file:///proc/self/environ"},
+            agent_id="a",
+            agents_dir=tmp_path,
+        )
+
+    assert not isinstance(raised.value, kas_agents.KasPromptFileUnreadable)
+
+
 def test_the_kas_load_probe_accepts_a_missing_prompt_file(tmp_path):
     (tmp_path / "a.json").write_text(
         json.dumps({"name": "a", "prompt": "file://./gone.md"}), encoding="utf-8"
