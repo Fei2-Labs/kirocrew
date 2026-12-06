@@ -37,7 +37,9 @@ The lanes run this file from its base-commit blob, never from the checkout: the
 checkout holds the change under review, and the program that decides which of
 its lines a reviewer reads must not be one that change can edit.
 
-Usage: review_diff.py --base-commit <base-sha> <range>   (the patch is written to stdout)
+Usage: review_diff.py --base-commit <base-sha> <range> [--] [<pathspec>...]
+(the patch is written to stdout). Optional pathspecs limit both the patch and
+the deletion scan, as they do in `git diff`.
 Exit codes: 0 the patch was written, 2 git could not produce it or bad arguments.
 """
 
@@ -283,14 +285,28 @@ def _kept_paths(
 
 
 def _deleted_files(
-    rng: str, render: Rendering, cwd: Optional[str], env: Optional[Mapping[str, str]]
+    rng: str,
+    render: Rendering,
+    cwd: Optional[str],
+    env: Optional[Mapping[str, str]],
+    pathspecs: Sequence[str],
 ) -> dict[bytes, str]:
     """Each whole-file deletion's raw path and its removed-line count (``-`` if binary).
 
     The same porcelain ``git diff`` with the same rename detection as the patch, so a
     file git pairs as a rename is ``R`` here and never listed.
     """
-    args = ["diff", "--no-color", *render.counts, "--numstat", "-z", "--diff-filter=D", rng]
+    args = [
+        "diff",
+        "--no-color",
+        *render.counts,
+        "--numstat",
+        "-z",
+        "--diff-filter=D",
+        rng,
+        "--",
+        *pathspecs,
+    ]
     out = _git([*render.prefix, *args], cwd, env)
     removed: dict[bytes, str] = {}
     for record in out.split(b"\0"):
@@ -344,15 +360,20 @@ def build(
     base_commit: str,
     cwd: Optional[str] = None,
     env: Optional[Mapping[str, str]] = None,
+    pathspecs: Sequence[str] = (),
 ) -> bytes:
     """The review diff for ``rng``: git's patch with whole-file deletion bodies omitted."""
     render = rendering(base_commit, cwd, env)
-    patch = _git([*render.prefix, "diff", "--no-color", *render.patch, rng], cwd, env)
+    patch = _git(
+        [*render.prefix, "diff", "--no-color", *render.patch, rng, "--", *pathspecs],
+        cwd,
+        env,
+    )
     kept = _kept_paths(base_commit, render, cwd, env)
     if kept is None:
         return patch
     try:
-        deleted = _deleted_files(rng, render, cwd, env)
+        deleted = _deleted_files(rng, render, cwd, env, pathspecs)
     except (UnicodeDecodeError, ValueError) as exc:
         _warn(f"could not read the deleted-file list ({exc}); omitting no deletion body")
         return patch
@@ -390,13 +411,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help="the base commit the security-relevant path lists are read from",
     )
     parser.add_argument("range", help="the git diff range, such as <merge-base>..<head>")
+    parser.add_argument(
+        "pathspecs",
+        nargs="*",
+        help="optional git pathspecs limiting the diff; use -- before the first one",
+    )
     args = parser.parse_args(argv)
     for value in (args.base_commit, args.range):
         if not value or value.startswith("-"):
             print(f"::error::review_diff: not a revision: {value!r}", file=sys.stderr)
             return 2
     try:
-        out = build(args.range, args.base_commit)
+        out = build(args.range, args.base_commit, pathspecs=args.pathspecs)
     except GitError as exc:
         print(f"::error::review_diff: {exc}", file=sys.stderr)
         return 2

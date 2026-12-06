@@ -4120,6 +4120,16 @@ Every git call that renders or counts content reads attributes from the base com
 (`git --attr-source=<base>`). A git too old for that option renders the patch with
 `--text --no-textconv --no-ext-diff` instead, and the step log says so.
 
+The same-repo Security Scope lane narrows that builder invocation to the surface
+pathspecs it extracts from its sentinel-delimited array, unless the
+`security-scope-review` label forces the whole range. The pathspecs limit both the
+patch and the builder's `--numstat` deletion scan, and the raw bootstrap branch
+forwards the same pathspecs, so the two construction modes cannot diverge. Paths
+outside the surface are absent from the patch even when the wider review builder
+would otherwise have kept their deletion bodies. The fork Security Scope lane does
+not run repository Python in `generate`; it applies the same extracted pathspecs
+directly to its raw `git diff`.
+
 **A deletion on a security-relevant path keeps its full body**, so the removal of a
 guard is read, not summarized. The set is the union of the lists the repository
 already keeps, read from the base commit with git and parsed, never imported:
@@ -5280,6 +5290,39 @@ surface and carries no label resolves "nothing to scope" and passes.
 
 ### The jobs, split by what each may hold
 
+`authentic.patch` is limited to the same surface pathspecs when the verdict comes
+from those paths. Both lanes extract the quoted entries from the sentinel-delimited
+array instead of restating them, and a missing or short extraction fails closed.
+The same-repo lane builds that patch in its credential-free `diff` job, before any
+credential exists; `generate` downloads the artifact and never constructs a patch
+itself. The fork lane has no such Stage-0 job, so it applies the same extraction to
+its raw diff inside `generate`, after resolving scope. A label-forced review keeps
+the whole range, because that maintainer escape exists for a tightening outside the
+enumerated paths. The same-repo `diff` job reads that label directly from the
+`pull_request` event payload with the same expression `generate`'s scope resolver
+uses, so the parallel jobs cannot disagree about the escape; the fork lane threads
+its resolver's `whole_range` output into the diff step, and a label read that fails
+resolves to the whole range rather than guessing that no label is present. The
+scope verdict is resolved before the patch consumer's size and emptiness checks, so
+an off-surface pull request keeps its measured "nothing to scope" pass even though
+its surface-only patch is empty. Once the verdict is `in_scope=true`, an empty
+patch still fails closed: the lane has nothing to review for a change it has agreed
+to judge. The 1 MB cap is unchanged and applies after that choice of range.
+
+A fork-sync pull request is the one exception to where the same-repo lane starts
+that measurement. Before the scope diff, the same-repo `diff` job stages the base
+commit's `.github/scripts/code-review-history.sh` and runs its probe-only mode.
+When the probe proves the pull request moves the upstream sync point forward, the
+surface diff and the model's patch start at that upstream commit rather than at the
+fork merge-base, so upstream's already-reviewed aggregate cannot hit the lane's
+1 MB fail-closed cap. An absent, failed, malformed or unreadable probe answer
+leaves the ordinary wider base unchanged, as it does on every non-sync pull request
+and on upstream itself. This is a diff base only: it is not a trust root, and the
+adjudication refs are unchanged. The fork lane does not perform this upstream-sync
+narrowing: it is a different trust and trigger path for outside contributors, not
+the maintainer-owned same-repo sync path this adaptation covers, so it keeps the
+standard base while sharing the surface-filtering contract above.
+
 The job graph is `generate` → `validate` → `adjudicate` → `publish`, with `diff` ahead
 of `generate` on the same-repo lane, and the split is a trust boundary: the job that
 holds the Bedrock credential runs no repository Python, and the job that can write a
@@ -5287,7 +5330,7 @@ comment runs only base-committed harness.
 
 | Job | Holds | Runs | Platform |
 |---|---|---|---|
-| `diff` (same-repo lane only) | `contents: read` | the base commit's `code-review-history.sh` probe and `review_diff.py`, resolving any upstream sync base and building the diff `generate` downloads ([The diff a review lane reads](#the-diff-a-review-lane-reads)) | ubuntu |
+| `diff` (same-repo lane only) | `contents: read` | the base commit's `code-review-history.sh` probe and `review_diff.py`, resolving any upstream sync base and building the surface-filtered diff `generate` downloads ([The diff a review lane reads](#the-diff-a-review-lane-reads)) | ubuntu |
 | `generate` | the Bedrock credential (`id-token: write`) | Opus 5.5, which proposes `candidates.json` reading with `Read` / `Grep` / `Glob` | ubuntu |
 | `validate` | `contents: read` | `scope_candidates.py validate`, which proves the model's file is a corpus the differential can consume | ubuntu |
 | `adjudicate` | `contents: read` | `deny_diff.py`, classifying each candidate at the head's fork point on the base branch and at the head ref ([denial-differential](denial-differential.md#how-it-answers)) | ubuntu, macOS, windows |

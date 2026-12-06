@@ -167,10 +167,13 @@ class TestTheScopeSurfaceIsResolvedOnce:
         names = [
             str(step.get("name") or step.get("uses")) for step in doc["jobs"]["generate"]["steps"]
         ]
-        fetch = next(i for i, n in enumerate(names) if n.startswith("Fetch authentic diff"))
+        head_objects = names.index("Fetch the pull request head objects")
         scope = names.index("Resolve review scope")
+        diff = next(i for i, n in enumerate(names) if n.startswith("Fetch authentic diff"))
         contract = names.index("Extract the review contract from the base commit")
-        assert fetch < scope, "the scope diff would have no head object to read"
+        assert head_objects < scope, "the scope diff would have no head object to read"
+        assert scope < diff, "an out-of-scope empty surface diff would fail before the skip"
+        assert diff < contract, "the review input is built before the review is prepared"
         assert scope < contract, "the contract's scope gate would read an unset output"
         # And the gate is really there, so the order above is load-bearing rather
         # than incidental.

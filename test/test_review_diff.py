@@ -32,6 +32,15 @@ GATE_LISTS = (
     ".github/scripts/sensitive_change_review.py",
     ".github/workflows/security-scope-review.yml",
 )
+#: The smallest lane file whose sentinel contract the build step can extract in a
+#: real-git fixture.
+SCOPE_FIXTURE_LANE = """# SCOPE-SURFACE-BEGIN
+surface(
+  'src/kiro_crew/security/'
+  'scripts/deny_diff.py'
+)
+# SCOPE-SURFACE-END
+"""
 
 _FORK_STEP = "Fetch authentic diff"
 #: Each lane on the builder, and the start of the name of the step that writes the
@@ -510,7 +519,12 @@ def test_a_raw_diff_is_only_the_bootstrap_branch(workflow: str) -> None:
         assert code[pinned].startswith('git --attr-source="$BASE_SHA" diff --no-color ')
         inner_else = code.index("else", pinned)
         assert pinned < inner_else < raw[0] < code.index("fi", raw[0]), workflow
-        assert code[raw[0]].endswith(' --text --no-textconv --no-ext-diff > "$PATCH" \\')
+        if workflow == SCOPE_LANE:
+            # The bootstrap branch forwards the same extracted surface pathspecs
+            # the builder receives when the base carries one.
+            assert ' -- ${diff_pathspecs[@]+"${diff_pathspecs[@]}"} > "$PATCH" \\' in code[raw[0]]
+        else:
+            assert code[raw[0]].endswith(' --text --no-textconv --no-ext-diff > "$PATCH" \\')
         # No line runs a checkout copy of the builder.
         for line in code:
             assert not re.search(r"python3?\s+\S*review_diff\.py", line), (workflow, line)
@@ -539,13 +553,16 @@ def test_a_capped_lane_caps_the_builders_output(workflow: str) -> None:
 
 
 def test_no_other_workflow_hands_a_reviewer_a_raw_diff() -> None:
-    writers = {
-        path.name
-        for path in WORKFLOWS.glob("*.yml")
-        for step in _steps(path.name)
-        for line in _code(step.get("run") or "")
-        if "git diff --no-color" in line and '> "$PATCH"' in line
-    }
+    writers = set()
+    for path in WORKFLOWS.glob("*.yml"):
+        for step in _steps(path.name):
+            code = _code(step.get("run") or "")
+            for i, line in enumerate(code):
+                logical = line
+                if line.rstrip().endswith("\\") and i + 1 < len(code):
+                    logical += code[i + 1]
+                if "git diff --no-color" in logical and '> "$PATCH"' in logical:
+                    writers.add(path.name)
     assert writers == set(LANE_STEPS) | RAW_DIFF_WORKFLOWS
 
 
@@ -599,7 +616,9 @@ def test_the_scope_diff_job_holds_nothing_worth_reaching() -> None:
     assert upload["uses"] in _pins("actions/upload-artifact", SCOPE_LANE)
     code = _code(_diff_step(SCOPE_LANE)["run"])
     (call,) = [ln for ln in code if "python3 " in ln]
-    assert '"$diff_base...$HEAD_SHA" > "$PATCH"' in call
+    assert (
+        '"$diff_base...$HEAD_SHA" -- ${diff_pathspecs[@]+"${diff_pathspecs[@]}"} > "$PATCH"' in call
+    )
 
 
 def test_generate_reads_only_the_diff_the_diff_job_built() -> None:
@@ -647,7 +666,12 @@ def test_the_scope_lane_reads_a_rebased_branch_from_its_base_branch(tmp_path: Pa
     request in scope and hand the reviewer a file it never changed.
     """
     origin = _Repo(tmp_path / "origin")
-    stale = origin.commit({".github/scripts/review_diff.py": BUILDER.read_text(encoding="utf-8")})
+    stale = origin.commit(
+        {
+            ".github/scripts/review_diff.py": BUILDER.read_text(encoding="utf-8"),
+            ".github/workflows/security-scope-review.yml": SCOPE_FIXTURE_LANE,
+        }
+    )
     origin.commit({"src/kiro_crew/security/landed_on_main.py": "landed = 1\n"})
     origin.git("switch", "-q", "-c", "topic")
     head = origin.commit({"docs/rebased.md": "rebased\n"})
@@ -666,6 +690,8 @@ def test_the_scope_lane_reads_a_rebased_branch_from_its_base_branch(tmp_path: Pa
         "BASE_REF": "main",
         "HEAD_SHA": head,
         "UPSTREAM_SYNC_SHA": "",
+        "LANE": ".github/workflows/security-scope-review.yml",
+        "WHOLE_RANGE": "false",
         "FORCED": "false",
         "GITHUB_OUTPUT": str(output),
         "PATCH": str(patch),
@@ -686,7 +712,11 @@ def test_the_scope_lane_reads_a_rebased_branch_from_its_base_branch(tmp_path: Pa
         assert res.returncode == 0, (step["name"], res.stdout, res.stderr)
     assert output.read_text(encoding="utf-8").splitlines() == ["in_scope=false"]
     headers = [s.split("\n", 1)[0] for s in _sections(patch.read_text(encoding="utf-8"))]
-    assert headers == ["diff --git a/docs/rebased.md b/docs/rebased.md"]
+    # The surface-filtered patch is empty here: the topic's docs file is outside
+    # the surface, and a correct fresh base keeps main's security edit out. A stale
+    # base would make that edit the one surface path in the patch.
+    assert headers == []
+    assert "landed_on_main.py" not in patch.read_text(encoding="utf-8")
     # One wide-base range start for both, so the scope cannot skip what the
     # patch shows. Each step may then conditionally narrow that one variable to
     # the validated upstream sync point; the indented override is not a second
@@ -710,14 +740,19 @@ def test_the_scope_diff_build_narrows_to_a_validated_upstream_sync_point(tmp_pat
     sync point it is not.
     """
     origin = _Repo(tmp_path / "origin-sync")
-    origin.commit({".github/scripts/review_diff.py": BUILDER.read_text(encoding="utf-8")})
+    origin.commit(
+        {
+            ".github/scripts/review_diff.py": BUILDER.read_text(encoding="utf-8"),
+            ".github/workflows/security-scope-review.yml": SCOPE_FIXTURE_LANE,
+        }
+    )
     origin.git("switch", "-q", "-c", "upstream")
     sync = origin.commit({"src/kiro_crew/security/upstream.py": "upstream = 1\n"})
     origin.git("switch", "-q", "main")
     base = origin.commit({"fork_base.txt": "base\n"})
     origin.git("switch", "-q", "-c", "topic")
     origin.git("merge", "-q", "--no-ff", "-m", "sync upstream", sync)
-    head = origin.commit({"fork_delta.txt": "delta\n"})
+    head = origin.commit({"src/kiro_crew/security/fork_delta.py": "delta = 1\n"})
     origin.git("switch", "-q", "main")
 
     work = tmp_path / "work-sync"
@@ -730,6 +765,8 @@ def test_the_scope_diff_build_narrows_to_a_validated_upstream_sync_point(tmp_pat
         "BASE_SHA": base,
         "BASE_REF": "main",
         "HEAD_SHA": head,
+        "LANE": ".github/workflows/security-scope-review.yml",
+        "WHOLE_RANGE": "false",
         "PATCH": str(patch),
         "RUNNER_TEMP": str(tmp_path),
     }
@@ -751,10 +788,10 @@ def test_the_scope_diff_build_narrows_to_a_validated_upstream_sync_point(tmp_pat
 
     wide = build("")
     assert "src/kiro_crew/security/upstream.py" in wide
-    assert "fork_delta.txt" in wide
+    assert "src/kiro_crew/security/fork_delta.py" in wide
     narrow = build(sync)
     assert "src/kiro_crew/security/upstream.py" not in narrow
-    assert "fork_delta.txt" in narrow
+    assert "src/kiro_crew/security/fork_delta.py" in narrow
 
 
 @_real_git

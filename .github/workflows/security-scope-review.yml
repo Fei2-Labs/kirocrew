@@ -62,14 +62,22 @@ jobs:
   # assume is possible, and no write scope. It runs the builder's BASE commit
   # blob, never the checkout's copy, for the reason every review lane does.
   #
-  # The scope is resolved in `generate`, so this job cannot know it and builds
-  # the diff for every same-repo event Dependabot did not open. Its failure must
-  # cost exactly what a failed prefetch costs, no more: `continue-on-error` keeps
-  # a failed build from reddening the run, and `generate` runs whatever this job
-  # concluded (`!cancelled()`), so it still resolves the scope and the human
-  # override itself and its download fails closed exactly where the diff is
-  # read. A change outside the surface, a Dependabot PR and an accepted override
-  # read no diff, so a failed build leaves them as they were.
+  # The ordinary measured patch is limited to the same security surface the scope
+  # resolver measures, extracted from the sentinel array in THIS BASE CHECKOUT:
+  # noise outside that surface cannot push the artifact over the fail-closed cap
+  # without carrying a security tightening. The maintainer label is the one scope
+  # input this job can already know, because a `pull_request` event carries the
+  # labels to every job; it reads the same event field `generate`'s resolver
+  # reads, and a labelled run keeps the whole range for a tightening outside the
+  # enumerated paths. Whether an unlabelled change is in scope is still resolved
+  # only in `generate`, so this job builds a patch for every same-repo event
+  # Dependabot did not open. Its failure must cost exactly what a failed prefetch
+  # costs, no more: `continue-on-error` keeps a failed build from reddening the
+  # run, and `generate` runs whatever this job concluded (`!cancelled()`), so it
+  # still resolves the scope and the human override itself and its download fails
+  # closed exactly where the diff is read. A change outside the surface, a
+  # Dependabot PR and an accepted override read no diff, so a failed build leaves
+  # them as they were.
   diff:
     name: Security scope diff (no credential)
     if: >-
@@ -187,6 +195,8 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           UPSTREAM_SYNC_SHA: ${{ steps.probe.outputs.upstream_sha }}
           PATCH: ${{ runner.temp }}/authentic.patch
+          LANE: .github/workflows/security-scope-review.yml
+          WHOLE_RANGE: ${{ contains(github.event.pull_request.labels.*.name, 'security-scope-review') }}
         run: |
           set -uo pipefail
           # `git diff` needs the OBJECTS. This workspace is the BASE checkout, so
@@ -209,6 +219,37 @@ jobs:
             diff_base="$UPSTREAM_SYNC_SHA"
           fi
           rm -f "$PATCH"
+          # The ordinary measured path reviews the surface this lane measures,
+          # not the whole range: noise outside those paths can otherwise push
+          # the data file over the cap without carrying a security tightening.
+          # A label-forced run keeps the whole range because that maintainer
+          # escape exists for a tightening outside the enumerated paths.
+          diff_pathspecs=()
+          if [ "$WHOLE_RANGE" != "true" ]; then
+            # This checkout is the trusted BASE tree, so `$LANE` here is the
+            # base-owned workflow file, never the pull request's copy.
+            if [ ! -s "$LANE" ]; then
+              echo "::error::$LANE is missing or empty in this base checkout, so the review diff cannot be limited to the security surface. Failing closed."
+              exit 1
+            fi
+            # This file carries the sentinel lines once, where the scope resolver
+            # declares the array. Build the two needles here so extracting that
+            # array does not add a second literal pair for the extraction test to
+            # count.
+            surface_begin='SCOPE-SURFACE-''BEGIN'
+            surface_end='SCOPE-SURFACE-''END'
+            surface=()
+            while IFS= read -r entry; do
+              [ -n "$entry" ] && surface+=("$entry")
+            done < <(awk -v begin="$surface_begin" -v end="$surface_end" \
+              '$0 ~ begin { f = 1; next } $0 ~ end { f = 0 } f' "$LANE" \
+              | sed -nE "s/^[[:space:]]*'([^']+)'[[:space:]]*$/\1/p")
+            if [ "${#surface[@]}" -lt 2 ]; then
+              echo "::error::extracted ${#surface[@]} surface path(s) from $LANE between $surface_begin and $surface_end. Refusing to build the review diff against a list that short."
+              exit 1
+            fi
+            diff_pathspecs=("${surface[@]}")
+          fi
           builder=.github/scripts/review_diff.py
           if ! listed="$(git ls-tree --name-only "$BASE_SHA" -- "$builder")"; then
             echo "::error::Could not read the base commit's tree ($BASE_SHA) for $builder; failing closed."
@@ -216,16 +257,16 @@ jobs:
           elif [ -n "$listed" ]; then
             staged="$(mktemp -d "$RUNNER_TEMP/review-diff.XXXXXX")/review_diff.py"
             git show "$BASE_SHA:.github/scripts/review_diff.py" > "$staged" \
-              && python3 "$staged" --base-commit "$BASE_SHA" "$diff_base...$HEAD_SHA" > "$PATCH" \
+              && python3 "$staged" --base-commit "$BASE_SHA" "$diff_base...$HEAD_SHA" -- ${diff_pathspecs[@]+"${diff_pathspecs[@]}"} > "$PATCH" \
               || { echo "::error::The base-owned review diff builder failed; failing closed."; exit 1; }
           else
             echo "::warning::$builder is absent on the base commit ($BASE_SHA); handing over the raw diff (bootstrap for the pull request that introduces it)."
             if git --attr-source="$BASE_SHA" rev-parse --verify -q "$BASE_SHA^{commit}" > /dev/null 2>&1; then
-              git --attr-source="$BASE_SHA" diff --no-color "$diff_base...$HEAD_SHA" > "$PATCH" \
+              git --attr-source="$BASE_SHA" diff --no-color "$diff_base...$HEAD_SHA" -- ${diff_pathspecs[@]+"${diff_pathspecs[@]}"} > "$PATCH" \
                 || { echo "::error::git diff failed; failing closed."; exit 1; }
             else
               echo "::warning::This git cannot read attributes from the base commit; diffing every file as text."
-              git diff --no-color "$diff_base...$HEAD_SHA" --text --no-textconv --no-ext-diff > "$PATCH" \
+              git diff --no-color "$diff_base...$HEAD_SHA" --text --no-textconv --no-ext-diff -- ${diff_pathspecs[@]+"${diff_pathspecs[@]}"} > "$PATCH" \
                 || { echo "::error::git diff failed; failing closed."; exit 1; }
             fi
           fi
@@ -403,6 +444,7 @@ jobs:
           set -uo pipefail
           if [ "$FORCED" = "true" ]; then
             echo "in_scope=true" >> "$GITHUB_OUTPUT"
+            echo "whole_range=true" >> "$GITHUB_OUTPUT"
             echo "Forced on by the \`security-scope-review\` label."
             exit 0
           fi
