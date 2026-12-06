@@ -1123,12 +1123,55 @@ def change_risen(root: Path, base: str) -> dict[tuple[str, str], tuple[int, int]
     JavaScript line, that left another file in the same change (see :func:`_moved_into`).
     A site a ``flake-ok`` still excuses has not left.
     """
+    pairs = sorted(changed_files(root, base), key=lambda pair: str(pair[1] or pair[0]))
+    # One `git cat-file --batch` for every base-side blob. A per-file `git show`
+    # is a process spawn each, which a sync-sized change multiplies past the
+    # test timeout on Linux and the worker-crash threshold on Windows; the
+    # batch protocol reads the same blobs in a single process.
+    batch_texts: dict[str, str | None] = {}
+    base_paths = [old for old, _new in pairs if old is not None and _counted(old)]
+    if base_paths:
+        import subprocess as _sp
+
+        # Bytes end to end: the batch protocol's byte count is a BYTE count,
+        # so slicing decoded text misaligns every later object the moment a
+        # blob holds a multi-byte character. Each blob is then decoded the
+        # same way `_git_result` decodes a per-file `git show`: utf-8 with
+        # replacement, universal newlines.
+        proc = _sp.run(
+            ["git", "cat-file", "--batch"],
+            input="".join(f"{base}:{path}\n" for path in base_paths).encode(),
+            capture_output=True,
+            cwd=root,
+        )
+        if proc.returncode == 0:
+            rest = proc.stdout
+            for path in base_paths:
+                header, _, remainder = rest.partition(b"\n")
+                parts = header.decode("ascii", "replace").split(" ")
+                if len(parts) >= 3 and parts[1] == "blob":
+                    size = int(parts[2])
+                    raw = remainder[:size]
+                    batch_texts[path] = raw.decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n")
+                    rest = remainder[size + 1 :]
+                else:
+                    batch_texts[path] = None
+                    rest = remainder
+
+    def before_sites(rel: str | None) -> tuple[_Sites, _Sites]:
+        if rel is None or not _counted(rel):
+            return Counter(), Counter()
+        text = batch_texts.get(rel)
+        if text is None and rel not in batch_texts:
+            text = ratchet_scope.show_at(base, rel, cwd=root)
+        return sites(rel, text) if text is not None else (Counter(), Counter())
+
     paths: list[str | None] = []
     befores: list[_Sites] = []
     nows: list[_Sites] = []
     gones: list[_Sites] = []
-    for old, new in sorted(changed_files(root, base), key=lambda pair: str(pair[1] or pair[0])):
-        before, _before_present = _sites_at(root, base, old)
+    for old, new in pairs:
+        before, _before_present = before_sites(old)
         now, now_present = _sites_at(root, None, new)
         paths.append(new)
         befores.append(before)
