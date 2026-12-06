@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -36,6 +38,15 @@ DIFF_STEPS = (
     (SAME_REPO, SAME_DIFF_STEP),
     (FORK, FORK_DIFF_STEP),
 )
+
+# Same platform boundary as the sibling shallow-fetch tests in
+# test_ai_review_shallow_fetch.py: the lanes themselves run bash on Linux
+# runners, and that is where this behavior is covered.
+pytestmark = pytest.mark.skipif(
+    sys.platform == "win32" or shutil.which("bash") is None or shutil.which("git") is None,
+    reason="runs the lanes' bash steps against a stubbed git; Linux/macOS runners cover it",
+)
+
 
 BASE_SHA = "a" * 40
 HEAD_SHA = "b" * 40
