@@ -312,6 +312,22 @@ class TestTheArrayHasOneOwner:
         client = _client(ACP_BACKEND_KIRO, tmp_path)
         assert client._claude_session_mcp_servers() == []
 
+    def test_claude_array_fills_the_spec_roster(self, tmp_path) -> None:
+        """The claude array records the roster that titles resolve against.
+
+        With an empty roster every ``mcp__kirocrew-*`` title gets zero matches,
+        is marked ``identity_ambiguous`` and is denied by the gate.
+        """
+        client = _client(ACP_BACKEND_KIRO, tmp_path)
+        servers = [
+            {"name": "kirocrew-core", "command": "c", "args": [], "env": []},
+            {"name": "kirocrew-cron", "command": "c", "args": [], "env": []},
+            {"command": "nameless", "args": [], "env": []},
+        ]
+        with patch.object(client, "_session_mcp_servers", return_value=servers):
+            assert client._claude_session_mcp_servers() == servers
+        assert client._spec_mcp_server_names == frozenset({"kirocrew-core", "kirocrew-cron"})
+
 
 class TestUserServersAreNotTransmitted:
     """The load-bearing boundary, and the reason this is not "inject everything".
