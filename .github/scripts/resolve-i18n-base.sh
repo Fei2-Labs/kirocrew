@@ -81,6 +81,57 @@ if [ "${GITHUB_EVENT_NAME:-}" = pull_request ] && [ -n "${GITHUB_EVENT_PATH:-}" 
   fi
 fi
 
+# A pull request that moves the upstream sync point forward measures the wrong
+# diff from ANY base-branch ref: the base predates the merge by the whole
+# upstream churn, so per-file gates scan thousands of upstream-carried files
+# that upstream's own CI already validated. fast-gate.yml's flake ratchet
+# solves the identical problem with a dedicated FLAKE_RATCHET_BASE export;
+# every resolve-i18n-base.sh consumer gets the same narrowing here, in one
+# place. An ordinary pull request has no upstream merge to find, the probe
+# prints nothing, and the ref below is exactly what the caller passed.
+if [ "${GITHUB_EVENT_NAME:-}" = pull_request ] && [ -n "${GITHUB_EVENT_PATH:-}" ]; then
+  PR_HEAD_SHA="$(python3 -c 'import json, sys; print(((json.load(open(sys.argv[1], encoding="utf-8")).get("pull_request") or {}).get("head") or {}).get("sha") or "")' "$GITHUB_EVENT_PATH" 2>/dev/null || true)"
+  if [ -n "$PR_HEAD_SHA" ]; then
+    # The probe is a network fetch of upstream; consecutive consumers in one
+    # job share one answer through this cache, keyed on the exact question.
+    CACHE_KEY="$(printf '%s' "$REF-$PR_HEAD_SHA" | sha256sum | cut -c1-16)"
+    CACHE_FILE="${RUNNER_TEMP:-/tmp}/i18n-upstream-probe-$CACHE_KEY"
+    if [ ! -f "$CACHE_FILE" ]; then
+      PROBE_OUT="${RUNNER_TEMP:-/tmp}/upstream-probe-$CACHE_KEY.out"
+      rm -f "$PROBE_OUT"
+      if BASE_TIP="$REF" HEAD_SHA="$PR_HEAD_SHA" \
+          UPSTREAM_PROBE_ONLY=1 CODE_REVIEW_UPSTREAM_URL= \
+          GITHUB_OUTPUT="$PROBE_OUT" bash "$(dirname "$0")/code-review-history.sh" >&2; then
+        grep '^upstream_sha=' "$PROBE_OUT" 2>/dev/null | cut -d= -f2 > "$CACHE_FILE" || : > "$CACHE_FILE"
+      else
+        echo "::warning::upstream sync probe failed; $LABEL measures the standard base" >&2
+        : > "$CACHE_FILE"
+      fi
+    fi
+    UPSTREAM_SHA="$(cat "$CACHE_FILE" 2>/dev/null || true)"
+    if [ -n "$UPSTREAM_SHA" ] && printf '%s' "$UPSTREAM_SHA" | grep -qE '^[0-9a-f]{40}$'; then
+      # The gates read single blobs at the sync point (`git show <sha>:<path>`),
+      # so one depth-1 fetch of that commit is all the object graph they need;
+      # unwinding the whole shallow boundary (UPSTREAM_PROBE_MATERIALIZE) buys
+      # them nothing and costs the sync's full history. `merge-base` in the
+      # consumer then cannot prove ancestry in the truncated graph and falls
+      # back to the sync point itself, which is the same answer. Depth only
+      # into an already-shallow checkout, as below.
+      DEPTH=()
+      if [ "$(git rev-parse --is-shallow-repository)" = true ]; then
+        DEPTH=(--depth=1)
+      fi
+      if git fetch ${DEPTH[@]+"${DEPTH[@]}"} origin "$UPSTREAM_SHA" >&2 \
+        && git cat-file -e "$UPSTREAM_SHA^{commit}" 2>/dev/null; then
+        echo "::notice::upstream sync point $UPSTREAM_SHA narrows $LABEL to the fork delta" >&2
+        printf '%s\n' "$UPSTREAM_SHA"
+        exit 0
+      fi
+      echo "::warning::upstream sync point $UPSTREAM_SHA could not be fetched; $LABEL measures the standard base" >&2
+    fi
+  fi
+fi
+
 # A shallow checkout lacks the base commit. Fetching it is NOT optional and
 # a failure here must fail the step: ci.yml records having watched a sibling gate skip
 # itself green on an unreadable base ref and silently stop checking for a whole PR.
