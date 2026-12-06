@@ -128,6 +128,29 @@ jobs:
         env:
           BRAND_BASE_REF: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event_name == 'merge_group' && github.event.merge_group.base_sha || github.event.before }}
         run: |
+          # The brand gate is the first diff-scoped consumer in this job, so the
+          # upstream sync probe runs here once and exports its answer for every
+          # gate after it through GITHUB_ENV. Same machinery as the
+          # flake-pattern-ratchet job's diffbase step; the ordinary
+          # (non-probe-only) mode deepens this shallow checkout's input
+          # histories blobless, which the probe's merge-base arithmetic needs.
+          # Without it a sync PR hands every gate here the aggregate sync diff,
+          # and the brand gate alone outlived the job's 25-minute cap scanning
+          # it — a cap hit reads as a cancelled run and cascades into
+          # await-fast-gate. A failed probe leaves the standard base, which is
+          # correct for every ordinary pull request.
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            PROBE_OUT="$RUNNER_TEMP/source-gates-diffbase.out"
+            rm -f "$PROBE_OUT"
+            if BASE_TIP="${{ github.event.pull_request.base.sha }}" \
+                HEAD_SHA="${{ github.event.pull_request.head.sha }}" \
+                GITHUB_OUTPUT="$PROBE_OUT" bash "$GITHUB_WORKSPACE/.github/scripts/code-review-history.sh"; then
+              upstream_sha="$(grep '^upstream_sha=' "$PROBE_OUT" 2>/dev/null | cut -d= -f2 || true)"
+              echo "I18N_UPSTREAM_SYNC_BASE=$upstream_sha" >> "$GITHUB_ENV"
+            else
+              echo "::warning::upstream sync probe failed; the diff-scoped gates measure the standard base."
+            fi
+          fi
           BRAND_BASE_REF="$(bash "$GITHUB_WORKSPACE/.github/scripts/resolve-i18n-base.sh" \
             "$BRAND_BASE_REF" 'the brand-name gate')" || exit 1
           export BRAND_BASE_REF

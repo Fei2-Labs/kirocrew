@@ -81,6 +81,25 @@ if [ "${GITHUB_EVENT_NAME:-}" = pull_request ] && [ -n "${GITHUB_EVENT_PATH:-}" 
   fi
 fi
 
+# The job may already have run the probe once and exported the answer: the
+# fast-gate source-gates job does exactly that, because probing nine times
+# (once per gate) would fetch upstream nine times. A job-exported answer is
+# validated the same way as a freshly probed one before it is trusted.
+if [ -n "${I18N_UPSTREAM_SYNC_BASE:-}" ] \
+  && printf '%s' "$I18N_UPSTREAM_SYNC_BASE" | grep -qE '^[0-9a-f]{40}$'; then
+  DEPTH=()
+  if [ "$(git rev-parse --is-shallow-repository)" = true ]; then
+    DEPTH=(--depth=1)
+  fi
+  if git fetch ${DEPTH[@]+"${DEPTH[@]}"} origin "$I18N_UPSTREAM_SYNC_BASE" >&2 \
+    && git cat-file -e "$I18N_UPSTREAM_SYNC_BASE^{commit}" 2>/dev/null; then
+    echo "::notice::upstream sync point $I18N_UPSTREAM_SYNC_BASE narrows $LABEL to the fork delta" >&2
+    printf '%s\n' "$I18N_UPSTREAM_SYNC_BASE"
+    exit 0
+  fi
+  echo "::warning::job-exported upstream sync point could not be fetched; $LABEL measures the standard base" >&2
+fi
+
 # A pull request that moves the upstream sync point forward measures the wrong
 # diff from ANY base-branch ref: the base predates the merge by the whole
 # upstream churn, so per-file gates scan thousands of upstream-carried files
