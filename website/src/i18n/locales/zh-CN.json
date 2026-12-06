@@ -20386,7 +20386,7 @@
         "optional_only_for_single_tenant_bots": "可选 — 仅用于单租户机器人。",
         "or_single_tenant_if_you_ll_pin_a_tenant_id": "，若要固定租户 ID 则选单租户。",
         "paste_azure_bot_client_secret": "粘贴 Azure Bot 客户端密钥",
-        "public_host_required_detail": "Teams 通过从互联网调用此端点来投递消息，因此 <localhost/> 或 SSH 隧道地址都不可用。请通过隧道（ngrok / cloudflared）或反向代理暴露网关，然后将该公网主机用作上方的 <host/>。与 Slack 不同，Bot Framework 没有仅出站模式。",
+        "public_host_required_detail": "<strong>需要公网 HTTPS URL。</strong>Teams 通过从互联网调用此端点来投递消息，因此 <localhost/> 或 SSH 隧道地址都不可用。请通过隧道（ngrok / cloudflared）或反向代理暴露网关，然后将该公网主机用作上方的 <host/>。与 Slack 不同，Bot Framework 没有仅出站模式。",
         "public_https": "公网 HTTPS",
         "register_azure_bot_intro": "注册一个 Azure Bot，添加 <channel/> 渠道，并将其消息端点设置为你的公网 URL + <path/>。复制应用（客户端）ID，创建客户端密钥，并为单租户机器人记下租户 ID。",
         "required": "必填",

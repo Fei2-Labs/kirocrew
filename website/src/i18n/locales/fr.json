@@ -21480,7 +21480,7 @@
         "optional_only_for_single_tenant_bots": "Optionnel — uniquement pour les bots à locataire unique.",
         "or_single_tenant_if_you_ll_pin_a_tenant_id": ", ou à locataire unique si vous voulez fixer un ID de locataire.",
         "paste_azure_bot_client_secret": "Collez la clé secrète client Azure Bot",
-        "public_host_required_detail": "Teams délivre les messages en appelant ce point de terminaison depuis Internet, donc une adresse <localhost/> ou tunnelisée par SSH ne fonctionnera pas. Expose la passerelle avec un tunnel (ngrok / cloudflared) ou un proxy inverse, puis utilise cet hôte public comme <host/> ci-dessus. Contrairement à Slack, le Bot Framework n’a pas de mode sortant uniquement.",
+        "public_host_required_detail": "<strong>Nécessite une URL HTTPS publique.</strong> Teams délivre les messages en appelant ce point de terminaison depuis Internet, donc une adresse <localhost/> ou tunnelisée par SSH ne fonctionnera pas. Expose la passerelle avec un tunnel (ngrok / cloudflared) ou un proxy inverse, puis utilise cet hôte public comme <host/> ci-dessus. Contrairement à Slack, le Bot Framework n’a pas de mode sortant uniquement.",
         "public_https": "HTTPS public",
         "register_azure_bot_intro": "Enregistre un Azure Bot, ajoute le canal <channel/>, puis définis son point de terminaison de messagerie sur ton URL publique + <path/>. Copie l’ID d’application (client), crée une clé secrète client et note l’ID de locataire pour un bot à locataire unique.",
         "required": "Requis",

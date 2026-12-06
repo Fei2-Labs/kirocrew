@@ -22027,7 +22027,7 @@
         "optional_only_for_single_tenant_bots": "Необязательно — только для однотенантных ботов.",
         "or_single_tenant_if_you_ll_pin_a_tenant_id": ", или однотенантный, если вы закрепите ID тенанта.",
         "paste_azure_bot_client_secret": "Вставьте клиентский секрет Azure Bot",
-        "public_host_required_detail": "Teams доставляет сообщения, вызывая эту точку доступа из интернета, поэтому <localhost/> или адрес через SSH-туннель не подойдёт. Открой шлюз через туннель (ngrok / cloudflared) или обратный прокси, затем используй этот публичный хост как <host/> выше. В отличие от Slack, у Bot Framework нет режима только для исходящих сообщений.",
+        "public_host_required_detail": "<strong>Требуется публичный HTTPS-URL.</strong> Teams доставляет сообщения, вызывая эту точку доступа из интернета, поэтому <localhost/> или адрес через SSH-туннель не подойдёт. Открой шлюз через туннель (ngrok / cloudflared) или обратный прокси, затем используй этот публичный хост как <host/> выше. В отличие от Slack, у Bot Framework нет режима только для исходящих сообщений.",
         "public_https": "публичный HTTPS",
         "register_azure_bot_intro": "Зарегистрируй Azure Bot, добавь канал <channel/> и задай его Messaging endpoint равным твоему публичному URL + <path/>. Скопируй ID приложения (Client ID), создай клиентский секрет и запиши ID тенанта для однотенантного бота.",
         "required": "Обязательно",

@@ -20386,7 +20386,7 @@
         "optional_only_for_single_tenant_bots": "선택 사항 — 단일 테넌트 봇에만 해당합니다.",
         "or_single_tenant_if_you_ll_pin_a_tenant_id": ", 테넌트 ID를 고정하려면 단일 테넌트를 선택하세요.",
         "paste_azure_bot_client_secret": "Azure Bot 클라이언트 비밀 붙여 넣기",
-        "public_host_required_detail": "Teams는 인터넷에서 이 엔드포인트를 호출해 메시지를 전달하므로 <localhost/> 또는 SSH 터널 주소는 동작하지 않습니다. 터널(ngrok / cloudflared)이나 리버스 프록시로 게이트웨이를 공개한 다음, 그 공개 호스트를 위의 <host/>(으)로 사용하세요. Slack과 달리 Bot Framework에는 발신 전용 모드가 없습니다.",
+        "public_host_required_detail": "<strong>공개 HTTPS URL이 필요합니다.</strong> Teams는 인터넷에서 이 엔드포인트를 호출해 메시지를 전달하므로 <localhost/> 또는 SSH 터널 주소는 동작하지 않습니다. 터널(ngrok / cloudflared)이나 리버스 프록시로 게이트웨이를 공개한 다음, 그 공개 호스트를 위의 <host/>(으)로 사용하세요. Slack과 달리 Bot Framework에는 발신 전용 모드가 없습니다.",
         "public_https": "공개 HTTPS",
         "register_azure_bot_intro": "Azure Bot을 등록하고 <channel/> 채널을 추가한 다음, 메시징 엔드포인트를 공개 URL + <path/>(으)로 설정하세요. 앱(클라이언트) ID를 복사하고 클라이언트 비밀을 만든 다음, 단일 테넌트 봇이면 테넌트 ID를 기록하세요.",
         "required": "필수",

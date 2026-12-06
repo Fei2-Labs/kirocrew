@@ -20386,7 +20386,7 @@
         "optional_only_for_single_tenant_bots": "オプション — 単一テナントボットのみ。",
         "or_single_tenant_if_you_ll_pin_a_tenant_id": "、またはテナント IDを固定する場合は単一テナント。",
         "paste_azure_bot_client_secret": "Azure Botクライアントシークレットを貼り付け",
-        "public_host_required_detail": "Teams はインターネットからこのエンドポイントを呼び出してメッセージを配信するため、<localhost/> や SSH トンネル経由のアドレスは使えません。トンネル（ngrok / cloudflared）またはリバースプロキシでゲートウェイを公開し、その公開ホストを上の <host/> に使用してください。Slack と異なり、Bot Framework には送信専用モードがありません。",
+        "public_host_required_detail": "<strong>公開 HTTPS URL が必要です。</strong>Teams はインターネットからこのエンドポイントを呼び出してメッセージを配信するため、<localhost/> や SSH トンネル経由のアドレスは使えません。トンネル（ngrok / cloudflared）またはリバースプロキシでゲートウェイを公開し、その公開ホストを上の <host/> に使用してください。Slack と異なり、Bot Framework には送信専用モードがありません。",
         "public_https": "パブリックHTTPS",
         "register_azure_bot_intro": "Azure Bot を登録し、<channel/> チャネルを追加して、メッセージングエンドポイントをパブリック URL + <path/> に設定してください。アプリ（クライアント）ID をコピーし、クライアントシークレットを作成し、シングルテナントのボットの場合はテナント ID を控えておいてください。",
         "required": "必須",

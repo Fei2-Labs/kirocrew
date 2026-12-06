@@ -21480,7 +21480,7 @@
         "optional_only_for_single_tenant_bots": "Facoltativo — solo per i bot single-tenant.",
         "or_single_tenant_if_you_ll_pin_a_tenant_id": " o single-tenant se fisserai un ID tenant.",
         "paste_azure_bot_client_secret": "Incolla il client secret dell'Azure Bot",
-        "public_host_required_detail": "Teams consegna i messaggi chiamando questo endpoint da internet, quindi un indirizzo <localhost/> o tramite tunnel SSH non funziona. Esponi il gateway con un tunnel (ngrok / cloudflared) o un reverse proxy, poi usa quell'host pubblico come <host/> qui sopra. A differenza di Slack, il Bot Framework non ha una modalità solo in uscita.",
+        "public_host_required_detail": "<strong>Richiede un URL HTTPS pubblico.</strong> Teams consegna i messaggi chiamando questo endpoint da internet, quindi un indirizzo <localhost/> o tramite tunnel SSH non funziona. Esponi il gateway con un tunnel (ngrok / cloudflared) o un reverse proxy, poi usa quell'host pubblico come <host/> qui sopra. A differenza di Slack, il Bot Framework non ha una modalità solo in uscita.",
         "public_https": "HTTPS pubblico",
         "register_azure_bot_intro": "Registra un Azure Bot, aggiungi il canale <channel/> e imposta il suo endpoint di messaggistica sul tuo URL pubblico + <path/>. Copia l'App (Client) ID, crea un client secret e annota il tenant id per un bot single-tenant.",
         "required": "Obbligatorio",
