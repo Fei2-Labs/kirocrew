@@ -55,6 +55,21 @@ concurrency:
 # on which test, in the report. If a suite here starts needing one again, add the guard
 # -- not a deselect.
 
+# The flake-pattern tree-scan ratchet's enforced home is fast-gate.yml's
+# dedicated job, which resolves the upstream sync point for sync pull requests
+# (FLAKE_RATCHET_BASE) and treats a baseless comparison as red. In this
+# workflow's product-test shards the same test is only a duplicated suite
+# member, and one that cannot resolve an honest base: the checkout has no
+# upstream ref, so a sync pull request scans the whole fork-to-upstream delta
+# (~17.7k files) and dies in the per-test timeout or takes the Windows worker
+# with it. The variable below makes the scan skip itself here with a named
+# reason, in the report, instead of a hidden deselect (see the anti-deselect
+# note at the top of this file). fast-gate runs on both pull_request and push,
+# so no enforced coverage moves; this fork does not use the merge queue, and a
+# merge-queue landing would still re-trigger fast-gate on the push it creates.
+env:
+  KIROCREW_FLAKE_RATCHET_COVERED_BY_FAST_GATE: "1"
+
 jobs:
   # ── Surface detection (issue #1556) ──────────────────────────────────
   # Most tests only exercise their own surface, so a single-surface diff can

@@ -1201,6 +1201,13 @@ def change_risen(root: Path, base: str) -> dict[tuple[str, str], tuple[int, int]
 
 
 def test_no_changed_file_gains_a_flaky_shape() -> None:
+    if os.environ.get("KIROCREW_FLAKE_RATCHET_COVERED_BY_FAST_GATE") == "1":
+        # ci.yml sets this workflow-wide: the scan's enforced home is
+        # fast-gate.yml's dedicated job, which resolves the upstream sync
+        # point for a sync pull request; a product-test shard checkout has no
+        # upstream ref, so the same scan there either measures the wrong base
+        # or dies scanning it. A named skip in the report, never a silent one.
+        pytest.skip("covered by fast-gate.yml's dedicated flake-ratchet job")
     root = repo_root()
     base, how = merge_base(root)
     if base is None:
@@ -1221,6 +1228,16 @@ def test_no_changed_file_gains_a_flaky_shape() -> None:
         f"each count is this file's against {base[:12]}:\n{detail}\nFix the new site, or carry "
         "`# flake-ok: <reason>` on its line when the shape is deliberate."
     )
+
+def test_the_scan_skips_when_fast_gate_owns_it(monkeypatch) -> None:
+    """ci.yml sets ``KIROCREW_FLAKE_RATCHET_COVERED_BY_FAST_GATE`` workflow-wide because
+    the scan's enforced home is fast-gate.yml's dedicated job; a product-test shard
+    checkout has no upstream ref and cannot resolve an honest base on a sync pull
+    request. The skip must be the env's exact value, not its mere presence."""
+    monkeypatch.setenv("KIROCREW_FLAKE_RATCHET_COVERED_BY_FAST_GATE", "1")
+    with pytest.raises(pytest.skip.Exception):
+        test_no_changed_file_gains_a_flaky_shape()
+
 
 
 def _write_job_summary(line: str) -> None:
