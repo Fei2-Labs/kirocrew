@@ -3267,17 +3267,38 @@ jobs:
           while IFS= read -r line; do
             line="${line%$'\r'}"; if [ -n "$line" ]; then TARGETS+=("$line"); fi
           done < "$TARGETS_FILE"
+          # Chunk the target list: an upstream-sync PR can touch hundreds of
+          # test files, and one argv carrying all of them exceeds the Windows
+          # command-line limit (Argument list too long). 80 files stays far
+          # below it on every runner while costing one pytest startup per chunk.
+          CHUNK=80
+          total=${#TARGETS[@]}
           for pass in $(seq 1 "$LEAF_REPEAT"); do
-            echo "::group::stability pass $pass/$LEAF_REPEAT"
-            rc=0
-            pytest -q -n auto --timeout=${{ matrix.pytest_timeout }} --no-cov -m "not ipv6_required and not real_venv" \
-              --max-worker-restart=0 \
-              ${TARGETS[@]+"${TARGETS[@]}"} || rc=$?
-            echo "::endgroup::"
-            # Exit 5 means no tests were collected (all module-level skips).
-            # Treat that as an effectively empty scope, not a failure.
-            if [ "$rc" -eq 5 ]; then break; fi
-            if [ "$rc" -ne 0 ]; then exit "$rc"; fi
+            collected_any=0
+            for ((start=0; start<total || (start==0 && total==0); start+=CHUNK)); do
+              [ "$total" -eq 0 ] && start=0
+              echo "::group::stability pass $pass/$LEAF_REPEAT files $((start+1))-$((start+CHUNK<total?start+CHUNK:total))/$total"
+              rc=0
+              if [ "$total" -eq 0 ]; then
+                pytest -q -n auto --timeout=${{ matrix.pytest_timeout }} --no-cov -m "not ipv6_required and not real_venv" \
+                  --max-worker-restart=0 || rc=$?
+              else
+                pytest -q -n auto --timeout=${{ matrix.pytest_timeout }} --no-cov -m "not ipv6_required and not real_venv" \
+                  --max-worker-restart=0 \
+                  "${TARGETS[@]:start:CHUNK}" || rc=$?
+              fi
+              echo "::endgroup::"
+              # Exit 5 means no tests were collected (all module-level skips);
+              # other chunks may still hold real work. A nonzero exit that is
+              # not 5 is a failure and ends the job.
+              if [ "$rc" -eq 5 ]; then [ "$total" -eq 0 ] && break; continue; fi
+              collected_any=1
+              if [ "$rc" -ne 0 ]; then exit "$rc"; fi
+              [ "$total" -eq 0 ] && break
+            done
+            # Nothing collected anywhere in the pass: an effectively empty
+            # scope, not a failure — same verdict as the unchunked rc-5 break.
+            if [ "$collected_any" -eq 0 ]; then break; fi
           done
 
   # The job where Linux mount-namespace tests EXECUTE rather than skip. They need
