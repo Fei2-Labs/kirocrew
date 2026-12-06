@@ -463,20 +463,17 @@ jobs:
           filter: blob:none
           persist-credentials: false
 
-      # Re-derive the diff AUTHORITATIVELY, pinned to the trusted
-      # (base_sha...head_sha). This is git's own computation over objects fetched
-      # from GitHub -- NOT the fork-produced Stage 1 artifact -- so a faked diff
-      # cannot mislead the review. It is read as a DATA file only: never applied
-      # to or overlaid on the tree, and nothing runs it.
-      - name: Fetch authentic diff (data only — never applied to the tree)
+      # The fork head arrives as OBJECTS only, never as files: the working tree
+      # stays the trusted base, so no fork file or symlink is materialized.
+      # `Resolve review scope` needs the head object before it can measure the
+      # pinned range.
+      - name: Fetch the pull request head objects
         timeout-minutes: 5
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
           PR: ${{ steps.pr.outputs.pr }}
-          BASE_SHA: ${{ steps.pr.outputs.base_sha }}
           HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
-          PATCH: ${{ runner.temp }}/authentic.patch
           # Same stalled-transfer abort as `Checkout base (trusted)`: a fetch
           # that stalls fails here in about two minutes instead of five. No
           # retry: the step fails closed as before.
@@ -484,12 +481,6 @@ jobs:
           GIT_HTTP_LOW_SPEED_TIME: "120"
         run: |
           set -uo pipefail
-          # COMPLETE diff via git, NOT the compare API: the compare endpoint
-          # truncates very large diffs, which would let a big fork PR slip a
-          # tightening past the cap and still pass. Fetch the PR head history as
-          # OBJECTS only (never checked out -- the working tree stays the trusted
-          # base, so no fork file or symlink is materialized) and diff locally,
-          # which has no cap.
           # GitHub's git smart-HTTP transport authenticates with BASIC auth
           # (base64 of "x-access-token:$GITHUB_TOKEN"); the `bearer` scheme is
           # rejected, so git falls back to an interactive username prompt and
@@ -505,20 +496,7 @@ jobs:
             echo "::error::head SHA $HEAD_SHA not present after fetch; failing closed."
             exit 1
           fi
-          git diff --no-color "$BASE_SHA...$HEAD_SHA" > "$PATCH"
-          if [ "$(wc -c < "$PATCH" 2>/dev/null || echo 0)" -gt 1000000 ]; then
-            echo "::error::authentic diff exceeds 1 MB; failing closed (split the PR)."
-            exit 1
-          fi
-          if [ ! -s "$PATCH" ]; then
-            echo "::error::empty diff for $BASE_SHA...$HEAD_SHA; failing closed."
-            exit 1
-          fi
-          # Deliberately NOT applied. The checkout stays the TRUSTED BASE, so
-          # claude-code-action auto-loads OUR CLAUDE.md/AGENTS.md/.claude as
-          # instructions -- never the fork's -- and no fork-controlled file or
-          # symlink is ever written to disk.
-          echo "Fetched authentic diff ($(wc -c < "$PATCH") bytes); reviewing against the trusted base tree."
+          echo "Fetched the pull request head objects; the checkout remains the trusted base."
 
       # Does this pull request touch the security surface at all? The same-repo
       # lane asks this in its own `Resolve review scope` step and posts a
@@ -555,11 +533,13 @@ jobs:
           if ! labels="$(gh api "repos/$REPO/pulls/$PR" --jq '[.labels[].name] | join(" ")')"; then
             echo "::warning::could not read this pull request's labels; treating the change as in scope."
             echo "in_scope=true" >> "$GITHUB_OUTPUT"
+            echo "whole_range=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           case " $labels " in
             *" security-scope-review "*)
               echo "in_scope=true" >> "$GITHUB_OUTPUT"
+              echo "whole_range=true" >> "$GITHUB_OUTPUT"
               echo "Forced on by the \`security-scope-review\` label."
               exit 0
               ;;
@@ -582,7 +562,7 @@ jobs:
             exit 1
           fi
           echo "Resolved ${#surface[@]} surface path(s) from the same-repo lane."
-          # The SAME pinned range the authentic patch was computed from, and git
+          # The SAME pinned range the authentic patch is computed from, and git
           # does the matching -- the same mechanism the same-repo lane uses, rather
           # than a second matcher over the patch text. This step sits AFTER the
           # fetch above for exactly that reason: a fork head is reachable only
@@ -611,6 +591,69 @@ jobs:
             echo "in_scope=false" >> "$GITHUB_OUTPUT"
             echo "No security-surface path touched, and no \`security-scope-review\` label. Nothing to scope."
           fi
+
+      # Re-derive the diff AUTHORITATIVELY, pinned to the trusted
+      # (base_sha...head_sha). This is git's own computation over objects fetched
+      # from GitHub -- NOT the fork-produced Stage 1 artifact -- so a faked diff
+      # cannot mislead the review. It is read as a DATA file only: never applied
+      # to or overlaid on the tree, and nothing runs it.
+      - name: Fetch authentic diff (data only — never applied to the tree)
+        if: >-
+          steps.scope.outputs.in_scope == 'true'
+          && steps.human_override.outputs.active != 'true'
+        timeout-minutes: 5
+        env:
+          BASE_SHA: ${{ steps.pr.outputs.base_sha }}
+          HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
+          PATCH: ${{ runner.temp }}/authentic.patch
+          LANE: .github/workflows/security-scope-review.yml
+          WHOLE_RANGE: ${{ steps.scope.outputs.whole_range }}
+        run: |
+          set -uo pipefail
+          # Local git has no compare-API truncation. The ordinary measured path
+          # reviews the surface this lane measures, not the whole range: noise
+          # outside those paths can otherwise push the data file over the cap
+          # without carrying a security tightening. A label-forced run keeps the
+          # whole range because that maintainer escape exists for a tightening
+          # outside the enumerated paths.
+          diff_pathspecs=()
+          if [ "$WHOLE_RANGE" != "true" ]; then
+            if [ ! -s "$LANE" ]; then
+              echo "::error::$LANE is missing or empty in this base checkout, so the review diff cannot be limited to the security surface. Failing closed."
+              exit 1
+            fi
+            surface=()
+            while IFS= read -r entry; do
+              [ -n "$entry" ] && surface+=("$entry")
+            done < <(awk '/SCOPE-SURFACE-BEGIN/ { f = 1; next } /SCOPE-SURFACE-END/ { f = 0 } f' "$LANE" \
+              | sed -nE "s/^[[:space:]]*'([^']+)'[[:space:]]*$/\1/p")
+            if [ "${#surface[@]}" -lt 2 ]; then
+              echo "::error::extracted ${#surface[@]} surface path(s) from $LANE between SCOPE-SURFACE-BEGIN and SCOPE-SURFACE-END. Refusing to build the review diff against a list that short."
+              exit 1
+            fi
+            diff_pathspecs=("${surface[@]}")
+          fi
+          if ! git diff --no-color "$BASE_SHA...$HEAD_SHA" -- \
+            ${diff_pathspecs[@]+"${diff_pathspecs[@]}"} > "$PATCH"; then
+            echo "::error::could not diff $BASE_SHA...$HEAD_SHA against the review surface; failing closed."
+            exit 1
+          fi
+          if [ "$(wc -c < "$PATCH" 2>/dev/null || echo 0)" -gt 1000000 ]; then
+            echo "::error::authentic diff exceeds 1 MB; failing closed (split the PR)."
+            exit 1
+          fi
+          # This step runs only after `Resolve review scope` answers `true`, so
+          # an empty surface patch here is an in-scope change with nothing the
+          # reviewer can read, never the ordinary out-of-scope shape.
+          if [ ! -s "$PATCH" ]; then
+            echo "::error::empty diff for $BASE_SHA...$HEAD_SHA; failing closed."
+            exit 1
+          fi
+          # Deliberately NOT applied. The checkout stays the TRUSTED BASE, so
+          # claude-code-action auto-loads OUR CLAUDE.md/AGENTS.md/.claude as
+          # instructions -- never the fork's -- and no fork-controlled file or
+          # symlink is ever written to disk.
+          echo "Fetched authentic diff ($(wc -c < "$PATCH") bytes); reviewing against the trusted base tree."
 
       # The review contract, read from the trusted BASE commit -- the same single
       # file the same-repo lane loads, so there is no second copy to drift, and a

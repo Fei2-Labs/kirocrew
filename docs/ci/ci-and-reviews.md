@@ -4133,6 +4133,19 @@ and the fork lane reads that one array from the base commit, so the two lanes
 scope one surface rather than two that drift. A change that touches nothing on the
 surface and carries no label resolves "nothing to scope" and passes.
 
+`authentic.patch` is limited to the same surface pathspecs when the verdict comes
+from those paths. Both lanes extract the quoted entries from the sentinel-delimited
+array instead of restating them, and a missing or short extraction fails closed.
+A label-forced review keeps the whole range, because that maintainer escape exists
+for a tightening outside the enumerated paths; when the fork lane cannot read the
+labels at all, it keeps the whole range rather than guessing that no label is
+present. The scope verdict is resolved before the patch is size-checked, so an
+off-surface pull request keeps its measured "nothing to scope" pass even though
+its surface-only patch is empty. Once the verdict is `in_scope=true`, an empty
+patch still fails closed: the lane has nothing to review for a change it has
+agreed to judge. The 1 MB cap is unchanged and applies after that choice of
+range.
+
 A fork-sync pull request is the one exception to where the same-repo lane starts
 that measurement. Before the scope diff, the lane stages the base commit's
 `.github/scripts/code-review-history.sh` and runs its probe-only mode. When the
