@@ -215,17 +215,36 @@ function diffScope(): { added: Record<string, Set<number> | typeof ALL_LINES>; b
     added[rel] = ALL_LINES
   }
 
-  const baseOf = (rel: string): string | null => {
-    try {
-      // A file this branch CREATED has no base blob; that is not an error, and
-      // execFileSync inherits stderr, so silence git's own message.
-      return execFileSync('git', ['show', `${from}:${PREFIX}${rel}`], {
-        cwd: REPO, encoding: 'utf-8', maxBuffer: 128 * 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'],
-      })
-    } catch {
-      return null
+  // Every base blob in ONE `cat-file --batch` process: a per-file `git show`
+  // spawn costs milliseconds each, and a branch whose diff touches thousands of
+  // files (an upstream sync) paid them serially until the gate outlived its own
+  // test timeout. The reply headers count BYTES, so the stream is walked as a
+  // Buffer — decoding it as one utf-8 string first would misalign every blob
+  // behind a multibyte character. A path this branch created answers with
+  // `<spec> missing` and no payload, which is the same null `git show` gave it.
+  const blobs = new Map<string, string | null>()
+  const repoRels = Object.keys(added)
+  if (repoRels.length > 0) {
+    const out = execFileSync('git', ['cat-file', '--batch'], {
+      cwd: REPO,
+      input: repoRels.map((repoRel) => `${from}:${repoRel}`).join('\n') + '\n',
+      maxBuffer: 512 * 1024 * 1024,
+    })
+    let pos = 0
+    for (const repoRel of repoRels) {
+      const nl = out.indexOf(0x0a, pos)
+      const header = out.subarray(pos, nl).toString('ascii')
+      pos = nl + 1
+      if (header.endsWith(' missing')) {
+        blobs.set(repoRel.slice(PREFIX.length), null)
+        continue
+      }
+      const size = Number(header.split(' ')[2])
+      blobs.set(repoRel.slice(PREFIX.length), out.subarray(pos, pos + size).toString('utf-8'))
+      pos += size + 1
     }
   }
+  const baseOf = (rel: string): string | null => blobs.get(rel) ?? null
   return { added, baseOf }
 }
 
