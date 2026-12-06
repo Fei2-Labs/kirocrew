@@ -313,7 +313,7 @@ class TestTheArrayHasOneOwner:
         assert client._claude_session_mcp_servers() == []
 
     def test_claude_array_fills_the_spec_roster(self, tmp_path) -> None:
-        """Issue #127: the claude array records the roster that titles resolve against.
+        """The claude array records the roster that titles resolve against.
 
         With an empty roster every ``mcp__kirocrew-*`` title gets zero matches,
         is marked ``identity_ambiguous`` and is denied by the gate.

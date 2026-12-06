@@ -1267,7 +1267,7 @@ def _claude_session_mcp_servers(self: AcpClient) -> list:
     It also records the mounted server names as the spec roster. claude is a
     spec adapter, so its ``mcp__server__tool`` titles are resolved against
     ``_spec_mcp_server_names``. An empty roster turns every Crew tool call into
-    ``identity_ambiguous``, and the gate denies it (issue #127).
+    ``identity_ambiguous``, and the gate denies it.
     """
     servers = self._session_mcp_servers()
     self._spec_mcp_server_names = frozenset(
