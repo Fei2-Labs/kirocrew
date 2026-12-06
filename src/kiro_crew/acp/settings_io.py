@@ -12,7 +12,7 @@ from kiro_crew.platform_compat import is_link_or_junction
 def read_text(path: Path) -> str:
     """Read a settings file only when its path contains no link or junction.
 
-    These files are operator-owned input used to establish the permission route.
+    These files are operator-owned input that establishes the permission route.
     Following a project-controlled link would let the project select an external
     file as both the source of that decision and the destination of a seed write.
     """

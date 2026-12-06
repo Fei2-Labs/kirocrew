@@ -39,21 +39,21 @@ _SYNTHETIC_UNVERIFIED = "example-acp"
 
 class TestGooseDescriptor:
     def test_goose_is_known_and_now_selectable(self) -> None:
-        """goose LEFT the withheld set at the 2026-09-21 sync.
+        """goose is selectable because both withholding conditions are met.
 
-        It was withheld while its readiness verdict would have been UNKNOWN with
-        nothing an operator could act on. Upstream then met both conditions
-        ``NOT_SHIPPED_SELECTABLE`` names, and states them on
-        ``BASELINE_SELECTABLE_BACKENDS``: ``backend_install`` probes for the
-        ``goose`` binary (verified here -- the probe answers ``missing`` with
-        component ``goose``, which is actionable), and its tool calls are ROUTED
-        and the routing VERIFIED -- ``GOOSE_MODE=approve`` resolves above goose's
-        own config file and the client reads the resolved mode back off the
-        session response (``Routing.VERIFIED_SEEDED_SETTINGS``).
+        ``NOT_SHIPPED_SELECTABLE`` holds a backend whose readiness verdict would
+        be UNKNOWN with nothing an operator could act on. goose clears both
+        conditions named on ``BASELINE_SELECTABLE_BACKENDS``:
+        ``backend_install`` probes for the ``goose`` binary (verified here --
+        the probe answers ``missing`` with component ``goose``, which is
+        actionable), and its tool calls are ROUTED and the routing VERIFIED --
+        ``GOOSE_MODE=approve`` resolves above goose's own config file and the
+        client reads the resolved mode back off the session response
+        (``Routing.VERIFIED_SEEDED_SETTINGS``).
 
-        So this pins the CURRENT disposition rather than the old one. What must
-        not regress is the pairing: selectable only while that routing holds --
-        ``test_goose_routing_is_permission_request`` below is the other half.
+        What must not regress is the pairing: selectable only while that
+        routing holds -- ``test_goose_routing_is_permission_request`` below is
+        the other half.
         """
         assert ACP_BACKEND_GOOSE in ACP_BACKENDS_KNOWN
         assert ACP_BACKEND_GOOSE in selectable_backends()

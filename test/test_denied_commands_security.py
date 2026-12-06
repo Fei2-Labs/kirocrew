@@ -185,7 +185,7 @@ class TestCatalog:
             ), f"false positive on {allowed!r}"
 
     def test_token_mint_raw_pattern_ignores_incidental_mentions(self):
-        """#4745: the raw-text half must not fire on text that merely CONTAINS the name.
+        """The raw-text half must not fire on text that merely CONTAINS the name.
 
         The old pattern had two widenings, each alone sufficient for a false positive:
         an arbitrary word/hyphen chain accepted as the program-name prefix (so a rule id

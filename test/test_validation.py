@@ -1130,7 +1130,7 @@ class TestValidateMcpToolArguments:
         REDIRECTS the cache rather than forbidding writes — but ``-I`` implies
         ``-E``, so this child never sees ``PYTHONPYCACHEPREFIX`` and would write
         beside the bundled sources without ``-B`` (see ``.fork-sync.yml``
-        ``signed-bundle-bytecode-floor``, scoped at the 2026-09-04 sync).
+        ``signed-bundle-bytecode-floor``).
         """
         completed = subprocess.CompletedProcess(args=[], returncode=0)
         with patch.object(validation_module.subprocess, "run", return_value=completed) as run:

@@ -44,21 +44,17 @@ class TestOpenCodeAndPiAreAdaptedOnly:
 
 
 def test_pi_is_known_and_now_admitted_because_its_probe_landed() -> None:
-    """REPOINTED at the 2026-09-21 sync, because the withholding reason is gone.
+    """pi is admitted because the withholding premise does not hold.
 
-    This test used to pin pi in ``NOT_SHIPPED_SELECTABLE``, and the reason it gave
-    was specific and checkable: ``backend_install.py`` had no install probe for
-    pi, so its readiness verdict was ``UNKNOWN`` with nothing an operator could
-    act on. Upstream then ADDED that probe -- ``backend_install._probe_pi``, wired
-    into the probe table under ``ACP_BACKEND_PI`` -- and promoted pi into
+    Pinning pi in ``NOT_SHIPPED_SELECTABLE`` would demand an ``UNKNOWN``
+    readiness verdict, but ``backend_install.py`` carries an install probe for
+    pi -- ``backend_install._probe_pi``, wired into the probe table under
+    ``ACP_BACKEND_PI`` -- so the verdict is actionable, and pi sits in
     ``BASELINE_SELECTABLE_BACKENDS`` on exactly that basis.
 
-    So the old assertion is not a weaker version of this one, it is the opposite
-    claim resting on a premise that no longer holds. Re-pinning the withholding
-    would demand an ``UNKNOWN`` readiness verdict for a backend that can now
-    answer one. What still has to be true is the part that was never about pi's
-    install story: pi is KNOWN, and its admission is a NAMED decision rather than
-    an accident of omission, which is what the probe assertion below holds down.
+    What has to be true is the part unrelated to pi's install story: pi is
+    KNOWN, and its admission is a NAMED decision rather than an accident of
+    omission, which is what the probe assertion below holds down.
     """
     assert ACP_BACKEND_PI in ACP_BACKENDS_KNOWN
     assert ACP_BACKEND_PI not in NOT_SHIPPED_SELECTABLE

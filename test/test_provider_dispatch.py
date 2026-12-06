@@ -241,16 +241,13 @@ class TestAcpBackendOverride:
     def test_spec_auto_does_not_resolve_through_kiro_agent_files(self) -> None:
         """Backend-owned namespaces leave auto to the selected adapter.
 
-        REWRITTEN at the 2026-09-21 sync. This asserted the MECHANISM -- that the
-        adapter path never reads a Kiro agent file at all -- by making both
-        resolvers raise. Upstream replaced that with ``model_scope``: the pin is
-        read and then SCOPED to the namespace that will run it
-        (``model_scope.scoped_pin``), which is a strictly better answer because it
-        also catches a pin arriving from a dashboard slot, a place this mechanism
-        never covered. Asserting "never read" now fails on a design that reaches
-        the same outcome by a sounder route, so the pin moves to the OUTCOME: an
-        unpinned adapter session inherits the adapter's own default. Verified the
-        outcome holds identically on pure upstream before rewriting.
+        The pin is on the OUTCOME -- an unpinned adapter session inherits the
+        adapter's own default -- rather than on the MECHANISM. Asserting "the
+        adapter path never reads a Kiro agent file at all" by making both
+        resolvers raise would fail on ``model_scope``: the pin is read and then
+        SCOPED to the namespace that will run it (``model_scope.scoped_pin``),
+        which reaches the same outcome by a sounder route, because it also
+        catches a pin arriving from a dashboard slot.
         """
         from kiro_crew.acp.types import ACP_BACKEND_GOOSE
 

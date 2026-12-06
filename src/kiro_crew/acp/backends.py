@@ -326,12 +326,11 @@ _CODEX = BackendDescriptor(
     permission_config_value="read-only",
     effort_config_id=EFFORT_CONFIG_ID_REASONING,
     capabilities={
-        # SUPPORTED at the 2026-09-21 sync: upstream graduated codex onto
-        # AcpRuntime unconditionally and MEASURED the two halves this rests on --
-        # session/close evicts, and a load restores from the sessionId alone (see
-        # ACP_BACKENDS_SESSION_SHARING in agent_sdk/backends.py for what was
-        # measured where). The descriptor follows the membership set rather than
-        # restating it, so the two cannot disagree.
+        # codex runs on AcpRuntime, which carries both halves sharing rests
+        # on: session/close evicts, and a load restores from the sessionId
+        # alone (see ACP_BACKENDS_SESSION_SHARING in agent_sdk/backends.py).
+        # The descriptor follows the membership set rather than restating it,
+        # so the two cannot disagree.
         CAP_SESSION_SHARING: Level.SUPPORTED,
         # codex-acp advertises a dedicated `reasoning_effort` config option;
         # Kiro Crew applies it live through session/set_config_option.

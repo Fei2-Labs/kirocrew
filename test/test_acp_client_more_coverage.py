@@ -601,16 +601,13 @@ class TestModelAndConfigGuards:
 
 # ── session/new MCP-server injection for backends without a kiro-config reader ──
 #
-# The mechanism this class exercised (arbitrary mcpServers entries read
-# verbatim from the agent's on-disk spec file) was replaced by PR #6307's
-# spec_servers.py: Crew's OWN managed servers (kirocrew-core/cron/computer),
-# gated by a ROUTED verdict from acp.tool_gate, never arbitrary spec-file
-# content. That mechanism's coverage now lives in test_acp_spec_mcp_delivery.py
-# (managed-server shaping), test_acp_spec_mcp_tools.py, and test_acp_runtime.py
-# (session/new + session/load builder consultation, KAS parity, the
-# pooled-stub-outranks-managed-entry guard). This class is superseded, not
-# merely stale — its assertions describe a spec-reading path that no longer
-# exists in kiro_crew.acp.client.
+# The injection mechanism is spec_servers.py: Crew's OWN managed servers
+# (kirocrew-core/cron/computer), gated by a ROUTED verdict from acp.tool_gate --
+# never arbitrary mcpServers entries read verbatim from the agent's on-disk
+# spec file. Coverage lives in test_acp_spec_mcp_delivery.py (managed-server
+# shaping), test_acp_spec_mcp_tools.py, and test_acp_runtime.py (session/new +
+# session/load builder consultation, KAS parity, the
+# pooled-stub-outranks-managed-entry guard).
 
 
 # ── stderr drain ──

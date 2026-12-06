@@ -130,8 +130,8 @@ jobs:
           # arm64 macOS refuses to run unsigned code; an ad-hoc signature is
           # enough to launch, and the managed lane (not Squirrel) owns updates.
           codesign --force --deep --sign - KiroCrew.app
-          ditto -c -k --sequesterRsrc --keepParent KiroCrew.app KiroCrew-fork-mac-arm64.zip
-          shasum -a 512 KiroCrew-fork-mac-arm64.zip | cut -d' ' -f1 > KiroCrew-fork-mac-arm64.zip.sha512
+          ditto -c -k --sequesterRsrc --keepParent KiroCrew.app KiroCrew-fork-mac-arm64.zip  # brand-ok: an artifact file name cannot carry a space
+          shasum -a 512 KiroCrew-fork-mac-arm64.zip | cut -d' ' -f1 > KiroCrew-fork-mac-arm64.zip.sha512  # brand-ok: an artifact file name cannot carry a space
 
       - name: Upload desktop assets to the release
         uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4

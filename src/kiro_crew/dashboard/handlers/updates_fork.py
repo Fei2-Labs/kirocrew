@@ -7,7 +7,8 @@ The check hits the GitHub Releases API for Fei2-Labs/kirocrew and compares the
 latest tag's embedded version against the running one.  The apply downloads the
 wheel asset and installs it with pip.  It never restarts the running gateway —
 an update replaces the tree this process serves, so the install goes live on
-the next start (docs/decisions/2026-11-10-updates-never-restart-a-running-gateway.md).
+the next start (the ``updates never restart a running gateway`` decision under
+``docs/decisions/``).
 """
 
 from __future__ import annotations
@@ -161,7 +162,7 @@ def _release_is_newer(tag: str) -> tuple[bool, str, str]:
 
     Ordering, not inequality: a release OLDER than this build must never read
     as an upgrade — the tag's sha differs from HEAD on every check either way,
-    which is what used to light the button on an up-to-date install.
+    so the sha alone cannot decide.
     Same-version different-sha still counts: the fork cuts rebuilds
     deliberately, and only the sha can tell those builds apart.
     """

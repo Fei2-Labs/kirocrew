@@ -834,8 +834,8 @@ async def _get_or_create_impl(
             **claim,
         )
 
-    # FORK CROSSOVER (restored at the 2026-09-21 sync; upstream has no
-    # equivalent). A caller may name a backend that is NOT the configured one
+    # FORK CROSSOVER (upstream has no equivalent). A caller may name a
+    # backend that is NOT the configured one
     # -- a dedicated child on its parent's harness, a Settings change mid-run.
     # Two things then have to change together: the FACTORY must be the one
     # that can construct that backend's provider class, and the configured
@@ -1068,7 +1068,7 @@ async def _get_or_create_impl(
         "acp_backend" in extra_factory_kwargs
         and extra_factory_kwargs["acp_backend"] != configured_backend
     ):
-        # FORK ARM (restored at the 2026-09-21 sync). A pooled child was
+        # FORK ARM. A pooled child was
         # spawned with no session key, so it runs the factory's DEFAULT
         # backend. Claiming it for a caller pinned to a DIFFERENT harness
         # hands that caller a process of the wrong harness entirely -- the

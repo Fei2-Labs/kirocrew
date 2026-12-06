@@ -89,8 +89,8 @@ class TestReleaseIsNewer:
         _floor_monkeypatch.setattr(updates_fork, "_current_fork_sha", lambda: "fe68bd64")
 
     def test_an_older_release_is_not_an_upgrade(self):
-        # The reported bug: latest release v0.13.0 vs running 0.13.0.1 used to
-        # read available because the shas differ.
+        # The pinned case: latest release v0.13.0 vs running 0.13.0.1 must not
+        # read available merely because the shas differ.
         available, remote_version, _ = updates_fork._release_is_newer("v0.13.0+fork.g00000000")
         assert available is False
         assert remote_version == "0.13.0"

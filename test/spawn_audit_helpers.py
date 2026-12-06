@@ -1082,7 +1082,7 @@ BENIGN_PACKAGE_SPAWNS: frozenset[str] = frozenset(
         # (_venv_pip_install removed — it now delegates the install to
         # dep_sync.sync_or_reinstall and spawns nothing itself.)
         # (api_update_apply and _user_excludes_file removed — upstream's apply
-        # rewrite no longer spawns in either.)
+        # rewrite spawns in neither.)
         # The fork-release apply lane: `sys.executable -m pip install
         # --force-reinstall --no-deps <wheel>` (one retry without
         # --break-system-packages), list-argv, no shell, 120s timeout, run

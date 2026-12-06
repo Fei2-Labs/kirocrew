@@ -850,10 +850,10 @@ def _end_escaped_descendants(escaped: dict[int, str]) -> bool:
             _sigkill_if_identity_matches(child, token)
     deadline = time.monotonic() + GROUP_EXIT_WAIT_SECONDS
     while True:
-        # A pid whose identity can no longer be READ but still exists is a zombie
-        # awaiting its reaper (macOS libproc answers None for one): still ours,
-        # still counted, until it is gone or the deadline passes. Only a pid whose
-        # identity reads as a DIFFERENT process is a recycled stranger.
+        # A pid whose identity is unreadable while the pid itself still exists is
+        # a zombie awaiting its reaper (macOS libproc answers None for one): still
+        # ours, still counted, until it is gone or the deadline passes. Only a pid
+        # whose identity reads as a DIFFERENT process is a recycled stranger.
         alive = [
             child
             for child, token in escaped.items()

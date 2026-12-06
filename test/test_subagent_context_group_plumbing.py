@@ -171,10 +171,10 @@ class TestQueueRoundTrip:
         mgr._max_concurrent = 4
         mgr._running_count = 0
         mgr._spawn_stagger_secs = 0.0
-        # Let the drain through. It no longer consults the stagger seam mocked
-        # above: upstream's pump gates on ``_admission.capacity_view().any_slot``
+        # Let the drain through. It does not consult the stagger seam mocked
+        # above: the pump gates on ``_admission.capacity_view().any_slot``
         # directly, so the drain's own gate is the thing to open here. Mocking
-        # the superseded seam left the queue un-drained and the spawn never ran.
+        # the superseded seam leaves the queue un-drained and the spawn never runs.
         mgr._should_stagger_queue = MagicMock(  # type: ignore[method-assign]
             return_value=(False, True)
         )

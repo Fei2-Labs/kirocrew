@@ -99,13 +99,13 @@ _DENIED_BUNDLE_PREFIXES: tuple[DeniedApp, ...] = (
         # renamed bot's tab shows ``dashboard.bot_name`` instead, which
         # ``denied_rule_for`` matches beside this table (``_shows_bot_name``).
         #
-        # Only the SPACED form ("kiro crew") is matched here. The unspaced
+        # Only the SPACED form of the product name is matched here. The unspaced
         # "kirocrew" caused false positives on Terminal windows whose title
         # includes the working-directory path (e.g. "~/kirocrew — zsh") — a
         # common scenario when developing this repo. The dashboard tab title
         # always renders the product name with a space, so the spaced variant
         # alone covers the browser-tab threat without refusing terminals.
-        title_substrings=("kiro crew",),
+        title_substrings=("kiro crew",),  # brand-ok: the match literal is lowercase on purpose
     ),
 )
 

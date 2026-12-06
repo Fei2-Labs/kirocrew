@@ -2,11 +2,11 @@
 
 Two surfaces, one rule: a turn on a harness that bills its own vendor account
 draws nothing down on the operator's Kiro credit plan, so the credit readout must
-disappear AND the billed scrape that populates it must not run. The bug this
-pins: the only "hide the pill" signal used to be ``available: False``, which the
-gateway sets when kiro-cli is ABSENT FROM THE HOST — a host-presence test, not a
-harness test. With kiro-cli installed and a registry adapter selected, the pill
-kept rendering a Kiro balance nobody was spending.
+disappear AND the billed scrape that populates it must not run. The pinned
+hazard: ``available: False`` is a host-presence test, not a harness test — the
+gateway sets it when kiro-cli is ABSENT FROM THE HOST. With kiro-cli installed
+and a registry adapter selected, a pill gated on it alone renders a Kiro
+balance nobody is spending.
 """
 
 from __future__ import annotations

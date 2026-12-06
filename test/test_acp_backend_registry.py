@@ -134,8 +134,8 @@ def test_dialects() -> None:
 def test_session_sharing_matches_the_advertised_set_not_the_runtime_arm() -> None:
     """Sharing is narrower than "runs on the multiplexed runtime".
 
-    This test previously asserted KAS claims the capability because it takes the
-    runtime arm. That conflated two different facts:
+    Asserting KAS claims the capability because it takes the runtime arm would
+    conflate two different facts:
     ``ACP_BACKENDS_ACP_RUNTIME`` is a deliberate SUPERSET of
     ``ACP_BACKENDS_SESSION_SHARING`` — running there is necessary for sharing but
     not sufficient, and KAS is held out until keep-aware teardown lands. The
@@ -149,12 +149,11 @@ def test_session_sharing_matches_the_advertised_set_not_the_runtime_arm() -> Non
             backend in ACP_BACKENDS_SESSION_SHARING
         ), backend
     # claude runs one process per session on the legacy client path, so it never
-    # shares. codex USED to be the second half of this pair and no longer is:
-    # upstream graduated it onto AcpRuntime and measured both halves sharing
-    # rests on (session/close evicts, a load restores from the sessionId alone).
-    # The loop above is the authority either way -- this line only names the
-    # harness whose answer is a property of its PROCESS MODEL rather than of a
-    # membership decision.
+    # shares. codex is not the second half of this pair: it runs on AcpRuntime,
+    # where session/close evicts and a load restores from the sessionId alone --
+    # both halves sharing rests on. The loop above is the authority either way --
+    # this line only names the harness whose answer is a property of its
+    # PROCESS MODEL rather than of a membership decision.
     assert not backends.supports(ACP_BACKEND_CLAUDE, CAP_SESSION_SHARING)
 
 

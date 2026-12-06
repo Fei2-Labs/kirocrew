@@ -180,21 +180,20 @@ class TestSpawnResolvesEachBackendsOwnArgv:
         backend absent from the chain is not refused, it is silently served
         kiro-cli, so the assertion is that each id appears in the dispatch.
 
-        CODEX MOVED at the 2026-09-21 sync, and asserting it here now pins a
-        branch that must NOT exist. Upstream graduated codex onto ``AcpRuntime``
-        (it is a member of ``ACP_BACKENDS_ACP_RUNTIME``), so a codex session is
-        never constructed through ``AcpClient`` and therefore cannot reach this
-        dispatch at all; its spawn lives in ``acp.harness.codex.CodexHarness``.
-        The fork's reason for pinning the symbol -- that a sync must not silently
-        drop the Node-MAJOR floor, because codex-acp 1.4.0 dies on Node 16 -- is
-        preserved: the harness resolves through the shared
-        ``_resolve_codex_acp_bin`` ladder, and that ladder still applies the floor
+        CODEX IS ABSENT on purpose, and asserting it here would pin a branch
+        that must NOT exist. codex runs on ``AcpRuntime`` (it is a member of
+        ``ACP_BACKENDS_ACP_RUNTIME``), so a codex session is never constructed
+        through ``AcpClient`` and therefore cannot reach this dispatch at all;
+        its spawn lives in ``acp.harness.codex.CodexHarness``. The Node-MAJOR
+        floor this file cares about -- codex-acp 1.4.0 dies on Node 16 -- is
+        applied there: the harness resolves through the shared
+        ``_resolve_codex_acp_bin`` ladder, and that ladder applies the floor
         via ``_script_runtime_is_supported`` (``client.py``, ``_MIN_ADAPTER_NODE_MAJOR``).
-        So codex is asserted where it now lives, and the arms that DO run on this
+        So codex is asserted where it lives, and the arms that DO run on this
         client keep being pinned by name here.
 
-        THE ARMS MOVED at the 2026-10-23 sync: upstream resolves every
-        client-served host through its own ``ProcessAdapter`` in
+        THE ARMS are read off the adapter table: every client-served host
+        resolves through its own ``ProcessAdapter`` in
         ``acp/harness/<host>.py``, looked up by ``process_adapter_for`` and
         refused when no adapter claims the id -- the same no-fall-through
         property this pin exists for, one level of indirection later. So the

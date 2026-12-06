@@ -1114,7 +1114,7 @@ async def _remove_provider_entry(slug: str, mcp_url: str) -> _DisconnectScope:
     in the second.
 
     The sharing sweep reads the RAW scope specs, not the probe view:
-    ``list_servers`` drops disabled entries outside the KiroCrew scope, and a
+    ``list_servers`` drops disabled entries outside the Kiro Crew scope, and a
     user's switched-off server still owns its grant -- deleting it because its
     entry is disabled would force a fresh consent the moment they re-enable it.
     The probe view is unioned in so an agent-config-only row still counts.
@@ -1148,11 +1148,10 @@ async def _remove_provider_entry(slug: str, mcp_url: str) -> _DisconnectScope:
         """``grant_key`` of a validated URL, or None when no pair can exist.
 
         ONE pipeline: the string that is screened is BYTE-IDENTICAL to the string
-        that is hashed. Round 3 guarded three malformed shapes and round 4 found a
-        fourth (a trailing space after an explicit port -- ``urlsplit`` lstrips
-        only) precisely because ``normalized_endpoint`` parsed ``value.strip()``
-        while ``grant_key`` parsed the raw value, so the screen's guarantee never
-        transferred. Stripping once and handing both functions the same bytes
+        that is hashed. A trailing space after an explicit port is the shape that
+        breaks a split pipeline: ``urlsplit`` lstrips it, so a screen parsing
+        ``value.strip()`` beside a hash of the raw value guarantees nothing about
+        the hashed bytes. Stripping once and handing both functions the same bytes
         makes that divergence unrepresentable instead of enumerated: any string
         ``grant_key`` receives has already survived the same ``urlsplit`` and
         ``parts.port`` reads on the same input.

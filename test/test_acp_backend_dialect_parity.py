@@ -269,11 +269,11 @@ class TestRuntimeCapabilityGate:
         """
         work_dir = tmp_path / "never-created"
         # CLAUDE, not codex: the refusal under test is "this backend is not served
-        # by AcpRuntime", and codex no longer qualifies -- upstream graduated it
-        # onto the runtime unconditionally (ACP_BACKENDS_ACP_RUNTIME), so spawning
-        # it here is now allowed and the test would be asserting the refusal of a
-        # backend that is never refused. claude runs one process per session on the
-        # AcpClient path, so it is genuinely ineligible.
+        # by AcpRuntime", and codex does not qualify -- it runs on the runtime
+        # unconditionally (ACP_BACKENDS_ACP_RUNTIME), so spawning it here is
+        # allowed and the test would be asserting the refusal of a backend that
+        # is never refused. claude runs one process per session on the AcpClient
+        # path, so it is genuinely ineligible.
         runtime = AcpRuntime(
             agent="kirocrew", work_dir=str(work_dir), acp_backend=ACP_BACKEND_CLAUDE
         )

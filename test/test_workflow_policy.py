@@ -95,7 +95,7 @@ def test_the_keystone_leaf_is_agent_unreachable():
         "~/.kirocrew/workflow_policy.json",
     ):
         assert security.is_sensitive_path(path), path
-    # The SHELL gate deliberately no longer matches paths in command text: the
+    # The SHELL gate deliberately does not match paths in command text: the
     # upstream split removed every fence-literal matcher from it because a regex
     # over an unnormalized command line cannot decide two spellings of one file,
     # and it refused ordinary read-only work whenever a fenced path appeared as
@@ -160,8 +160,8 @@ def test_repository_governed_mode_widens_nothing_but_the_branch_name_floor(keyst
         assert security.is_sensitive_path(path), path
     # The keystone fence is a different predicate, not a deny rule, and the mode
     # must not reach it either: the file that holds the mode is behind it. Asserted
-    # on the PATH gate rather than the shell one, because the shell gate no longer
-    # matches paths in command text at all (see the note in
+    # on the PATH gate rather than the shell one, because the shell gate does
+    # not match paths in command text at all (see the note in
     # ``test_the_keystone_leaf_is_agent_unreachable``) -- the surviving layers are
     # this predicate and the OS sandbox.
     assert security.is_sensitive_path("~/.kiro/crew/security_policy.json")
