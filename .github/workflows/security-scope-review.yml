@@ -302,6 +302,7 @@ jobs:
           set -uo pipefail
           if [ "$FORCED" = "true" ]; then
             echo "in_scope=true" >> "$GITHUB_OUTPUT"
+            echo "whole_range=true" >> "$GITHUB_OUTPUT"
             echo "Forced on by the \`security-scope-review\` label."
             exit 0
           fi
@@ -542,6 +543,8 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           UPSTREAM_SYNC_SHA: ${{ needs.diffbase.outputs.upstream_sha }}
           PATCH: ${{ runner.temp }}/authentic.patch
+          LANE: .github/workflows/security-scope-review.yml
+          WHOLE_RANGE: ${{ steps.scope.outputs.whole_range }}
         run: |
           set -uo pipefail
           # `git diff` needs the OBJECTS. This workspace is the BASE checkout, so
@@ -567,7 +570,40 @@ jobs:
           # is checked out here, and a PR-planted symlink at a workspace path
           # would redirect this write.
           rm -f "$PATCH"
-          git diff --no-color "$diff_base...$HEAD_SHA" > "$PATCH"
+          # The ordinary measured path reviews the surface this lane measures,
+          # not the whole range: noise outside those paths can otherwise push
+          # the data file over the cap without carrying a security tightening.
+          # A label-forced run keeps the whole range because that maintainer
+          # escape exists for a tightening outside the enumerated paths.
+          diff_pathspecs=()
+          if [ "$WHOLE_RANGE" != "true" ]; then
+            if [ ! -s "$LANE" ]; then
+              echo "::error::$LANE is missing or empty in this base checkout, so the review diff cannot be limited to the security surface. Failing closed."
+              exit 1
+            fi
+            # This file carries the sentinel lines once, where the scope resolver
+            # declares the array. Build the two needles here so extracting that
+            # array does not add a second literal pair for the extraction test to
+            # count.
+            surface_begin='SCOPE-SURFACE-''BEGIN'
+            surface_end='SCOPE-SURFACE-''END'
+            surface=()
+            while IFS= read -r entry; do
+              [ -n "$entry" ] && surface+=("$entry")
+            done < <(awk -v begin="$surface_begin" -v end="$surface_end" \
+              '$0 ~ begin { f = 1; next } $0 ~ end { f = 0 } f' "$LANE" \
+              | sed -nE "s/^[[:space:]]*'([^']+)'[[:space:]]*$/\1/p")
+            if [ "${#surface[@]}" -lt 2 ]; then
+              echo "::error::extracted ${#surface[@]} surface path(s) from $LANE between $surface_begin and $surface_end. Refusing to build the review diff against a list that short."
+              exit 1
+            fi
+            diff_pathspecs=("${surface[@]}")
+          fi
+          if ! git diff --no-color "$diff_base...$HEAD_SHA" -- \
+            ${diff_pathspecs[@]+"${diff_pathspecs[@]}"} > "$PATCH"; then
+            echo "::error::could not diff $diff_base...$HEAD_SHA against the review surface; failing closed."
+            exit 1
+          fi
           # The same 1 MB cap the fork lane fails closed on: a diff too large to
           # review must not read as a review that found nothing.
           if [ "$(wc -c < "$PATCH" 2>/dev/null || echo 0)" -gt 1000000 ]; then

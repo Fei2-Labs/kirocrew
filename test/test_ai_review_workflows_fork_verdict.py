@@ -1276,7 +1276,7 @@ class TestForkScopeLaneNamesAnUnresolvedScope:
 
 
 class TestForkScopeGenerateStepsFailFast:
-    """The steps before `Resolve review scope` can hang until the 30-minute job
+    """The fetch, scope and diff steps can hang until the 30-minute job
     timeout. Each carries its own short timeout so the hang ends
     sooner -- and none may retry, so a timed-out step cannot become a measured
     answer.
@@ -1286,11 +1286,12 @@ class TestForkScopeGenerateStepsFailFast:
         "Resolve and validate PR (authoritative from GitHub)",
         "Resolve human override",
         "Checkout base (trusted)",
-        "Fetch authentic diff (data only — never applied to the tree)",
+        "Fetch the pull request head objects",
         "Resolve review scope",
+        "Fetch authentic diff (data only — never applied to the tree)",
     )
 
-    def test_each_pre_scope_step_has_a_short_timeout_and_no_soft_failure(self) -> None:
+    def test_each_generate_step_has_a_short_timeout_and_no_soft_failure(self) -> None:
         doc = yaml.safe_load(_workflow("fork-security-scope-review.yml"))
         job = doc["jobs"]["generate"]
         steps = {s.get("name"): s for s in job["steps"]}
@@ -1312,7 +1313,7 @@ class TestForkScopeGitFetchesAbortAStalledTransfer:
 
     _STEPS = (
         "Checkout base (trusted)",
-        "Fetch authentic diff (data only — never applied to the tree)",
+        "Fetch the pull request head objects",
     )
 
     def _env(self, name: str) -> dict[str, str]:
