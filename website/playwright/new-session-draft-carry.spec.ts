@@ -134,9 +134,15 @@ test.describe('New session keeps text typed while it is being created', () => {
     await page.keyboard.press('Alt+Shift+N')
     await page.keyboard.type('typed after two presses')
     await expect.poll(() => created.length, { timeout: 10000 }).toBe(2)
-    // The first create to resolve activates; the second stays in the background.
-    const firstKey = ((await created[0].json()) as { key: string }).key
-    await expect(page).toHaveURL(url => url.searchParams.get('sid') === firstKey)
+    const keys = await Promise.all(created.map(async response => ((await response.json()) as { key: string }).key))
+    expect(keys[0]).not.toBe(keys[1])
+    // Exactly one of the two identical creates opens; which one is decided by
+    // which create finishes its post-response work first, not by which response
+    // arrived first — a create keeps working (project scope, roster) after its
+    // POST answers, so completion order need not track the recorded order here.
+    // The loser's late finish is suppressed, so once either key holds the view
+    // the match is terminal. What the user is promised is the carried text.
+    await expect(page).toHaveURL(url => keys.includes(url.searchParams.get('sid') ?? ''))
     await expect(composer).toHaveValue('typed after two presses')
   })
 
