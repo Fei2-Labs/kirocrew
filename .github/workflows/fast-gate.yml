@@ -546,8 +546,10 @@ jobs:
             export FLAKE_RATCHET_BASE="${{ steps.diffbase.outputs.upstream_sha }}"
           fi
           # Self-test first, as every gate here does: the detectors' positive,
-          # negative and mutation cases, and the base resolver's own cases.
-          python -m pytest -q -n0 --no-cov test/test_flake_pattern_ratchet.py \
+          # negative and mutation cases, and the base resolver's own cases, which
+          # the line-cap split moved into the sibling module.
+          python -m pytest -q -n0 --no-cov \
+            test/test_flake_pattern_ratchet.py test/test_flake_pattern_ratchet_selftest.py \
             --deselect test/test_flake_pattern_ratchet.py::test_no_changed_file_gains_a_flaky_shape
           # Then the ratchet itself. `-rA` surfaces its one stdout line, which
           # names the base it compared with; without a base it warns `compared
