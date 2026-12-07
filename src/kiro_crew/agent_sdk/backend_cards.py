@@ -974,6 +974,46 @@ OFF_CARD_SETS: Mapping[str, str] = {
         "choice made per start, invisible to a reader choosing a harness: the chat "
         "behaves the same on either process"
     ),
+    "ACP_BACKENDS_MODEL_NAMESPACE": (
+        "whether a harness's advertised model ids and the ids its model-write "
+        "channel accepts share one namespace, so the pre-flight that refuses an "
+        "unadvertised id is meaningful. Where the two vocabularies differ the "
+        "check would refuse every legitimate model, so non-membership is correct "
+        "behaviour rather than a missing feature; a wrong membership either "
+        "condemns good models as unusable or passes a bad id down to fail at the "
+        "wire, which is a defect. Whether the model can be switched at all is the "
+        "model-switch line"
+    ),
+    "ACP_BACKENDS_AUTO_MODEL": (
+        "whether the model picker's cold-start and degraded fallbacks may offer "
+        'the "auto" sentinel before any session has advertised. Once one has, '
+        "the advertised list governs with no per-backend knowledge -- a member "
+        "lists the sentinel itself, and a non-member's wire refuses the id -- so "
+        "the membership selects only what a fallback row shows. A wrong "
+        "membership offers a row whose pick fails at the wire as a bare -32603, "
+        "which is a defect rather than a model choice a reader weighs"
+    ),
+    "ACP_BACKENDS_KIRO_CREDITS": (
+        "whether a session's usage readout renders the operator's Kiro credit "
+        "balance. Billing follows the account a harness authenticates to rather "
+        "than a capability of the harness: a non-member never draws Kiro credits, "
+        "so there is nothing to read out and both states are correct behaviour. "
+        "The capsule already renders where it applies, and a wrong membership "
+        "either spends billed turns rendering a balance nobody draws down or "
+        "hides the draw a member is incurring, which is a defect"
+    ),
+    "ACP_BACKENDS_BYOK": (
+        "whether the spawn path injects the operator's own provider keys into "
+        "the child's environment. The keys reach the one harness the operator "
+        "stored them for, so the boundary they cross is the operator's own "
+        "configuration rather than a fact a harness is picked by, and where the "
+        "harness signs in is already on the card through the auth declaration's "
+        "credential-store note. A non-member has no such mechanism to lose: "
+        "kiro-cli must never receive a foreign provider key, and the claude seam "
+        "reads its own credential path. A wrong membership either hands the keys "
+        "to a child never meant to receive them or withholds the ones the "
+        "operator saved, which is a defect"
+    ),
 }
 
 #: The set that is the membership floor rather than a capability.
