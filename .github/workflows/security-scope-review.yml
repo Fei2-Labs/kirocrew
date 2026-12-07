@@ -248,7 +248,7 @@ jobs:
               echo "::error::extracted ${#surface[@]} surface path(s) from $LANE between $surface_begin and $surface_end. Refusing to build the review diff against a list that short."
               exit 1
             fi
-            diff_pathspecs=("${surface[@]}")
+            diff_pathspecs=(${surface[@]+"${surface[@]}"})
           fi
           builder=.github/scripts/review_diff.py
           if ! listed="$(git ls-tree --name-only "$BASE_SHA" -- "$builder")"; then
