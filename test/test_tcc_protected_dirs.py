@@ -150,9 +150,17 @@ class TestLibraryPruning:
             (d / "target.txt").write_text("x")
         listed: list[str] = []
         real_scandir = os.scandir
+        home = os.path.normcase(os.path.abspath(str(tmp_path)))
 
         def spy(path="."):
-            listed.append(os.fspath(path))
+            # The patch is process-wide, and unrelated background scans observe
+            # paths outside the fake home; on a multi-drive Windows host those
+            # paths sit on another mount, where the relpath below cannot
+            # compute. Only scans of the fake home are evidence here.
+            raw = os.fspath(path)
+            full = os.path.normcase(os.path.abspath(raw))
+            if full == home or full.startswith(home + os.sep):
+                listed.append(raw)
             return real_scandir(path)
 
         with (

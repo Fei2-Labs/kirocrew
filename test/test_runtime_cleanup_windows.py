@@ -262,7 +262,10 @@ def _register(pid):
 
 
 def _ledger_lines(home, name):
-    path = home / name
+    # The pid-authority files live under the data home's ``run/`` trust root
+    # (``session_pid._pid_file_path``); a flat home-root copy is neither
+    # written nor read by the recorder.
+    path = home / "run" / name
     return path.read_text(encoding="utf-8").splitlines() if path.exists() else []
 
 
@@ -1242,7 +1245,7 @@ def _orphan_the_session_row(home, root):
     python = getattr(sys, "_base_executable", sys.executable)
     gone = subprocess.Popen([python, "-I", "-S", "-c", ""], creationflags=pc._SUBPROCESS_NO_WINDOW)
     gone.wait(timeout=60)
-    path = home / "kiro_session_pids.txt"
+    path = home / "run" / "kiro_session_pids.txt"
     rows = [ln for ln in _ledger_lines(home, "kiro_session_pids.txt") if f":{root[0]}:" in ln]
     assert rows, "the fixture registered no session row for its root"
     path.write_text("".join(f"{gone.pid}:{root[0]}:{root[1]}\n" for _ in rows), encoding="utf-8")
