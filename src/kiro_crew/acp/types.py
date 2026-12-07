@@ -54,6 +54,8 @@ from kiro_crew.acp_backends import (  # noqa: F401 - re-exported for existing im
     ACP_BACKEND_STRANDS,
     ACP_BACKENDS_ACP_RUNTIME,
     ACP_BACKENDS_ADVERTISED_MODEL_SELECTION,
+    ACP_BACKENDS_AUTO_MODEL,
+    ACP_BACKENDS_BYOK,
     ACP_BACKENDS_CLIENT_META_SETTINGS,
     ACP_BACKENDS_CLIENT_NEW_CONVERSATION,
     ACP_BACKENDS_COMPACT,
@@ -70,6 +72,7 @@ from kiro_crew.acp_backends import (  # noqa: F401 - re-exported for existing im
     ACP_BACKENDS_HOST_AUTH_CALLBACK,
     ACP_BACKENDS_INLINE_COMPACTION,
     ACP_BACKENDS_INTERNAL_SANDBOX,
+    ACP_BACKENDS_KIRO_CREDITS,
     ACP_BACKENDS_KIRO_FAMILY,
     ACP_BACKENDS_KIRO_SLASH_COMMANDS,
     ACP_BACKENDS_KNOWN,
@@ -89,6 +92,7 @@ from kiro_crew.acp_backends import (  # noqa: F401 - re-exported for existing im
     ACP_BACKENDS_MEMBER_TOOL_LIMITS,
     ACP_BACKENDS_MODEL_AT_LAUNCH,
     ACP_BACKENDS_MODEL_EFFORT_PAIR_IDS,
+    ACP_BACKENDS_MODEL_NAMESPACE,
     ACP_BACKENDS_MODEL_SELECT_UNCHECKED,
     ACP_BACKENDS_MODEL_VIA_CONFIG_OPTION,
     ACP_BACKENDS_OPEN_EXTERNAL_URL,
@@ -1510,76 +1514,6 @@ META_CLAUDE_RATE_LIMIT = "_claude/rateLimit"
 ACP_CLIENT_CAPABILITIES_SPEC_ADAPTER: dict = {
     key: value for key, value in ACP_CLIENT_CAPABILITIES.items() if key != "elicitation"
 }
-
-
-# with the ids their own ``session/set_model`` accepts — so an id absent from
-# the advertised list is genuinely unusable and the entitlement pre-flight
-# (``model_is_unusable``) is meaningful. kiro-cli, KAS and copilot
-# satisfy this; the claude seam does NOT (it advertises BARE ids like
-# ``claude-opus-4-8[1m]`` while the configured model is the prefixed provider id
-# ``global.anthropic.claude-opus-4-8[1m]``, so a membership test across those
-# two namespaces would call every legitimate model unusable — harness-parity
-# H12). Opt-in like every other capability set: a new harness starts out.
-ACP_BACKENDS_MODEL_NAMESPACE = frozenset(
-    {
-        ACP_BACKEND_KIRO,
-        ACP_BACKEND_KAS,
-        # copilot is this build's own; opencode is upstream's and follows
-        # upstream's model handling (no entitlement pre-flight), so it is not here.
-        ACP_BACKEND_COPILOT,
-    }
-)
-
-
-# into a real model. ``"auto"`` is a kiro-namespace id, not a protocol concept:
-# the kiro-agent family advertises it as a row in its own model list, while a
-# spec adapter (claude advertises ``default``; codex advertises
-# ``openai.gpt-5.6-sol``, …) has no such id and rejects it at the wire.
-#
-# Membership governs only the surfaces that must name a model BEFORE any live
-# list is known -- the picker's cold-start and degraded fallbacks. Once a session
-# has advertised, ``resolve_usable_model`` gates ``"auto"`` on the advertised set
-# instead, which needs no per-backend knowledge and stays correct for a harness
-# added later. Kept separate from ACP_BACKENDS_ACP_RUNTIME rather than folded
-# into it: running on the shared runtime and serving a model id are independent
-# claims, and a harness could plausibly do either without the other.
-#
-# Offering an unusable ``"auto"`` fails in the direction that costs the operator
-# a turn: it renders as the only row on offer, so it gets picked, and the failure
-# lands at the wire as a bare -32603 with no hint that the row was never real.
-# Showing nothing is the honest degraded state (harness-parity H6).
-ACP_BACKENDS_AUTO_MODEL = frozenset({ACP_BACKEND_KIRO, ACP_BACKEND_KAS})
-
-
-# used/limit pair `/api/sessions/usage` reports and the header capsule renders.
-# The plan belongs to the signed-in Kiro account, and only the kiro-agent family
-# draws on it: a spec adapter bills through its own vendor account entirely
-# (claude-agent-acp reports a per-turn dollar figure, codex-acp tracks its own
-# rate limits), so the credits neither move nor describe that session's spend.
-#
-# Membership is what gates the readout, and both directions of getting it wrong
-# cost the operator something real. Showing the pill for a non-member states a
-# balance nobody is drawing down, next to a harness whose actual spend is
-# invisible — and the number then looks frozen, which reads as a broken counter
-# rather than as the wrong account. Worse, populating it is not free: the
-# fallback source is a BILLED `kiro-cli chat ... /usage` turn on a 30-second
-# timer, so a harness that spends no credits would spend them to render a pill
-# that describes something else. Stated positively (harness-parity H5/H6) rather
-# than as "not a spec dialect": billing is a property of the account a harness
-# authenticates to, not of the wire dialect it speaks, and a future kiro-billed
-# adapter on the spec dialect would be silently excluded by that inference.
-ACP_BACKENDS_KIRO_CREDITS = frozenset({ACP_BACKEND_KIRO, ACP_BACKEND_KAS})
-
-
-# (bring-your-own-key) rather than the backend's built-in subscription. Such a
-# backend reads the key from its own process environment, so membership here is
-# what makes acp.client inject the owner-only BYOK store (acp.byok) into the
-# spawned child's env. Opt-in like every capability set (harness-parity H6/H7):
-# GitHub Copilot CLI's --acp mode reads OPENAI_API_KEY / ANTHROPIC_API_KEY / etc.
-# from its environment; kiro-cli authenticates with its own KIRO_API_KEY and is
-# deliberately NOT a member (it must never receive a foreign provider key), and
-# the dormant claude seam has its own credential path.
-ACP_BACKENDS_BYOK = frozenset({ACP_BACKEND_COPILOT})
 
 
 # They read no Kiro Crew agent config, so anything kiro-cli would have loaded from

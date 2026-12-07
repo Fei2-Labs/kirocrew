@@ -38,6 +38,45 @@ from kiro_crew.agent_sdk.backends import (
 # ``kiro_crew.agent_sdk.backends`` keeps seeing them.
 logger = logging.getLogger("kiro_crew.agent_sdk.backends")
 
+# Backends whose advertised ``availableModels[].modelId`` ids share a namespace
+# with the ids their own model-selection channel accepts, so an id absent from
+# the advertised list is genuinely unusable and the entitlement pre-flight
+# (``model_is_unusable``) is meaningful. kiro-cli, KAS and copilot satisfy this;
+# the claude seam does NOT (it advertises BARE ids like
+# ``claude-opus-4-8[1m]`` while the configured model is the prefixed provider id
+# ``global.anthropic.claude-opus-4-8[1m]``, so a membership test across those
+# two namespaces would call every legitimate model unusable — harness-parity
+# H12). opencode follows its own provider/model handling without that
+# entitlement pre-flight, so membership would only misclassify its ids. Opt-in
+# like every other capability set: a new harness starts out.
+ACP_BACKENDS_MODEL_NAMESPACE = frozenset(
+    {
+        ACP_BACKEND_KIRO,
+        ACP_BACKEND_KAS,
+        ACP_BACKEND_COPILOT,
+    }
+)
+
+# Backends that serve the ``"auto"`` model sentinel, i.e. resolve it server-side
+# into a real model. ``"auto"`` is a kiro-namespace id, not a protocol concept:
+# the kiro-agent family advertises it as a row in its own model list, while a
+# spec adapter (claude advertises ``default``; codex advertises
+# ``openai.gpt-5.6-sol``, …) has no such id and rejects it at the wire.
+#
+# Membership governs only the surfaces that must name a model BEFORE any live
+# list is known -- the picker's cold-start and degraded fallbacks. Once a session
+# has advertised, ``resolve_usable_model`` gates ``"auto"`` on the advertised set
+# instead, which needs no per-backend knowledge and stays correct for a harness
+# added later. Kept separate from ACP_BACKENDS_ACP_RUNTIME rather than folded
+# into it: running on the shared runtime and serving a model id are independent
+# claims, and a harness could plausibly do either without the other.
+#
+# Offering an unusable ``"auto"`` fails in the direction that costs the operator
+# a turn: it renders as the only row on offer, so it gets picked, and the failure
+# lands at the wire as a bare -32603 with no hint that the row was never real.
+# Showing nothing is the honest degraded state (harness-parity H6).
+ACP_BACKENDS_AUTO_MODEL = frozenset({ACP_BACKEND_KIRO, ACP_BACKEND_KAS})
+
 # Backends that switch models through ``session/set_config_option("model", ...)``
 # rather than the kiro-native ``session/set_model`` request. Opt-in for the same
 # reason as every capability set: a switch sent down a channel the adapter does not

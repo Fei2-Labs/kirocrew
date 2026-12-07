@@ -150,6 +150,9 @@ with no row here.
      - semantic question (whether a full context is answered by recycling)
    * - ``ACP_BACKENDS_INTERNAL_SANDBOX``
      - driver-internal (whether Crew's seatbelt is skipped at spawn)
+   * - ``ACP_BACKENDS_BYOK``
+     - driver-internal (whether the spawn environment receives the operator's
+       own provider keys)
    * - ``ACP_BACKENDS_RELAY_INTERNAL_SANDBOX``
      - driver-internal (whether Crew's seatbelt is skipped on the kiro-cli relay route)
    * - ``ACP_BACKENDS_POD_HOME_REMAP``
@@ -182,6 +185,13 @@ with no row here.
      - pre-session registry query (whether a kiro-cli logout retires the child).
        Declared per harness in :mod:`kiro_crew.agent_sdk.host_auth`, not here, and a
        function rather than a set because it is derived rather than vocabulary
+   * - ``ACP_BACKENDS_MODEL_NAMESPACE``
+     - pre-session registry query (whether advertised model ids and the ids a
+       model write accepts share one namespace, so the entitlement pre-flight
+       may compare them)
+   * - ``ACP_BACKENDS_AUTO_MODEL``
+     - pre-session registry query (whether the harness resolves the ``auto``
+       model sentinel, so a cold or degraded picker may offer it)
    * - ``ACP_BACKENDS_MODEL_VIA_CONFIG_OPTION``
      - driver-internal (which wire request switches the model)
    * - ``ACP_BACKENDS_MODEL_AT_LAUNCH``
@@ -327,6 +337,9 @@ with no row here.
    * - ``ACP_BACKENDS_REPORT_USAGE``
      - semantic question (whether a turn that reports no usage billed nothing,
        read through the provider's ``reports_turn_usage``)
+   * - ``ACP_BACKENDS_KIRO_CREDITS``
+     - pre-session registry query (whether a session's turns draw on the
+       operator's Kiro credit plan, so the credit readout and its scrape apply)
    * - ``ACP_BACKENDS_PERMISSION_KIND_FROM_TOOL_CALL``
      - driver-internal (whether a kindless permission frame takes the preceding
        tool_call's ``kind``; read per frame by the session handle's wire accessor)
@@ -1439,6 +1452,7 @@ from kiro_crew.agent_sdk.backends_launch import (  # noqa: E402,F401 - re-export
     ACP_BACKEND_NODE_ADAPTER_PACKAGES,
     ACP_BACKEND_PROCESS_ALIASES,
     ACP_BACKEND_PROCESS_NAMES,
+    ACP_BACKENDS_BYOK,
     ACP_BACKENDS_INTERNAL_SANDBOX,
     ACP_BACKENDS_POD_HOME_REMAP,
     ACP_BACKENDS_RELAY_INTERNAL_SANDBOX,
@@ -1498,6 +1512,7 @@ from kiro_crew.agent_sdk.backends_models import (  # noqa: E402,F401 - re-export
     ACP_BACKENDS_ADVERTISED_MODEL_SELECTION,
     ACP_BACKENDS_ADVERTISED_SHRINK_AT_ONCE,
     ACP_BACKENDS_APPROVE_FOR_ME,
+    ACP_BACKENDS_AUTO_MODEL,
     ACP_BACKENDS_CONFIG_MODEL_SELECT_IS_CANONICAL,
     ACP_BACKENDS_DEFAULT_PSEUDO_MODEL,
     ACP_BACKENDS_EFFORT_AT_LAUNCH,
@@ -1506,6 +1521,7 @@ from kiro_crew.agent_sdk.backends_models import (  # noqa: E402,F401 - re-export
     ACP_BACKENDS_FAST_MODE_CONFIG_OPTION,
     ACP_BACKENDS_MODEL_AT_LAUNCH,
     ACP_BACKENDS_MODEL_EFFORT_PAIR_IDS,
+    ACP_BACKENDS_MODEL_NAMESPACE,
     ACP_BACKENDS_MODEL_PER_SESSION,
     ACP_BACKENDS_MODEL_SELECT_UNCHECKED,
     ACP_BACKENDS_MODEL_VIA_CONFIG_OPTION,
@@ -1603,6 +1619,7 @@ from kiro_crew.agent_sdk.backends_turns import (  # noqa: E402,F401 - re-exporte
     ACP_BACKENDS_HARNESS_NOTICES,
     ACP_BACKENDS_HARNESS_OWNED_SLASH_COMMANDS,
     ACP_BACKENDS_INLINE_COMPACTION,
+    ACP_BACKENDS_KIRO_CREDITS,
     ACP_BACKENDS_KIRO_FAMILY,
     ACP_BACKENDS_KIRO_SLASH_COMMANDS,
     ACP_BACKENDS_LOCAL_CLEAR,

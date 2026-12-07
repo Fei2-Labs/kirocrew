@@ -995,6 +995,26 @@ ACP_BACKENDS_STRUCTURED_REFUSAL = frozenset({ACP_BACKEND_KIRO, ACP_BACKEND_KAS})
 # (``acp.pi_steer_turn.model_error``).
 ACP_BACKENDS_UNATTRIBUTED_TERMINAL_ERROR = frozenset({ACP_BACKEND_CODEX})
 
+# Backends whose turns are billed against the operator's Kiro credit plan — the
+# used/limit pair ``/api/sessions/usage`` reports and the header capsule renders.
+# The plan belongs to the signed-in Kiro account, and only the kiro-agent family
+# draws on it: a spec adapter bills through its own vendor account entirely
+# (claude-agent-acp reports a per-turn dollar figure, codex-acp tracks its own
+# rate limits), so the credits neither move nor describe that session's spend.
+#
+# Membership is what gates the readout, and both directions of getting it wrong
+# cost the operator something real. Showing the pill for a non-member states a
+# balance nobody is drawing down, next to a harness whose actual spend is
+# invisible — and the number then looks frozen, which reads as a broken counter
+# rather than as the wrong account. Worse, populating it is not free: the
+# fallback source is a BILLED ``kiro-cli chat ... /usage`` turn on a 30-second
+# timer, so a harness that spends no credits would spend them to render a pill
+# that describes something else. Stated positively (harness-parity H5/H6) rather
+# than as "not a spec dialect": billing is a property of the account a harness
+# authenticates to, not of the wire dialect it speaks, and a future kiro-billed
+# adapter on the spec dialect would be silently excluded by that inference.
+ACP_BACKENDS_KIRO_CREDITS = frozenset({ACP_BACKEND_KIRO, ACP_BACKEND_KAS})
+
 # Each lands its turns' billing or token counts in TurnUsage (agent-host-contract.md §6), so a
 # turn reporting none billed none. §6 establishes no count for pi; deepseek reports occupancy.
 # Live captures, one per member: kiro-cli 2.32.0 bills each turn as a ``_kiro.dev/metadata``

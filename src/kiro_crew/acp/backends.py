@@ -43,8 +43,8 @@ from kiro_crew.acp.types import (
     ACP_BACKEND_OPENCODE,
     ACP_BACKEND_PI,
     ACP_BACKEND_STRANDS,
-    ACP_BACKENDS_KIRO_CREDITS,
 )
+from kiro_crew.agent_sdk.backends import ACP_BACKENDS_KIRO_CREDITS
 
 
 class Dialect(str, Enum):

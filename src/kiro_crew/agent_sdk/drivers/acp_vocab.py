@@ -73,7 +73,6 @@ from kiro_crew.acp.transport_errors import (
     AcpTimeoutError,
 )
 from kiro_crew.acp.types import (
-    ACP_BACKENDS_AUTO_MODEL,
     EVENT_HARNESS_NOTICE,
     EVENT_MODEL_FALLBACK,
     EVENT_STRUCTURED_STATUS,
@@ -102,6 +101,7 @@ from kiro_crew.acp.types import (
     classify_stop_reason,
     is_spec_adapter_provider_label,
 )
+from kiro_crew.agent_sdk.backends import ACP_BACKENDS_AUTO_MODEL
 from kiro_crew.providers.base import (
     EVENT_COMPLETE,
     EVENT_TEXT_CHUNK,

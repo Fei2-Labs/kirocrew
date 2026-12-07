@@ -97,6 +97,18 @@ ACP_BACKENDS_INTERNAL_SANDBOX = frozenset({ACP_BACKEND_KIRO})
 # ``--sandbox`` argument (:mod:`kiro_crew.acp.kas_transport`).
 ACP_BACKENDS_RELAY_INTERNAL_SANDBOX = frozenset({ACP_BACKEND_KAS})
 
+# Backends that authenticate to a model provider with the OPERATOR's own API key
+# (bring-your-own-key) rather than the backend's built-in subscription. Such a
+# backend reads the key from its own process environment, so membership here is
+# what makes the spawn path inject the owner-only BYOK store (``acp.byok``) into
+# the child's environment. Opt-in like every capability set (harness-parity
+# H6/H7): GitHub Copilot CLI's ``--acp`` mode reads ``OPENAI_API_KEY``,
+# ``ANTHROPIC_API_KEY`` and their peers from its environment; kiro-cli
+# authenticates with its own ``KIRO_API_KEY`` and is deliberately NOT a member
+# (it must never receive a foreign provider key), and the claude seam has its
+# own credential path.
+ACP_BACKENDS_BYOK = frozenset({ACP_BACKEND_COPILOT})
+
 
 # Backends whose pod-spawned child has its ambient ``HOME`` relocated onto the
 # pod's own tree, so the MCP OAuth grant artifacts the harness derives from
