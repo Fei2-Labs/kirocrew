@@ -370,7 +370,7 @@
     "relay_remote_control_off_detail": "Le propriétaire de la Crew a désactivé l'accès à distance. Lui seul peut le réactiver, depuis l'ordinateur de la Crew.",
     "relay_remote_control_off_waits": "Cette page se reconnectera d'elle-même dès qu'il sera réactivé.",
     "terminal_owner_only": "Seul le propriétaire de la Crew peut utiliser le terminal.",
-    "active_harness": "Harness de l’agent : {label}",
+    "active_harness": "Harness de l’agent : {{label}}",
     "harness_new_sessions": "Nouvelles sessions"
   },
   "appSdk": {
@@ -18057,7 +18057,7 @@
         "level_unavailable": "Indisponible",
         "level_unverified": "Non vérifié",
         "load_failed": "Impossible de charger les adaptateurs ACP. Réessaie.",
-        "not_enabled_in_this_build": "Non activé dans cette version : {backends}. Consulte la documentation sur les adaptateurs ACP expérimentaux.",
+        "not_enabled_in_this_build": "Non activé dans cette version : {{backends}}. Consulte la documentation sur les adaptateurs ACP expérimentaux.",
         "not_installed": "Adaptateur non installé",
         "routing_bypassed": "Les appels d'outils contourneraient le contrôle de sécurité de {{productName}} — les nouvelles sessions refuseront les appels d'outils",
         "routing_indeterminate": "Le routage des appels d'outils n'est pas vérifié — les nouvelles sessions refuseront les appels d'outils",
@@ -19314,7 +19314,7 @@
         "how_long_models_think_before_answering_by_defaul": "Plus élevé = plus lent et plus coûteux. Disponible uniquement sur les modèles capables de raisonnement.",
         "how_long_to_wait_for_the_agent_to_honor_a_stop_p": "Combien de temps attendre que l'agent respecte un appui sur Arrêter avant de tuer la session de force. Des budgets plus longs préservent plus souvent l'état de la session, mais rendent les arrêts moins réactifs quand les agents sont bloqués dans de longs appels d'outils.",
         "how_long_to_wait_for_the_agent_to_honor_a_stop_p_summary": "Ensuite, Arrêter tue la session.",
-        "how_much_an_automatically_registered_source_may_i": "Ce qu’une source enregistrée automatiquement peut absorber en une passe. Chaque fragment de document coûte un appel d’extraction : c’est donc ce qui borne le coût. Les documents les plus récents arrivent d’abord, le reste suit lors des passes suivantes. 0 supprime la limite. Valeur par défaut : {count}.",
+        "how_much_an_automatically_registered_source_may_i": "Ce qu’une source enregistrée automatiquement peut absorber en une passe. Chaque fragment de document coûte un appel d’extraction : c’est donc ce qui borne le coût. Les documents les plus récents arrivent d’abord, le reste suit lors des passes suivantes. 0 supprime la limite. Valeur par défaut : {{count}}.",
         "i_write_code": "J’écris du code",
         "immediate": "Immédiat",
         "immediate_mode_shows_raw_chunks_as_they_arrive_s": "Le mode immédiat affiche les fragments bruts dès leur arrivée. Le mode fluide les met en tampon et fait apparaître le texte à un rythme régulier.",
