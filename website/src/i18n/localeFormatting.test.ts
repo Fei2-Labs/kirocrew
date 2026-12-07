@@ -351,7 +351,9 @@ describe('formatting follows the app language', () => {
       }
     }
     expect(offenders, `${FIX}\n\nThere is no ceiling to raise for these — the line is yours.`).toEqual([])
-  })
+    // O(diff) scan: an upstream sync touches thousands of files, so the 15s
+    // default leaves too little margin once a parallel suite contends for CPU.
+  }, 120_000)
 
   it('[vs-base] no file this branch touched gained a host-locale call', () => {
     const scope = diffScope()
@@ -374,5 +376,6 @@ describe('formatting follows the app language', () => {
       if (now > was) grew.push(`${rel}: ${was} → ${now}`)
     }
     expect(grew, `${FIX}\n\nThese files hold MORE host-locale calls than at the base ref.`).toEqual([])
-  })
+    // O(diff) scan with one `git show` per touched file; see `[added-lines]`.
+  }, 120_000)
 })
