@@ -82,6 +82,7 @@ from kiro_crew.acp.types import (
 )
 from kiro_crew.agent import ensure_agent_materialized
 from kiro_crew.agent_sdk.backends import (
+    ACP_BACKENDS_SHARED_RUNTIME_ONLY_FOR_CHATS,
     can_restore_session,
     spawn_delegates_to_internal_sandbox,
 )
@@ -571,16 +572,21 @@ async def _spawn_admitted(self: AcpRuntime) -> None:
     if self._process is not None:
         raise AcpRuntimeError("Runtime already spawned")
 
-    # This runtime multiplexes N sessions onto one process. Membership in
-    # ACP_BACKENDS_ACP_RUNTIME is the question here — NOT CAP_SESSION_SHARING,
-    # which is a strictly narrower fact. That set is a deliberate SUPERSET:
-    # KAS runs on this runtime yet is held out of session sharing until
-    # keep-aware teardown lands, so gating on the capability refused a backend
-    # the router had correctly sent here and took KAS out entirely. Reaching
-    # here with a backend outside the set means a caller routed it wrongly —
-    # refuse rather than half-serve it, since the symptom otherwise lands
-    # later as a protocol error on an unrelated session sharing this process.
-    if self._acp_backend not in ACP_BACKENDS_ACP_RUNTIME:
+    # This runtime multiplexes N sessions onto one process. It hosts the
+    # members of ACP_BACKENDS_ACP_RUNTIME plus the harnesses it serves only for
+    # a chat that shares a runtime (ACP_BACKENDS_SHARED_RUNTIME_ONLY_FOR_CHATS):
+    # providers.acp_lifecycle.start routes such a chat here once it holds a
+    # placement, so leaving that set out would refuse every Claude, Goose or
+    # DeepSeek chat with sharing switched on. CAP_SESSION_SHARING is NOT the
+    # question here; it is a strictly narrower fact, and gating on it would take KAS
+    # out entirely. Reaching here with a backend outside both sets means a
+    # caller routed it wrongly — refuse rather than half-serve it, since the
+    # symptom otherwise lands later as a protocol error on an unrelated
+    # session sharing this process.
+    if (
+        self._acp_backend
+        not in ACP_BACKENDS_ACP_RUNTIME | ACP_BACKENDS_SHARED_RUNTIME_ONLY_FOR_CHATS
+    ):
         raise AcpRuntimeError(
             f"Backend {self._acp_backend!r} is not served by AcpRuntime " "and must use AcpClient."
         )
