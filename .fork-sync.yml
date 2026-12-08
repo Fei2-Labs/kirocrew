@@ -530,6 +530,21 @@ divergences:
     pinned_by: "test/test_acp_backend_goose.py::test_goose_skips_session_load_when_native_resume_is_unavailable"
     decided: 2026-11-18
 
+  - id: acp-runtime-hosts-chat-shared-harnesses
+    what: |
+      `acp/runtime_spawn_launch._spawn_admitted` refuses a backend outside
+      `ACP_BACKENDS_ACP_RUNTIME | ACP_BACKENDS_SHARED_RUNTIME_ONLY_FOR_CHATS`.
+      The guard itself is fork-only; upstream has no backend check there.
+    why: |
+      `providers.acp_lifecycle.start` routes a Claude, Goose or DeepSeek chat to
+      the shared runtime when chat runtime sharing places it. A guard on
+      `ACP_BACKENDS_ACP_RUNTIME` alone refused every such chat with "Backend
+      'claude' is not served by AcpRuntime and must use AcpClient." On a sync,
+      keep both sets in the guard; if upstream adds its own check, take theirs
+      only when it admits the chat-shared set.
+    pinned_by: "test/test_acp_runtime_spawn_backend_admission.py"
+    decided: 2026-12-08
+
   - id: acp-tool-gate-no-local-opt-out
     what: |
       `acp/tool_gate.enforce_runtime_routing` refuses a backend whose route to
