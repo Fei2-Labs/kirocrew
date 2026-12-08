@@ -34,8 +34,12 @@ from kiro_crew.acp.types import (
     ACP_BACKENDS_STEER_CONCURRENT_PROMPT,
     ACP_BACKENDS_STEERING_REQUEST,
 )
+from kiro_crew.agent_sdk.backends import ACP_BACKENDS_SHARED_RUNTIME_ONLY_FOR_CHATS
 
 ALL_BACKENDS = sorted(ACP_BACKENDS_KNOWN)
+#: What ``AcpRuntime`` spawns: its own backends plus the harnesses it serves
+#: only for a chat that shares a runtime.
+_RUNTIME_HOSTED = ACP_BACKENDS_ACP_RUNTIME | ACP_BACKENDS_SHARED_RUNTIME_ONLY_FOR_CHATS
 
 
 def _client(backend: str, tmp_path: Any) -> AcpClient:
@@ -201,6 +205,10 @@ async def test_kiro_set_model_keeps_the_native_method(tmp_path: Any) -> None:
 class TestRuntimeCapabilityGate:
     """AcpRuntime serves the backends routed to it, and refuses the rest.
 
+    Routed here means a member of ACP_BACKENDS_ACP_RUNTIME, or a member of
+    ACP_BACKENDS_SHARED_RUNTIME_ONLY_FOR_CHATS whose chat holds a sharing
+    placement (``providers.acp_lifecycle.start``).
+
     The gate asks about membership in ACP_BACKENDS_ACP_RUNTIME, NOT about
     CAP_SESSION_SHARING. Those are different questions: one is the transport a
     backend is routed to, the other is whether one process may multiplex
@@ -216,7 +224,7 @@ class TestRuntimeCapabilityGate:
 
     @pytest.mark.parametrize(
         "backend",
-        [b for b in ALL_BACKENDS if b not in ACP_BACKENDS_ACP_RUNTIME],
+        [b for b in ALL_BACKENDS if b not in _RUNTIME_HOSTED],
     )
     @pytest.mark.asyncio
     async def test_spawn_refuses_a_backend_it_does_not_serve(
@@ -268,14 +276,13 @@ class TestRuntimeCapabilityGate:
         leaves residue for a session that was never allowed to start.
         """
         work_dir = tmp_path / "never-created"
-        # CLAUDE, not codex: the refusal under test is "this backend is not served
-        # by AcpRuntime", and codex does not qualify -- it runs on the runtime
-        # unconditionally (ACP_BACKENDS_ACP_RUNTIME), so spawning it here is
-        # allowed and the test would be asserting the refusal of a backend that
-        # is never refused. claude runs one process per session on the AcpClient
-        # path, so it is genuinely ineligible.
+        # OPENCODE, not codex or claude: the refusal under test is "this backend
+        # is not served by AcpRuntime". Codex runs on the runtime unconditionally
+        # and claude is served here for a chat that shares, so neither is ever
+        # refused. OpenCode is in neither set, so it is genuinely ineligible.
+        assert ACP_BACKEND_OPENCODE not in _RUNTIME_HOSTED
         runtime = AcpRuntime(
-            agent="kirocrew", work_dir=str(work_dir), acp_backend=ACP_BACKEND_CLAUDE
+            agent="kirocrew", work_dir=str(work_dir), acp_backend=ACP_BACKEND_OPENCODE
         )
         with pytest.raises(AcpRuntimeError):
             await runtime.spawn()
