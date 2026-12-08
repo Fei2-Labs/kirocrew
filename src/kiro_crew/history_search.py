@@ -23,6 +23,7 @@ import os
 import sys as _sys
 import time as _time
 from collections.abc import Callable, Container, Iterable, Iterator
+from collections.abc import Set as AbstractSet
 from pathlib import Path
 from typing import IO, TYPE_CHECKING
 
@@ -30,6 +31,7 @@ from kiro_crew import _facade_mirror, history_listing_memo
 from kiro_crew._sqlite_compat import is_cjk_char, script_runs  # noqa: F401 - facade re-exports
 from kiro_crew.config.sections_defaults import DEFAULT_SEARCH_SCAN_WINDOW
 from kiro_crew.cron_service.identity import is_stateless_cron_run_key
+from kiro_crew.history_archive_text import iter_rotated_texts, row_identity
 from kiro_crew.history_cache import _GroupRecencyMemo
 from kiro_crew.history_derivation import is_incognito_transcript
 from kiro_crew.history_index import (
@@ -108,6 +110,7 @@ from kiro_crew.history_search_query import (  # noqa: F401 - facade re-exports
     CJK_SEGMENT_MAX_RUNS,
     SEARCH_MAX_TOKENS,
     CjkSegmenter,
+    QueryOperators,
     SearchNeedle,
     TitleScope,
     _cjk_slot,
@@ -115,6 +118,7 @@ from kiro_crew.history_search_query import (  # noqa: F401 - facade re-exports
     _cjk_words_lock,
     _cjk_words_memo,
     _CjkSegmenterSlot,
+    _excludes,
     _forge_lead_in,
     _forge_spellings,
     _forge_type_suffix,
@@ -131,6 +135,7 @@ from kiro_crew.history_search_query import (  # noqa: F401 - facade re-exports
     _source_offset,
     _valid_words,
     count_needle,
+    exclusion_needles,
     is_han_run,
     logger,
     needles_match_text,
@@ -141,6 +146,7 @@ from kiro_crew.history_search_query import (  # noqa: F401 - facade re-exports
     reset_search_ref_resolver_for_tests,
     snippet_needle_tiers,
     snippet_needles,
+    split_query_operators,
     split_title_scope,
     tiered_first_hit,
 )
@@ -154,9 +160,13 @@ from kiro_crew.history_search_rank import (  # noqa: F401 - facade re-exports
     saturated_frequency,
 )
 from kiro_crew.jsonl_util import bounded_records
+from kiro_crew.search_fold import fold_clusters, fold_text  # noqa: F401 - facade re-exports
+from kiro_crew.search_shown_text import on_shown_title, shown_text, shown_title_folded
 
 if TYPE_CHECKING:
     from kiro_crew.history import ConversationLog
+    from kiro_crew.history_vectors import SessionVectorStore
+    from kiro_crew.history_vectors_search import Routed, VectorLeg
 
 
 SEARCH_MIN_CHARS = 2  # shortest query string that triggers backend search
@@ -239,17 +249,34 @@ class SearchRows(list[dict]):
     one that is also ``title:``-scoped counts the caller's own title matches).
     Neither count includes incognito or temporary sessions, nor depends on how
     many of them the window holds.
+
+    *semantic*, when the meaning leg answered, is ``{"complete": bool}``: whether every
+    visible session in the scan window has every chunk embedded (RFC
+    ``rfc-session-semantic-search`` 8.3 and 12). ``None`` otherwise. It carries no
+    count: beside *searched*, the scan window's size, a count of visible window
+    sessions would give away how many private sessions the window holds.
     """
 
-    def __init__(self, rows: Iterable[dict] = (), *, searched: int = 0, eligible: int = 0):
+    def __init__(
+        self,
+        rows: Iterable[dict] = (),
+        *,
+        searched: int = 0,
+        eligible: int = 0,
+        semantic: dict[str, bool] | None = None,
+    ):
         super().__init__(rows)
         self.searched = searched
         self.eligible = eligible
+        self.semantic = semantic
 
     def copy_rows(self) -> "SearchRows":
         """A copy with its own row dicts, keeping the counts."""
         return SearchRows(
-            (dict(row) for row in self), searched=self.searched, eligible=self.eligible
+            (dict(row) for row in self),
+            searched=self.searched,
+            eligible=self.eligible,
+            semantic=dict(self.semantic) if self.semantic is not None else None,
         )
 
 
@@ -265,7 +292,9 @@ def search_candidate_cap(query: str = "") -> int:
 
     A ``title:`` query with nothing after its term reads titles only and is not
     held to the window, so for it the window itself is the cap. The ranking reads
-    no window on that path, so this is still the one read for the search.
+    no window on that path, so this is still the one read for the search. Any
+    text after the term, exclusions alone included, reads transcripts within the
+    window and takes the ceiling like any content search.
     """
     from kiro_crew.config.sections_limits import SEARCH_SCAN_WINDOW_MAX
 
@@ -316,6 +345,19 @@ def search_coverage_note(rows: object) -> str:
     )
 
 
+def semantic_incomplete(rows: object) -> bool:
+    """Whether the meaning index behind *rows* answered while still being built."""
+    semantic = rows.semantic if isinstance(rows, SearchRows) else None
+    return semantic is not None and semantic.get("complete") is False
+
+
+def semantic_coverage_note(rows: object) -> str:
+    """One line saying the meaning index is still being built, or ``""`` once it is complete."""
+    if not semantic_incomplete(rows):
+        return ""
+    return "Meaning search is still indexing some sessions."
+
+
 def _copy_rows(rows: list[dict]) -> list[dict]:
     """A private copy of a search result, keeping its coverage counts."""
     if isinstance(rows, SearchRows):
@@ -350,6 +392,8 @@ class SessionCatalogProjection:
     def __init__(self, log: "ConversationLog") -> None:
         self._log = log
         self._index: "SessionSearchIndex | None" = None
+        self._vectors: "SessionVectorStore | None" = None
+        self._vector_leg: "VectorLeg | None" = None
         #: ``digest + needle key -> (count, cost)`` over the folded text of a
         #: session the index vouches for, and ``digest + repr(snippet tiers) ->
         #: (snippet, cost)`` for the same sessions; each ``None`` when switched
@@ -379,6 +423,24 @@ class SessionCatalogProjection:
         if self._index is None:
             self._index = SessionSearchIndex(self._log._dir / ".index" / INDEX_FILENAME)
         return self._index
+
+    @property
+    def vector_store(self) -> "SessionVectorStore":
+        """The semantic chunk store beside the index; it opens no file until used."""
+        if self._vectors is None:
+            from kiro_crew.history_vectors_index import vector_store_for
+
+            self._vectors = vector_store_for(self._log._dir)
+        return self._vectors
+
+    @property
+    def vector_leg(self) -> "VectorLeg":
+        """The meaning leg over :attr:`vector_store`; it loads nothing until a meaning query."""
+        if self._vector_leg is None:
+            from kiro_crew.history_vectors_search import VectorLeg
+
+            self._vector_leg = VectorLeg(self.vector_store)
+        return self._vector_leg
 
     @staticmethod
     def _canonical_key(key: str) -> str:
@@ -591,11 +653,28 @@ class SessionCatalogProjection:
         return usage
 
     def search_sessions(
-        self, query: str, limit: int = 50, *, keys: Container[str] | None = None
+        self,
+        query: str,
+        limit: int = 50,
+        *,
+        keys: Container[str] | None = None,
+        snippets: bool = True,
+        by_meaning: bool = True,
+        meaning_accept: Callable[[dict], bool] | None = None,
     ) -> list[dict]:
         """Return session metadata for files whose message content matches *query*.
 
         Ranking, gating and *keys* are documented on :meth:`_search_sessions`.
+        ``snippets=False`` skips the per-row excerpt read for a caller that
+        builds its own excerpts for the rows it keeps; a row the meaning leg found
+        still carries its chunk, which the caller has no offsets to rebuild.
+        ``by_meaning=False`` keeps
+        the keyword ranking for a caller that lists where the query's own words
+        occur, so the meaning leg (:mod:`kiro_crew.history_vectors_search`) never
+        reorders or crowds its rows. *meaning_accept* is a caller's own filter on the
+        window rows it will keep: the meaning leg fills its ``SEMANTIC_MAX_ROWS`` from those
+        alone, so a hit the caller would keep is never cut for ones it drops. It does
+        not filter keyword rows.
 
         Unrestricted callers asking the same *query* and *limit* while one such
         search is running wait for it and get its rows, rather than each paying
@@ -603,9 +682,17 @@ class SessionCatalogProjection:
         has landed in this process since the running search began, so a search
         that starts after a write never returns rows computed before it.
         """
-        if keys is not None or not query or limit <= 0:
-            return self._search_sessions(query, limit, keys=keys)
-        slot = (str(self._log._dir), query, limit)
+        if keys is not None or meaning_accept is not None or not query or limit <= 0:
+            # A filter is a callable, so two calls cannot be told to ask the same thing.
+            return self._search_sessions(
+                query,
+                limit,
+                keys=keys,
+                snippets=snippets,
+                by_meaning=by_meaning,
+                meaning_accept=meaning_accept,
+            )
+        slot = (str(self._log._dir), query, limit, snippets, by_meaning)
         epoch = self._log._dir_write_epoch()
         with _flights_lock:
             running = _flights.get(slot)
@@ -617,9 +704,9 @@ class SessionCatalogProjection:
             running.done.wait()
             if running.result is not None:
                 return _copy_rows(running.result)
-            return self._search_sessions(query, limit)
+            return self._search_sessions(query, limit, snippets=snippets, by_meaning=by_meaning)
         try:
-            rows = self._search_sessions(query, limit)
+            rows = self._search_sessions(query, limit, snippets=snippets, by_meaning=by_meaning)
             # A private copy, so a caller editing the rows it was handed cannot
             # change what a waiting caller receives.
             flight.result = _copy_rows(rows)
@@ -645,7 +732,14 @@ class SessionCatalogProjection:
         self._index_shortlist(window, [])
 
     def _search_sessions(
-        self, query: str, limit: int = 50, *, keys: Container[str] | None = None
+        self,
+        query: str,
+        limit: int = 50,
+        *,
+        keys: Container[str] | None = None,
+        snippets: bool = True,
+        by_meaning: bool = True,
+        meaning_accept: Callable[[dict], bool] | None = None,
     ) -> list[dict]:
         """Return session metadata for files whose message content matches *query*.
 
@@ -676,8 +770,8 @@ class SessionCatalogProjection:
 
         Each needle is matched case-insensitively as a SUBSTRING (so ``"cont"``
         hits ``"contention"``, which keeps search-as-you-type responsive) using
-        full Unicode case folding via :meth:`str.casefold` (so e.g. German ``ß``
-        folds to ``ss``).  Matching only on parsed ``content`` avoids false
+        :func:`fold_text` (NFKC, then full Unicode case folding via :meth:`str.casefold`,
+        so e.g. German ``ß`` folds to ``ss`` and ``e`` plus U+0301 matches ``é``).  Matching only on parsed ``content`` avoids false
         positives from JSON structural elements (e.g. the word ``"user"``
         matching every ``"role": "user"`` line).
 
@@ -737,10 +831,17 @@ class SessionCatalogProjection:
         it owns. Membership is re-judged under the transcript lock through snippet
         extraction for each output row; a failed check or lock timeout drops the row.
 
+        A ``"quoted phrase"`` must appear as typed, and a session holding any
+        ``-excluded`` term in its title or content is dropped before scoring; see
+        :func:`split_query_operators` for which quotes and hyphens count.
+
         A query that starts with ``title:`` (see :func:`split_title_scope`) is
         scoped to titles: only sessions whose title matches its term qualify, and
         any text after the term is searched as above among them. With nothing after
-        the term, :meth:`_search_titles` answers from titles alone. A bare
+        the term, :meth:`_search_titles` answers from titles alone. When that
+        text holds only ``-exclusions``, the title matches are judged within the
+        scan window like any other title-scoped query, and the ones whose title or
+        content holds an excluded term are dropped, newest first. A bare
         ``title:`` names no title yet and matches nothing.
         """
         if not query or limit <= 0 or not self._log._dir.exists():
@@ -750,15 +851,19 @@ class SessionCatalogProjection:
         if scope is not None:
             if not scope.term:
                 return []
-            title_filter = scope.title_filter()
+            title_filter = on_shown_title(scope.title_filter())
             if not scope.rest:
                 return self._search_titles(title_filter, limit, keys)
             # The rest is the query from here on: it is what the content gate
             # and the snippet look for, and the term only narrows the window.
             query = scope.rest
         needles, phrase, adjacency_floor = parse_search_query(query)
+        if not needles and title_filter is not None:
+            # Exclusions alone match nothing on their own, but under a title scope
+            # they remove sessions from the title matches.
+            needles = exclusion_needles(split_query_operators(query))
         if not needles:
-            # Whitespace-only query: no needles to require, so nothing can match.
+            # Whitespace or exclusions alone: no needles to require, so nothing can match.
             # Returning [] keeps this from degenerating into "match everything",
             # and skips reading every session file to reach that conclusion.
             return []
@@ -768,7 +873,7 @@ class SessionCatalogProjection:
         # collapses "a a" to one needle while its phrase is still two words, and
         # a single CJK term expands to several needles while the phrase is what
         # rewards its characters appearing together.
-        multi = [n.text for n in required] != [phrase]
+        multi = bool(required) and [n.text for n in required] != [phrase]
         gate = _MemoGate(needles, phrase, multi)
         # Pinned for the whole query: a memo full of other terms evicts those,
         # never the terms this query is reading and filling right now.
@@ -778,7 +883,17 @@ class SessionCatalogProjection:
             _pinned(self._snippet_memo, [snippet_group]),
         ):
             return self._search_parsed(
-                query, limit, keys, needles, phrase, adjacency_floor, gate, title_filter
+                query,
+                limit,
+                keys,
+                needles,
+                phrase,
+                adjacency_floor,
+                gate,
+                title_filter,
+                snippets=snippets,
+                by_meaning=by_meaning,
+                meaning_accept=meaning_accept,
             )
 
     def _search_titles(
@@ -797,9 +912,10 @@ class SessionCatalogProjection:
         picked = [
             (meta, False)
             # An app caller's *keys* keep the direct scan, as app-scoped listings do.
-            for meta in (
-                self._log.list_sessions if keys is not None else self._log.list_sessions_indexed
-            )()
+            # Stateless cron runs are left out, as every other search leaves them.
+            for meta in _searchable(
+                (self._log.list_sessions if keys is not None else self._log.list_sessions_indexed)()
+            )
             # The title first: it is a string test, while an app caller's *keys*
             # judges ownership per key.
             if title_filter(meta.get("title") or "") and (keys is None or meta["key"] in keys)
@@ -816,6 +932,10 @@ class SessionCatalogProjection:
         adjacency_floor: bool,
         gate: "_MemoGate",
         title_filter: Callable[[str], bool] | None = None,
+        *,
+        snippets: bool = True,
+        by_meaning: bool = True,
+        meaning_accept: Callable[[dict], bool] | None = None,
     ) -> list[dict]:
         """The scoring and snippet half of :meth:`_search_sessions`.
 
@@ -831,6 +951,9 @@ class SessionCatalogProjection:
         releases it.
         """
         multi = gate.multi
+        # False for a title scope followed by exclusions alone: every surviving
+        # session scores zero, and the rank tiebreak leaves them newest first.
+        ranks_on_terms = any(not needle.excluded for needle in needles)
         now = _time.time()
         # (verbatim runs hit, score, -rank, meta, needs_snippet)
         scored: list[tuple[int, float, int, dict, bool]] = []
@@ -882,7 +1005,7 @@ class SessionCatalogProjection:
         for rank, meta in enumerate(window):
             key = meta["key"]
             visible = not is_incognito_transcript(meta.get("memory_mode"))
-            title_folded = (meta.get("title") or "").casefold()
+            title_folded = shown_title_folded(meta.get("title"))
             vouched = weights.has_postings and key in rowids
             if allowed is not None and key not in allowed:
                 # The index vouches for this session's current text and proved it
@@ -899,6 +1022,9 @@ class SessionCatalogProjection:
             for needle, needle_key in zip(needles, needle_keys):
                 in_content = content.count(needle, needle_key)
                 in_title = count_needle(needle, title_folded)
+                if needle.excluded and (in_content or in_title):
+                    disqualified = True
+                    break
                 if needle.required and not in_content and not in_title:
                     # AND semantics: one absent required needle disqualifies the
                     # session, so stop counting the rest.
@@ -956,7 +1082,7 @@ class SessionCatalogProjection:
                         * idf[pos]
                     )
                 title_hits += in_title * needle.weight * idf[pos]
-            if not (content_hits or saturated_hits or title_hits):
+            if ranks_on_terms and not (content_hits or saturated_hits or title_hits):
                 continue
             if adjacency_floor and not adjacency_hits:
                 # Adjacency floor: a CJK query whose characters ALL appear but
@@ -1001,21 +1127,57 @@ class SessionCatalogProjection:
         # original text, so offsets line up), so building one per match put a
         # full re-read back on the hot path — dominating the query once the fold
         # itself was memoized.
-        picked = [(meta, needs_snippet) for _v, _s, _r, meta, needs_snippet in scored[:limit]]
+        picked = [
+            (meta, needs_snippet and snippets) for _v, _s, _r, meta, needs_snippet in scored[:limit]
+        ]
+        if by_meaning and title_filter is None:
+            from kiro_crew.history_vectors_search import meaning_route
+
+            meaning = meaning_route(self, query, needles, window, scored, limit, meaning_accept)
+            if meaning is not None:
+                routed, semantic = meaning
+                needs = {meta["key"]: needs_snippet for *_rest, meta, needs_snippet in scored}
+                return SearchRows(
+                    self._result_rows(
+                        [
+                            (r.meta, r.hit is None and needs.get(r.meta["key"], False) and snippets)
+                            for r in routed
+                        ],
+                        keys,
+                        query,
+                        routed={r.meta["key"]: r for r in routed},
+                    ),
+                    searched=searched,
+                    eligible=eligible,
+                    semantic=semantic if keys is None else None,
+                )
         return SearchRows(
             self._result_rows(picked, keys, query), searched=searched, eligible=eligible
         )
 
     def _result_rows(
-        self, picked: list[tuple[dict, bool]], keys: Container[str] | None, query: str
+        self,
+        picked: list[tuple[dict, bool]],
+        keys: Container[str] | None,
+        query: str,
+        *,
+        routed: "dict[str, Routed] | None" = None,
     ) -> list[dict]:
         """The output rows for ranked *picked* ``(meta, needs_snippet)`` pairs.
 
         A row flagged for a snippet gets the excerpt of *query* from its transcript.
         With *keys*, each row is re-judged under its transcript lock first.
+
+        With *routed* (the meaning leg answered), every row carries ``match``, and a
+        row the vector leg found carries its chunk as the snippet, read under the
+        transcript lock through the derivation guard: a session whose privacy now
+        refuses the read is dropped, as the chunk pass drops it.
         """
+        if routed is not None:
+            from kiro_crew.history_vectors_search import meaning_snippet
         out: list[dict] = []
         for meta, needs_snippet in picked:
+            entry = routed.get(meta["key"]) if routed is not None else None
             if keys is not None:
                 # Scoring-time folds may race ownership and affect ranking/inclusion
                 # only; the lock-held re-judge keeps foreign rows/snippets out of output.
@@ -1028,14 +1190,31 @@ class SessionCatalogProjection:
                         if not current:
                             continue
                         meta = current[0]
-                        snippet = (
-                            self._log._content_snippet(meta["key"], query) if needs_snippet else ""
-                        )
+                        if entry is not None and entry.hit is not None:
+                            snippet = meaning_snippet(self._log, meta["key"], entry.hit)
+                            if snippet is None:
+                                continue
+                        else:
+                            snippet = (
+                                self._log._content_snippet(meta["key"], query)
+                                if needs_snippet
+                                else ""
+                            )
                 except _history_lock_timeout():
+                    continue
+            elif entry is not None and entry.hit is not None:
+                snippet = meaning_snippet(self._log, meta["key"], entry.hit)
+                if snippet is None:
                     continue
             else:
                 snippet = self._log._content_snippet(meta["key"], query) if needs_snippet else ""
-            out.append({**meta, "snippet": snippet} if snippet else meta)
+            if entry is None:
+                out.append({**meta, "snippet": snippet} if snippet else meta)
+                continue
+            row = {**meta, "match": entry.match}
+            if snippet:
+                row["snippet"] = snippet
+            out.append(row)
         return out
 
     def index_session(self, key: str) -> bool:
@@ -1217,7 +1396,7 @@ class SessionCatalogProjection:
             in_title = {
                 meta["key"]
                 for meta in window
-                if count_needle(needle, (meta.get("title") or "").casefold())
+                if count_needle(needle, shown_title_folded(meta.get("title")))
             }
             satisfied = content_keys | in_title | unvouched
             allowed = satisfied if allowed is None else (allowed & satisfied)
@@ -1440,13 +1619,21 @@ class SessionCatalogProjection:
         )
         return (sum(len(t) for t in texts), fold_texts(texts))
 
-    def _iter_message_texts(self, key: str) -> Iterator[str]:
-        """Yield each message's non-empty string ``content`` from *key*'s file.
+    def _iter_message_texts(
+        self, key: str, *, roles: AbstractSet[str] | None = None
+    ) -> Iterator[str]:
+        """Yield each message's non-empty string ``content`` from *key*'s files, redacted.
 
         One definition of "what counts as searchable text in a session file",
         shared by the fold and the snippet so their skip rules cannot drift apart
-        as the on-disk format evolves. Yields in file order; skips blank lines,
-        unparseable lines, non-object lines, and the metadata header.
+        as the on-disk format evolves. Yields the ``rotate`` archive segments'
+        texts (:func:`~kiro_crew.history_archive_text.iter_rotated_texts`), then
+        the live file's, in file order; skips blank lines,
+        unparseable lines, non-object lines, the metadata header, a host-sandbox
+        refusal row and a live row whose ``row_identity`` the archive yielded, so
+        a row an interrupted rotation left in both is counted once. With *roles*,
+        a row whose ``role`` is not in it is skipped too: the meaning leg reads
+        only what ``search_chat_history`` may show.
 
         A generator rather than a list so a caller can stop early — closing it
         closes the file — which is what lets :meth:`_content_snippet` read only as
@@ -1454,6 +1641,16 @@ class SessionCatalogProjection:
         not read" from "no text", and that distinction is load-bearing (a read
         failure must not be cached).
         """
+        # A host-sandbox refusal row is the host owner's runbook, which a search
+        # excerpt would hand any reader without the row's type to redact by.
+        from kiro_crew.dashboard.host_sandbox_refusal import is_refusal_row
+
+        # The size-rotated head first: it is older than every row the live file
+        # still holds, and the chat's own paging corpus serves it too.
+        archived: set[str | bytes] = set()
+        for identity, text in iter_rotated_texts(self._log._dir, key, roles=roles):
+            archived.add(identity)
+            yield shown_text(text)
         path = self._log._path(key)
         with open(path, "rb") as handle:
             for line in bounded_records(handle, path, label="history_search"):
@@ -1466,9 +1663,19 @@ class SessionCatalogProjection:
                     continue
                 if not isinstance(data, dict) or data.get("_type") == "metadata":
                     continue
+                if is_refusal_row(data):
+                    continue
+                if roles is not None and str(data.get("role", "")).lower() not in roles:
+                    continue
                 content = data.get("content")
                 if isinstance(content, str) and content:
-                    yield content
+                    if archived and row_identity(data, line) in archived:
+                        # A rotation that stopped before its live rewrite left
+                        # this row in the archive too, which already yielded it.
+                        continue
+                    # Search folds, indexes, ranks and excerpts the redacted
+                    # text the results show, never the text before it.
+                    yield shown_text(content)
 
     #: Characters of context kept before / after a snippet's match.
     _SNIPPET_LEAD = 40
@@ -1558,11 +1765,12 @@ class SessionCatalogProjection:
         :data:`~kiro_crew.history_index.FOLD_SEPARATOR` join stops a match from
         bridging messages in the first place.
 
-        Display-only and best effort: ``casefold`` is used for the search so it
+        Display-only and best effort: :func:`fold_text` is used for the search so it
         agrees with the hit detection in :meth:`search_sessions` (``.lower()``
         misses matches ``casefold`` finds, e.g. ``ß`` / ``İ``, which would yield
         an empty snippet despite a nonzero hit count), but folding can change a
-        string's length, so the window may be off by a character or two.
+        string's length (the window start is mapped back to its source character, its
+        end may be off by a character or two).
 
         For a multi-word query the exact phrase is tried first and each needle
         is tried as a fallback (via :func:`snippet_needle_tiers`, highest-signal
@@ -1637,7 +1845,10 @@ class SessionCatalogProjection:
         frag = " ".join(text[start:end].split())
         prefix = "…" if start > 0 else ""
         suffix = "…" if end < len(text) else ""
-        return (prefix + frag + suffix)[: self._log._SNIPPET_MAX]
+        shown = prefix + frag + suffix
+        cap = self._log._SNIPPET_MAX
+        # The cap cuts text, so one character stays free for the "…" that says the text goes on.
+        return shown if len(shown) <= cap else (prefix + frag)[: cap - 1] + "…"
 
 
 # --------------------------------------------------------------------------- #

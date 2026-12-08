@@ -4,9 +4,10 @@ import { useQuery, useQueryClient, type QueryClient } from '@tanstack/react-quer
 import { api } from '../api/client'
 import { setConfigPathValue } from '../pages/settings/useOptimisticConfigPaths'
 import { INSPECTOR_KEYS } from '../dev/scrollInspector'
+import { SLOW_FRAME_LOG_KEYS } from '../dev/slowFrameLog'
 import { useConfigSchema } from '../components/settingRef/useConfigSchema'
 import type { SchemaEntry } from '../components/settingRef/resolveSettingRef'
-import { LOCKED_DEBUG_TOOLS, LOCKED_FEATURE_PREVIEWS, applyLockedControls, controlLocked } from '../utils/editionLocks'
+import { LOCKED_DEBUG_TOOLS, LOCKED_FEATURE_PREVIEWS, applyLockedControls, controlLocked, noteFeaturePreviewLockKnown } from '../utils/editionLocks'
 import {
   PREVIEW_FLAGS, PREVIEW_FLAG_EVENT, PREVIEW_INSTANCE_SESSIONS, cachePreviewFlag,
   previewFlagConfigPath, previewFlagName, previewFlagsLocked, readPreviewFlag, setPreviewFlagPersister,
@@ -77,6 +78,15 @@ export function usePreviewFlagWriteError(): PreviewFlagWriteError | null {
   return useSyncExternalStore(subscribeWriteError, () => writeError, () => null)
 }
 
+/**
+ * Resolves once every queued write of *flag* has settled (accepted or refused),
+ * at once when none is queued. A reader whose server answer depends on the
+ * switch awaits it, so it never reads the gateway before the switch reached it.
+ */
+export function whenPreviewFlagSaved(flag: string): Promise<void> {
+  return tails.get(flag) ?? Promise.resolve()
+}
+
 /** Reset the module state between tests. */
 export function __resetPreviewFlagServerSyncForTests(): void {
   setWriteError(null)
@@ -125,6 +135,13 @@ function persist(qc: QueryClient, flag: string, on: boolean): void {
       qc.setQueryData<PreviewFlagsConfigBody>(CONFIG_KEY, prev =>
         prev && setConfigPathValue(prev, previewFlagConfigPath(flag), on))
       baselines.set(flag, on)
+      // A preview can change what the sign-in status lists (`crew_client`: the
+      // portals the company form warns for), so re-read it once the gateway has
+      // the new value (`useKasLogin` KAS_LOGIN_STATUS_KEY).
+      void qc.invalidateQueries({ queryKey: ['kas-login'] })
+      // It can change which Remote Crew launch lanes the gateway offers too
+      // (`crew_client`: the managed-environment lane), so re-read that list.
+      void qc.invalidateQueries({ queryKey: ['cloud', 'provisioners'] })
       // Clears only this switch's notice: another switch's refused write is
       // still true after this one saved.
       if (writeError?.flag === flag) setWriteError(null)
@@ -150,7 +167,8 @@ function persist(qc: QueryClient, flag: string, on: boolean): void {
 
 /**
  * Take the controls this build locks, and tell the readers of a control that
- * changed: every preview flag's readers, and the Debug tools scroll inspector.
+ * changed: every preview flag's readers, and the Debug tools (the scroll
+ * inspector and the slow frame log).
  *
  * - Feature Previews: locked when the config schema marks a preview path
  *   `lockedByPolicy` (an LTS build marks every one).
@@ -177,6 +195,7 @@ export function applyConfigLocks(
     : PREVIEW_FLAGS.some(flag => schema.get(previewFlagConfigPath(flag))?.lockedByPolicy === true)
   const next = [...(debugTools ? [LOCKED_DEBUG_TOOLS] : []), ...(previews ? [LOCKED_FEATURE_PREVIEWS] : [])]
   const { added, removed } = applyLockedControls(next)
+  if (schema !== undefined) noteFeaturePreviewLockKnown()
   const flags = [...PREVIEW_FLAGS, PREVIEW_INSTANCE_SESSIONS]
   if (previewFlagsLocked()) {
     for (const key of flags) if (safeGetItem(key) === '1') safeRemoveItem(key)
@@ -188,8 +207,9 @@ export function applyConfigLocks(
     }
   }
   if (added.includes(LOCKED_DEBUG_TOOLS) || removed.includes(LOCKED_DEBUG_TOOLS)) {
-    // No boolean detail: the inspector re-reads its own key, which the lock gates.
+    // No boolean detail: each tool re-reads its own key, which the lock gates.
     window.dispatchEvent(new CustomEvent(INSPECTOR_KEYS.ENABLED_EVENT))
+    window.dispatchEvent(new CustomEvent(SLOW_FRAME_LOG_KEYS.ENABLED_EVENT))
   }
 }
 

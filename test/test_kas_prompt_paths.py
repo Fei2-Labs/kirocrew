@@ -17,11 +17,18 @@ import sys
 import pytest
 
 from kiro_crew.acp.kas_agents import KasAgentTranslationError, resolve_prompt
-from kiro_crew.acp.kas_prompt_paths import is_unsafe_prompt_path
+from kiro_crew.acp.kas_prompt_paths import is_unsafe_prompt_path, is_unsafe_prompt_ref
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="POSIX home layout")
 
 _HOME_CREDENTIALS = [".ssh/id_rsa", ".aws/credentials", ".config/gh/hosts.yml", ".netrc"]
+
+
+@pytest.mark.parametrize("root", ["/proc", "/sys", "/dev"])
+def test_a_posix_pseudo_root_is_refused_from_the_reference_text(root):
+    assert is_unsafe_prompt_ref(root)
+    assert is_unsafe_prompt_ref(f"{root}/self/environ")
+    assert not is_unsafe_prompt_ref(f"{root}/../ordinary-file")
 
 
 @pytest.fixture
@@ -79,6 +86,17 @@ def test_a_session_token_mapping_is_refused(agents):
         with pytest.raises(KasAgentTranslationError, match="not an allowed location"):
             _resolve(f"file://{data_home / name}", agents)
     assert not is_unsafe_prompt_path((home / "notes" / name).resolve())
+
+
+def test_a_record_in_the_session_record_directory_is_refused(agents):
+    from kiro_crew.config.paths import config_dir
+
+    home = agents.parent.parent
+    name = f"session_token_{'a' * 64}.sig"
+    for data_home in (config_dir(), home / ".kiro" / "crew"):
+        with pytest.raises(KasAgentTranslationError, match="not an allowed location"):
+            _resolve(f"file://{data_home / 'session-tokens' / name}", agents)
+    assert not is_unsafe_prompt_path((home / "notes" / "session-tokens" / name).resolve())
 
 
 def test_a_symlinked_gh_config_dir_is_still_fenced(agents, tmp_path):

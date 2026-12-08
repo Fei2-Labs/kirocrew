@@ -29,10 +29,13 @@ import math
 import os
 import tempfile
 import time
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from typing import Any
 
 from kiro_crew import irq, platform_compat
 from kiro_crew.atomic_write import replace_with_retry
+from kiro_crew.platform_lock_compat import file_lock, open_lock_file
 from kiro_crew.work_vocab import WORK_WAKE_STATUSES, wake_statuses
 
 logger = logging.getLogger(__name__)
@@ -78,8 +81,8 @@ _MAX_TRACKED_ITEMS = 4 * _MAX_ITEMS_PER_CONDUCTOR
 #: Tokens remembered per item. They are the item's SEEN set: :func:`already_woke`
 #: answers from them, and the probe never re-reports a token found there. Derived, not
 #: guessed: every token the probe can still re-read must fit, and that is one per
-#: report in its eight-event tail plus the newest silence (``note_wake``'s
-#: *replaces* drops the older ones). The hourly budget dominates both that and
+#: report in its eight-event tail plus the newest silence and the last delivered
+#: wait's cause (``note_wake``'s *replaces* and *cause* drop the older ones). The hourly budget dominates both that and
 #: everything one window can charge. A smaller bound evicts a token the tail still
 #: holds, and the probe then wakes its conductor again for a report it already
 #: delivered.
@@ -146,10 +149,12 @@ _MAX_RATE_BYTES = 256_000
 def worker_running(slot_table: Any, session_key: str) -> bool:
     """Whether *session_key*'s slot has a TURN IN FLIGHT, per *slot_table*.
 
-    The gate's liveness question, as a function of a value rather than as a closure
-    inside a gateway constructor. It lives here so it can be tested without a live
-    gateway: the driver binds it to the dashboard's slot table and hands the result
-    to the probe, and nothing in this module imports the dashboard to do it.
+    A model-turn question only, as a function of a value so it can be tested without
+    a live gateway; nothing in this module imports the dashboard to answer it. It is
+    NOT what the gateway injects as the probe's ``worker_running``: that binding asks
+    the broader ``session_activity.session_work_pending`` (proven current or queued
+    session-owned work). Callers that want only a turn, such as the Slack work
+    board's running word, call this.
 
     RUNNING, not merely open. A worker whose tab is still there but which stopped
     without reporting is exactly the case a stall wake exists to surface, so testing
@@ -260,6 +265,34 @@ def worker_looping(nudge_service: Any, session_key: str) -> bool:
     read as looping has its stall wake SUPPRESSED, which an uncertain answer must not
     do -- the same rule :func:`worker_running` keeps.
     """
+    return _any_loop(nudge_service, session_key, _loop_can_fire)
+
+
+def worker_loop_will_fire(nudge_service: Any, session_key: str) -> bool:
+    """Whether *session_key*'s session holds an ACTIVE loop whose next tick fires a turn.
+
+    :func:`worker_looping` less a loop in its person-wait hold: a work-ledger watch
+    holds (``_holds_for_person_wait``, ``waiting_on_person``) while every open item
+    waits on a person and nothing moved since its last turn. A held tick fires no
+    turn and the hold has no bound of its own, yet :func:`worker_looping` still
+    counts the loop, on purpose: the worker it shelters stays unflaggable and the
+    crew row keeps reading it as work. A gateway wake that skips only while a loop
+    will fire again (``goal_reminder._monitor_loop_drives``) reads this one. Judged
+    per loop, so a held patrol under one key spelling does not hide a loop that will
+    fire under another.
+
+    Anything unreadable answers False, the same direction :func:`worker_looping`
+    takes, so such a wake runs as it would with no loop.
+    """
+    return _any_loop(
+        nudge_service,
+        session_key,
+        lambda loop: _loop_can_fire(loop) and not getattr(loop, "waiting_on_person", False),
+    )
+
+
+def _any_loop(nudge_service: Any, session_key: str, fires: Callable[[Any], bool]) -> bool:
+    """Whether a loop under one of *session_key*'s spellings satisfies *fires*."""
     if nudge_service is None or not session_key:
         return False
     getter = getattr(nudge_service, "get_by_slot", None)
@@ -271,7 +304,7 @@ def worker_looping(nudge_service: Any, session_key: str) -> bool:
         except Exception:
             logger.debug("wake gate: loop lookup failed for %s", candidate, exc_info=True)
             return False
-        if loop is not None and _loop_can_fire(loop):
+        if loop is not None and fires(loop):
             return True
     return False
 
@@ -408,6 +441,76 @@ def repeats_status(
     return (previous_status or "").strip() == (status or "").strip()
 
 
+#: The waits whose repeat stays no news across the conductor's own writes: a worker
+#: answered with a ``decide`` that says the same ``blocked`` again has nothing new to
+#: say. ``done`` keeps :func:`repeats_status`'s back-to-back rule.
+_WAIT_STATUSES = frozenset({"blocked", "question"})
+
+#: Seen-set prefix of the CAUSE (status and reason) of the last delivered wait.
+CAUSE_KEY = "cause:"
+
+
+def cause_token(status: str | None, reason: str | None) -> str:
+    """The seen-set token naming a delivered wait's cause: its status and reason."""
+    return f"{CAUSE_KEY}{(status or '').strip()}:{(reason or '').strip()}"
+
+
+def previous_report(events: list[Any], index: int) -> Any:
+    """The newest WORKER report before ``events[index]``, or ``None``.
+
+    The conductor's own writes (``decision``, ``verdict``, ``ask``) are skipped: they
+    are things the conductor already knows, so a worker saying the same wait on
+    either side of one has still said nothing new.
+    """
+    for prior in reversed(events[:index]):
+        if (getattr(prior, "kind", "") or "").strip() in WORKER_EVENT_KINDS:
+            return prior
+    return None
+
+
+def repeats_wait(
+    previous_status: str | None, previous_text: str | None, status: str | None, text: str | None
+) -> bool:
+    """Whether a ``blocked`` / ``question`` report repeats the worker report before it.
+
+    The same status, and for a ``question`` the same summary too: a re-worded
+    question is a new ask, while a ``blocked`` re-worded is the same wait. The
+    REASON is not on an event, so the caller checks it against the cause it last
+    delivered (:func:`cause_token`) before it treats the newest report as a repeat.
+    """
+    current = (status or "").strip()
+    if current not in _WAIT_STATUSES or (previous_status or "").strip() != current:
+        return False
+    return current == "blocked" or (previous_text or "") == (text or "")
+
+
+def stall_episode(item: Any, events: list[Any], *, closed: bool, handed_back: str | None) -> str:
+    """What one stall wake is ABOUT, so the same silence wakes the conductor once.
+
+    The item's status, the newest worker report whose status differs from it (the
+    status run's anchor), a ``decide`` the worker has not answered (*handed_back*),
+    a ``wake_at`` the worker declared, and whether its session is gone. A
+    ``progress`` report that keeps the status moves none of these, so a worker that
+    says "still waiting" and stops again is not a second stall; a status change, a
+    new unanswered decide, a new ``wake_at`` or the session ending is.
+
+    The anchor is read from the event tail: an anchor rolled out of it reads as
+    none, which costs one repeated stall rather than a lost one. The stale flag on
+    the board and the patrol's floor turn still show an item that stays quiet.
+    """
+    status = item.status or "none"
+    anchor = ""
+    for event in reversed(events):
+        if (event.kind or "").strip() in WORKER_EVENT_KINDS and (event.status or "") != (
+            item.status or ""
+        ):
+            anchor = event.id
+            break
+    return ":".join(
+        (status, anchor, handed_back or "", item.wake_at or "", "closed" if closed else "open")
+    )
+
+
 def _rate_path(conductor_key: str):
     """Where this conductor's wake budget lives: under the WATCH state root.
 
@@ -424,6 +527,31 @@ def _rate_path(conductor_key: str):
     one ledger share the allowance.
     """
     return irq.state_path("work-ledger-rate", conductor_key, "rate")
+
+
+@contextmanager
+def _rate_lock(conductor_key: str) -> Iterator[None]:
+    """Hold this conductor's rate file for one read-change-write.
+
+    Two watches on one ledger share the file (see :func:`_rate_path`), and each
+    charge reads it, changes it in memory and renames a new copy over it. Two
+    charges that overlap would both start from the same copy, and the second
+    rename would drop the first one's wake and seen token: a wake not counted
+    against the hour, and a watch that wakes its conductor again for a report it
+    already delivered.
+
+    A sidecar beside the file, taken with the shared cross-process helper, which
+    raises ``OSError`` rather than letting a caller in unserialized. The directory
+    is screened for a link first, as :func:`_write_rate` does, so the lock file is
+    never created through one.
+    """
+    path = _rate_path(conductor_key)
+    parent = path.parent
+    parent.mkdir(parents=True, exist_ok=True)
+    if platform_compat.is_link_or_junction(parent):
+        raise OSError("the rate file's directory is a symlink or junction")
+    with open_lock_file(path.with_name(f"{path.name}.lock")) as fd, file_lock(fd):
+        yield
 
 
 def _read_rate(conductor_key: str) -> dict[str, Any]:
@@ -519,15 +647,25 @@ def forget_items(conductor_key: str, item_ids: list[str]) -> bool:
 
     The probe calls this for items that closed. A closed item never wakes again, so
     keeping its tokens only grows the file. Writes only when one of the items is
-    present, so a quiet tick with closed items costs a read and no write.
+    present, so a quiet tick with closed items costs a read and no write or lock.
+    The write re-reads under :func:`_rate_lock`, so a charge another watch made
+    since the first read is kept; a lock that cannot be taken answers False.
     """
     current = _read_rate(conductor_key)
-    present = [item_id for item_id in item_ids if item_id in current]
-    if not present:
+    if not any(item_id in current for item_id in item_ids):
         return True
-    for item_id in present:
-        current.pop(item_id, None)
-    return _write_rate(conductor_key, current)
+    try:
+        with _rate_lock(conductor_key):
+            current = _read_rate(conductor_key)
+            present = [item_id for item_id in item_ids if item_id in current]
+            if not present:
+                return True
+            for item_id in present:
+                current.pop(item_id, None)
+            return _write_rate(conductor_key, current)
+    except OSError:
+        logger.debug("wake gate: the rate file's lock could not be taken", exc_info=True)
+        return False
 
 
 def note_wake(
@@ -537,12 +675,15 @@ def note_wake(
     token: str = "",
     replaces: str = "",
     watcher: str = "",
+    cause: str = "",
     now: float | None = None,
 ) -> bool:
     """Spend one wake from *item_id*'s budget; whether the write landed.
 
     The budget is shared by every watch on the ledger, because the item it would
-    wake is the same item. *token* joins *watcher*'s seen set only.
+    wake is the same item. *token* joins *watcher*'s seen set only. *cause*
+    (:func:`cause_token`) joins it beside *token* and replaces the older cause,
+    because only the last delivered wait's cause is compared against.
 
     *replaces* is a token prefix whose older tokens can never be read again once
     *token* exists, so they are dropped from the seen set rather than kept. The
@@ -556,40 +697,57 @@ def note_wake(
     A caller that treats False as authorization has no bound at all, though, because
     an unwritable file leaves every later tick reading an unspent budget -- so the
     probe refuses the wake it could not charge and folds it forward instead.
+
+    The read, the change and the write run under :func:`_rate_lock`, so two watches
+    charging at once both land. A lock that cannot be taken answers False, the same
+    as a write that did not land.
     """
     moment = time.time() if now is None else now
-    current = _read_rate(conductor_key)
-    entry = current.get(item_id)
-    remembered = _seen_tokens(entry, watcher)
-    charged = [moment] + list(_wake_times(entry, since=moment - _RATE_WINDOW_SECS))
-    if not isinstance(entry, dict):
-        entry = {}
-    entry["wakes"] = charged[:_MAX_STORED_WAKES]
-    entry.pop("window_start", None)
-    entry.pop("count", None)
-    entry.pop("recent_tokens", None)
-    if token:
-        # Newest first, bounded by what the probe can still re-read; see
-        # ``_MAX_REMEMBERED_TOKENS``.
-        kept = [t for t in remembered if t != token and not (replaces and t.startswith(replaces))]
-        stored = entry.get("seen")
-        seen = {
-            str(key): value
-            for key, value in (stored.items() if isinstance(stored, dict) else ())
-            if key != watcher and isinstance(value, list)
-        }
-        # Re-inserted last, so dict order is write order and the oldest set goes first.
-        seen[watcher] = [token] + kept[: _MAX_REMEMBERED_TOKENS - 1]
-        entry["seen"] = dict(list(seen.items())[-_MAX_WATCHERS_PER_ITEM:])
-    current[item_id] = entry
-    if len(current) > _MAX_TRACKED_ITEMS:
-        ordered = sorted(
-            current.items(),
-            key=lambda kv: max(_wake_times(kv[1], since=-1.0), default=-1.0),
-            reverse=True,
-        )
-        current = dict(ordered[:_MAX_TRACKED_ITEMS])
-    return _write_rate(conductor_key, current)
+    try:
+        with _rate_lock(conductor_key):
+            current = _read_rate(conductor_key)
+            entry = current.get(item_id)
+            remembered = _seen_tokens(entry, watcher)
+            charged = [moment] + list(_wake_times(entry, since=moment - _RATE_WINDOW_SECS))
+            if not isinstance(entry, dict):
+                entry = {}
+            entry["wakes"] = charged[:_MAX_STORED_WAKES]
+            entry.pop("window_start", None)
+            entry.pop("count", None)
+            entry.pop("recent_tokens", None)
+            if token:
+                # Newest first, bounded by what the probe can still re-read; see
+                # ``_MAX_REMEMBERED_TOKENS``.
+                kept = [
+                    t
+                    for t in remembered
+                    if t != token and not (replaces and t.startswith(replaces))
+                ]
+                head = [token]
+                if cause:
+                    kept = [t for t in kept if not t.startswith(CAUSE_KEY)]
+                    head.append(cause)
+                stored = entry.get("seen")
+                seen = {
+                    str(key): value
+                    for key, value in (stored.items() if isinstance(stored, dict) else ())
+                    if key != watcher and isinstance(value, list)
+                }
+                # Re-inserted last, so dict order is write order and the oldest set goes first.
+                seen[watcher] = head + kept[: _MAX_REMEMBERED_TOKENS - len(head)]
+                entry["seen"] = dict(list(seen.items())[-_MAX_WATCHERS_PER_ITEM:])
+            current[item_id] = entry
+            if len(current) > _MAX_TRACKED_ITEMS:
+                ordered = sorted(
+                    current.items(),
+                    key=lambda kv: max(_wake_times(kv[1], since=-1.0), default=-1.0),
+                    reverse=True,
+                )
+                current = dict(ordered[:_MAX_TRACKED_ITEMS])
+            return _write_rate(conductor_key, current)
+    except OSError:
+        logger.debug("wake gate: the rate file's lock could not be taken", exc_info=True)
+        return False
 
 
 def _write_rate(conductor_key: str, current: dict[str, Any]) -> bool:

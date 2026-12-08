@@ -401,11 +401,26 @@ async def record_live_children_after_turn(source: Any) -> None:
     longer answers ``getpgid``, so without it the teardown handle carries no
     group id and the late children recorded here could never vouch for the
     group they keep alive.
+
+    A source whose runs share an ``AcpRuntime`` (the kiro-backend
+    ``AcpSessionProvider``, which holds it on ``_runtime``) starts the runtime's
+    pass as a task (``AcpRuntime._record_tree_in_background``) and returns at
+    once: the walk starts now, while the leader is alive, and every kill and
+    pre-teardown refresh of that runtime waits for it
+    (``AcpRuntime.wait_tree_recorded``), so the end of a turn does not wait for
+    a walk only a kill reads. On macOS that walk starts a ``pgrep`` per
+    process, 68 to 105 ms at the end of each warm turn with 64 servers.
     """
-    await _bounded_tree_refresh(
-        getattr(source, "refresh_process_tree", None),
-        label="Recording a turn's late children",
-    )
+    # Asked of the runtime's type, so only a class that defines it opts in.
+    runtime = getattr(source, "_runtime", None)
+    in_background = getattr(type(runtime), "_record_tree_in_background", None)
+    if runtime is not None and callable(in_background):
+        in_background(runtime)
+    else:
+        await _bounded_tree_refresh(
+            getattr(source, "refresh_process_tree", None),
+            label="Recording a turn's late children",
+        )
     _retain_verified_group(source)
 
 
@@ -583,6 +598,20 @@ async def process_survived_async(handle: ProcessHandle) -> bool:
     return await loop.run_in_executor(subprocess_executor(), process_survived, handle)
 
 
+def _log_pending_drain(
+    exc: platform_compat.WindowsTreeDrainPending, root: str, *, who: str, key: str
+) -> None:
+    """Log a Windows tree drain the cleanup sweep still owns as one WARNING, not an ERROR."""
+    logger.warning(
+        "%s: Windows tree of %s did not finish one bounded drain pass for %s (%d member(s) "
+        "pending cleanup); its handles stay pinned and the cleanup sweep keeps reaping it",
+        who,
+        root,
+        key,
+        exc.pending,
+    )
+
+
 async def _finish_gone_leader(handle: ProcessHandle, *, who: str, key: str) -> str | None:
     """Finish the tree a gone leader left behind, or say why it could not be.
 
@@ -649,6 +678,9 @@ async def _finish_gone_leader(handle: ProcessHandle, *, who: str, key: str) -> s
                 handle.start_id,
                 platform_compat.SIGKILL,
             )
+        except platform_compat.WindowsTreeDrainPending as exc:
+            _log_pending_drain(exc, f"exited pid {pid}", who=who, key=key)
+            return f"Windows tree cleanup incomplete for exited pid {pid}: {failure_name(exc)}"
         except Exception as exc:
             failure = failure_name(exc)
             logger.error(
@@ -837,6 +869,9 @@ async def _kill_pinned_windows_tree(
     except ValueError as exc:
         logger.error("%s: kill guard refused pid %r for %s", who, pid, key)
         return failure_name(exc)
+    except platform_compat.WindowsTreeDrainPending as exc:
+        _log_pending_drain(exc, f"pid {pid}", who=who, key=key)
+        return f"Windows tree cleanup incomplete for pid {pid}: {failure_name(exc)}"
     except Exception as exc:
         failure = failure_name(exc)
         logger.error(
@@ -1464,7 +1499,9 @@ async def kill_verified_process(
                 failure = await _finish_gone_leader(handle, who=who, key=key)
             except OSError as exc:
                 failure = failure_name(exc)
-        if failure is not None:
+        # A pending drain is logged once, as a WARNING, where it is caught
+        # (``_log_pending_drain``): the sweep still owns it, so no second ERROR.
+        if failure is not None and platform_compat.WindowsTreeDrainPending.__name__ not in failure:
             logger.error("%s: SIGKILL of pid %d failed for %s: %s", who, pid, key, failure)
         return join_failures(
             failure,

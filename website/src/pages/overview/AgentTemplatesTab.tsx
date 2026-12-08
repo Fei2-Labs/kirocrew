@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { useNavigate } from 'react-router-dom'
+import { useNavigate, useSearchParams } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { FileCode2, MessageSquare, UserPlus, Copy, Trash2, Lock, Plus, X, MoreHorizontal, ToggleLeft, ToggleRight, Star } from 'lucide-react'
 import { useAppDispatch } from '../../store'
@@ -26,6 +26,7 @@ import { queryReadFailed } from '../../utils/queryReadFailed'
 import { i18nT } from '../../i18n/t'
 import UnlistedSpecFiles, { type UnlistedSpec } from './UnlistedSpecFiles'
 import EnrollAsBotDialog from './EnrollAsBotDialog'
+import { TEMPLATE_PARAM } from './agentTemplateLink'
 
 /** One row of `GET /api/agents/templates`: the discovery record plus the two
  *  facts a management page needs — whether it may be edited here, and what
@@ -58,8 +59,8 @@ export interface TemplateReference {
   label: string
 }
 
-/** `GET /api/agents/detail/{name}`: the spec passed through, plus the two
- *  computed views (`skills`, `unmanaged_skills`) over `resources`. */
+/** `GET /api/agents/detail/{name}`: the spec passed through, computed skill
+ *  views over `resources`, and whether the saved spec's KAS projection lists tools. */
 interface TemplateDetail {
   name?: string
   description?: string
@@ -71,6 +72,7 @@ interface TemplateDetail {
   mcpServers?: unknown
   skills?: string[]
   unmanaged_skills?: string[]
+  session_lists_tools?: boolean
 }
 
 /** The editable definition. `allowed` mirrors `allowedTools`: the tools the
@@ -89,11 +91,20 @@ const PANE_SHELL_CLASS = 'flex gap-3 -mx-2 md:mx-0 h-[calc(100vh-212px)] support
 
 const strList = (v: unknown): string[] => Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : []
 
+/** `tools` as an editable list. `"*"` as the whole value means every tool, the
+ *  same as `["*"]` (agent-spec-fields.md), so it is read as that list: the editor
+ *  shows it, and an edit to the list keeps it instead of dropping it. */
+const toolList = (v: unknown): string[] => v === '*' ? ['*'] : strList(v)
+
+/** Whether a tool list names any tool, read as the backend's `spec_lists_tools`
+ *  reads it, so this page and the chat's no-tools notice agree. */
+const listsTools = (tools: readonly string[]) => tools.some(t => t !== '')
+
 const draftFrom = (d: TemplateDetail): Draft => ({
   description: typeof d.description === 'string' ? d.description : '',
   model: typeof d.model === 'string' ? d.model : '',
   prompt: typeof d.prompt === 'string' ? d.prompt : '',
-  tools: strList(d.tools),
+  tools: toolList(d.tools),
   allowed: strList(d.allowedTools),
 })
 
@@ -254,7 +265,9 @@ function ChipList({ items, onRemove, onToggle, marked, addLabel, addPlaceholder,
     <div className="flex flex-wrap gap-1.5">
       {items.map(item => {
         const isMarked = marked?.has(item)
-        const stateLabel = isMarked ? i18nT('pages.overview.agentTemplatesTab.tool_state_auto') : i18nT('pages.overview.agentTemplatesTab.tool_state_asks')
+        const stateLabel = isMarked ? i18nT('pages.overview.agentTemplatesTab.tool_state_auto')
+          : item === '*' ? i18nT('pages.overview.agentTemplatesTab.tool_state_wildcard')
+          : i18nT('pages.overview.agentTemplatesTab.tool_state_asks')
         // Two separate affordances, legible without the caption: the tool's name,
         // a worded state tag that IS the toggle, and a remove control set apart
         // by a divider so neither click can be mistaken for the other.
@@ -265,7 +278,7 @@ function ChipList({ items, onRemove, onToggle, marked, addLabel, addPlaceholder,
               <button
                 type="button"
                 className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border font-body text-[10.5px] cursor-pointer shadow-sm transition-all active:scale-[0.97] active:duration-75 ${isMarked ? 'bg-accent-subtle text-accent border-accent/40 hover:border-accent hover:bg-bg-hover' : 'bg-bg text-text border-border-strong hover:border-accent/40 hover:bg-bg-hover'}`}
-                title={isMarked ? i18nT('pages.overview.agentTemplatesTab.tool_auto_approved') : i18nT('pages.overview.agentTemplatesTab.tool_asks_first')}
+                title={isMarked ? i18nT('pages.overview.agentTemplatesTab.tool_auto_approved') : item === '*' ? stateLabel : i18nT('pages.overview.agentTemplatesTab.tool_asks_first')}
                 aria-label={`${item}: ${stateLabel}`}
                 aria-pressed={!!isMarked}
                 onClick={() => onToggle(item)}
@@ -355,7 +368,7 @@ export default function AgentTemplatesTab() {
   const [createViaDuplicate, setCreateViaDuplicate] = useState(false)
   const [blocked, setBlocked] = useState<{ name: string; references: TemplateReference[] } | null>(null)
 
-  const { data, isLoading, error, refetch } = useQuery<{ templates: TemplateRow[]; unlisted?: UnlistedSpec[] }>({
+  const { data, isLoading, error, refetch } = useQuery<{ templates: TemplateRow[]; unlisted?: UnlistedSpec[]; agents_folder?: string }>({
     queryKey: ['agent-templates'],
     queryFn: () => api.agentTemplates(),
     // Templates are files another window, a package install or an editor can
@@ -366,6 +379,8 @@ export default function AgentTemplatesTab() {
   // Files the list cannot show that still take their names: without them a
   // refused create has nothing on the tab to open, rename or delete.
   const unlisted = useMemo(() => data?.unlisted ?? [], [data])
+  // Named by the server: KIRO_HOME and a pod gateway move it from ~/.kiro/agents.
+  const agentsFolder = data?.agents_folder ?? ''
   const selected = useMemo(() => rows.find(r => r.name === selectedName) ?? null, [rows, selectedName])
 
   const detailQuery = useQuery<TemplateDetail>({
@@ -606,7 +621,7 @@ export default function AgentTemplatesTab() {
     if (dirty && !confirm(dirtyMessage)) return
     try {
       // The template namespace, so a same-name crewmate is not what answers.
-      await dispatch(createSlot({ agent: row.name, agent_kind: 'template' })).unwrap()
+      await dispatch(createSlot({ agent: row.name, agent_kind: 'template', startModeDefault: true })).unwrap()
       navigate('/chat')
     } catch (e) {
       setNotice({ kind: 'err', text: errMessage(e) || i18nT('pages.overview.agentTemplatesTab.err_generic') })
@@ -622,8 +637,10 @@ export default function AgentTemplatesTab() {
     openDetail()
   }
 
+  // The MCP server names are searched too, so typing a server's name finds
+  // every agent whose spec lists it.
   const matches = useCallback((r: TemplateRow) =>
-    !filter || `${r.name} ${r.description} ${r.package} ${r.source}`.toLowerCase().includes(filter.toLowerCase()), [filter])
+    !filter || `${r.name} ${r.description} ${r.package} ${r.source} ${r.mcp_servers.join(' ')}`.toLowerCase().includes(filter.toLowerCase()), [filter])
   const grouped = useMemo(() => {
     const g: Record<GroupKey, TemplateRow[]> = { custom: [], private: [], package: [], builtin: [] }
     for (const r of rows) if (matches(r)) g[templateSourceKind(r)].push(r)
@@ -644,6 +661,22 @@ export default function AgentTemplatesTab() {
     if (allFiltered.length === 0) return
     if (!selectedName || !rows.some(r => r.name === selectedName)) setSelectedName(allFiltered[0].name)
   }, [allFiltered, rows, selectedName, dirty])
+
+  // A link that names one agent (`agentTemplateHref`, e.g. a chat's no-tools
+  // notice) opens that agent's page, once per link. Declared after the default
+  // selection above so it wins on the render both run in; never over a dirty
+  // editor, like every other selection change here.
+  const [searchParams] = useSearchParams()
+  const linkedName = searchParams.get(TEMPLATE_PARAM)
+  const openedLink = useRef<string | null>(null)
+  useEffect(() => {
+    if (!linkedName || openedLink.current === linkedName || dirty) return
+    if (!rows.some(r => r.name === linkedName)) return
+    openedLink.current = linkedName
+    setDraft(null); setBaseline(null)
+    setSelectedName(linkedName)
+    openDetail()
+  }, [linkedName, rows, dirty, openDetail])
 
   const groupLabel = (k: GroupKey) => {
     switch (k) {
@@ -882,7 +915,7 @@ export default function AgentTemplatesTab() {
           />
           {/* An empty list can still hold names: a file that does not read is
               no row, yet a create of its name is refused. */}
-          <UnlistedSpecFiles entries={unlisted} onReferenced={onUnlistedReferenced} className="mt-3 pb-2 border border-border rounded-md" />
+          <UnlistedSpecFiles entries={unlisted} folder={agentsFolder} onReferenced={onUnlistedReferenced} className="mt-3 pb-2 border border-border rounded-md" />
         </>
       ) : rows.length > 0 && (
         <div className={PANE_SHELL_CLASS}>
@@ -903,7 +936,7 @@ export default function AgentTemplatesTab() {
               {/* Outside the listbox: its entries are files, not options to
                   select, and each carries its own action. Unfiltered, since
                   each is a name the user cannot create until it is freed. */}
-              <UnlistedSpecFiles entries={unlisted} onReferenced={onUnlistedReferenced} className="shrink-0 max-h-[45%] overflow-y-auto border-t border-border p-1 pb-2" />
+              <UnlistedSpecFiles entries={unlisted} folder={agentsFolder} onReferenced={onUnlistedReferenced} className="shrink-0 max-h-[45%] overflow-y-auto border-t border-border p-1 pb-2" />
             </div>
           )}
 
@@ -919,7 +952,7 @@ export default function AgentTemplatesTab() {
                       <div className="text-[17px] font-mono font-semibold text-text-strong truncate">{selected.name}</div>
                       <div className="text-[12px] text-muted mt-0.5">
                         {selected.read_only ? i18nT('pages.overview.agentTemplatesTab.read_only_short') : i18nT('pages.overview.agentTemplatesTab.your_template')}
-                        {' · '}<code className="text-[11.5px]">~/.kiro/agents/{selected.filename}</code>
+                        {' · '}<code className="text-[11.5px]">{agentsFolder}/{selected.filename}</code>
                       </div>
                     </div>
                     {/* Two controls in the row: the primary action and one overflow
@@ -959,7 +992,7 @@ export default function AgentTemplatesTab() {
                               // refuse anyway, so open the reference list straight away (the
                               // server's own refusal still wins if a holder landed since).
                               if (selected.used_by.length) { setBlocked({ name: selected.name, references: selected.used_by }); return }
-                              if (confirm(i18nT('pages.overview.agentTemplatesTab.delete_confirm', { name: selected.name }))) remove.mutate(selected.name)
+                              if (confirm(i18nT('pages.overview.agentTemplatesTab.delete_confirm', { name: selected.name, folder: agentsFolder }))) remove.mutate(selected.name)
                             }}>
                               <Trash2 className="lucide-inline shrink-0" aria-hidden />
                               <span>{i18nT('pages.overview.agentTemplatesTab.delete')}</span>
@@ -1063,6 +1096,26 @@ export default function AgentTemplatesTab() {
                           addPlaceholder={i18nT('pages.overview.agentTemplatesTab.add_tool_placeholder')}
                           suggestions={toolSuggestions}
                         />
+                        {/* An agent that lists no tools cannot run commands or work with
+                            files. One click allows all of them, so nobody has to know a
+                            tool's name to get started. Existing auto-approvals stay unchanged.
+                            Saved with the Save bar, like any edit. */}
+                        {!detailReadOnly && !listsTools(detailDraft.tools) && (
+                          <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 mt-2 text-[12px]">
+                            <span className="text-muted">{i18nT(detailQuery.data?.session_lists_tools && !listsTools(toolList(detailQuery.data.tools))
+                              ? 'pages.overview.agentTemplatesTab.no_tools_added_servers_hint'
+                              : 'pages.overview.agentTemplatesTab.no_tools_hint')}</span>
+                            <Btn
+                              type="button"
+                              data-testid="tpl-allow-every-tool"
+                              className="inline-flex items-center gap-1.5 border-dashed"
+                              onClick={() => setD({ tools: ['*'] })}
+                            >
+                              <Plus className="lucide-inline" aria-hidden />
+                              {i18nT('pages.overview.agentTemplatesTab.all_tools_add')}
+                            </Btn>
+                          </div>
+                        )}
                         {!detailReadOnly && spawnRefsToAdd.length > 0 && (
                           <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 mt-2 text-[12px]">
                             <span className="text-muted">{i18nT('pages.overview.agentTemplatesTab.spawn_tool_hint')}</span>
@@ -1112,7 +1165,11 @@ export default function AgentTemplatesTab() {
                           ? <span className="text-[12px] text-muted italic">{i18nT('pages.overview.agentTemplatesTab.none')}</span>
                           : <ul className="text-[12px] font-mono text-text space-y-0.5">{resources.map(u => <li key={u} className="truncate">{u}</li>)}</ul>}
                       </Section>
-                      <Section title={i18nT('pages.overview.agentTemplatesTab.mcp_servers')} hint={<><Lock className="lucide-inline" aria-hidden /> {i18nT('pages.overview.agentTemplatesTab.mcp_read_only_hint')}</>}>
+                      {/* Servers added on the MCP Servers page are merged into the built-in
+                          default agent and the specs mirroring it, so a built-in row keeps
+                          pointing there; any other agent gets them only through Kiro's global
+                          mcp.json, and only when it loads that file. */}
+                      <Section title={i18nT('pages.overview.agentTemplatesTab.mcp_servers')} hint={<><Lock className="lucide-inline" aria-hidden /> {templateSourceKind(selected) === 'builtin' ? i18nT('pages.overview.agentTemplatesTab.mcp_read_only_hint') : i18nT('pages.overview.agentTemplatesTab.mcp_reach_via_kiro_global_hint')}</>}>
                         {mcpServers.length === 0 ? (
                           <span className="text-[12px] text-muted italic">{i18nT('pages.overview.agentTemplatesTab.none')}</span>
                         ) : (
@@ -1175,7 +1232,9 @@ export default function AgentTemplatesTab() {
       <Btn disabled={create.isPending} onClick={() => { setCreating(false); setNotice(null) }}>{i18nT('pages.overview.agentTemplatesTab.cancel')}</Btn>
       <Btn primary disabled={!createForm.name.trim() || !!nameProblem(createForm.name) || create.isPending} onClick={() => create.mutate(createForm)}>{i18nT('pages.overview.agentTemplatesTab.create_and_edit')}</Btn>
     </>}>
-      <p className="text-[12.5px] text-muted mb-3">{i18nT('pages.overview.agentTemplatesTab.new_template_intro')}</p>
+      {/* New stays offered after a failed roster read, which names no folder:
+          the intro is left out then rather than naming one this install may not use. */}
+      {agentsFolder && <p className="text-[12.5px] text-muted mb-3">{i18nT('pages.overview.agentTemplatesTab.new_template_intro', { folder: agentsFolder })}</p>}
       {!createViaDuplicate && <div className="grid grid-cols-2 gap-2 mb-3" role="radiogroup" aria-label={i18nT('pages.overview.agentTemplatesTab.start_from')}>
         {[{ key: '', title: i18nT('pages.overview.agentTemplatesTab.start_blank'), sub: i18nT('pages.overview.agentTemplatesTab.start_blank_sub') },
           { key: '__copy__', title: i18nT('pages.overview.agentTemplatesTab.start_copy'), sub: i18nT('pages.overview.agentTemplatesTab.start_copy_sub') }].map(opt => {

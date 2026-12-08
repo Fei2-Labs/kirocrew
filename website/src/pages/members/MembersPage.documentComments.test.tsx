@@ -22,6 +22,8 @@ const COMMENT = 'Say how long the query is kept.'
 vi.mock('../../api/client', () => ({
   api: {
     members: vi.fn(),
+    // The owner check behind Import from file (`useViewerIsNotOwner`): the owner.
+    viewerOwnerOk: vi.fn(() => Promise.resolve(true)),
     teams: { list: vi.fn(() => Promise.resolve({ teams: [] })) },
     crewBoard: vi.fn(() => Promise.reject(Object.assign(new Error('no_ledger'), { status: 404 }))),
     memberThread: vi.fn(),
@@ -46,8 +48,10 @@ vi.mock('../../components/DiffPanel', () => ({ default: () => null }))
 vi.mock('../../components/ArtifactPanel', () => ({ default: () => null }))
 vi.mock('../../components/WebPreviewPanel', () => ({ default: () => null }))
 vi.mock('../../components/McpAppFrame', () => ({ default: () => null }))
-vi.mock('../../components/CliPanel', () => ({
+vi.mock('../../components/LazyCliPanel', () => ({
   default: () => null,
+}))
+vi.mock('../../components/terminalSessions', () => ({
   disposeTerminalSession: vi.fn(),
   useDeleteTerminalSession: () => ({ mutate: vi.fn() }),
 }))

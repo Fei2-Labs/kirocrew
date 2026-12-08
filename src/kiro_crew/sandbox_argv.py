@@ -34,6 +34,8 @@ from kiro_crew.config.write_provenance import launcher_record as _published_file
 from kiro_crew.platform import current_context
 from kiro_crew.sandbox_aliases import (
     _app_declared_leaves,
+    _app_declared_readonly_leaves,
+    _establish_app_readonly_dirs,
     _referent_identity,
     _refuse_aliased_masked_leaves,
     _refuse_multilinked_credential_leaves,
@@ -44,21 +46,29 @@ from kiro_crew.sandbox_leaves import (
     _CREW_HOME_PREFIXES,
     _CREW_READONLY_LEAVES,
     _CREW_READONLY_TARGETS,
+    _CREW_SEALED_MASK_LEAVES,
     _CREW_UNREADABLE_MASK_LEAVES,
+    _MD_NOTEBOOK_RETIRED_STATE_LEAVES,
     _RELOCATED_CREW_HIDDEN_LEAVES,
+    _crew_home_entries,
 )
 from kiro_crew.sandbox_plan import scrub_prefixes as _agent_scrub_prefixes
 from kiro_crew.sandbox_seals import (
     SandboxCeilingUnsealable,
+    _materialize_kiro_mcp_registry,
+    _materialize_mate_ledger,
     _materialize_sealable_ceilings,
     _refuse_linked_models_leaf,
+    _resolved_kiro_mcp_registry_targets,
 )
 from kiro_crew.sandbox_staging import (
+    _materialize_declared_mask_dirs,
     _materialize_env_mask_target,
     _materialize_live_target_mask_target,
     _materialize_maskable_dirs,
     _materialize_md_notebook_mask_targets,
     _materialize_refresh_chains_mask_target,
+    _materialize_signing_key_mask_target,
     _md_notebook_degraded_mask_dirs,
     _member_records_move,
     _migrate_md_notebook_legacy_state,
@@ -82,6 +92,7 @@ from kiro_crew.sandbox_tiers import (
     _relocated_policy_cache_dirs,
     _resolved_install_root_targets,
     _resolved_kiro_agents_targets,
+    _resolved_mate_ledger_targets,
     _sandbox_policy,
     configured_readonly_layer,
 )
@@ -117,6 +128,9 @@ _SANDBOX_ARTIFACT_PREFIX = "kirocrew_sandbox_"
 #: same prefix.
 _LAUNCHER_SCRIPT_SUFFIX = ".py"
 _SEATBELT_PROFILE_SUFFIX = ".sb"
+#: The plan the Windows harness-mask launcher reads once, as it starts
+#: (``sandbox_windows.mask_argv``).
+_WINDOWS_MASK_PLAN_SUFFIX = ".json"
 _PI_GATE_ARTIFACT_PREFIX = "kirocrew_pi_gate_"
 # Named ONCE because two sweeps accept this family: the run dir still holds artifacts
 # written before they moved, and the gate dir holds the current ones. Two spellings could
@@ -126,7 +140,11 @@ _PI_GATE_ARTIFACT_PREFIX = "kirocrew_pi_gate_"
 # the sweep reclaims one a dead gateway left behind.
 _PI_GATE_ARTIFACT_SUFFIXES: tuple[str, ...] = (".sh", ".cmd", ".ts", ".tmp", ".json")
 _RUN_DIR_ARTIFACTS: dict[str, tuple[str, ...]] = {
-    _SANDBOX_ARTIFACT_PREFIX: (_SEATBELT_PROFILE_SUFFIX, _LAUNCHER_SCRIPT_SUFFIX),
+    _SANDBOX_ARTIFACT_PREFIX: (
+        _SEATBELT_PROFILE_SUFFIX,
+        _LAUNCHER_SCRIPT_SUFFIX,
+        _WINDOWS_MASK_PLAN_SUFFIX,
+    ),
     # The run sweep accepts pi artifacts as well as sandbox launchers.
     _PI_GATE_ARTIFACT_PREFIX: _PI_GATE_ARTIFACT_SUFFIXES,
 }
@@ -381,6 +399,7 @@ def _plan_cwd(request: sandbox_plan.SandboxRequest, host_paths: list[str]) -> st
         *request.extra_hidden_dirs,
         *request.extra_visible_dirs,
         *request.extra_private_dirs,
+        *request.extra_readonly_windows,
         *request.extra_expose_files,
         *host_paths,
     )
@@ -424,6 +443,20 @@ def _live_plan_host(request: sandbox_plan.SandboxRequest) -> sandbox_plan.PlanHo
     relocated_crew_hidden = tuple(
         _relocated_crew_targets((*_CREW_HIDDEN_LEAVES, *_RELOCATED_CREW_HIDDEN_LEAVES, *app_leaves))
     )
+    # The spellings of the data home a window is allocated under and a spawn writes
+    # through: both ``$HOME`` spellings and the relocated data home. The pod's remapped
+    # home (``pod_os_home`` below) re-anchors the same leaves and is masked, not sealed:
+    # a pod's data home is its ``KIROCREW_HOME``, the relocated spelling here, so no window
+    # or ``KIROCREW_SCRATCH`` is ever under the remapped one. Only the launcher seals a
+    # stand-in.
+    sealed_mask_dirs = (
+        (
+            *(os.path.join(home, rel) for rel in _crew_home_entries(_CREW_SEALED_MASK_LEAVES)),
+            *_relocated_crew_targets(_CREW_SEALED_MASK_LEAVES),
+        )
+        if namespace
+        else ()
+    )
     # The pod's remapped home, gated on ``KIROCREW_POD == "1"`` exactly as
     # ``config.paths`` gates the resolver, so a non-pod session's mask is unchanged.
     pod_os_home = (
@@ -434,8 +467,81 @@ def _live_plan_host(request: sandbox_plan.SandboxRequest) -> sandbox_plan.PlanHo
     voice_runtime_roots = tuple(_voice_runtime_sandbox_paths())
     voice_runtime_parents = tuple(_voice_runtime_parent_paths())
     voice_runtime_ancestor_guards = () if namespace else tuple(_voice_runtime_ancestor_guards())
-    relocated_crew_readonly = tuple(_relocated_crew_targets(_CREW_READONLY_LEAVES))
-    kiro_agents_targets = tuple(_resolved_kiro_agents_targets())
+    # The directories apps declare in ``agentReadOnlyDirs`` join the crew-home READONLY
+    # targets in every tier, spelled the same way, so each one is sealed, its parents are
+    # guarded against rename and it is re-anchored under a relocated data home exactly as
+    # a core READONLY leaf is. The one spawn that names a declared spelling exactly in
+    # ``extra_visible_dirs`` (its own app's backend, ``app_declared_readonly_targets``)
+    # gets that spelling unsealed; nothing else lifts one, and a declared spelling that a
+    # mask covers stays masked (the plan keeps a mask over a seal).
+    # Compared after folding a linked data-home spelling onto its canonical root, as the
+    # namespace plan folds the seals, so a lifted canonical spelling is not sealed again
+    # through its alias.
+    aliases = request.crew_home_aliases
+    lifted = frozenset(
+        sandbox_plan.fold_crew_home_alias(path, aliases) for path in request.extra_visible_dirs
+    )
+
+    def _sealed(path: str) -> bool:
+        return sandbox_plan.fold_crew_home_alias(path, aliases) not in lifted
+
+    app_readonly_leaves = tuple(
+        leaf for leaf in _app_declared_readonly_leaves() if leaf not in _CREW_READONLY_LEAVES
+    )
+    app_readonly = tuple(
+        entry
+        for entry in (
+            f"{prefix}/{leaf}" for prefix in _CREW_HOME_PREFIXES for leaf in app_readonly_leaves
+        )
+        if _sealed(os.path.join(home, entry))
+    )
+    relocated_crew_readonly = tuple(
+        (
+            *_relocated_crew_targets(_CREW_READONLY_LEAVES),
+            *(t for t in _relocated_crew_targets(app_readonly_leaves) if _sealed(t)),
+        )
+    )
+    # kiro-cli's own trusted files ride one host field: its agents tree, its user MCP
+    # registry and every installed app's ``app.json`` (it names the MCP servers that app
+    # brings, and only the gateway's own app install and update writes it), each sealed
+    # read-only with its parents guarded against rename. The spawn folder's project MCP
+    # files get their own field (``PlanHost.project_mcp_targets``).
+    # Call-time imports: kept off this module's names, which ``kiro_crew.sandbox`` forwards.
+    from kiro_crew.app_manifest_files import app_manifest_targets
+    from kiro_crew.project_mcp_files import project_mcp_targets
+
+    kiro_cli_targets = (
+        *_resolved_kiro_agents_targets(),
+        *_resolved_kiro_mcp_registry_targets(),
+        *app_manifest_targets(home),
+    )
+    kiro_agents_targets = tuple(dict.fromkeys(kiro_cli_targets))
+    project_targets = tuple(
+        t for t in project_mcp_targets(request.project_folder) if t not in kiro_cli_targets
+    )
+    # A project file's guards are only the entries that exist. A Seatbelt deny on an
+    # absent ``.kiro`` would stop the agent creating its project's ``.kiro`` folder.
+    # shortcut: on macOS a prepared folder moved in where none existed sidesteps the
+    # path rule on a file not created yet; the file-edit refusal still holds. Upgrade:
+    # seal the absent name inside the sandbox view (security.md, project MCP files).
+    # Call-time import, so the facade's census of this module's names is unchanged.
+    from kiro_crew.sandbox_git_control import resolved_git_control_layout
+
+    # The gateway checkouts' git control files are guarded the same way: sealed files
+    # in the person's own folder, whose parents no exception is checked against.
+    git_control = resolved_git_control_layout()
+    project_parents = tuple(
+        entry
+        for target in project_targets
+        for entry in (os.path.dirname(target), *_resolution_entries(target))
+        if os.path.lexists(entry)
+    ) + tuple(
+        entry
+        for name in git_control.names
+        for entry in (os.path.dirname(name), *_resolution_entries(name))
+        if os.path.lexists(entry)
+    )
+    mate_ledger_targets = tuple(_resolved_mate_ledger_targets())
     install_root_targets = tuple(_resolved_install_root_targets())
     # A renamed parent carries a seal away on both backends, so every entry resolving a
     # seal steps on is guarded, and so are the parents of its own spelling, which keep a
@@ -446,42 +552,138 @@ def _live_plan_host(request: sandbox_plan.SandboxRequest) -> sandbox_plan.PlanHo
         entry
         for target in (
             *voice_runtime_parents,
-            *kiro_agents_targets,
-            *(os.path.join(home, rel) for rel in _CREW_READONLY_TARGETS),
+            *kiro_cli_targets,
+            *mate_ledger_targets,
+            *(os.path.join(home, rel) for rel in (*_CREW_READONLY_TARGETS, *app_readonly)),
             *relocated_crew_readonly,
             *install_root_targets,
         )
         for entry in (os.path.dirname(os.path.normpath(target)), *_resolution_entries(target))
     )
-    # Seatbelt's masks are path rules, so renaming a parent of a declared leaf would carry
-    # the credential out from under its deny: every parent of every declared spelling is
-    # guarded against rename too. Only the directory entries; what is inside them stays
-    # writable. A namespace mask is a mount, which moves with a renamed parent. A leaf this
-    # spawn lifts (its own app's backend, the leaf's reader) leaves its parents unguarded
-    # here, so the backend can create, rotate and remove the folders it keeps them in.
-    app_mask_parents = (
-        ()
-        if namespace
-        else tuple(
-            os.path.dirname(os.path.normpath(target))
-            for target in (
-                *(
-                    os.path.join(home, f"{prefix}/{leaf}")
-                    for prefix in _CREW_HOME_PREFIXES
-                    for leaf in app_leaves
-                ),
-                *_relocated_crew_targets(app_leaves),
-            )
-            if not sandbox_plan.hidden_path_contains_visible_path(
-                target, request.extra_visible_dirs
-            )
-        )
+    # Renaming a parent of a hidden crew-home leaf carries the leaf out from under its mask:
+    # on Seatbelt the mask is a path rule, so the renamed tree is readable at once, and on
+    # Linux the mask is a mount that moves with the parent, so the NEXT spawn reads the leaf
+    # under the new name. So every parent of every hidden spelling, core or app-declared, is
+    # guarded against rename on both backends. Only the directory entries; what is inside
+    # them stays writable. A leaf this spawn lifts (its own app's backend, the leaf's
+    # reader) leaves its parents unguarded here, so the backend can create, rotate and
+    # remove the folders it keeps them in. A retired leaf, which nothing writes any more,
+    # guards its parents only while they exist: an absent folder holds no leaf to carry
+    # away, and a Seatbelt deny on the absent name would stop a sandboxed backend creating
+    # it (md-notebook's own home is ``workspace/md-notebook``).
+    hidden_leaves = (*_CREW_HIDDEN_LEAVES, *app_leaves)
+    hidden_targets = (
+        *(
+            (leaf, os.path.join(home, f"{prefix}/{leaf}"))
+            for prefix in _CREW_HOME_PREFIXES
+            for leaf in hidden_leaves
+        ),
+        *(
+            (leaf, target)
+            for leaf in (*hidden_leaves, *_RELOCATED_CREW_HIDDEN_LEAVES)
+            for target in _relocated_crew_targets((leaf,))
+        ),
+    )
+    hidden_leaf_parents = tuple(
+        parent
+        for leaf, target in hidden_targets
+        if not sandbox_plan.hidden_path_contains_visible_path(target, request.extra_visible_dirs)
+        for parent in (os.path.dirname(os.path.normpath(target)),)
+        if leaf not in _MD_NOTEBOOK_RETIRED_STATE_LEAVES or os.path.lexists(parent)
     )
     readonly_ancestor_guards = (
-        _renameable_ancestor_guards(seal_parents, uid)
+        _renameable_ancestor_guards((*seal_parents, *hidden_leaf_parents), uid)
         if namespace
-        else _literal_ancestor_guards((*seal_parents, *app_mask_parents))
+        else _literal_ancestor_guards((*seal_parents, *hidden_leaf_parents))
     )
+    # Their own field, so no operator exception, window or carve-out that holds the
+    # project is checked against them (``PlanHost.project_ancestor_guards``).
+    project_ancestor_guards = tuple(
+        guard
+        for guard in (
+            _renameable_ancestor_guards(project_parents, uid)
+            if namespace
+            else _literal_ancestor_guards(project_parents)
+        )
+        if guard not in readonly_ancestor_guards
+    )
+    # On the namespace backend, the folder of each app that declares a credential mask,
+    # ``apps/<app>``, is pinned AFTER every mask instead of with the other pins before
+    # them; the set of pinned folders stays the same. A keep-data uninstall, and an install
+    # over the data it kept, replace that folder from the gateway's namespace and rename
+    # ``data/`` into the new one (an update leaves the folder in place). A mount placed
+    # through a pin of the old folder stays on the old folder's mount, so a running
+    # session would read the restored credential plain. With the app folder unpinned
+    # while the rest are placed, ``data/``'s pin and the masks sit on the mount the rename
+    # keeps, and the app folder's pin, bound last, only adds one copy of them: one pin per
+    # app spelling, nothing pinned above another after the masks.
+    # shortcut: the replacement ``apps/<app>`` either one creates is not pinned in a
+    # session already running, so that session can rename it until its next spawn;
+    # closing that needs a layout change (one top-level credentials folder).
+    # Matched by the folder each guard resolves to, not by its spelling: a linked data
+    # home, or a seal walked through its link, reaches the same folder under another name.
+    # One spelling per folder: a second bind of the same folder would stack on the first
+    # and copy it, and either spelling's pin already refuses the rename.
+    app_dir_pins: dict[str, str] = {}
+    app_dir_ids: set[str] = set()
+
+    def _is_app_dir_pin(pin: str) -> bool:
+        # A link entry is pinned as itself (moving it retargets what resolves through
+        # it), so it stays with the pins placed first; only the directory moves.
+        return not os.path.islink(pin) and os.path.realpath(pin) in app_dir_ids
+
+    if namespace:
+        # A declared leaf is ``apps/<app>/data/<entry>`` (crew-relative, ``/``-separated
+        # by contract), read by its fixed components, so an app named ``data`` is found
+        # too; the move-aside spelling's folder is renamed, never replaced.
+        app_dirs = {
+            f"apps/{name}"
+            for name, _sep, rest in (
+                leaf.removeprefix("apps/").partition("/")
+                for leaf in app_leaves
+                if leaf.startswith("apps/")
+            )
+            if name and not name.startswith(".") and rest.startswith("data/")
+        }
+        app_dir_ids = {
+            os.path.realpath(target)
+            for target in (
+                *(
+                    os.path.join(home, f"{prefix}/{rel}")
+                    for prefix in _CREW_HOME_PREFIXES
+                    for rel in app_dirs
+                ),
+                *_relocated_crew_targets(tuple(sorted(app_dirs))),
+            )
+        }
+        after_masks = {g for g in readonly_ancestor_guards if _is_app_dir_pin(g)}
+        for guard in readonly_ancestor_guards:
+            if guard in after_masks:
+                app_dir_pins.setdefault(os.path.realpath(guard), guard)
+        readonly_ancestor_guards = tuple(
+            g for g in readonly_ancestor_guards if g not in after_masks
+        )
+    # A caller mask is guarded like a built-in hidden leaf on both backends: each directory
+    # above it that exists is guarded against rename (a missing one is skipped, see
+    # ``hidden_leaf_parents``); the namespace backend keeps only those this uid could rename.
+    caller_parents = tuple(
+        parent
+        for entry in request.extra_hidden_dirs
+        for parent in (os.path.dirname(os.path.abspath(entry)),)
+        if os.path.lexists(parent)
+    )
+    caller_ancestor_guards = (
+        _renameable_ancestor_guards(caller_parents, uid)
+        if namespace
+        else _literal_ancestor_guards(caller_parents)
+    )
+    # An app's folder is pinned AFTER the masks whichever list it came from (see above).
+    caller_after_masks = {g for g in caller_ancestor_guards if app_dir_ids and _is_app_dir_pin(g)}
+    for guard in caller_ancestor_guards:
+        if guard in caller_after_masks:
+            app_dir_pins.setdefault(os.path.realpath(guard), guard)
+    caller_ancestor_guards = tuple(g for g in caller_ancestor_guards if g not in caller_after_masks)
+
     carveout_probes = tuple(_carveout_probes(sandbox_plan.carveout_candidates(request)).values())
     operator_paths, operator_exceptions = configured_readonly_layer()
     operator_readonly_probes = _operator_layer_probes(operator_paths, keep_unprobeable=True)
@@ -508,6 +710,19 @@ def _live_plan_host(request: sandbox_plan.SandboxRequest) -> sandbox_plan.PlanHo
         if namespace
         else ()
     )
+    # A declaring app's folder among them is pinned after the masks too, for the reason
+    # above, whether or not the plan accepts the entry: one more pin costs one mount.
+    if app_dir_ids:
+        operator_app_dirs = tuple(
+            pin for _entry, pins in operator_parent_pins for pin in pins if _is_app_dir_pin(pin)
+        )
+        for pin in operator_app_dirs:
+            app_dir_pins.setdefault(os.path.realpath(pin), pin)
+        operator_parent_pins = tuple(
+            (entry, tuple(pin for pin in pins if pin not in operator_app_dirs))
+            for entry, pins in operator_parent_pins
+        )
+    mask_parent_pins = tuple(app_dir_pins.values())
     operator_exception_probes = _operator_layer_probes(operator_exceptions, keep_unprobeable=False)
     host_paths = [
         home,
@@ -520,17 +735,21 @@ def _live_plan_host(request: sandbox_plan.SandboxRequest) -> sandbox_plan.PlanHo
         *voice_runtime_parents,
         *voice_runtime_ancestor_guards,
         *kiro_agents_targets,
+        *project_targets,
+        *mate_ledger_targets,
         *install_root_targets,
         *readonly_ancestor_guards,
+        *project_ancestor_guards,
     ]
-    return sandbox_plan.PlanHost(
+    host = sandbox_plan.PlanHost(
         home=home,
         cwd=_plan_cwd(request, host_paths),
         tier_dirs=tier_dirs,
         cc_files=tuple(_CC_FILES),
         cc_expose_files=tuple(_CC_EXPOSE_FILES),
-        crew_readonly_targets=tuple(_CREW_READONLY_TARGETS),
+        crew_readonly_targets=(*_CREW_READONLY_TARGETS, *app_readonly),
         crew_hidden_dirs=(*_CREW_HIDDEN_DIRS, *app_hidden),
+        sealed_mask_dirs=sealed_mask_dirs,
         unreadable_mask_leaves=tuple(_CREW_UNREADABLE_MASK_LEAVES),
         sensitive_env_prefixes=tuple(_SENSITIVE_ENV_PREFIXES),
         agent_denied_env_keys=tuple(_AGENT_DENIED_ENV_KEYS),
@@ -546,8 +765,14 @@ def _live_plan_host(request: sandbox_plan.SandboxRequest) -> sandbox_plan.PlanHo
         voice_runtime_parents=voice_runtime_parents,
         voice_runtime_ancestor_guards=voice_runtime_ancestor_guards,
         kiro_agents_targets=kiro_agents_targets,
+        project_mcp_targets=project_targets,
+        mate_ledger_targets=mate_ledger_targets,
         install_root_targets=install_root_targets,
         readonly_ancestor_guards=readonly_ancestor_guards,
+        project_ancestor_guards=project_ancestor_guards,
+        caller_ancestor_guards=caller_ancestor_guards,
+        mask_parent_pins=mask_parent_pins,
+        git_control_readonly=git_control.readonly,
         carveout_probes=carveout_probes,
         operator_readonly_probes=operator_readonly_probes,
         operator_exception_probes=operator_exception_probes,
@@ -574,6 +799,21 @@ def _live_plan_host(request: sandbox_plan.SandboxRequest) -> sandbox_plan.PlanHo
             _runtime_dir_is_durable(sandbox_plan.user_runtime_root(uid)) if namespace else False
         ),
     )
+    # Call-time import, so the facade's census of this module's names is unchanged.
+    import dataclasses
+
+    caps = sandbox_plan.CAPABILITIES[request.backend]
+    sources = sandbox_plan._mask_sources(sandbox_plan._tier_dirs(request, host, caps), host)
+    return dataclasses.replace(
+        host,
+        mask_target_spellings=tuple(
+            dict.fromkeys(
+                resolved
+                for source in sources
+                if os.path.exists(source) and (resolved := os.path.realpath(source)) != source
+            )
+        ),
+    )
 
 
 def _spawn_plan(
@@ -589,6 +829,7 @@ def _spawn_plan(
     extra_visible_dirs: tuple[str, ...] = (),
     extra_private_dirs: tuple[str, ...] = (),
     extra_private_dir_ids: tuple[tuple[str, int, int], ...] = (),
+    extra_readonly_windows: tuple[str, ...] = (),
     extra_writable_dirs: tuple[str, ...] = (),
     extra_expose_files: tuple[str, ...] = (),
     fail_closed_file_masks: tuple[tuple[str, int, int], ...] = (),
@@ -597,6 +838,7 @@ def _spawn_plan(
     crew_home_aliases: tuple[tuple[str, str, int, int], ...] = (),
     published_file_record: tuple[str, str, tuple[str, ...]] | tuple[()] = (),
     exec_cwd: str = "",
+    project_folder: str = "",
 ) -> sandbox_plan.ConfinementPlan:
     """Plan one spawn for *backend* against this host, logging what the plan refused.
 
@@ -615,6 +857,7 @@ def _spawn_plan(
         extra_visible_dirs=tuple(extra_visible_dirs),
         extra_private_dirs=tuple(extra_private_dirs),
         extra_private_dir_ids=tuple(extra_private_dir_ids),
+        extra_readonly_windows=tuple(extra_readonly_windows),
         extra_writable_dirs=tuple(extra_writable_dirs),
         extra_expose_files=tuple(extra_expose_files),
         fail_closed_file_masks=tuple(fail_closed_file_masks),
@@ -623,6 +866,7 @@ def _spawn_plan(
         crew_home_aliases=tuple(crew_home_aliases),
         published_file_record=published_file_record,
         exec_cwd=exec_cwd,
+        project_folder=project_folder,
     )
     plan = sandbox_plan.plan_confinement(request, _live_plan_host(request))
     _log_refusals(plan.refusals)
@@ -641,6 +885,7 @@ def _build_launcher_script(
     extra_visible_dirs: tuple[str, ...] = (),
     extra_private_dirs: tuple[str, ...] = (),
     extra_private_dir_ids: tuple[tuple[str, int, int], ...] = (),
+    extra_readonly_windows: tuple[str, ...] = (),
     extra_writable_dirs: tuple[str, ...] = (),
     extra_expose_files: tuple[str, ...] = (),
     fail_closed_file_masks: tuple[tuple[str, int, int], ...] = (),
@@ -649,6 +894,7 @@ def _build_launcher_script(
     crew_home_aliases: tuple[tuple[str, str, int, int], ...] = (),
     published_file_record: tuple[str, str, tuple[str, ...]] | tuple[()] = (),
     exec_cwd: str = "",
+    project_folder: str = "",
 ) -> str:
     """The Linux namespace launcher program for one spawn, as Python source text.
 
@@ -670,6 +916,7 @@ def _build_launcher_script(
             extra_visible_dirs=extra_visible_dirs,
             extra_private_dirs=extra_private_dirs,
             extra_private_dir_ids=extra_private_dir_ids,
+            extra_readonly_windows=extra_readonly_windows,
             extra_writable_dirs=extra_writable_dirs,
             extra_expose_files=extra_expose_files,
             fail_closed_file_masks=fail_closed_file_masks,
@@ -678,6 +925,7 @@ def _build_launcher_script(
             crew_home_aliases=crew_home_aliases,
             published_file_record=published_file_record,
             exec_cwd=exec_cwd,
+            project_folder=project_folder,
         )
     )
 
@@ -689,8 +937,10 @@ def _build_seatbelt_profile(
     extra_hidden_dirs: tuple[str, ...] = (),
     extra_visible_dirs: tuple[str, ...] = (),
     extra_private_dirs: tuple[str, ...] = (),
+    extra_readonly_windows: tuple[str, ...] = (),
     extra_writable_dirs: tuple[str, ...] = (),
     extra_expose_files: tuple[str, ...] = (),
+    project_folder: str = "",
 ) -> str:
     """The macOS Seatbelt profile for one spawn, as ``sandbox-exec`` profile text.
 
@@ -705,8 +955,10 @@ def _build_seatbelt_profile(
             extra_hidden_dirs=extra_hidden_dirs,
             extra_visible_dirs=extra_visible_dirs,
             extra_private_dirs=extra_private_dirs,
+            extra_readonly_windows=extra_readonly_windows,
             extra_writable_dirs=extra_writable_dirs,
             extra_expose_files=extra_expose_files,
+            project_folder=project_folder,
         )
     )
 
@@ -724,9 +976,11 @@ def namespace_argv(
     extra_visible_dirs: tuple[str, ...] = (),
     extra_private_dirs: tuple[str, ...] = (),
     extra_private_dir_ids: tuple[tuple[str, int, int], ...] = (),
+    extra_readonly_windows: tuple[str, ...] = (),
     extra_writable_dirs: tuple[str, ...] = (),
     extra_expose_files: tuple[str, ...] = (),
     exec_cwd: str = "",
+    project_folder: str = "",
 ) -> list[str]:
     """Wrap *argv* via the Python namespace launcher.
 
@@ -749,13 +1003,22 @@ def namespace_argv(
     # with a keystone the seal could not cover.
     _required_targets: list[str] = []
     _materialize_sealable_ceilings(_required_targets)
+    # kiro-cli's MCP registry the same way, but best-effort: never a refusal.
+    _materialize_kiro_mcp_registry()
+    # The Bot-move ledger (a moved Bot's held limits) refuses like the ceilings.
+    _materialize_mate_ledger(_required_targets)
     # The mask loop has the same guard (``isdir``), so the on-demand hidden
     # directories get the same treatment for the same reason.
     _materialize_maskable_dirs(_required_targets)
     # The Notes move runs BEFORE the stubs below: it reads real state at the bare names
     # (and empties the legacy PAT in place), and the materialiser then plants the stub
     # the launcher masks at any bare name left absent. A failed move is logged, not raised.
+    # It also creates Notes' declared ``data/state/`` until its own move seals, so it runs
+    # before the declared directories are established, and every spawn names that one.
     _migrate_md_notebook_legacy_state()
+    # The same for the directories apps declare in ``credentialMasks``, under their own
+    # ``data/``: a directory the backend creates after this spawn would otherwise be in view.
+    _materialize_declared_mask_dirs(_required_targets)
     # The crewmate records' one-time move out of ``trust/`` runs here too, so it is
     # done before an agent of this build starts. Unlike the Notes move, one that did not
     # finish while old records remain REFUSES the spawn (``SandboxCeilingUnsealable``).
@@ -769,10 +1032,14 @@ def namespace_argv(
     # creatable from any sandbox simply because the data-home ROOT is writable there and
     # an absent name has no mask. Publishing the stub first makes the mask non-vacuous.
     _materialize_live_target_mask_target(_required_targets)
-    # The channel-credential file and the refresh-chain store have the same gap: an
-    # absent name gets no mask.
+    # The channel-credential file, the refresh-chain store and the signing key have the
+    # same gap: an absent name gets no mask.
     _materialize_env_mask_target(_required_targets)
     _materialize_refresh_chains_mask_target(_required_targets)
+    _materialize_signing_key_mask_target(_required_targets)
+    # The directories apps declare read-only to agents: a linked one refuses the spawn, and
+    # an absent one is created so its seal is never vacuous.
+    _establish_app_readonly_dirs(_required_targets)
     # CLEANUP BEFORE THE REFUSAL, and this order is a contract rather than a preference.
     # Both sweeps and the reconciliation remove names that are themselves hard links to a
     # masked credential leaf -- a pre-upgrade orphan is a link to the signing key by
@@ -881,6 +1148,7 @@ def namespace_argv(
         extra_visible_dirs=extra_visible_dirs,
         extra_private_dirs=extra_private_dirs,
         extra_private_dir_ids=extra_private_dir_ids,
+        extra_readonly_windows=extra_readonly_windows,
         extra_writable_dirs=extra_writable_dirs,
         extra_expose_files=extra_expose_files,
         required_mask_targets=tuple(_required_targets),
@@ -894,6 +1162,7 @@ def namespace_argv(
         # substitution rather than refused. See ``config.write_provenance``.
         published_file_record=_published_file_record(),
         exec_cwd=exec_cwd,
+        project_folder=project_folder,
     )
     run_dir = _ensure_run_dir()
     # Prefix and suffix from the module constants, not a second spelling of them: the
@@ -950,8 +1219,10 @@ def sandbox_exec_argv(
     extra_visible_dirs: tuple[str, ...] = (),
     extra_private_dirs: tuple[str, ...] = (),
     extra_private_dir_ids: tuple[tuple[str, int, int], ...] = (),
+    extra_readonly_windows: tuple[str, ...] = (),
     extra_writable_dirs: tuple[str, ...] = (),
     extra_expose_files: tuple[str, ...] = (),
+    project_folder: str = "",
 ) -> tuple[list[str], str | None]:
     """Wrap *argv* with ``sandbox-exec -f <profile>``.
 
@@ -987,6 +1258,9 @@ def sandbox_exec_argv(
     # AFTER the cleanup above, which is the ordering the namespace path also establishes: a
     # link the cleanup would have removed must not be what refuses.
     alias_masks = _refuse_multilinked_credential_leaves(masks_are_path_only=True)
+    # A Seatbelt seal is a path rule, so a declared read-only directory reached through a
+    # link is refused here too; an absent one needs no creating, the rule holds for it.
+    _establish_app_readonly_dirs()
 
     # A caller that pins a window to an inode is asking for a guarantee no path-rule
     # profile can make in full: the allow names a MUTABLE pathname, and a same-UID peer
@@ -1083,8 +1357,10 @@ def sandbox_exec_argv(
         extra_hidden_dirs=extra_hidden_dirs + tuple(m.path for m in alias_masks),
         extra_visible_dirs=extra_visible_dirs,
         extra_private_dirs=extra_private_dirs,
+        extra_readonly_windows=extra_readonly_windows,
         extra_writable_dirs=extra_writable_dirs,
         extra_expose_files=extra_expose_files,
+        project_folder=project_folder,
     )
     run_dir = _ensure_run_dir()
     # Constants, not a second spelling: the run-dir sweep reclaims this family by prefix

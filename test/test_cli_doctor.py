@@ -26,6 +26,9 @@ class TestManagedServicePolicyDoctor:
     def _no_loaded_unit_lag(self, _floor_monkeypatch):
         """The loaded-unit read asks the host's systemd; each test names its answer."""
         _floor_monkeypatch.setattr(cli_doctor.service_controller, "stale_unit_notes", lambda: [])
+        _floor_monkeypatch.setattr(
+            cli_doctor.service_controller, "restart_policy_notes", lambda: []
+        )
 
     def test_no_service_is_silent(self, monkeypatch, capsys):
         monkeypatch.setattr(
@@ -75,6 +78,20 @@ class TestManagedServicePolicyDoctor:
         cli_doctor._doctor_managed_service_policy(issues)
         assert f"unit:        ⚠️  {note}" in capsys.readouterr().out
         assert issues == ["managed service unit lags this build"]
+
+    def test_a_restart_policy_other_than_always_warns_without_an_issue(self, monkeypatch, capsys):
+        note = (
+            "kirocrew.service (system scope): the loaded unit has `Restart=on-failure`, "
+            "...: re-run `sudo kirocrew service install` to re-render it"
+        )
+        monkeypatch.setattr(
+            cli_doctor.service_controller, "installed_service_has_managed_marker", lambda: True
+        )
+        monkeypatch.setattr(cli_doctor.service_controller, "restart_policy_notes", lambda: [note])
+        issues: list[str] = []
+        cli_doctor._doctor_managed_service_policy(issues)
+        assert f"restart:     ⚠️  {note}" in capsys.readouterr().out
+        assert issues == []
 
 
 class TestFixHint:
@@ -194,7 +211,7 @@ class TestDataHome:
     ) -> None:
         # KIROCREW_HOME=~/.kirocrew makes the legacy dir the ACTIVE home, not
         # ignored debris — the doctor must not mislabel the home the process is
-        # actually using (GPT 5.6 MEDIUM).
+        # actually using.
         monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
         legacy = tmp_path / cli_doctor.LEGACY_CONFIG_DIR_NAME
         legacy.mkdir()
@@ -566,6 +583,20 @@ class TestUnresolvedMcpRefs:
         out = capsys.readouterr().out
         assert "codex has no mirror" in out
         assert "@kirocrew-core" in out
+
+    def test_pi_explains_which_sessions_get_spec_mcp_servers(self, monkeypatch, capsys):
+        self._arrange(monkeypatch, [("pi", ["@review"], False)])
+        cli_doctor._doctor_unresolved_mcp_refs()
+        out = " ".join(capsys.readouterr().out.split())
+        assert "pi needs a live session to check: '@review'" in out
+        assert (
+            "agent spec's own MCP servers directly only in crewmate DMs and crewmate worker "
+            "sessions on Pi" in out
+        )
+        assert "Other Pi sessions get only Kiro Crew's own core and cron servers" in out
+        assert "pooled broker stubs and Crew-owned Connections" in out
+        assert "A switched-off tool can withhold its entire server" in out
+        assert "Pi may load the same name from its own mcp.json" in out
 
     def test_the_no_mirror_verdict_claims_only_what_the_wire_proves(self, monkeypatch, capsys):
         """The static half hedges exactly as the runtime line does, on every backend.

@@ -5,11 +5,14 @@ On KAS, Crew reads a ``file://`` prompt itself and ships the text over the wire
 decides which file's contents reach the engine and the model. This module is the
 one answer to "may this resolved path be inlined", and it is the same answer for
 a relative path and an absolute one: a relative ``file://`` is anchored to the
-agents directory and resolved, symlinks included, before it is asked.
+agents directory and resolved, symlinks included, before it is asked. The one
+judgement made before resolution is the POSIX pseudo-filesystem spelling itself,
+because Windows reinterprets a drive-less ``/proc/...`` under the current drive.
 """
 
 from __future__ import annotations
 
+import posixpath
 from pathlib import Path
 
 from kiro_crew.security import is_sensitive_path
@@ -28,7 +31,8 @@ _PROMPT_ONLY_HOME_SECRETS = (".config/gh",)
 #: Data-home leaves the prompt read refuses, also outside ``is_sensitive_path``.
 #: The receipt-only HMAC key is ``apps.install_receipt._SECRET_FILE``; the
 #: per-token identity mappings are ``session_token_<sha256>.sig``
-#: (``session_token_sig._sig_path``). Both sit directly in the data home.
+#: (``session_token_sig._sig_path``). The receipt key sits directly in the data home;
+#: every file in the ``session-tokens`` directory under it is refused too.
 _PROMPT_ONLY_DATA_HOME_FILES = ("app_receipt_secret",)
 _SESSION_TOKEN_SIG_PREFIX = "session_token_"
 _SESSION_TOKEN_SIG_SUFFIX = ".sig"
@@ -36,6 +40,19 @@ _SESSION_TOKEN_SIG_SUFFIX = ".sig"
 
 def _under(posix: str, root: str) -> bool:
     return posix == root or posix.startswith(root + "/")
+
+
+def is_unsafe_prompt_ref(ref: str) -> bool:
+    """True when the original ``file://`` path text names a POSIX pseudo-filesystem.
+
+    The resolved-path check cannot make this judgement alone on Windows: a
+    drive-less ``/proc/self/environ`` is reinterpreted under the current drive
+    before it resolves. Judging the reference text lexically keeps that spelling
+    refused while ``posixpath.normpath`` leaves a path such as ``/proc/../x`` to
+    the resolved-path check, since kernel resolution leaves the pseudo-root.
+    """
+    normalized = posixpath.normpath(ref)
+    return any(_under(normalized, root) for root in _PSEUDO_FS_ROOTS)
 
 
 def _anchors(paths: list[Path]) -> set[str]:
@@ -64,8 +81,14 @@ def _data_homes() -> set[str]:
 
 
 def _is_data_home_secret(folded: str) -> bool:
+    from kiro_crew.session_token_sig import SESSION_TOKEN_DIR
+
     parent, _, name = folded.rpartition("/")
-    if parent not in _data_homes():
+    homes = _data_homes()
+    records_home, _, records_leaf = parent.rpartition("/")
+    if records_leaf == SESSION_TOKEN_DIR and records_home in homes:
+        return True
+    if parent not in homes:
         return False
     if name in _PROMPT_ONLY_DATA_HOME_FILES:
         return True

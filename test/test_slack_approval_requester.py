@@ -16,8 +16,10 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from cron_gateway_integration_helpers import _make_gw_for_llm, _make_llm_job, _run_llm_callback
 
+from kiro_crew.cron_service.fields import cancelled_wait_raises
 from kiro_crew.llm_helpers import LLMEvent
 from kiro_crew.slack.handler import _build_approval_blocks, _PendingApproval
+from kiro_crew.testing.synthetic_credentials import github_classic
 
 pytestmark = pytest.mark.usefixtures("healthy_host_memory")
 
@@ -124,7 +126,7 @@ async def test_a_job_name_cannot_inject_slack_markup_or_leak_a_secret() -> None:
     """A job name is user-authored: Slack would parse ``<!channel>`` as a mention,
     and a token pasted into a name must not be posted."""
     gw = _gateway()
-    token = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+    token = github_classic(seed=74)
 
     await _ask(gw, requester=f"cron job <!channel> {token} (j1)")
 
@@ -141,10 +143,12 @@ async def test_a_job_name_cannot_inject_slack_markup_or_leak_a_secret() -> None:
 @pytest.mark.asyncio
 async def test_a_key_split_by_slack_emphasis_is_still_redacted() -> None:
     """Slack renders ``*...*`` away, so a key a literal scan sees as split shows intact."""
-    gw = _gateway()
-    suffix = "Q7R8S9T0U1V2W3X4"
+    from kiro_crew.testing.synthetic_credentials import SAMPLE_SLACK_BOT_TOKEN
 
-    await _ask(gw, requester=f"cron job AKIA*{suffix}* (j1)")
+    gw = _gateway()
+    head, suffix = SAMPLE_SLACK_BOT_TOKEN[:5], SAMPLE_SLACK_BOT_TOKEN[5:]
+
+    await _ask(gw, requester=f"cron job {head}*{suffix}* (j1)")
 
     _channel, blocks, fallback, _thread = gw.slack.post_blocks.await_args.args
     for sink in (_texts(blocks)[-1], fallback, gw.slack.update_message.await_args.kwargs["text"]):
@@ -175,7 +179,10 @@ async def test_a_single_agent_cron_passes_its_name_id_and_agent() -> None:
     await _run_llm_callback(gw, job)
 
     gw._interactive_approval.assert_any_call(
-        "cron", requester="cron job de322632, agent doc-writer: backfill-weekly-doc"
+        "cron",
+        requester="cron job de322632, agent doc-writer: backfill-weekly-doc",
+        # A wait its deadline cancels raises, rather than answering as a refusal.
+        on_host_decision=cancelled_wait_raises,
     )
 
 
@@ -188,3 +195,5 @@ async def test_each_step_of_a_sequence_names_its_own_agent() -> None:
 
     requested = [c.kwargs.get("requester") for c in gw._interactive_approval.call_args_list]
     assert requested == ["cron job s1, agent seq-a: relay", "cron job s1, agent seq-b: relay"]
+    hosts = [c.kwargs.get("on_host_decision") for c in gw._interactive_approval.call_args_list]
+    assert hosts == [cancelled_wait_raises, cancelled_wait_raises]

@@ -7,6 +7,10 @@ import os
 import platform
 import re
 from collections.abc import Iterator
+from typing import TYPE_CHECKING, TypeAlias
+
+if TYPE_CHECKING:
+    from kiro_crew.option_marker_scan import MarkerRun
 
 # Positive-identity marker injected into the environment of every subprocess
 # tree KiroCrew spawns (the ACP provider, MCP probes, gateway pool backends).
@@ -209,8 +213,10 @@ def node_too_old_message(
         if platform.machine() == "x86_64":
             script = _glibc217_ensure_node_path()
             if script is not None:
+                from kiro_crew.shell_quoting import shell_quoted
+
                 action = (
-                    f"Run `bash {script}` to install the glibc-2.17 Node build "
+                    f"Run `bash {shell_quoted(script)}` to install the glibc-2.17 Node build "
                     "that runs here, or move to a newer base image "
                     "(Amazon Linux 2023, Ubuntu 22.04+)."
                 )
@@ -566,7 +572,7 @@ MARKER_STRUCTURE_CHARS: frozenset[str] = frozenset(
 #: Wait], details in CHANGELOG[1]``). ``], `` DOES continue the list, by the very
 #: rule that makes ``[OPTIONS: Alpha ], Bravo]`` legal, so no guard applied at the
 #: INTERNAL closer can tell them apart. What decides that shape is the terminator
-#: gate on the bare opener (see :data:`_MARKER_BARE_OPENER_GATE_LINE`), which
+#: gate on the bare opener (see :func:`_marker_labels_have_unmatched_opener`), which
 #: reaches it from the other end -- the ``[`` of ``CHANGELOG[1]`` is the opener
 #: whose partner would end the marker, so the line is declined and left whole.
 _MARKER_LABEL_CONTINUES = rf"(?=[ \t]*[|,]|{_MARKER_CLOSE_CLASS})"
@@ -655,7 +661,7 @@ _RAW_OPTIONS_RE_LINE = re.compile(
 
 # TRAILER (``re.DOTALL``, ``\Z`` anchor) — for the Discord/Telegram/WeCom
 # renderers, which match the marker only at the very END of the message and
-# allow it to span newlines (the body's negated class admits ``\n``). Trailing
+# admit ``\n`` in the body, though the matcher refuses labels holding a break. Trailing
 # ``\s*`` before ``\Z``. Same optional markdown-link close as LINE (same
 # ``[^\s()]`` inner class, disjoint from the trailing ``\s*``, so ReDoS-safe).
 # ``re.MULTILINE`` is there ONLY so the optional leading-wrapper group can anchor
@@ -755,6 +761,19 @@ def _line_marker_candidates(pattern: re.Pattern[str], text: str) -> Iterator[re.
         head = text.find("[OPTIONS:", end)
 
 
+if TYPE_CHECKING:
+    #: What a marker matcher yields: a pattern match, or a line's run of siblings.
+    MarkerMatch: TypeAlias = re.Match[str] | MarkerRun
+
+
+def _sibling_marker(text: str, start: int, end: int) -> re.Match[str] | None:
+    """``text[start:end]`` as a line marker whose labels balance, else ``None``."""
+    match = _RAW_OPTIONS_RE_LINE.fullmatch(text, start, end)
+    if match is None or _marker_labels_have_unmatched_opener(match.group("labels")):
+        return None
+    return match
+
+
 class _MarkerMatcher:
     """A candidate pattern plus the balance decision the pattern cannot make.
 
@@ -772,20 +791,60 @@ class _MarkerMatcher:
 
     @property
     def pattern(self) -> str:
-        """The candidate pattern's source, for the tests that pin its shape."""
+        """The candidate pattern's source."""
         return self._pattern.pattern
 
-    def finditer(self, text: str) -> Iterator[re.Match[str]]:
-        """Every candidate whose terminator is its own, in order."""
+    def finditer(self, text: str) -> Iterator[MarkerMatch]:
+        """Every marker whose terminator is its own, in order.
+
+        A line is accepted or refused whole. The pattern finds each line's final
+        candidate, and :func:`markers_before` decides the rest of that line: a
+        candidate inside an unclosed head is refused, and the sibling markers
+        before it are yielded with it as one :class:`MarkerRun`. Siblings join
+        only when the final marker offers a label, as the web parser's
+        ``findOptionMarkers`` does, so ``[OPTIONS: A] [OPTIONS:]`` keeps
+        ``[OPTIONS: A]`` as text instead of emptying the message.
+        """
+        # Imported here so a server that only lists its tools never loads the walk.
+        from kiro_crew.option_marker_scan import (
+            HEAD_CAP,
+            MarkerRun,
+            as_newlines,
+            crosses_line,
+            head_count,
+            markers_before,
+            option_labels,
+        )
+
+        source = text
+        text = as_newlines(source)
+        if head_count(text) > HEAD_CAP:
+            return
         if self._pattern is _RAW_OPTIONS_RE_LINE:
             candidates = _line_marker_candidates(self._pattern, text)
         else:
             candidates = self._pattern.finditer(text)
         for match in candidates:
-            if not _marker_labels_have_unmatched_opener(match.group("labels")):
+            labels = match.group("labels")
+            if crosses_line(labels) or _marker_labels_have_unmatched_opener(labels):
+                continue
+            before = markers_before(
+                text,
+                match.start(),
+                MARKER_OPENERS,
+                MARKER_CLOSERS,
+                lambda start, end: _sibling_marker(text, start, end),
+            )
+            if before is None:
+                continue
+            if before and option_labels(match.group("labels")):
+                yield MarkerRun(before[0], match, source)
+            elif text is not source:
+                yield MarkerRun(match, match, source)
+            else:
                 yield match
 
-    def search(self, text: str) -> re.Match[str] | None:
+    def search(self, text: str) -> MarkerMatch | None:
         """The first accepted marker, or ``None``.
 
         A refused candidate cannot hide an accepted one inside its span: the body
@@ -874,6 +933,9 @@ def _glued_marker_candidates(text: str) -> Iterator[tuple[re.Match[str], str]]:
     The candidate rules shared by the dashboard reflow and the channel relocation;
     see :func:`reflow_and_label_glued_option_marker` for why each rule exists.
     """
+    from kiro_crew.option_marker_scan import as_newlines
+
+    text = as_newlines(text)
     # One fence walker for the whole text, advanced to each candidate in turn.
     # Every candidate starts at a line start (``^`` under MULTILINE), so the slice
     # fed between two candidates always ends on a line boundary and the walker's
@@ -993,6 +1055,8 @@ def relocate_glued_tail_marker(text: str) -> str:
     """
     if "[OPTIONS:" not in text:
         return text
+    from kiro_crew.option_marker_scan import as_newlines
+
     last = None
     for last in _glued_marker_candidates(text):
         pass
@@ -1004,7 +1068,7 @@ def relocate_glued_tail_marker(text: str) -> str:
         return text
     moved = text[: m.start()] + remainder + "\n" + m.group(0) + rest
     # Moved prose that opens a fence (``~~~py``) would swallow the marker.
-    if _in_open_fence(moved, m.start() + len(remainder) + 1):
+    if _in_open_fence(as_newlines(moved), m.start() + len(remainder) + 1):
         return text
     return moved if OPTIONS_RE_TRAILER.search(moved) else text
 
@@ -1013,10 +1077,12 @@ def relocate_glued_tail_marker(text: str) -> str:
 #
 # Agent control tags ride in HTML comments, which the dashboard's markdown
 # pipeline renders as nothing (rehype-raw emits comment nodes the react
-# renderer skips). Three families exist in ``src/``:
+# renderer skips). Four families exist in ``src/``:
 #   * ``<!-- keep-visible -->``       — collapse-all exemption
 #   * ``<!-- deliver:<route> -->``    — heartbeat routing
 #   * ``<!-- plan_task_id:<id> -->``  — task-planner Apply-to-Tasks anchor
+#   * ``<!-- option-action:close=<label> -->`` — dashboard close-session chip,
+#     matched by string checks (``_is_string_tag_line``), not by these regexes
 #
 # ONE GRAMMAR, TAIL-ANCHORED + FENCE-GUARDED, case-insensitive, both
 # recognizers (this regex and ``website/src/app-sdk/protocol/
@@ -1194,6 +1260,68 @@ def _in_open_fence(text: str, idx: int) -> bool:
     return walk.inside
 
 
+_STRING_TAG_FAMILIES = frozenset({"option-action"})
+_STRING_TAG_OPENER = "option-action:"
+_STRING_TAG_MAX_LINES = 8
+
+
+def _is_string_tag_line(line: str) -> bool:
+    """Whether *line* (no newline) is a complete ``option-action`` tag line.
+
+    Same bounds as :data:`_CONTROL_TAG_BODY`: indent ≤3, ≤16 blanks before the
+    family name, ≤256 characters after its colon, no ``>``, trailing blanks
+    ≤16; the family name is compared case-insensitively.
+    """
+    lead = len(line) - len(line.lstrip(" \t"))
+    trail = len(line) - len(line.rstrip(" \t"))
+    if lead > 3 or trail > 16:
+        return False
+    s = line.strip(" \t")
+    if len(s) < 7 or not (s.startswith("<!--") and s.endswith("-->")):
+        return False
+    body = s[4:-3]
+    inner = body.lstrip()
+    if ">" in body or len(body) - len(inner) > 16:
+        return False
+    head, sep, rest = inner.partition(":")
+    return bool(sep) and head.lower() in _STRING_TAG_FAMILIES and len(rest) <= 256
+
+
+def _is_string_tag_partial(line: str) -> bool:
+    """Whether *line* (no newline) is a still-arriving ``option-action`` tag
+    line: ``<!--``, ≤16 blanks, then a prefix of ``option-action:`` or that
+    opener followed by a ``>``-free body of ≤258 characters."""
+    if len(line) - len(line.lstrip(" \t")) > 3:
+        return False
+    s = line.lstrip(" \t").lower()
+    if not s.startswith("<!--"):
+        return False
+    inner = s[4:].lstrip()
+    if not inner or len(s) - 4 - len(inner) > 16:
+        return False
+    if len(inner) <= len(_STRING_TAG_OPENER):
+        return _STRING_TAG_OPENER.startswith(inner)
+    return (
+        inner.startswith(_STRING_TAG_OPENER)
+        and len(inner) - len(_STRING_TAG_OPENER) <= 258
+        and ">" not in inner
+    )
+
+
+def _string_tag_line_start(text: str, *, at_end: bool) -> int | None:
+    """Where a complete ``option-action`` tag line ending *text* starts -- at
+    its leading newline, as a :data:`_TRAILING_CONTROL_LINES_RE` match does --
+    else None. *at_end* admits the message's own trailing whitespace after it.
+    """
+    end = len(text.rstrip()) if at_end else len(text)
+    if len(text) - end > 32:
+        return None
+    ls = text.rfind("\n", 0, end) + 1
+    if not _is_string_tag_line(text[ls:end]):
+        return None
+    return max(ls - 1, 0)
+
+
 def is_control_tag_tail(text: str) -> bool:
     """Whether *text*, read from a line-leading position, is so far NOTHING
     BUT a control-tag tail: complete recognized tag lines (stacked, with their
@@ -1206,16 +1334,21 @@ def is_control_tag_tail(text: str) -> bool:
     own start and at its last line break, so a call costs one linear pass
     over the span rather than a search from every position -- a hold is
     re-judged on every byte, and a search per byte is quadratic in the span.
+    Only a span the two grammars reject falls back to the full strip, for the
+    string-checked ``option-action`` family; callers bound the span they hold.
     """
     if _TRAILING_CONTROL_LINES_RE.fullmatch(text) is not None:
         return True
     nl = text.rfind("\n")
     if nl == -1:
-        return _PARTIAL_CONTROL_LINE_RE.fullmatch(text) is not None
-    return (
+        if _PARTIAL_CONTROL_LINE_RE.fullmatch(text) is not None:
+            return True
+    elif (
         _PARTIAL_CONTROL_LINE_RE.fullmatch(text, nl) is not None
         and _TRAILING_CONTROL_LINES_RE.fullmatch(text, 0, nl) is not None
-    )
+    ):
+        return True
+    return strip_control_comments(text, hide_partial=True) == ""
 
 
 def strip_control_comments(text: str, *, hide_partial: bool = False) -> str:
@@ -1248,10 +1381,25 @@ def strip_control_comments(text: str, *, hide_partial: bool = False) -> str:
         pm = _PARTIAL_CONTROL_LINE_RE.search(text)
         if pm is not None and not _in_open_fence(text, pm.start()):
             text = text[: pm.start()]
-    m = _TRAILING_CONTROL_LINES_RE.search(text)
-    if m is None or _in_open_fence(text, m.start()):
-        return text
-    return text[: m.start()]
+        else:
+            nl = text.rfind("\n")
+            cut = max(nl, 0)
+            if _is_string_tag_partial(text[nl + 1 :]) and not _in_open_fence(text, cut):
+                text = text[:cut]
+    at_end = True
+    for _ in range(_STRING_TAG_MAX_LINES + 1):
+        m = _TRAILING_CONTROL_LINES_RE.search(text)
+        if m is not None and not _in_open_fence(text, m.start()):
+            text = text[: m.start()]
+            at_end = False
+        start = _string_tag_line_start(text, at_end=at_end)
+        if start is None or _in_open_fence(text, start):
+            return text
+        text = text[:start]
+        if text.endswith("\n"):
+            return text
+        at_end = False
+    return text
 
 
 #: Prefix closures of the marker grammars, for
@@ -1302,6 +1450,10 @@ def _rightmost_unfinished_marker(text: str) -> int:
     diverging byte, so an adversarial buffer repeating failing sentinels
     walks linearly. Returns ``-1`` when no admissible occurrence exists.
     """
+    from kiro_crew.option_marker_scan import line_start
+
+    # An ``[OPTIONS`` tail that holds a line break can never close: labels never cross one.
+    last_line = line_start(text, len(text))
     last_close = text.rfind("]")
     cursors = []
     for sentinel, prefix_re in _MARKER_SENTINELS:
@@ -1317,7 +1469,7 @@ def _rightmost_unfinished_marker(text: str) -> int:
             # occurrence means the tail is not still-streaming -- and every
             # remaining occurrence sits further left of that closer too.
             break
-        if prefix_re.match(text, pos) is not None:
+        if (sentinel != "[OPTIONS" or pos >= last_line) and prefix_re.match(text, pos) is not None:
             return pos
         nxt = text.rfind(sentinel, 0, pos)
         if nxt != -1:
@@ -1341,8 +1493,10 @@ def _leading_wrapper_start(text: str, idx: int) -> int:
         run -= 1
     if run == idx:
         return idx
-    line_start = text.rfind("\n", 0, run) + 1
-    if text[line_start:run].strip(" \t") == "":
+    from kiro_crew.option_marker_scan import line_start
+
+    start = line_start(text, run)
+    if text[start:run].strip(" \t") == "":
         return run
     return idx
 
@@ -1436,9 +1590,13 @@ def md_link_destination(char_class: str) -> str:
     a CommonMark reader (an unbracketed destination admits no space) links only
     ``[AKIA](u)`` and shows ``AKIAREST`` joined. A ``](`` that opens no link, as in
     ``https://x/a](b)``, stays part of the URL. Wherever the unit matches, it closes
-    at the same ``)`` as the walker; otherwise it does not match. Only the destination
-    text can differ: the walker drops the backslash of an escaped non-parenthesis
-    character as it walks, and ``messaging.outbound_files._finish_destination`` then
+    at the same ``)`` as the walker; otherwise it does not match. The one exception is
+    an angle destination whose parentheses do not balance: the walker reads ``<...>``
+    as one token, as CommonMark does, and the unit has no angle form, so it counts
+    those parentheses and closes at another ``)``.
+    Only the destination text can differ: the walker drops the backslash of an
+    escaped non-parenthesis character as it walks, and
+    ``messaging.outbound_files._finish_destination`` then
     rewrites or rejects what it collected. Neither moves the end: the dropped
     backslash escapes no parenthesis, and the rewrite runs after the close is found.
     It is a regex rather than a call to the walker because four channel renderers
@@ -1505,10 +1663,18 @@ LEAKED_TOOL_CALL_NOTE = (
     "treating this step as done."
 )
 
+#: Told beside a completed run pinned to a model whose served model never resolved.
+#: Notice-only: the backend's model list can be stale, so the pin is not refused.
+UNVERIFIED_MODEL_NOTE = (
+    "has its served model unverified: it asked for a specific model, but the "
+    "backend never reported which model served it, so that model may not have run. "
+    "Do not read its output as that model's work without checking."
+)
+
 # Key under a completion message's ``meta`` where the gateway stamps the
 # structured header facts (outcome, tallies, chunk index, agent id) the
 # dashboard card reads. Mirrors ``META_KEY`` in
-# website/src/pages/chat/subagentCompletion.ts — the two are one wire contract.
+# the frontend's sub-agent completion parser — the two are one wire contract.
 # The card reads this meta, so rewording the header PROSE cannot break it; the
 # prose regexes serve only old scrollback.
 SUBAGENT_COMPLETION_META_KEY = "subagentCompletion"
@@ -1712,7 +1878,7 @@ BANNER = r"""
   | ' <| | '_/ _ \ | (__| '_/ -_) V  V /
   |_|\_\_|_| \___/  \___|_| \___|\_/\_/
 
-  👻 Your personal AI agent
+  Your personal AI agent
 """
 
 # Max length of an auto-nudge loop's ``banner`` -- the SHORT transcript row shown
@@ -1762,6 +1928,11 @@ DENY_CAUSE_BATCH_CASCADE = "batch_cascade"
 #: so the model re-issues the same call next step instead of looking for an
 #: alternative.
 DENY_CAUSE_BATCH_READ_WRITE = "batch_read_write"
+#: The batch guard refused a shell command on KAS while a file write announced
+#: before it in the same batch had not finished: KAS runs a batch's calls
+#: unordered, so the command could run before the file exists. Timing only, like
+#: ``DENY_CAUSE_BATCH_READ_WRITE``: the model runs the same command next step.
+DENY_CAUSE_BATCH_WRITE_RUN = "batch_write_run"
 DENY_CAUSE_APPROVAL_TIMEOUT = "approval_timeout"
 DENY_CAUSE_APPROVAL_NO_BUDGET = "approval_no_budget"
 DENY_CAUSE_APPROVAL_UNDELIVERABLE = "approval_undeliverable"
@@ -1786,11 +1957,21 @@ DENY_CAUSE_AUDIT_UNAVAILABLE = "audit_unavailable"
 #: call is refused the same way, so the notice says to use another tool rather
 #: than retry or rename (``DENY_CAUSE_INVALID_NAME`` is the model's own name).
 DENY_CAUSE_UNREADABLE_IDENTITY = "unreadable_identity"
+#: How much of an exit-2 hook's stderr becomes the block reason the model reads.
+#: A deny hook writes that reason for the model, often as a recovery instruction
+#: (what to do first, what to run instead), so the bound leaves room for a few
+#: sentences. The excerpt keeps the head, where the hook's author starts it.
+#: ``run_script_hook`` has already redacted the whole stream, so the cut cannot
+#: sever a secret.
+HOOK_DENY_REASON_MAX_CHARS = 2000
 #: The session handle refused a call whose tool_call frame its per-turn
 #: provenance caches could not retain (too many calls in flight, or an input
 #: over the payload bound), so kind, identity and target are unknown. Nothing
 #: judged the action: the notice says to reissue it alone or in smaller parts.
 DENY_CAUSE_PROVENANCE_UNRETAINED = "provenance_unretained"
+#: The session handle refused a request whose arguments contradict the ones cached
+#: for its reused toolCallId: the notice says to reissue it as a new call.
+DENY_CAUSE_REUSED_CALL_ID = "reused_call_id"
 
 #: Upper bound on the best-effort in-band deny notice steered into a running
 #: turn before a permission rejection goes back on the wire. Every deny site

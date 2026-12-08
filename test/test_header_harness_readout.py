@@ -2,15 +2,16 @@
 
 Two surfaces, one rule: a turn on a harness that bills its own vendor account
 draws nothing down on the operator's Kiro credit plan, so the credit readout must
-disappear AND the billed scrape that populates it must not run. The bug this
-pins: the only "hide the pill" signal used to be ``available: False``, which the
-gateway sets when kiro-cli is ABSENT FROM THE HOST — a host-presence test, not a
-harness test. With kiro-cli installed and a registry adapter selected, the pill
-kept rendering a Kiro balance nobody was spending.
+disappear AND the billed scrape that populates it must not run. The pinned
+hazard: ``available: False`` is a host-presence test, not a harness test — the
+gateway sets it when kiro-cli is ABSENT FROM THE HOST. With kiro-cli installed
+and a registry adapter selected, a pill gated on it alone renders a Kiro
+balance nobody is spending.
 """
 
 from __future__ import annotations
 
+import asyncio
 import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -181,11 +182,17 @@ class TestUsageEndpointGate:
         # not merely coexist with it.
         sessions_mod._usage_cache = {"credits_used": 117.0, "credits_plan": 10.0}
         sessions_mod._usage_cache_ts = time.time() - (sessions_mod._USAGE_REFRESH_SECS + 1)
+        request = self._request(backend)
+        # The GET schedules ``_fetch_usage_then_alert`` as a background task; patch
+        # that entry point and drain the task so "refreshed" is observed, not raced.
         with (
             patch.object(sessions_mod, "reject_if_kiro_unverified", AsyncMock(return_value=None)),
-            patch.object(sessions_mod, "_fetch_usage_bg", AsyncMock()) as fetch,
+            patch.object(sessions_mod, "_fetch_usage_then_alert", AsyncMock()) as fetch,
         ):
-            resp = await sessions_mod.api_sessions_usage(self._request(backend))
+            resp = await sessions_mod.api_sessions_usage(request)
+            pending = set(request.app["state"]._background_tasks)
+            if pending:
+                await asyncio.wait_for(asyncio.gather(*pending), timeout=30)
         return resp, fetch
 
     @pytest.mark.asyncio

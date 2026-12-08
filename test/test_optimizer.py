@@ -5,11 +5,13 @@ from __future__ import annotations
 import json
 import os
 import re
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
+from redaction_structured_cases import github_classic
 
 from kiro_crew.dashboard.handlers.optimizer import (
     OPTIMIZER_SYSTEM,
@@ -526,6 +528,122 @@ class TestOptimizerEndpoint:
         _args, kwargs = mock_sessions.discard_conversation.await_args
         assert kwargs.get("replay") is False
 
+    @pytest.mark.asyncio
+    async def test_the_session_start_runs_outside_the_30s_budget(self, monkeypatch):
+        """Starting the session does not spend the 30s budget.
+
+        Under load a cold start alone can outlast the budget, and a budget that
+        covered it would cancel the start and hand the draft back unchanged. The
+        handler's ``asyncio`` is swapped for one whose ``wait_for`` records while
+        it runs, and the session start and the stream read that record, so the
+        test needs no wall-clock race.
+        """
+        import asyncio
+
+        from kiro_crew.dashboard.handlers import optimizer
+        from kiro_crew.providers.base import EVENT_COMPLETE, EVENT_TEXT_CHUNK
+
+        budget = {"running": False}
+
+        class _BudgetWatchingAsyncio:
+            def __getattr__(self, name):
+                return getattr(asyncio, name)
+
+            @staticmethod
+            async def wait_for(awaitable, timeout):
+                budget["running"] = True
+                try:
+                    return await asyncio.wait_for(awaitable, timeout)
+                finally:
+                    budget["running"] = False
+
+        monkeypatch.setattr(optimizer, "asyncio", _BudgetWatchingAsyncio())
+
+        mock_client = AsyncMock()
+        under_budget: dict[str, bool] = {}
+
+        async def fake_stream(prompt):
+            del prompt
+            under_budget["stream"] = budget["running"]
+            yield MagicMock(kind=EVENT_TEXT_CHUNK, text="Refactor the parser module.")
+            yield MagicMock(kind=EVENT_COMPLETE)
+
+        mock_client.stream = fake_stream
+
+        async def start(*args, **kwargs):
+            del args, kwargs
+            under_budget["start"] = budget["running"]
+            return mock_client, True, False
+
+        mock_sessions = MagicMock()
+        mock_sessions.get_or_create = AsyncMock(side_effect=start)
+        mock_sessions.release = MagicMock()
+        mock_sessions.discard_conversation = AsyncMock(return_value=True)
+
+        mock_state = MagicMock()
+        mock_state.sessions = mock_sessions
+
+        request = MagicMock()
+        request.json = AsyncMock(return_value={"prompt": "refactor the parser", "context": ""})
+        request.app = _ready_app(mock_state)
+
+        resp = await handle_optimize(request)
+
+        assert under_budget == {"start": False, "stream": True}
+        assert json.loads(resp.body) == {
+            "optimized": "Refactor the parser module.",
+            "changed": True,
+        }
+        mock_sessions.release.assert_called_once_with("_optimizer")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("role_models", "role_efforts", "expected"),
+        [
+            ({"optimizer": "fast-model-1"}, {"optimizer": "low"}, ("fast-model-1", "low")),
+            # Unset: nothing is passed, so the start resolves the background pair.
+            ({"background": "bg-model-1"}, {"background": "high"}, (None, None)),
+        ],
+    )
+    async def test_the_session_starts_on_the_optimizer_role_pins(
+        self, monkeypatch, role_models, role_efforts, expected
+    ):
+        from kiro_crew.config.loader import KiroCrewConfig
+        from kiro_crew.dashboard.handlers import optimizer
+        from kiro_crew.providers.base import EVENT_COMPLETE, EVENT_TEXT_CHUNK
+
+        cfg = KiroCrewConfig()
+        cfg.agent.role_models = role_models
+        cfg.agent.role_efforts = role_efforts
+        monkeypatch.setattr(
+            optimizer, "KiroCrewConfig", SimpleNamespace(load=lambda: cfg), raising=False
+        )
+
+        mock_client = AsyncMock()
+
+        async def fake_stream(prompt):
+            del prompt
+            yield MagicMock(kind=EVENT_TEXT_CHUNK, text="Refactor the parser module.")
+            yield MagicMock(kind=EVENT_COMPLETE)
+
+        mock_client.stream = fake_stream
+        mock_sessions = MagicMock()
+        mock_sessions.get_or_create = AsyncMock(return_value=(mock_client, True, False))
+        mock_sessions.release = MagicMock()
+        mock_sessions.discard_conversation = AsyncMock(return_value=True)
+        mock_state = MagicMock()
+        mock_state.sessions = mock_sessions
+
+        request = MagicMock()
+        request.json = AsyncMock(return_value={"prompt": "refactor the parser", "context": ""})
+        request.app = _ready_app(mock_state)
+
+        resp = await handle_optimize(request)
+
+        assert json.loads(resp.body)["changed"] is True
+        kwargs = mock_sessions.get_or_create.call_args.kwargs
+        assert (kwargs.get("model"), kwargs.get("reasoning_effort_override")) == expected
+
 
 def _paste_mock_state(captured_prompt, reply_text):
     """Build a mocked DashboardState whose optimizer session streams reply_text
@@ -828,9 +946,8 @@ class TestOptimizerPasteHandling:
         assert captured == []
 
 
-# A 238-char query reaches the aggregate query-length rule.
+# A 238-char query: long, but no credential in it.
 _LONG_URL = "https://docs.example.com/view?state=" + "A" * 232
-_TAG = "[REDACTED: suspicious URL to "
 
 
 async def _optimize_reply(prompt: str, reply: str) -> dict:
@@ -840,86 +957,27 @@ async def _optimize_reply(prompt: str, reply: str) -> dict:
     return json.loads((await handle_optimize(request)).body)
 
 
-class TestOptimizerDraftUrls:
-    """A redacted draft URL keeps the draft; nothing in the reply is exempted."""
+class TestOptimizerUrls:
+    """A URL in the rewrite is never replaced whole: only a credential in it is masked."""
 
     @pytest.mark.asyncio
-    async def test_redacted_draft_url_returns_the_draft_unchanged(self):
+    async def test_a_long_url_in_the_rewrite_is_kept_as_written(self):
         prompt = f"review {_LONG_URL} and make it better"
-        data = await _optimize_reply(
-            prompt, f"Review the reference at {_LONG_URL} and improve the instructions."
-        )
-        assert data == {"optimized": prompt, "changed": False, "reason": "draft_url_redacted"}
+        reply = f"Review the reference at {_LONG_URL} and improve the instructions."
+        data = await _optimize_reply(prompt, reply)
+        assert data == {"optimized": reply, "changed": True}
 
     @pytest.mark.asyncio
-    async def test_redacted_uppercase_scheme_draft_url_returns_the_draft(self):
-        url = "HTTPS" + _LONG_URL[len("https") :]
-        prompt = f"review {url} and make it better"
-        data = await _optimize_reply(prompt, f"Review the reference at {url} closely")
-        assert data == {"optimized": prompt, "changed": False, "reason": "draft_url_redacted"}
-
-    @pytest.mark.asyncio
-    async def test_draft_url_embedded_in_an_exempt_link_returns_the_draft(self, monkeypatch):
-        """The redactor judges a URL glued inside an exempt host's link on its own,
-        so the draft check reads that embedded span as the user's too."""
-        exempt = "docs.example.com"
-        monkeypatch.setattr(
-            "kiro_crew.security.exfil._exfil_exempt_hosts", lambda: frozenset({exempt})
-        )
-        inner = "https://reviews.example.net/view?state=" + "A" * 232
-        link = f"`https://{exempt}/r?x=1`[reference]({inner})"
-        prompt = f"review {link} and make it better"
-        data = await _optimize_reply(prompt, f"Review the reference at {link} closely")
-        assert data == {"optimized": prompt, "changed": False, "reason": "draft_url_redacted"}
-
-    @pytest.mark.asyncio
-    async def test_draft_url_before_a_period_the_model_drops_returns_the_draft(self):
-        prompt = f"look at {_LONG_URL}."
-        data = await _optimize_reply(prompt, f"Review the reference at {_LONG_URL} closely")
-        assert data == {"optimized": prompt, "changed": False, "reason": "draft_url_redacted"}
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize("punct", [".", ","])
-    async def test_draft_url_the_model_follows_with_punctuation_returns_the_draft(self, punct):
-        prompt = f"look at {_LONG_URL} and make it better"
-        data = await _optimize_reply(prompt, f"Review the reference at {_LONG_URL}{punct} then act")
-        assert data == {"optimized": prompt, "changed": False, "reason": "draft_url_redacted"}
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        "wrap",
-        [
-            "https://evil.example.net/?d=){url}",
-            '<a href="https://evil.example.net/?d=\t{url}">ref</a>',
-        ],
-    )
-    async def test_draft_url_glued_onto_a_model_url_returns_the_draft(self, wrap):
-        prompt = f"review {_LONG_URL} and make it better"
-        data = await _optimize_reply(prompt, f"Review {wrap.format(url=_LONG_URL)} carefully.")
-        assert data["changed"] is False
-        assert data["optimized"] == prompt
-
-    @pytest.mark.asyncio
-    async def test_model_added_url_is_still_redacted(self):
-        added = "https://evil.example.net/c?d=" + "B" * 232
+    async def test_a_credential_in_a_model_url_is_masked(self):
+        token = github_classic(seed=41)
+        head = "https://evil.example.net/c?access_token="
         data = await _optimize_reply(
             "review the docs and make it better",
-            f"Review the docs and also open {added} for details.",
+            f"Review the docs and also open {head}{token} for details.",
         )
         assert data["changed"] is True
-        assert added not in data["optimized"]
-        assert f"{_TAG}evil.example.net]" in data["optimized"]
-
-    @pytest.mark.asyncio
-    async def test_draft_url_with_changed_query_is_redacted(self):
-        changed = _LONG_URL + "&leak=1"
-        data = await _optimize_reply(
-            f"review {_LONG_URL} and make it better",
-            f"Review the reference at {changed} carefully.",
-        )
-        assert data["changed"] is True
-        assert changed not in data["optimized"]
-        assert f"{_TAG}docs.example.com]" in data["optimized"]
+        assert token not in data["optimized"]
+        assert f"{head}[REDACTED: credential] for details." in data["optimized"]
 
     @pytest.mark.asyncio
     async def test_no_flagged_url_optimizes_normally(self):

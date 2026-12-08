@@ -2,7 +2,8 @@
 
 The advertised-model revalidation the picker reads, the live model switch, the
 reasoning-effort vocabulary, resolution, live push, rollback and clear, and the
-claude harness's per-session ``ultracode`` switch beside it.
+claude harness's per-session ``ultracode`` and ``fast`` (Fast mode) switches beside it,
+with its one-way Auto mode switch out of Claude's ``auto`` mode.
 
 Each function here whose first parameter is ``self`` is an ``AcpProvider`` method: the
 class binds it by name, so it reads and writes the session's own state on the instance,
@@ -20,16 +21,19 @@ import asyncio
 import functools
 import logging
 import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
+from kiro_crew.acp._dispatch import redact_text
 from kiro_crew.acp.client import (
     DEFAULT_MODEL,
     AcpClient,
     AcpError,
+    ClaudeAcpClient,
     _is_config_value_rejection,
     advertised_model_ids,
     catalog_row_would_drop,
 )
+from kiro_crew.acp.command_refused import AcpCommandRefused
 from kiro_crew.acp.launch_tuning import switch_launch_model, switch_launch_tuning
 from kiro_crew.acp.session_handle import (
     _READ_PATH_PROBE_DEADLINE_SECS,
@@ -49,8 +53,11 @@ from kiro_crew.acp_backends import POLICY_ID_BY_BACKEND
 from kiro_crew.agent_sdk.backends import (
     ACP_BACKENDS_DEFAULT_PSEUDO_MODEL,
     ACP_BACKENDS_EFFORT_AT_LAUNCH,
+    ACP_BACKENDS_FAST_MODE_CONFIG_OPTION,
     ACP_BACKENDS_ULTRACODE_CONFIG_OPTION,
+    FAST_MODE_CONFIG_OPTION_ID,
     ULTRACODE_CONFIG_OPTION_ID,
+    effort_refused_by_model,
     launch_effort_supported,
 )
 from kiro_crew.effort import EFFORT_LEVELS, model_supports_effort, resolve_effort_for_model
@@ -241,6 +248,34 @@ def accepts_effort_level(self: AcpProvider, level: str) -> bool:
     return effort_config_option_value(self._client.backend, level, advertised) in advertised
 
 
+def effort_left_unapplied(self: AcpProvider, stored: str) -> tuple[str, str] | None:
+    """``(stored, running)`` when this session does not offer *stored*, else ``None``.
+
+    Only a harness that advertises its own vocabulary can answer, because only
+    there :meth:`accepts_effort_level` can say False: a level with no spelling in
+    the session's option is hidden, never mapped onto a neighbour, so the session
+    runs another level while the slot keeps the pick for a model that offers it.
+
+    *running* is what the effort option's ``currentValue`` names, which is what
+    the harness reports it runs (pi clamps a level to the new model's ceiling
+    itself, ``test/fixtures/acp_frames/pi/effort-live.jsonl``). Without one it
+    is the level this session resolves, and ``""`` when neither names a level:
+    the model runs its own, which has no name here.
+    """
+    if not stored or self.accepts_effort_level(stored):
+        return None
+    advertised = self._advertised_effort_levels() or []
+    option_id = effort_config_option_id(self._client.backend)
+    current: object = None
+    for opt in self._client.acp_config_options:
+        if isinstance(opt, dict) and opt.get("id") == option_id:
+            current = opt.get("currentValue")
+            break
+    if isinstance(current, str) and current in advertised:
+        return stored, current
+    return stored, self._resolve_effort() or ""
+
+
 def _on_default_pseudo_model(provider: AcpProvider) -> bool:
     """True when a ``ACP_BACKENDS_DEFAULT_PSEUDO_MODEL`` session serves no concrete id.
 
@@ -306,19 +341,35 @@ def supports_effort(self: AcpProvider) -> bool:
     return model_supports_effort(self._effort_model)
 
 
-def ultracode_enabled(self: AcpProvider) -> bool | None:
-    """Whether the session's ``ultracode`` switch is on; ``None`` when it offers none.
+def _switch_option(
+    client: AcpClient, backends: frozenset[str], option_id: str
+) -> dict[str, Any] | None:
+    """The session's on/off switch *option_id*; ``None`` when it offers none.
 
-    Read live from ``configOptions``: the adapter advertises the switch only on a
-    model that supports it, so a model switch can add or drop it. Crew opts into no
-    boolean config options, so the adapter sends it as an ``on``/``off`` select.
+    Only a harness in *backends* has its option of that id read. Read live from
+    ``configOptions``: the adapter advertises each switch only on a model that supports
+    it, so a model switch can add or drop it. Crew opts into no boolean config options,
+    so the adapter sends it as an ``on``/``off`` select.
     """
-    if self._client.backend not in ACP_BACKENDS_ULTRACODE_CONFIG_OPTION:
+    if client.backend not in backends:
         return None
-    for opt in self._client.acp_config_options:
-        if isinstance(opt, dict) and opt.get("id") == ULTRACODE_CONFIG_OPTION_ID:
-            return opt.get("currentValue") == "on"
+    for opt in client.acp_config_options:
+        if isinstance(opt, dict) and opt.get("id") == option_id:
+            return opt
     return None
+
+
+def _switch_state(client: AcpClient, backends: frozenset[str], option_id: str) -> bool | None:
+    """Whether the session's on/off switch *option_id* is on; ``None`` when it offers none."""
+    opt = _switch_option(client, backends, option_id)
+    return None if opt is None else opt.get("currentValue") == "on"
+
+
+def ultracode_enabled(self: AcpProvider) -> bool | None:
+    """Whether the session's ``ultracode`` switch is on; ``None`` when it offers none."""
+    return _switch_state(
+        self._client, ACP_BACKENDS_ULTRACODE_CONFIG_OPTION, ULTRACODE_CONFIG_OPTION_ID
+    )
 
 
 async def set_ultracode(self: AcpProvider, enabled: bool) -> bool | None:
@@ -333,8 +384,117 @@ async def set_ultracode(self: AcpProvider, enabled: bool) -> bool | None:
     return self.ultracode_enabled()
 
 
-def _resolve_effort(self: AcpProvider) -> str | None:
+def fast_mode_enabled(self: AcpProvider) -> bool | None:
+    """Whether the session's ``fast`` switch (Fast mode) is on; ``None`` when it offers none."""
+    return _switch_state(
+        self._client, ACP_BACKENDS_FAST_MODE_CONFIG_OPTION, FAST_MODE_CONFIG_OPTION_ID
+    )
+
+
+#: The description claude-agent-acp gives its ``fast`` option while nothing blocks Fast
+#: mode (``session-fast-mode.js`` ``FAST_MODE_DESCRIPTION``). A blocked switch carries
+#: this text, `` — ``, and the reason.
+FAST_MODE_AVAILABLE_DESCRIPTION = "Faster responses on supported models"
+#: Bound on the reason ``selection-capabilities`` carries: it fills one hint row.
+FAST_MODE_UNAVAILABLE_MAX = 300
+#: A description longer than this is read as a reason with no words. Cutting it before
+#: the redactor runs could sever a credential into a fragment no pattern matches, and
+#: the redactor's scan grows with its input on a read the dashboard polls.
+_FAST_MODE_DESCRIPTION_READ_MAX = 4 * FAST_MODE_UNAVAILABLE_MAX
+#: What may sit between the available description and the reason.
+_FAST_MODE_REASON_SEPARATORS = " \t—–-:;,"
+
+
+def fast_mode_unavailable_reason(description: object) -> str | None:
+    """The reason a ``fast`` option's *description* gives for Fast mode being blocked.
+
+    ``None`` for the adapter's available description (a trailing period aside) and for
+    no description. Any other text is a reason: the part after the available
+    description when it starts with it, else the whole text, redacted, bounded to
+    :data:`FAST_MODE_UNAVAILABLE_MAX` and without a closing period; ``""`` when no
+    words are left or the text is over :data:`_FAST_MODE_DESCRIPTION_READ_MAX`. The
+    text is the adapter's, never Crew's: a caller shows it as data.
+    """
+    if not isinstance(description, str):
+        return None
+    text = description.strip()
+    if not text or text.rstrip(".") == FAST_MODE_AVAILABLE_DESCRIPTION:
+        return None
+    if len(text) > _FAST_MODE_DESCRIPTION_READ_MAX:
+        return ""
+    if text.startswith(FAST_MODE_AVAILABLE_DESCRIPTION):
+        text = text[len(FAST_MODE_AVAILABLE_DESCRIPTION) :].lstrip(_FAST_MODE_REASON_SEPARATORS)
+    return redact_text(text)[:FAST_MODE_UNAVAILABLE_MAX].strip().rstrip(".").rstrip()
+
+
+def fast_mode_unavailable(self: AcpProvider) -> str | None:
+    """Why the session's ``fast`` switch cannot be turned on, as the adapter words it.
+
+    ``None`` when the session offers no switch, the switch reads on, or nothing blocks
+    it. claude-agent-acp keeps advertising the switch on a model that supports Fast
+    mode even where the account or API provider cannot serve it (the free plan, a
+    third-party provider, an environment setting), and says so only by folding the
+    reason into the option's description while the switch reads off
+    (``session-fast-mode.js`` ``createFastModeConfigOption``):
+    :func:`fast_mode_unavailable_reason` reads it back out.
+    """
+    opt = _switch_option(
+        self._client, ACP_BACKENDS_FAST_MODE_CONFIG_OPTION, FAST_MODE_CONFIG_OPTION_ID
+    )
+    if opt is None or opt.get("currentValue") == "on":
+        return None
+    return fast_mode_unavailable_reason(opt.get("description"))
+
+
+async def set_fast_mode(self: AcpProvider, enabled: bool) -> bool | None:
+    """Write the ``fast`` switch and return what the session reads back.
+
+    ``None``, with nothing sent, when the session offers no switch. The reply's
+    ``configOptions`` replace the stored ones, so the read-back is the adapter's.
+    """
+    if self.fast_mode_enabled() is None:
+        return None
+    await self._client.set_config_option(FAST_MODE_CONFIG_OPTION_ID, "on" if enabled else "off")
+    return self.fast_mode_enabled()
+
+
+def auto_mode_enabled(self: AcpProvider) -> bool | None:
+    """The claude session's Auto mode switch: on, off, or not offered.
+
+    ``True`` while the session is confirmed in Claude's ``auto`` mode
+    (``ClaudeAcpClient.claude_auto_mode_confirmed``); ``False`` once the user turned it
+    off in this session, until the session starts again
+    (``ClaudeAcpClient.claude_auto_mode_turned_off``); ``None`` otherwise: another
+    harness, or a session never in ``auto``.
+    """
+    client = self._client
+    if not isinstance(client, ClaudeAcpClient):
+        return None
+    if client.claude_auto_mode_confirmed():
+        return True
+    return False if client.claude_auto_mode_turned_off() else None
+
+
+async def leave_auto_mode(self: AcpProvider) -> bool | None:
+    """Move a session in Claude's ``auto`` mode to ``default`` and read the switch back.
+
+    Answers :func:`auto_mode_enabled` read back: ``False`` once the move is answered,
+    and the same, with nothing sent, for a session the user already turned off;
+    ``None``, with nothing sent, for one never in ``auto``. Never asks for ``auto`` or
+    any other mode that approves calls on its own.
+    """
+    client = self._client
+    if isinstance(client, ClaudeAcpClient) and client.claude_auto_mode_confirmed():
+        await client.leave_claude_auto_mode()
+    return self.auto_mode_enabled()
+
+
+def _resolve_effort(self: AcpProvider, *, model: str = "") -> str | None:
     """Resolve effort for the current model via the shared priority chain.
+
+    *model* names the model to key on when it is not the client's yet: a start
+    that pushes effort before the session replaces the placeholder client
+    (``_apply_initial_effort``'s *client*) passes the model the session runs.
 
     Both the slot overrides and the workspace defaults key on the model id as
     RECORDED, which on an ``ACP_BACKENDS_MODEL_EFFORT_PAIR_IDS`` harness is the
@@ -359,7 +519,7 @@ def _resolve_effort(self: AcpProvider) -> str | None:
         # steps a level the model lacks down onto one it offers.
         levels = list(EFFORT_LEVELS) if self.supports_effort() else []
     return resolve_effort_for_model(
-        self._effort_model,
+        model or self._effort_model,
         slot_overrides=self._effort_per_model,
         defaults=self._effort_defaults,
         levels=levels,
@@ -369,9 +529,12 @@ def _resolve_effort(self: AcpProvider) -> str | None:
     )
 
 
-async def _set_effort_config_option(self: AcpProvider, level: str) -> None:
+async def _set_effort_config_option(self: AcpProvider, level: str, *, client: Any = None) -> None:
     """Push an effort level over ``session/set_config_option``, stepping down
     on reject.
+
+    *client* is the session to push to when it is not ``self._client`` yet (see
+    :func:`_apply_initial_effort`).
 
     Serves every member of ``ACP_BACKENDS_EFFORT_VIA_CONFIG_OPTION``.
 
@@ -392,8 +555,9 @@ async def _set_effort_config_option(self: AcpProvider, level: str) -> None:
     A session that advertises no effort option skips the push: the adapter would
     answer ``Unknown config option`` (-32603) and reset the session every turn.
     """
+    session = self._client if client is None else client
     effort_option = effort_config_option_id(self._client.backend)
-    if not self._client.supports_config_option(effort_option):
+    if not session.supports_config_option(effort_option):
         logger.debug("adapter exposes no %r config option; skipping effort push", effort_option)
         return
     advertised = self._advertised_effort_levels()
@@ -418,7 +582,7 @@ async def _set_effort_config_option(self: AcpProvider, level: str) -> None:
     try:
         start = EFFORT_LEVELS.index(target)
     except ValueError:
-        await self._client.set_config_option(effort_option, target)
+        await session.set_config_option(effort_option, target)
         return
     ladder = [lvl for lvl in reversed(EFFORT_LEVELS[: start + 1])]
     if advertised:
@@ -426,12 +590,12 @@ async def _set_effort_config_option(self: AcpProvider, level: str) -> None:
     last_exc: Exception | None = None
     for candidate in ladder:
         try:
-            await self._client.set_config_option(effort_option, candidate)
+            await session.set_config_option(effort_option, candidate)
             if candidate != target:
                 logger.info(
                     "CC effort %r unsupported by model %s — applied %r instead",
                     level,
-                    self._client._model,
+                    session._model,
                     candidate,
                 )
             return
@@ -459,7 +623,9 @@ async def change_effort(self: AcpProvider, level: str) -> bool:
     command for ``ACP_BACKENDS_KIRO_SLASH_COMMANDS``, ``session/set_config_option``
     for ``ACP_BACKENDS_EFFORT_VIA_CONFIG_OPTION``. Returns False when the current
     model does not support effort, or when this harness is in neither set and
-    so has no effort channel at all.
+    so has no effort channel at all. A session that advertises the option but
+    whose model refuses the write (``effort_refused_by_model``) raises
+    ``AcpCommandRefused`` after the stored level and overlay are rolled back.
     """
     model = self._effort_model
     if not self.supports_effort():
@@ -532,7 +698,7 @@ async def change_effort(self: AcpProvider, level: str) -> bool:
             await self._set_effort_config_option(level)
         else:
             await self._client.send_command("/effort", args={"level": level})
-    except Exception:
+    except Exception as exc:
         # Roll back to the prior state before propagating to the caller.
         if _prev is None:
             self._effort_per_model.pop(model, None)
@@ -564,6 +730,17 @@ async def change_effort(self: AcpProvider, level: str) -> bool:
                     model,
                     level,
                 )
+        if effort_refused_by_model(self._client.backend, exc):
+            # The session advertises the option but its current model takes no
+            # level. Rolled back above; raised as a command refusal, because a
+            # False return makes the dashboard store the level and reset, and the
+            # respawn would re-apply the level this rollback just undid.
+            logger.info(
+                "change_effort refused — model %s has no effort setting (backend=%s)",
+                model,
+                self._client.backend,
+            )
+            raise AcpCommandRefused(str(exc), code=getattr(exc, "code", None)) from exc
         logger.warning(
             "ACP effort live push failed (model=%s effort=%s) — rolled back", model, level
         )
@@ -739,6 +916,30 @@ async def clear_effort(self: AcpProvider, *, every_model: bool = False) -> bool 
     return False
 
 
+async def forget_effort(self: AcpProvider) -> bool:
+    """Drop every level this session stored, and its model's overlay entry, with no live push.
+
+    For a Default the dashboard records while a turn streams: :meth:`clear_effort`
+    would send its RPC under the prompt read loop, so this does only the part a
+    respawn reads. The running process keeps its level until it respawns; that
+    respawn, and a reset successor started from the shared file, then run the
+    default instead of the level the slot's earlier pick left there.
+
+    Returns False when the workspace overlay was busy: nothing changed, file or map.
+    """
+    model = self._effort_model
+    if (
+        self._client.backend in ACP_BACKENDS_EFFORT_OVERLAY
+        and model not in ("", DEFAULT_MODEL)
+        and not await asyncio.to_thread(_clear_cli_overlay_effort, self._client._work_dir, model)
+    ):
+        logger.warning("ACP effort NOT forgotten (model=%s): the workspace overlay was busy", model)
+        return False
+    self._effort_per_model.clear()
+    self._unbound_effort = ""
+    return True
+
+
 async def _clear_effort_live(
     provider: AcpProvider, model: str, cleared: str | None, *, every_model: bool
 ) -> bool:
@@ -849,8 +1050,13 @@ async def _clear_launch_effort(provider: AcpProvider, model: str) -> bool:
     return True
 
 
-async def _apply_initial_effort(self: AcpProvider) -> None:
+async def _apply_initial_effort(self: AcpProvider, *, client: Any = None) -> None:
     """Apply the resolved effort to a fresh session on the config-option channel.
+
+    *client* is the session handle a KAS start pushes to right after its model
+    write is answered, while ``self._client`` is still the placeholder the start
+    replaces (``kas_start_pin``); the level is then keyed on the model that
+    session runs. ``None`` pushes to ``self._client``, as every later push does.
 
     claude-agent-acp does NOT read ``CLAUDE_CODE_EFFORT_LEVEL`` from the
     environment — effort only takes hold via settings.json files or a live
@@ -867,22 +1073,46 @@ async def _apply_initial_effort(self: AcpProvider) -> None:
     """
     if not self.capabilities.effort_via_config_option:
         return
-    level = self._resolve_effort()
+    session = self._client if client is None else client
+    level = (
+        self._resolve_effort()
+        if client is None
+        else self._resolve_effort(model=client.served_model)
+    )
+    # Keyed on the model the level resolves for: the session's own on a KAS start.
+    stored = self._effort_per_model.get(
+        self._effort_model if client is None else (client.served_model or self._effort_model)
+    )
+    if stored and (not level or not self.accepts_effort_level(stored)):
+        # The slot keeps the level for a model that offers it (``reapply_live_effort``),
+        # so this start runs another one. Where the harness advertises its
+        # vocabulary, the dashboard reads which through ``effort_left_unapplied``.
+        logger.info(
+            "ACP stored effort not applied: backend=%s model=%s effort=%s runs=%s "
+            "(this model does not offer it)",
+            self._client.backend,
+            session._model,
+            stored,
+            level or "the model's own",
+        )
     if not level:
         return
     try:
-        await self._set_effort_config_option(level)
+        if client is None:
+            await self._set_effort_config_option(level)
+        else:
+            await self._set_effort_config_option(level, client=client)
         logger.info(
             "ACP initial effort applied: backend=%s model=%s effort=%s",
             self._client.backend,
-            self._client._model,
+            session._model,
             level,
         )
     except Exception:
         logger.warning(
             "ACP initial effort apply failed (backend=%s model=%s effort=%s)",
             self._client.backend,
-            self._client._model,
+            session._model,
             level,
             exc_info=True,
         )

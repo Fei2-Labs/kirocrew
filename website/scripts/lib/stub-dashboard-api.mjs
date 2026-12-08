@@ -196,6 +196,10 @@ export async function stubDashboardApi(page, opts = {}) {
     }
     if (path === '/api/chat/folders') return json(route, folders)
     if (path === '/api/chat/slots') return json(route, slots)
+    // The gateway answers `{ pins: [...] }`. The catch-all's `[]` left
+    // `res.pins` undefined, so the pins query never held data and every
+    // transcript row re-rendered on each page render, which no real install does.
+    if (path === '/api/chat/pins') return json(route, { pins: [] })
     if (path.startsWith('/api/instances')) return json(route, { instances: [], active: '' })
     if (path === '/api/status') {
       return json(route, { sessions: slots.length, crons: 0, lessons: 0, uptime: 120, version: '0.5.0' })
@@ -261,6 +265,26 @@ export async function stubDashboardApi(page, opts = {}) {
       console.log(`STUB: no fixture for ${path} — guessing ${objectish(path) ? '{}' : '[]'}`)
     }
     return json(route, objectish(path) ? {} : [])
+  })
+
+  // The Crew API (`/v1/...`). The roster reads the Owner route
+  // `/v1/crew/owner/bots` first, so it gets the `/api/members` body. Left
+  // unrouted, a path here reaches the static server's index.html fallback: the
+  // read fails to parse and retries, the failed read the note above describes.
+  // A `/v1/` path with no fixture is therefore answered 404, which the browser
+  // logs as a console error, so a harness that fails on those names the gap.
+  await page.route('**/v1/**', async route => {
+    const path = new URL(route.request().url()).pathname
+    if (!path.startsWith('/v1/')) return route.fallback()
+    if (extra && (await extra(path, route))) return
+    if (path === '/v1/crew/owner/bots') {
+      // A harness with its own roster answers `/api/members` in `extra`; the
+      // Owner route serves the same body, so that answer is this route's too.
+      if (extra && (await extra('/api/members', route))) return
+      return json(route, { members: [] })
+    }
+    console.log(`STUB: no fixture for ${path} — answering 404`)
+    return json(route, { error: { type: 'not_found_error', code: 'not_found', message: `no stub fixture for ${path}` } }, 404)
   })
 
   await page.addInitScript(([themeMode, keepStorage, entries]) => {

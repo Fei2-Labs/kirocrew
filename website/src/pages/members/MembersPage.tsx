@@ -68,7 +68,7 @@ import { skipToken, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useAppSelector } from '../../store'
 import CrewMonitoredAvatar from '../../components/crew/CrewMonitoredAvatar'
 import { avatarFrameIn } from '../../components/CrewAvatar'
-import { PROFILE_FACE_PX } from './CrewProfilePanel'
+import { PROFILE_FACE_PX, PROFILE_TABS } from './CrewProfilePanel'
 import { OverlayPortal } from '../../components/overlayRoot'
 import { useGuideOpenedSurface } from '../../guide/useGuideOpenedSurface'
 import { useGuideRevealScope } from '../../guide/GuideRevealScope'
@@ -86,7 +86,8 @@ import { FACE_FLIGHT_EASE, FACE_FLIGHT_SECS, MembersPageProfileCard, useMembersP
 import { MembersPageRosterColumn, useMembersPageRosterView } from './MembersPageRoster'
 import { MembersPageSidePanel, useMembersPageSidePanel } from './MembersPageSidePanel'
 import { MembersPageThreadColumn, useMembersPageThread, useMembersPageThreadView } from './MembersPageThread'
-import { wantsMateSessions } from '../../lib/crewMode'
+import { requestedMateProfileTab, wantsMateSessions } from '../../lib/crewMode'
+import { useViewerIsNotOwner } from '../../hooks/sharedCrew/useSharedCrew'
 import { MEMBER_PARAM, ROSTER_DRAWER_UNCOVERED_PX, type GoneNotice, type PostCreateFailure, type ProfileCardOpen } from './membersPageModel'
 import { useMembersPageCrewEditor } from './useMembersPageCrewEditor'
 import { useMembersPageDrawers, useMembersPageDrawerSwipes, useMembersPageTrackpadSwipe } from './useMembersPageDrawers'
@@ -420,6 +421,12 @@ export default function MembersPage() {
   // in flight NOW, not the one of the render that armed the callback.
   const followUpRef = useRef(followUp)
   followUpRef.current = followUp
+  // A team Crew teammate creates Bots as they start sessions, but Import from
+  // file stays the owner's (the server refuses anyone else): its change card
+  // writes rules, skills and schedules. A failed owner check holds it too (the
+  // roster says why), rather than offering a door the server may refuse.
+  const ownerCheck = useViewerIsNotOwner()
+  const importHeld = ownerCheck.notOwner || !!ownerCheck.error
   // The one reason every create door (header "+", both heroes) is held, or
   // `null` when creating is open. The failed-step record wins the wording:
   // it is the one with a retry the user can act on.
@@ -482,13 +489,22 @@ export default function MembersPage() {
   // Sessions. Declared after the card's own reset-on-switch effect, so it opens
   // once that member is active; the state is then cleared so a reload does not
   // reopen it.
+  // The opener may name the tab (the sidebar bot row menu asks for Profile).
+  // Opened through the same guard as the side panel's badge click: `openProfile`
+  // re-keys the card, so an unguarded re-open of an open card drops its
+  // unsaved schedule draft. An opener that already asked (the sidebar bot row
+  // menu, as navRow.tsx does) marks `leaveGranted`, and the answer stands.
   const openMateSessions = wantsMateSessions(location.state)
+  const requestedTab = requestedMateProfileTab(location.state)
+  const mateTab = PROFILE_TABS.find(tab => tab === requestedTab) ?? 'sessions'
+  const mateLeaveGranted = (location.state as { leaveGranted?: boolean } | null)?.leaveGranted === true
   const { openProfile } = profileCard
   useEffect(() => {
     if (!openMateSessions || !urlMember || activeName !== urlMember) return
-    openProfile('sessions')
     navigate({ pathname: location.pathname, search: location.search }, { replace: true, state: null })
-  }, [openMateSessions, urlMember, activeName, openProfile, navigate, location.pathname, location.search])
+    if (mateLeaveGranted || !schedAtStakeRef.current()) { openProfile(mateTab); return }
+    void schedGuardRef.current().then(ok => { if (ok) openProfile(mateTab) })
+  }, [openMateSessions, mateTab, mateLeaveGranted, urlMember, activeName, openProfile, navigate, location.pathname, location.search, schedAtStakeRef, schedGuardRef])
   const drawers = useMembersPageDrawers({
     teamsRead, layout, navigate, location, activeName, createOpen, navigationType, active,
   })
@@ -802,7 +818,7 @@ export default function MembersPage() {
                 style={{ opacity: rosterDrawerScrim, marginTop: vv.offsetTop, marginBottom: keyboardInset }}
                 // A drag's release lands here as a click: it must not run a
                 // second close over the settle.
-                onClick={() => { if (!rosterDrawerDragging) closeRosterDrawer() }}
+                onClick={() => { if (!rosterDrawerDragging.current) closeRosterDrawer() }}
               />
             )}
           </AnimatePresence>
@@ -845,7 +861,7 @@ export default function MembersPage() {
         navigation={navigation} teamView={teamView} activeName={activeName}
         scrollActiveRowIntoView={scrollActiveRowIntoView} gone={gone} createOpen={createOpen}
         openAdvanced={openAdvanced} openQuick={openQuick} postCreateError={postCreateError}
-        createHeld={createHeld} slotKeyOf={slotKeyOf}
+        createHeld={createHeld} importHeld={importHeld} ownerCheckFailed={!!ownerCheck.error} slotKeyOf={slotKeyOf}
         faceOnStageFor={thread.entranceFaceHidden && active ? active.name : ''}
       />)}
 
@@ -859,7 +875,7 @@ export default function MembersPage() {
         editingCrew={editingCrew} profile={profile} gone={gone} openCreate={openCreate}
         openAdvanced={openAdvanced} openQuick={openQuick} threadColumnRef={threadColumnRef}
         postCreateError={postCreateError} setPostCreateError={setPostCreateError}
-        postCreateDismissable={postCreateDismissable} createHeld={createHeld} threadOutcome={threadOutcome}
+        postCreateDismissable={postCreateDismissable} createHeld={createHeld} importHeld={importHeld} ownerCheckFailed={!!ownerCheck.error} threadOutcome={threadOutcome}
         slotsLoaded={slotsLoaded} active={active} leftCreateFailure={leftCreateFailure}
         setLeftCreateFailure={setLeftCreateFailure} retryPostCreate={retryPostCreate}
       />
@@ -913,6 +929,9 @@ export default function MembersPage() {
           slotsLoaded={slotsLoaded} active={active} activeSlug={activeSlug}
           activeMemberName={activeMemberName} onGoalsDraftChange={onGoalsDraftChange}
           onExportDraftChange={onExportDraftChange}
+          // The copy lands through the import card, so it is offered exactly
+          // where both Import from file doors are.
+          copyOpen={createHeld === null && !importHeld}
         />
         <MembersPageSidePanel
           layout={layout} profileCard={profileCard} drawers={drawers} rosterView={rosterView} thread={thread}
@@ -957,7 +976,9 @@ export default function MembersPage() {
           because the hook's own loading dialog lives inside the lazy chunk. When no
           edit is requested the fallback is null, so a closed dialog renders nothing. */}
       <Suspense fallback={editingCrew ? <CrewEditorChunkLoading /> : null}>
-        <CrewEditorModal ctl={crewEditor} />
+        {/* The editor's way to this bot's Profile card: close the editor, open
+            the card on its Profile tab. The editor's guard has asked by now. */}
+        <CrewEditorModal ctl={crewEditor} initialSection={crewEditing.crewLandingSection} onOpenProfile={() => { crewEditing.closeCrewEditor(); openProfile('profile') }} />
       </Suspense>
     </div>
     </RunInTerminalScope.Provider>

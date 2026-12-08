@@ -4,7 +4,7 @@
  * connected peer's federated session search, capabilities and live slots.
  */
 
-import type { InstanceVersions, RemoteCrewApprovalState, RemoteCrewCapabilities, RemoteUpdateJob } from '../../types'
+import type { InstanceBots, InstanceVersions, RemoteCrewApprovalState, RemoteCrewCapabilities, RemoteUpdateJob } from '../../types'
 import { toApiError } from '../apiError'
 import type { ClientTransport } from './transport'
 
@@ -14,6 +14,9 @@ export interface InstanceTunnelStatus {
   local_port?: number
   remote_port?: number
   error?: string
+  /** The gateway's name for the cause of `error`, when it has one; `error` is
+   *  then the raw detail (see `remoteCrewTunnelError.tsx`). */
+  error_code?: string
   connected_at?: number
   token_ttl_remaining?: number
   /** Seconds the CURRENT token was issued for -- what `token_ttl_remaining`
@@ -29,8 +32,10 @@ export interface InstanceTunnelStatus {
       | 'ok'
       | 'not_connected'
       | 'ssh_unreachable'
+      | 'ssh_client_missing'
       | 'ssm_unreachable'
       | 'ssm_target_missing'
+      | 'ssm_target_unresolved'
       | 'ssm_access_denied'
       | 'ssm_user_unknown'
       | 'remote_wrong_port'
@@ -84,6 +89,9 @@ export interface InstanceView {
   was_connected: boolean
   /** The owner turned this crew off: no tunnel is opened for it until enabled. */
   disabled?: boolean
+  /** The owner stopped this crew's EC2 instance from the panel: no tunnel is
+   *  opened for it until the panel's Start clears this. */
+  cloud_stopped?: boolean
   status: InstanceTunnelStatus
 }
 
@@ -156,9 +164,18 @@ export interface RelayCrewEntry {
   crewUrl: string
   /** The Crew's last lease renewal in epoch seconds, or null when the control plane gave none. */
   lastSeenAt?: number | null
+  /** A team Crew announced to this person that they have not opened or seen listed yet. */
+  unseen?: boolean
 }
 
-export function createInstancesEndpoints({ get, post, del, patch, j, jfetch: fetch, jInstancesDisabled, jRelayViewer, sessionKeyHeader: _sk }: ClientTransport) {
+/** The kind of Kiro account the crews list was read for, only when the gateway proved it
+ *  unchanged across the read. `startUrl` is the Identity Center portal. No e-mail. */
+export interface RelayViewerAccount {
+  accountType: string
+  startUrl?: string
+}
+
+export function createInstancesEndpoints({ get, post, del, patch, j, jfetch: fetch, jInstancesDisabled, jRelayViewer, jCrewPeerFolders, sessionKeyHeader: _sk }: ClientTransport) {
   const registryAndTransfer = {
     // Instances (multi-instance management) — owner-only, gated by instances.enabled.
     // listInstances throws ApiError(403) when the feature is disabled; callers
@@ -174,9 +191,16 @@ export function createInstancesEndpoints({ get, post, del, patch, j, jfetch: fet
     // endpoint's other 403s (a non-owner caller, a Slack-origin request) still
     // journal — they are real authorization failures and a reader needs them.
     listInstances: () => get('/api/instances').then(jInstancesDisabled) as Promise<{ active: boolean; instances: InstanceView[]; warm_set_cap: number; default_destination?: string; sso: SsoStatus }>,
-    // Remote Crews reachable through the Kiro relay. 404 `RELAY_VIEWER_OFF` while
-    // `tunnel.relay_viewer_enabled` is off; it throws but is not journaled.
-    relayViewerCrews: () => get('/api/relay-viewer/crews').then(jRelayViewer) as Promise<{ crews: RelayCrewEntry[] }>,
+    // Remote Crews reachable through the Kiro relay. Its routine refusals (signed out,
+    // remote access off, a build that keeps it off) throw but are not journaled.
+    // `offDomain`: how many listed Crews the dev relay domain setting alone left out.
+    relayViewerCrews: () => get('/api/relay-viewer/crews').then(jRelayViewer) as Promise<{ crews: RelayCrewEntry[]; account?: RelayViewerAccount; offDomain?: number }>,
+    // A browser tab's open: the gateway keeps the grant and answers only the tab's URL.
+    relayViewerBrowserOpen: (endpointId: string) =>
+      post('/api/relay-viewer/browser-open', { endpointId }).then(j) as Promise<{ url: string }>,
+    // Clears the dot of each named Crew; an ID the gateway does not hold is ignored.
+    relayViewerCrewsSeen: (endpointIds: string[]) =>
+      post('/api/relay-viewer/crews/seen', { endpointIds }).then(j) as Promise<{ ok: boolean }>,
     addInstance: (body: AddInstanceBody) => post('/api/instances', body).then(j) as Promise<InstanceView>,
     updateInstance: (id: string, body: Partial<AddInstanceBody>, opts?: { signal?: AbortSignal }) =>
       patch('/api/instances/' + encodeURIComponent(id), body, undefined, opts?.signal).then(j) as Promise<InstanceView>,
@@ -334,6 +358,11 @@ export function createInstancesEndpoints({ get, post, del, patch, j, jfetch: fet
      *  that has not turned remote crews on, so it is not journaled. */
     instancesVersions: () =>
       get('/api/instances/versions').then(jInstancesDisabled) as Promise<InstanceVersions>,
+    /** Every CONNECTED crew's bots in one read, for the Bots page's section of
+     *  bots on other crews. Read on the gateway through the same closed roster
+     *  read the crew window's header uses, never through the proxy. */
+    instancesBots: () =>
+      get('/api/instances/bots').then(jInstancesDisabled) as Promise<InstanceBots>,
 
     // A CONNECTED remote instance's LIVE sessions, read through an owner-only,
     // GET-only hub route. NOT the generic instance proxy, which this first used: the
@@ -357,6 +386,13 @@ export function createInstancesEndpoints({ get, post, del, patch, j, jfetch: fet
     // `api/stream`, and redacts every reply before it reaches the browser.
     crewPeerGet: (instanceId: string, path: string) =>
       get(crewPeerUrl(instanceId, path)).then(j),
+    // The sidebar's folder poll: a connected crew's folder tree, over the same
+    // wire as `crewPeerGet`. A crew that answers `proxy_peer_not_connected` is
+    // shown offline in its own group, not journaled as a dashboard-wide error
+    // (`jCrewPeerFolders`); every other refusal journals as `crewPeerGet`'s do.
+    // `unknown` on purpose: the hook validates the tree it renders.
+    crewPeerFolders: (instanceId: string): Promise<unknown> =>
+      get(crewPeerUrl(instanceId, 'api/chat/folders')).then(jCrewPeerFolders),
     crewPeerPost: (instanceId: string, path: string, body: object = {}) =>
       post(crewPeerUrl(instanceId, path), body).then(j),
   }

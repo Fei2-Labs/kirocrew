@@ -29,6 +29,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
+import { pressMouse } from './mousePress'
 
 type AnyFn = (...args: never[]) => unknown
 
@@ -558,15 +559,16 @@ describe('ChatPanel reply markdown', () => {
     expect(screen.queryByRole('button', { name: 'Preview' })).not.toBeInTheDocument()
   })
 
-  it('leaves a remote image for the browser to load', async () => {
+  it('holds a remote image behind a click, like the main chat', async () => {
     // `.svg` is outside the extension list the reply renderer lifts paths out
     // with, so this reference survives into the markdown image component — the
     // one place the local-vs-remote decision is actually made.
     history = [turn('assistant', '![banner](https://example.com/banner.svg)')]
     const { container } = await renderPanel()
-    await waitFor(() =>
-      expect(container.querySelector('img[src="https://example.com/banner.svg"]')).not.toBeNull(),
-    )
+    const load = await screen.findByRole('button', { name: /click to load/i })
+    expect(container.querySelector('img[src="https://example.com/banner.svg"]')).toBeNull()
+    await userEvent.click(load)
+    expect(container.querySelector('img[src="https://example.com/banner.svg"]')).not.toBeNull()
     // Nothing local about it, so the app-api reader is not involved.
     expect(readLocalImage).not.toHaveBeenCalled()
   })
@@ -767,7 +769,7 @@ describe('ChatPanel pointer feedback', () => {
     expect(send.style.transform).toBe('scale(0.88)')
     fireEvent.mouseUp(send)
     expect(send.style.transform).toBe('scale(1)')
-    fireEvent.mouseDown(send)
+    pressMouse(send)
     fireEvent.mouseLeave(send)
     // Releasing outside the button must not leave it stuck pressed.
     expect(send.style.transform).toBe('scale(1)')

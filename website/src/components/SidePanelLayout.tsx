@@ -6,6 +6,7 @@ import { NavBackBar } from './NavBackBar'
 import { useRegisterNavigationLeaveGuard, usePublishNavigationStake } from './NavigationLeaveGuard'
 import { hasSubSelection, deleteSubSelection, COARSE_TOUCH_TARGET, SUBNAV_PUSH_STATE, toPathSegment, parsePathSegments } from './subNavParams'
 import { useIsMobile } from '../hooks/useIsMobile'
+import { useRenderedLocationIsCurrent } from '../hooks/useRenderedLocationIsCurrent'
 import { useScrollEdgesY } from '../hooks/useScrollEdges'
 import { useVisualViewport } from '../hooks/useVisualViewport'
 import { useBottomTerminalOpen, useTerminalPosition } from '../hooks/useBottomTerminal'
@@ -21,9 +22,17 @@ export interface SidePanelTab {
   icon: React.ReactNode
   /** Background of a coloured rounded tile drawn behind `icon` (a `--tile-*`
    *  token), the way System Settings marks each section. Omitted: the bare icon
-   *  in `--muted`, as every other host of this layout renders it. */
+   *  in `--muted`, as every other host of this layout renders it. The tile
+   *  sizes a Lucide `svg` and a masked brand glyph (`BrandGlyph`'s `span`, whose
+   *  inline size it overrides) alike. */
   tile?: string
   description?: string
+  /** The pane draws its own visible header (Settings > Kiro account's centered
+   *  account header), so the layout's title row with `label`, `description`
+   *  and a `header`-docked `headerRight` is left out. The label stays as a
+   *  visually hidden heading, so a screen reader still meets the tab's title
+   *  first. */
+  ownHeader?: boolean
   /** Presence dot after the label (e.g. About while an update is available). */
   dot?: boolean
   /** The dot's accessible name; defaults to "update available". */
@@ -43,10 +52,9 @@ export interface SidePanelTab {
   /** Contain THIS tab's pane to the viewport instead of letting the page grow:
    *  the tab's own header stays put and the pane's `overflow-y-auto` children
    *  do the scrolling. Per-tab because a page can legitimately mix the two —
-   *  Settings is one long scrolling form on sixteen tabs and a two-column
-   *  archive with its own rail on one, and a page-wide switch would have to
-   *  break one of them. The page-level `fixedContent` prop still forces it for
-   *  every tab. */
+   *  long scrolling forms beside a two-column pane with its own rail — and a
+   *  page-wide switch would have to break one of them. The page-level
+   *  `fixedContent` prop still forces it for every tab. */
   fixedContent?: boolean
   /** THIS tab's pane hosts a SettingsSubNav, so a second-level selection param
    *  (?sub= or a legacy alias) means a deeper level is showing its own back
@@ -57,7 +65,7 @@ export interface SidePanelTab {
    *  chrome, and nothing on that page would flag it. */
   hostsSubNav?: boolean
   /** Query params holding THIS tab's own drill-in (Settings > Overview's
-   *  `?view=memory`). Every rail selection drops them, like a SubNav
+   *  `?view=usage`). Every rail selection drops them, like a SubNav
    *  selection, so a picked tab opens at its root. */
   drillInParams?: readonly string[]
 }
@@ -218,9 +226,10 @@ export default function SidePanelLayout({ title, tabs, defaultTab, rememberKey, 
   const [params, setParams] = useSearchParams()
   const location = useLocation()
   const navigate = useNavigate()
+  const renderedLocationIsCurrent = useRenderedLocationIsCurrent()
   const isMobile = useIsMobile()
   // "More below" cue under the desktop tab list. Settings has twenty rows, so
-  // on a laptop-height window the last few (Developer, Releases, About) sit
+  // on a laptop-height window the last few (Developer, About) sit
   // below the fold, and the overlay scrollbar stays hidden until hovered: the
   // list read as complete and a first-time user could not find Developer. The
   // cue says so while rows are hidden below, in its own strip outside every
@@ -475,9 +484,11 @@ export default function SidePanelLayout({ title, tabs, defaultTab, rememberKey, 
   // Deliberately a passive effect, NOT useLayoutEffect: react-router 7 drops
   // navigations fired from a layout effect during the initial mount (its ready
   // flag is set in a passive effect) — see the same note on SettingsPage's
-  // legacy tab remap.
+  // legacy tab remap. The write is skipped while a newer navigation is still
+  // pending, so it never replaces the entry that navigation created.
   React.useEffect(() => {
     if (isMobile || !rememberKey || rawTab || !tab || tab === first) return
+    if (!renderedLocationIsCurrent()) return
     if (basePath) {
       const seg = toPathSegment(tab)
       if (seg != null) navigate({ pathname: `${basePath}/${seg}`, search: location.search }, { replace: true })
@@ -488,7 +499,7 @@ export default function SidePanelLayout({ title, tabs, defaultTab, rememberKey, 
       next.set('tab', tab)
       return next
     }, { replace: true })
-  }, [isMobile, rememberKey, rawTab, tab, first, setParams, basePath, navigate, location.search])
+  }, [isMobile, rememberKey, rawTab, tab, first, setParams, basePath, navigate, location.search, renderedLocationIsCurrent])
 
   // Remember the tab that is effectively shown — in component state, so an
   // in-place param drop has something to fall back to, and in sessionStorage,
@@ -538,7 +549,7 @@ export default function SidePanelLayout({ title, tabs, defaultTab, rememberKey, 
                     onClick={() => setTab(t.key)}
                   >
                     {t.tile
-                      ? <span className="w-[30px] h-[30px] shrink-0 flex items-center justify-center rounded-[8px] text-[color:var(--tile-fg)] [&_svg]:w-4 [&_svg]:h-4" style={{ background: t.tile }}>{t.icon}</span>
+                      ? <span className="w-[30px] h-[30px] shrink-0 flex items-center justify-center rounded-[8px] text-[color:var(--tile-fg)] [&_svg]:w-4 [&_svg]:h-4 [&>span]:!w-4 [&>span]:!h-4" style={{ background: t.tile }}>{t.icon}</span>
                       : <span className="w-5 h-5 shrink-0 flex items-center justify-center text-muted">{t.icon}</span>}
                     <span className="flex-1 min-w-0 truncate">{t.label}</span>
                     {t.dot && <span className="w-2 h-2 bg-accent rounded-full shrink-0" role="status" aria-label={t.dotLabel ?? i18nT('components.sidePanelLayout.update_available')} />}
@@ -620,7 +631,10 @@ export default function SidePanelLayout({ title, tabs, defaultTab, rememberKey, 
                 </div>
               )}
               <button
-                className={`flex items-center gap-2.5 w-full px-2.5 py-2 rounded-md text-[13px] text-left font-medium cursor-pointer border-none transition-all ${
+                // `focus-visible:outline-offset-[-2px]` draws the focus ring inside the
+                // row: the list scrolls (`overflow-y-auto` clips the x axis too) and has
+                // no side padding, so a ring outside a full-width row loses its sides.
+                className={`flex items-center gap-2.5 w-full px-2.5 py-2 rounded-md text-[13px] text-left font-medium cursor-pointer border-none transition-all focus-visible:outline-offset-[-2px] ${
                   tab === t.key
                     ? 'bg-accent-subtle text-accent'
                     : 'bg-transparent text-muted hover:text-text hover:bg-bg-hover'
@@ -631,7 +645,7 @@ export default function SidePanelLayout({ title, tabs, defaultTab, rememberKey, 
                 onClick={() => setTab(t.key)}
               >
                 {t.tile
-                  ? <span className="w-5 h-5 shrink-0 flex items-center justify-center rounded-[5px] text-[color:var(--tile-fg)] [&_svg]:w-3 [&_svg]:h-3" style={{ background: t.tile }}>{t.icon}</span>
+                  ? <span className="w-5 h-5 shrink-0 flex items-center justify-center rounded-[5px] text-[color:var(--tile-fg)] [&_svg]:w-3 [&_svg]:h-3 [&>span]:!w-3 [&>span]:!h-3" style={{ background: t.tile }}>{t.icon}</span>
                   : <span className={`w-4 h-4 shrink-0 flex items-center justify-center ${tab === t.key ? 'text-accent' : 'text-muted'}`}>
                       {t.icon}
                     </span>}
@@ -655,9 +669,12 @@ export default function SidePanelLayout({ title, tabs, defaultTab, rememberKey, 
 
       <div className={`flex-1 min-w-0 min-h-0 flex flex-col ${fixed ? 'overflow-hidden' : 'overflow-y-auto'}`}>
         {isMobile && !subDrilled && <NavBackBar label={title} onBack={backToRoot} />}
-        {!subDrilled && <div data-testid={isMobile ? 'mobile-detail-header' : 'side-panel-header'} className={`flex items-end justify-between gap-4 shrink-0 ${isMobile ? 'px-4 pb-2' : 'px-6 pt-2 pb-3'}`}>
+        {!subDrilled && meta?.ownHeader && <h2 className="sr-only" data-testid="side-panel-header-hidden">{meta.label}</h2>}
+        {!subDrilled && !meta?.ownHeader && <div data-testid={isMobile ? 'mobile-detail-header' : 'side-panel-header'} className={`flex items-end justify-between gap-4 shrink-0 ${isMobile ? 'px-4 pb-2' : 'px-6 pt-2 pb-3'}`}>
           <div>
-            <div className="text-2xl font-bold tracking-tight text-text-strong">{meta?.label || ''}</div>
+            {/* A heading, so the tab's title is the page's first heading for a
+                screen reader rather than plain text above its cards. */}
+            <h2 className="text-2xl font-bold tracking-tight text-text-strong">{meta?.label || ''}</h2>
             {meta?.description && <div className="text-muted text-sm mt-1">{meta.description}</div>}
           </div>
           {/* Only the 'header' dock renders here. 'bottom-float' lives in the

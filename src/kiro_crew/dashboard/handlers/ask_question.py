@@ -170,7 +170,7 @@ def _deny_non_owner(request: web.Request, operation: str) -> web.Response | None
 #: The refusal a Crew Mode worker's ``ask_question`` gets: its conductor answers it.
 CREW_WORKER_ASK_CODE = "crew_worker_asks_conductor"
 CREW_WORKER_ASK_ERROR = (
-    "You are an Ultra Mode worker, so you do not ask the person directly: your "
+    "You are a conductor mode worker, so you do not ask the person directly: your "
     "conductor answers your questions. Call work_report with status 'question' "
     "(reason 'needs_human' when only the person can decide) and say what you need "
     "in the summary. Your conductor answers, or asks the person in its own chat, "
@@ -182,7 +182,7 @@ CREW_WORKER_ASK_ERROR = (
 #: the person), and learns why no answer comes yet: the question waits on the
 #: ledger, and the worker's own pane tells the person to reopen the conductor.
 CREW_WORKER_ASK_CLOSED_ERROR = (
-    "You are an Ultra Mode worker, so you do not ask the person directly. Your "
+    "You are a conductor mode worker, so you do not ask the person directly. Your "
     "conductor's tab is closed right now. Call work_report with status 'question' "
     "(reason 'needs_human' when only the person can decide) and say what you need "
     "in the summary; your conductor reads it when the person reopens it, and its "
@@ -345,7 +345,22 @@ async def api_ask_question(request: web.Request) -> web.Response:
         return web.json_response({"error": str(exc), "code": "duplicate_question_key"}, status=400)
     if answers is None:
         return web.json_response({"status": "timeout", "ask_id": ask_id})
+    _answer_reaches_turn(state, session_key)
     return web.json_response({"status": "answered", "ask_id": ask_id, "answers": answers})
+
+
+def _answer_reaches_turn(state: Any, session_key: str) -> None:
+    """Someone answered the turn's question card: those words now reach the turn.
+
+    The answer goes back to the model as tool output, so a linked turn a shared
+    Slack user opened now carries someone else's words too, and its approval cards
+    go back to the owner alone (``slack.turn_requester``).
+    """
+    from kiro_crew.slack.turn_requester import forget_turn_requester
+
+    slot = (getattr(state, "_slots", None) or {}).get(_slot_key_from_session(session_key))
+    if slot is not None:
+        forget_turn_requester(slot)
 
 
 def pending_question_cards(state: DashboardState, slot_key: str | None = None) -> list[dict]:
@@ -867,6 +882,8 @@ async def api_agent_ask_wait(request: web.Request) -> web.Response:
             {"error": "no such ask for this session", "code": "question_not_found"},
             status=404,
         )
+    if isinstance(outcome, dict) and outcome.get("status") == "answered":
+        _answer_reaches_turn(state, session_key)
     return web.json_response(outcome)
 
 

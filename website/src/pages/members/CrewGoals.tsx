@@ -1,18 +1,18 @@
 import { useContext, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import type { SendReceiptStatus } from '../../chat-core/transport/sendTurn'
-import { deliveryUnconfirmedCopy } from '../../chat-core/transport/receiptCopy'
 import { createPortal } from 'react-dom'
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from 'react-router-dom'
-import { AlarmClock, CalendarDays, CalendarRange, Check, ChevronLeft, ChevronRight, Clock, FileText, Flag, Goal, MessageCircle, Pencil, Plus, Sun, Trash2, Undo2, type LucideIcon } from 'lucide-react'
+import { Activity, AlarmClock, CalendarDays, CalendarRange, Check, ChevronLeft, ChevronRight, Clock, Coins, FileText, Flag, Goal, MessageCircle, Pencil, Plus, Sun, Trash2, Undo2, type LucideIcon } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
-import { api, type GoalKeyResult, type GoalSchedules, type MemberGoal, type MemberGoals } from '../../api/client'
+import { api, type GoalKeyResult, type GoalSchedules, type MemberGoal, type MemberGoals, type UsagePeriod } from '../../api/client'
 import { Btn, Input, Toggle } from '../../components/ui'
 import SimpleSelect from '../../components/SimpleSelect'
+import SegmentedControl from '../../components/SegmentedControl'
 import ErrorNotice from '../../components/ErrorNotice'
 import Modal from '../../components/Modal'
 import { MEMBER_GOALS_QUERY_PREFIX } from '../../api/membersQuery'
-import { fmtRelative, fmtUnit, fmtWeekday } from '../../i18n/format'
+import { fmtCredits, fmtCurrency, fmtNumber, fmtRelative, fmtUnit, fmtWeekday } from '../../i18n/format'
 import { cn } from '../../lib/utils'
 import { ProfilePagePushContext } from './CrewProfilePanel'
 
@@ -205,6 +205,102 @@ function CheckInTile({ icon: Icon, tone, label, status, on, testId }: { icon: Lu
   )
 }
 
+/** The credits the Bot's work used, as the gateway summed them from what was
+ *  metered. Never a zero for "nobody measured": that reads Not reported. */
+function SpendCard({ spend, name }: { spend: NonNullable<MemberGoals['spend']>; name: string }) {
+  const { t } = useTranslation()
+  const value = spend.status === 'pending' ? t('pages.membersPage.goals_spend_pending')
+    : spend.status === 'not_reported' ? t('pages.membersPage.goals_spend_not_reported')
+      : t(spend.partial ? 'pages.membersPage.goals_spend_at_least' : 'pages.membersPage.goals_spend_value', { credits: fmtCredits(spend.credits) })
+  return (
+    <Section title={t('pages.membersPage.goals_spend')} icon={Coins} tone="quiet" testId="crew-goals-spend">
+      <span className={cn('block text-[15px] font-semibold leading-snug tabular-nums', spend.status === 'reported' ? 'text-text' : 'text-muted')} data-testid="crew-goals-spend-value">{value}</span>
+      <span className="block mt-0.5 text-[12px] text-muted leading-snug">{t('pages.membersPage.goals_spend_hint', { name })}</span>
+    </Section>
+  )
+}
+
+/** The Usage section's periods; 7 days first shown (`usage_store.SPEND_WINDOW_DAYS`). */
+const USAGE_PERIODS: readonly UsagePeriod[] = [1, 7, 30]
+const DEFAULT_USAGE_PERIOD: UsagePeriod = 7
+const USAGE_PERIOD_LABEL = { 1: 'pages.membersPage.goals_usage_today', 7: 'pages.membersPage.goals_usage_7d', 30: 'pages.membersPage.goals_usage_30d' } as const
+
+export function useMemberUsage(slug: string, member: string, days: UsagePeriod) {
+  return useQuery({
+    queryKey: [...MEMBER_GOALS_QUERY_PREFIX, slug, member, 'usage', days] as const,
+    queryFn: () => api.memberGoals.usage(slug, member, days),
+    enabled: Boolean(slug && member),
+    // Read fresh on each open of the tab and each period change; the last
+    // answer is held as placeholder so the card stays up while the next one
+    // is read (it shows Still counting, not those figures).
+    staleTime: 0,
+    refetchOnMount: 'always',
+    placeholderData: keepPreviousData,
+  })
+}
+
+/** What the Bot's chat (heartbeat and check-ins included) and the sessions doing
+ *  its tasks used over a period, as the gateway summed them from the recorded
+ *  turns. A figure nothing measured reads Not reported, never 0; a sum that may
+ *  miss worker sessions reads At least. A failed read keeps the period control
+ *  over an error notice; while another period is read the card reads Still
+ *  counting, never the last period's figures. Hidden until the first answer,
+ *  and when an answer has no figures. */
+function UsageSection({ slug, member, name }: { slug: string; member: string; name: string }) {
+  const { t } = useTranslation()
+  const [days, setDays] = useState<UsagePeriod>(DEFAULT_USAGE_PERIOD)
+  // The control is on screen only once the card is, so after a pick the card
+  // stays up while that period is read, even with no earlier figures to hold.
+  const [picked, setPicked] = useState(false)
+  const q = useMemberUsage(slug, member, days)
+  const reading = q.isPlaceholderData || (q.isPending && picked)
+  const usage = q.isError || reading ? null : q.data?.usage
+  if (!usage && !q.isError && !reading) return null
+  const figure = (value: number | null, format: (v: number) => string) => {
+    if (value === null || usage?.status !== 'reported') return t('pages.membersPage.goals_spend_not_reported')
+    return usage.partial ? t('pages.membersPage.goals_usage_at_least', { value: format(value) }) : format(value)
+  }
+  const rows = usage?.status === 'reported' ? [
+    ['credits', t('pages.membersPage.goals_usage_credits'), figure(usage.credits, fmtCredits)],
+    ['cost', t('pages.membersPage.goals_usage_cost'), figure(usage.cost, v => fmtCurrency(v, 'USD', { maximumFractionDigits: 4 }))],
+    ['model-calls', t('pages.membersPage.goals_usage_model_calls'), figure(usage.model_calls, v => fmtNumber(v))],
+    ['input-tokens', t('pages.membersPage.goals_usage_input_tokens'), figure(usage.input_tokens, v => fmtNumber(v))],
+    ['output-tokens', t('pages.membersPage.goals_usage_output_tokens'), figure(usage.output_tokens, v => fmtNumber(v))],
+  ] as const : []
+  return (
+    <Section title={t('pages.membersPage.goals_usage')} icon={Activity} tone="quiet" testId="crew-goals-usage">
+      <div data-testid="crew-goals-usage-body" data-days={days} data-fetching={q.isFetching ? 'true' : 'false'}>
+        <div className="mb-3">
+          <SegmentedControl<string>
+            segments={USAGE_PERIODS.map(d => ({ key: String(d), label: t(USAGE_PERIOD_LABEL[d]) }))}
+            value={String(days)}
+            onChange={v => { setPicked(true); setDays(Number(v) as UsagePeriod) }}
+            ariaLabel={t('pages.membersPage.goals_usage_period')}
+            layoutId="crew-goals-usage-period"
+            collapse={false}
+            wrap="hug"
+          />
+        </div>
+        {q.isError ? (
+          <ErrorNotice message={t('pages.membersPage.goals_usage_load_failed')} askAgent testId="crew-goals-usage-error" />
+        ) : !usage || usage.status === 'pending' ? (
+          <span className="block text-[15px] font-semibold leading-snug text-muted" data-testid="crew-goals-usage-pending">{t('pages.membersPage.goals_spend_pending')}</span>
+        ) : (
+          <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 m-0" data-testid="crew-goals-usage-figures">
+            {rows.map(([key, label, value]) => (
+              <div key={key} className="contents" data-testid={`crew-goals-usage-${key}`}>
+                <dt className="text-[13px] text-muted">{label}</dt>
+                <dd className="m-0 text-[13px] font-semibold text-text tabular-nums text-right">{value}</dd>
+              </div>
+            ))}
+          </dl>
+        )}
+        <span className="block mt-2 text-[12px] text-muted leading-snug">{t('pages.membersPage.goals_usage_hint', { name })}</span>
+      </div>
+    </Section>
+  )
+}
+
 function Reports({ goals, limit }: { goals: MemberGoals; limit: number }) {
   const { t } = useTranslation()
   if (!goals.reports.length) return <p className="px-3.5 py-3 text-[13px] text-muted">{t('pages.membersPage.goals_reports_none')}</p>
@@ -232,9 +328,10 @@ const MONTH_DAYS = Array.from({ length: 28 }, (_, i) => i + 1)
 /** The heartbeat's intervals in minutes (`member_goals.HEARTBEAT_INTERVALS`). */
 export const HEARTBEAT_INTERVALS = [30, 60, 120, 240] as const
 
-/** The most wakes a heartbeat at *minutes* makes in a day, the bound the user consents
- *  to (`member_goals.wakes_per_day`). */
-export const wakesPerDay = (minutes: number) => Math.floor((24 * 60) / minutes)
+/** The most wakes a heartbeat at *minutes* makes in a day inside its active hours
+ *  (*from* up to *to*), the bound the user consents to; over the whole day, the
+ *  default, it is `member_goals.wakes_per_day`. */
+export const wakesPerDay = (minutes: number, from = 0, to = 24) => Math.ceil(((to - from) * 60) / minutes)
 
 /** "30 min" / "1 hr", in the active locale. */
 export const fmtInterval = (minutes: number) =>
@@ -294,7 +391,8 @@ export default function CrewGoalsPane({ slug, member, name, onSendToChat, onSent
   const busyRef = useRef(false)
   const save = useMutation({
     mutationFn: (fn: () => Promise<MemberGoals>) => fn(),
-    onSuccess: data => { qc.setQueryData(memberGoalsKey(slug, member), data) },
+    // A write answers without the spend line (only the GET reads it): keep the one shown.
+    onSuccess: data => { qc.setQueryData<MemberGoals>(memberGoalsKey(slug, member), prev => ({ ...data, spend: data.spend ?? prev?.spend })) },
     // A failed save keeps the draft and its original compare-and-set baseline.
     onError: () => { void qc.invalidateQueries({ queryKey: memberGoalsKey(slug, member) }) },
     onSettled: () => { busyRef.current = false },
@@ -334,6 +432,13 @@ export default function CrewGoalsPane({ slug, member, name, onSendToChat, onSent
     } else {
       setNewGoal(status === 'refused' ? 'failed' : 'unconfirmed')
     }
+  }
+  // An unconfirmed message may already be in the thread, so the button sends
+  // nothing more: it leaves the modal the way a delivered send does, and the
+  // user checks the conversation before trying again.
+  const openChat = () => {
+    setNewGoal('closed')
+    onSent?.()
   }
   // A successful write alone clears its draft. Serialize the writes so one
   // settled mutation cannot release the guard for another pending request.
@@ -594,7 +699,7 @@ export default function CrewGoalsPane({ slug, member, name, onSendToChat, onSent
       <div className="flex flex-col gap-4" data-testid="crew-goals-new-goal">
         {/* Nothing typed here can be lost, so the hand-off is on. */}
         {newGoal === 'failed' && <ErrorNotice message={t('pages.membersPage.goals_new_goal_failed')} askAgent testId="crew-goals-new-goal-error" />}
-        {newGoal === 'unconfirmed' && <ErrorNotice message={deliveryUnconfirmedCopy(true)} askAgent testId="crew-goals-new-goal-unconfirmed" />}
+        {newGoal === 'unconfirmed' && <ErrorNotice message={t('pages.membersPage.goals_new_goal_unconfirmed')} askAgent testId="crew-goals-new-goal-unconfirmed" />}
         <p className="m-0 text-[15px] leading-snug font-semibold text-text">{t('pages.membersPage.goals_new_goal_lead', { name })}</p>
         <ol className="m-0 p-0 list-none flex flex-col gap-3 text-[13.5px] leading-snug text-text">
           {newGoalSteps.map(step => (
@@ -607,13 +712,13 @@ export default function CrewGoalsPane({ slug, member, name, onSendToChat, onSent
         <Btn
           type="button"
           primary
-          disabled={!onSendToChat || newGoal === 'sending'}
-          onClick={() => { void tellInChat() }}
+          disabled={newGoal === 'sending' || (newGoal !== 'unconfirmed' && !onSendToChat)}
+          onClick={newGoal === 'unconfirmed' ? openChat : () => { void tellInChat() }}
           className="w-full h-11 justify-center gap-2 text-[14px] rounded-2xl"
-          data-testid="crew-goals-new-goal-send"
+          data-testid={newGoal === 'unconfirmed' ? 'crew-goals-new-goal-open-chat' : 'crew-goals-new-goal-send'}
         >
           <MessageCircle size={16} aria-hidden="true" />
-          {t('pages.membersPage.goals_new_goal_send', { name })}
+          {newGoal === 'unconfirmed' ? t('pages.membersPage.goals_new_goal_open_chat') : t('pages.membersPage.goals_new_goal_send', { name })}
         </Btn>
       </div>
     </Modal>
@@ -702,6 +807,10 @@ export default function CrewGoalsPane({ slug, member, name, onSendToChat, onSent
         </ul>
       </Section>
       {newGoalModal}
+
+      {goals.spend && <SpendCard spend={goals.spend} name={name} />}
+
+      <UsageSection slug={slug} member={member} name={name} />
 
       <Section
         flush

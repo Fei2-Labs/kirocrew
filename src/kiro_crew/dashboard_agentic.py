@@ -136,7 +136,8 @@ class Instance:
 #: Keyed by the STATE STRING, which is what lets this table live here rather than in
 #: :mod:`kiro_crew.dashboard_package`: the Model type travels from this module to that
 #: one, so a type import back would close a cycle. The two halves are pinned against
-#: each other by ``test_dashboard_package`` -- a state added there with no row here
+#: each other by ``test_every_state_the_reader_can_answer_with_has_a_refusal_beside_it``
+#: (``test/test_dynamic_dashboard.py``) -- a state added there with no row here
 #: would reach an agent as a bare "no package", which is the wrong instruction for two
 #: of the three.
 #:
@@ -1547,7 +1548,7 @@ def _member_slot(member: str, slug: str) -> str:
         return ""
 
 
-def turn_block(slug: str, member: str = "", *, slot: str = "") -> str:
+def turn_block(slug: str, member: str = "", *, page_tools: bool = True) -> str:
     """The ``[DASHBOARD]`` lines for a crewmate's turn, or ``""`` when it has none.
 
     A few lines on purpose: which page is in force, which fields are the crewmate's
@@ -1566,8 +1567,12 @@ def turn_block(slug: str, member: str = "", *, slot: str = "") -> str:
     crew panel off, because the fix is a tool call neither can make.
 
     With the ``dashboard_stale_fields`` preview on, the block also names each agentic
-    field that is out of date (:func:`stale_line`), read from the crewmate's DM slot,
-    or from *slot* for a root session's page, which has no crewmate.
+    field that is out of date (:func:`stale_line`), read from the crewmate's DM slot.
+
+    The fields/write line, the out-of-date line and the upkeep pointer are given only
+    to a session that can call the page tools (*page_tools* and the crew panel switch
+    on), because they are instructions to call ``dashboard_fields`` and
+    ``dashboard_write``. Any other session is told only which page is in force.
     TOTAL: a dashboard that cannot be read costs the turn this block, nothing else.
     """
     record, manifest = _read_page(slug)
@@ -1590,33 +1595,33 @@ def turn_block(slug: str, member: str = "", *, slot: str = "") -> str:
     from kiro_crew import dashboard_upkeep  # the upkeep module reads this one
 
     names = sorted(agentic_fields(manifest))
-    writes = ", ".join(names) if names else "none (every field is folded)"
+    fields = ", ".join(names) if names else "none (every field is folded)"
     shows = (
         f"the page you saved with dashboard_save (package version {manifest.version})"
         if manifest.id == _package_manifest_id()
         else f"template {manifest.id} v{manifest.version}"
     )
-    block = (
-        "[DASHBOARD]\n"
-        f"Your Dashboard tab shows {shows}.\n"
-        + f"Fields you write: {writes}. Call dashboard_fields for their shapes and "
-        "current values before dashboard_write."
-    )
-    if member and _crew_panel_on():
+    writes = page_tools and _crew_panel_on()
+    block = "[DASHBOARD]\n" + f"Your Dashboard tab shows {shows}."
+    if writes:
+        block += (
+            f"\nFields you write: {fields}. Call dashboard_fields for their shapes and "
+            "current values before dashboard_write."
+        )
+    if member and writes:
         # Only when the crewmate can act: with the crew panel off there is no
         # dashboard_save to call.
         unresolved = unresolved_line(manifest, _unresolved_fold_fields(slug, member, manifest))
         if unresolved:
             block += "\n" + unresolved
-    # The out-of-date line, preview on only. With the crew panel off a crewmate has
-    # no dashboard_write to call, so that silences it.
-    if names and stale_fields_enabled():
-        page_slot = slot or (_member_slot(member, slug) if member and _crew_panel_on() else "")
+    # The out-of-date line, preview on only, read from the crewmate's DM slot.
+    if writes and member and names and stale_fields_enabled():
+        page_slot = _member_slot(member, slug)
         stale = stale_notice(manifest, page_slot) if page_slot else ""
         if stale:
             block += "\n" + stale
     dashboard_upkeep.sync(slug, page=(record, manifest))
-    return block + ("\n" + dashboard_upkeep.pointer() if names else "")
+    return block + ("\n" + dashboard_upkeep.pointer() if writes and names else "")
 
 
 def unresolved_notice(slug: str, member: str) -> str:
@@ -1660,8 +1665,9 @@ def session_turn_block(slot_key: str) -> str:
 
     :func:`turn_block`, keyed by the session's own store key
     (``instance.session_instance_key``), so a session that has ADOPTED a page is told
-    which page its side panel Overview shows and which fields are its to write, the
-    same lines a crewmate gets for its Dashboard tab.
+    which page its side panel Overview shows. A root session has no page tools (no
+    ``kirocrew-panel``), so it gets no field-write line, out-of-date line or upkeep
+    pointer.
 
     Only an adopted page counts. A session that never adopted one reads the default
     page in force (``project-report``) and gets no block: that page is drawn without
@@ -1680,18 +1686,18 @@ def session_turn_block(slot_key: str) -> str:
     except Exception:
         logger.debug("no session dashboard block for %r", slot_key, exc_info=True)
         return ""
-    block = turn_block(key, slot=slot_key)
+    block = turn_block(key, page_tools=False)
     if block and _shows_board(key):
         # Said beside the page name, every turn: the prompt's rule alone was not
         # kept (a conductor still wrote its "Task board" into the reply). The goal
-        # line rides with it from the turn Ultra Mode turns on (a new chat or a
+        # line rides with it from the turn conductor mode turns on (a new chat or a
         # mid-chat switch), so the Overview it feeds is never empty or stale.
         block += "\n" + BOARD_IN_PANEL_LINE + "\n" + BOARD_GOAL_LINE
     return block
 
 
 #: The rule that keeps the board's Overview (the work-ledger goal) current. The same
-#: words are in the team-lead prompt and the team-lead / goal-conductor skills.
+#: words are in the conductor and team-lead prompts and the team-lead / goal-conductor skills.
 GOAL_FIRST_RULE: Final[str] = (
     "When the person gives a new goal or changes the scope, call `work_ledger_record` "
     "`action=goal` FIRST, before you dispatch or reply: `new_goal=true` for a new goal, "
@@ -1710,10 +1716,11 @@ BOARD_TEMPLATES: Final[frozenset[str]] = frozenset({"goal-board", "work-kanban"}
 
 #: The [DASHBOARD] line a root session on one of :data:`BOARD_TEMPLATES` gets.
 BOARD_IN_PANEL_LINE: Final[str] = (
-    "That page IS the task board, in the side panel. Do not redraw the board or a "
-    "per-task status list in your reply. Other pictures (a comparison, a flow, a "
-    "before/after, a cause chain) still get drawn as widgets, per Inline Widgets. "
-    "Give what needs the person, then one line on what changed and what is next."
+    "That page IS the task board, in the side panel. The person's tab for it may be "
+    "named Board, not Dashboard: call it the board in the side panel. Do not redraw "
+    "the board or a per-task status list in your reply. Other pictures (a comparison, "
+    "a flow, a before/after, a cause chain) still get drawn as widgets, per Inline "
+    "Widgets. Give what needs the person, then one line on what changed and what is next."
 )
 
 

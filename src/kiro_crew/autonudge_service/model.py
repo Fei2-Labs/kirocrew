@@ -144,6 +144,11 @@ CLAIM_UNSAVED_REASON = "claim_unsaved"
 INTERRUPTED_CYCLE_REASON = "interrupted_cycle"
 
 
+# Persisted reason for a loop ``_load`` held stopped because its stored row is not one
+# the gateway committed. Kept as evidence: the dashboard resumes it, a re-arm does not.
+UNVERIFIED_ROW_REASON = "unverified_row"
+
+
 def new_goal_token() -> str:
     """A fresh opaque identity for a goal write.
 
@@ -270,6 +275,17 @@ SENTINEL_DROPPED_REASON = "sentinel_dropped"
 # Persisted reason for a paused loop that recorded no reason of its own —
 # ``update(active=False)`` stores this default.
 MANUAL_STOP_REASON = "manual"
+
+
+#: The prefix of a stop an app recorded on its own loop (``app:<name>:<marker>``,
+#: ``AppNudges.update``). No host reason starts with it. The marker is the app's durable
+#: verdict on why the loop stopped, so a later stop of the already stopped loop keeps it.
+APP_STOP_MARKER_PREFIX = "app:"
+
+
+def is_app_stop_marker(value: object) -> bool:
+    """Whether a STORED stop reason is a marker an app recorded on its own loop."""
+    return isinstance(value, str) and value.startswith(APP_STOP_MARKER_PREFIX)
 
 
 #: Stops the SYSTEM imposed on a legacy loop, which a directive re-arm may
@@ -862,6 +878,24 @@ def unreadable_bound_field(loop: "NudgeLoop") -> str | None:
         if stored_bound(getattr(loop, name, 0)) is None:
             return name
     return None
+
+
+def terminal_wake_line(loop: "NudgeLoop") -> str:
+    """The news an owed final turn opens with, or ``""`` when no such turn is owed.
+
+    The watched subject ended, so this turn is the watch's last: the line says how
+    it ended and that the loop stops after it, so the agent reports instead of
+    waiting for a wake that will not come.
+    """
+    monitor = getattr(loop, "monitor", None)
+    pending = str(getattr(monitor, "terminal_pending", "") or "") if monitor else ""
+    if not pending:
+        return ""
+    note = str(getattr(monitor, "terminal_note", "") or "")
+    if not note:
+        ending = "merged" if pending == "success" else "closed without merging"
+        note = f"{getattr(monitor, 'target', '') or 'The watched subject'} {ending}."
+    return f"[monitor finished] {note} This is the last wake; the loop stops after this turn."
 
 
 def nudge_cycle_header(loop: "NudgeLoop", now: float | None = None) -> str:

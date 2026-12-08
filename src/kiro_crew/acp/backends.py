@@ -31,6 +31,7 @@ from enum import Enum
 from typing import Any
 
 from kiro_crew.acp.types import (
+    ACP_BACKEND_ANTIGRAVITY,
     ACP_BACKEND_CLAUDE,
     ACP_BACKEND_CODEX,
     ACP_BACKEND_COPILOT,
@@ -38,11 +39,12 @@ from kiro_crew.acp.types import (
     ACP_BACKEND_GOOSE,
     ACP_BACKEND_KAS,
     ACP_BACKEND_KIRO,
+    ACP_BACKEND_MIMOCODE,
     ACP_BACKEND_OPENCODE,
     ACP_BACKEND_PI,
     ACP_BACKEND_STRANDS,
-    ACP_BACKENDS_KIRO_CREDITS,
 )
+from kiro_crew.agent_sdk.backends import ACP_BACKENDS_KIRO_CREDITS
 
 
 class Dialect(str, Enum):
@@ -324,12 +326,11 @@ _CODEX = BackendDescriptor(
     permission_config_value="read-only",
     effort_config_id=EFFORT_CONFIG_ID_REASONING,
     capabilities={
-        # SUPPORTED at the 2026-09-21 sync: upstream graduated codex onto
-        # AcpRuntime unconditionally and MEASURED the two halves this rests on --
-        # session/close evicts, and a load restores from the sessionId alone (see
-        # ACP_BACKENDS_SESSION_SHARING in agent_sdk/backends.py for what was
-        # measured where). The descriptor follows the membership set rather than
-        # restating it, so the two cannot disagree.
+        # codex runs on AcpRuntime, which carries both halves sharing rests
+        # on: session/close evicts, and a load restores from the sessionId
+        # alone (see ACP_BACKENDS_SESSION_SHARING in agent_sdk/backends.py).
+        # The descriptor follows the membership set rather than restating it,
+        # so the two cannot disagree.
         CAP_SESSION_SHARING: Level.SUPPORTED,
         # codex-acp advertises a dedicated `reasoning_effort` config option;
         # Kiro Crew applies it live through session/set_config_option.
@@ -480,14 +481,12 @@ _KAS = BackendDescriptor(
     # one of these is a behaviour change and needs its own evidence, not a guess
     # about what a remote service probably supports.
     capabilities={
-        # Measured against ACP_BACKENDS_SESSION_SHARING, which excludes KAS.
-        # Taking the multiplexed AcpRuntime arm is NOT the same capability:
-        # `ACP_BACKENDS_ACP_RUNTIME` is a deliberate superset, since running on
-        # the shared runtime is necessary for session sharing but not sufficient
-        # — KAS is held out until keep-aware teardown lands. An earlier revision
-        # of this row read SUPPORTED because it measured the start arm instead of
-        # the advertised capability.
-        CAP_SESSION_SHARING: Level.UNAVAILABLE,
+        # Keep-aware teardown landed upstream: ``AcpSessionProvider.shutdown``
+        # destroys the handle inside ``keep_record_on_teardown`` and the close
+        # leaves the engine-side record a same-process or restarted load resumes
+        # from (measured by ``test_kas_subagent_sharing_real.py``), so KAS is a
+        # member of ``ACP_BACKENDS_SESSION_SHARING`` and this row agrees with it.
+        CAP_SESSION_SHARING: Level.SUPPORTED,
         # Wired: AcpRuntime.create_session / load_session send
         # ``_meta.kiro.customAgents`` from ``build_kas_custom_agents`` and
         # activate the injected mode via session/set_mode. DEGRADED because
@@ -594,9 +593,95 @@ _STRANDS = BackendDescriptor(
     },
 )
 
+_ANTIGRAVITY = BackendDescriptor(
+    id=ACP_BACKEND_ANTIGRAVITY,
+    label="Google Antigravity",
+    experimental=True,
+    dialect=Dialect.SPEC,
+    # ``default`` mode carries a per-tool permission flow (verified on release
+    # 1.4.4) but ``auto_edit``/``yolo`` suppress it, and reads ran without
+    # asking even in ``default`` — no routing guarantee is established here.
+    routing=Routing.UNVERIFIED,
+    # No sign-in subcommand exists: the runtime itself opens Google sign-in in
+    # the browser on the first chat (agent_sdk/host_auth.py, verified on 1.4.4),
+    # so the vendor binary is the honest answer to "what do I run".
+    signin_command="agy_acp_server",
+    install_command="",
+    registry_id="",
+    credential_leaves=(
+        ".gemini/antigravity-acp/acp_token.json",
+        ".gemini/antigravity-acp/acp_business_token.json",
+    ),
+    # The binary Crew launches is ``agy_acp_server`` (``.par`` on POSIX,
+    # ``.exe`` on Windows — acp/harness/antigravity.py and
+    # ACP_BACKEND_PROCESS_NAMES share this stem). No process is ever named
+    # "antigravity": that spelling is the product, whose desktop IDE is NOT
+    # Crew's child, and a substring marker on it would recognise the IDE as a
+    # managed agent.
+    process_markers=("agy_acp_server",),
+    permission_config_id="",
+    permission_config_value="",
+    capabilities={
+        CAP_SESSION_SHARING: Level.UNAVAILABLE,
+        CAP_REASONING_EFFORT: Level.UNVERIFIED,
+        CAP_TOOL_SEARCH: Level.UNAVAILABLE,
+        CAP_AGENT_PROFILES: Level.UNVERIFIED,
+        CAP_SLASH_COMMANDS: Level.UNVERIFIED,
+        CAP_TURN_USAGE: Level.UNVERIFIED,
+        CAP_BILLING: Level.UNAVAILABLE,
+        CAP_NATIVE_RESUME: Level.UNVERIFIED,
+        CAP_REGISTRY_MODEL_IDS: Level.UNAVAILABLE,
+        CAP_MID_TURN_STEER: Level.UNAVAILABLE,
+    },
+)
+
+_MIMOCODE = BackendDescriptor(
+    id=ACP_BACKEND_MIMOCODE,
+    label="MiMo Code",
+    experimental=True,
+    dialect=Dialect.SPEC,
+    # Xiaomi's own binary serves ACP (``mimo acp``); its tool-permission route
+    # is not measured, so no routing guarantee is established here.
+    routing=Routing.UNVERIFIED,
+    # Verified on disk against a scratch home: this is the run that writes
+    # the credential leaf below (agent_sdk/host_auth.py).
+    signin_command="mimo providers login --provider xiaomi",
+    install_command="npm i -g @mimo-ai/cli@0.1",
+    registry_id="",
+    credential_leaves=(".local/share/mimocode/auth.json",),
+    process_markers=("mimo",),
+    permission_config_id="",
+    permission_config_value="",
+    capabilities={
+        CAP_SESSION_SHARING: Level.UNAVAILABLE,
+        CAP_REASONING_EFFORT: Level.UNVERIFIED,
+        CAP_TOOL_SEARCH: Level.UNAVAILABLE,
+        CAP_AGENT_PROFILES: Level.UNVERIFIED,
+        CAP_SLASH_COMMANDS: Level.UNVERIFIED,
+        CAP_TURN_USAGE: Level.UNVERIFIED,
+        CAP_BILLING: Level.UNAVAILABLE,
+        CAP_NATIVE_RESUME: Level.UNVERIFIED,
+        CAP_REGISTRY_MODEL_IDS: Level.UNAVAILABLE,
+        CAP_MID_TURN_STEER: Level.UNAVAILABLE,
+    },
+)
+
 _BY_ID: dict[str, BackendDescriptor] = {
     d.id: d
-    for d in (_KIRO, _CLAUDE, _CODEX, _COPILOT, _KAS, _STRANDS, _GOOSE, _OPENCODE, _PI, _DEEPSEEK)
+    for d in (
+        _KIRO,
+        _CLAUDE,
+        _CODEX,
+        _COPILOT,
+        _KAS,
+        _STRANDS,
+        _GOOSE,
+        _OPENCODE,
+        _PI,
+        _DEEPSEEK,
+        _ANTIGRAVITY,
+        _MIMOCODE,
+    )
 }
 
 

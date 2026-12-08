@@ -23,10 +23,13 @@ from typing import TYPE_CHECKING, Any
 
 from kiro_crew import context_omissions, injection_receipts
 from kiro_crew import memory_lesson_fold as _lesson_fold
+from kiro_crew import memory_lesson_topic_index as _topic_index
 from kiro_crew import memory_relevance_rule as _relevance_rule
 from kiro_crew import memory_rule_authority as _rule_authority
+from kiro_crew import memory_usage
 from kiro_crew.config.memory_sections import (
     lesson_fold_mode_from,
+    lesson_topic_index_mode_from,
     relevance_rule_mode_from,
     rule_authority_order_mode_from,
 )
@@ -35,6 +38,8 @@ from kiro_crew.lesson_validation import (
     LESSON_APPLIES_ON_TOPIC,
     LESSON_APPLIES_UNSTATED,
     LESSON_APPLIES_VALUES,
+    LESSON_RULES_HEADER,
+    authored_lesson_applies,
     cjk_parts,
     contains_volatile_lesson_fact,
     render_lesson_tier,
@@ -48,6 +53,7 @@ from kiro_crew.project_scope import (
     scope_is_admissible,
     scope_selector_is_inadmissible,
 )
+from kiro_crew.vector_memory_runtime import count_cache as _count_cache
 from kiro_crew.vector_memory_runtime import text_scoring as _text_scoring
 from kiro_crew.vector_memory_runtime.embedding import _RecallQuery, _RecallSpaceChanged
 
@@ -601,35 +607,36 @@ def find_contradiction_candidates(
     candidates = []
     for existing in store.get_lessons():
         sim = similarity(existing)
-        if threshold_low <= sim < threshold_high:
-            try:
-                decoded = json.loads(existing["value_json"])
-            except (ValueError, TypeError):
-                continue
-            if _lesson_scope_unusable(decoded):
-                continue
-            if _lesson_scope(decoded) != repo_scope:
-                continue
-            # Rendered text, not str(): a mapping-shaped row would otherwise
-            # hand its Python repr to the contradiction prompt as the "rule".
-            existing_val = _lesson_display_text(decoded)
-            if not existing_val:
-                continue
-            # The stored body travels with the candidate. The sweep's delete runs
-            # minutes later, after an LLM verdict, and ``_lesson_key`` keys on rule
-            # text plus scope alone, so a re-tier in between (delete + re-add) puts
-            # a different row under the same key. Passing this body back as
-            # ``expect_value_json`` makes the delete compare-and-delete, so it
-            # cannot tombstone the replacement.
-            candidates.append(
-                {
-                    "key": existing["key"],
-                    "rule": existing_val,
-                    "similarity": sim,
-                    "applies": _lesson_applies(decoded),
-                    "value_json": existing["value_json"],
-                }
-            )
+        if not threshold_low <= sim < threshold_high:
+            continue
+        try:
+            decoded = json.loads(existing["value_json"])
+        except (ValueError, TypeError):
+            continue
+        if _lesson_scope_unusable(decoded):
+            continue
+        if _lesson_scope(decoded) != repo_scope:
+            continue
+        # Rendered text, not str(): a mapping-shaped row would otherwise
+        # hand its Python repr to the contradiction prompt as the "rule".
+        existing_val = _lesson_display_text(decoded)
+        if not existing_val:
+            continue
+        # The stored body travels with the candidate. The sweep's delete runs
+        # minutes later, after an LLM verdict, and ``_lesson_key`` keys on rule
+        # text plus scope alone, so a re-tier in between (delete + re-add) puts
+        # a different row under the same key. Passing this body back as
+        # ``expect_value_json`` makes the delete compare-and-delete, so it
+        # cannot tombstone the replacement.
+        candidates.append(
+            {
+                "key": existing["key"],
+                "rule": existing_val,
+                "similarity": sim,
+                "applies": _lesson_applies(decoded),
+                "value_json": existing["value_json"],
+            }
+        )
     candidates.sort(key=lambda x: x["similarity"], reverse=True)
     return candidates[:5]
 
@@ -707,12 +714,17 @@ def count_lessons(store: VectorMemoryStore) -> int:
     seconds per client) must not pull every lesson row into memory just to
     ``len()`` it. Same predicate and ``_db_lock`` serialization as
     ``get_lessons``, so it is safe from executor threads and the loop
-    alike and always agrees with ``len(get_lessons())``.
+    alike and always agrees with ``len(get_lessons())``. Every recall reports it, so the
+    answer is kept until a write moves the store's change token (:mod:`count_cache`).
     """
-    rows = store._fetch_all_locked(
-        "SELECT COUNT(*) AS n FROM semantic_memory WHERE is_deleted = 0 AND key LIKE 'lesson.%'"
-    )
-    return int(rows[0]["n"]) if rows else 0
+
+    def count() -> int:
+        rows = store._fetch_all_locked(
+            "SELECT COUNT(*) AS n FROM semantic_memory WHERE is_deleted = 0 AND key LIKE 'lesson.%'"
+        )
+        return int(rows[0]["n"]) if rows else 0
+
+    return _count_cache.cached_count(store, "lessons", count)
 
 
 def has_any_decodable_lesson(store: VectorMemoryStore) -> bool:
@@ -831,40 +843,41 @@ def delete_lesson(
             deleted = True
             continue
         matched.append((e, _keep_one_identity(val)))
-    if keep_one:
-        # Only rows the prompt can serve take part. A row outside its validity
-        # window, superseded or otherwise withheld is never the survivor (the
-        # lesson would vanish from prompts with an active copy deleted) and is
-        # never removed here either.
-        servable = {r["key"] for r in store._eligible_rows([m[0] for m in matched], "directive")}
-        matched = [m for m in matched if m[0]["key"] in servable]
-        # A row's record metadata (validity window, subject, scope facets) is
-        # part of the lesson as well: two rows that differ in any of it are not
-        # copies, so a copy valid for longer is never traded for one that expires.
-        facets = {
-            r["key"]: json.dumps(r.get("record_metadata") or {}, sort_keys=True)
-            for r in store.with_record_metadata([m[0] for m in matched])
-        }
-        groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
-        for e, identity in matched:
-            groups.setdefault((identity, facets[e["key"]]), []).append(e)
-        for rows in groups.values():
-            rows.sort(key=lambda r: (str(r.get("created_at") or ""), str(r["key"])))
-            if len(rows) < 2:
-                continue
-            # The rows are a snapshot. A survivor whose body differs from the
-            # snapshot (a clause attached, a re-tier) may not be a copy of the
-            # others, so the group is left alone; each extra is a
-            # COMPARE-AND-DELETE on the body read here, so a copy enriched
-            # since is kept, not tombstoned.
-            survivor = store.get_semantic(rows[0]["key"])
-            if survivor is None or survivor.get("value_json") != rows[0]["value_json"]:
-                continue
-            for extra in rows[1:]:
-                if store.delete_semantic(
-                    extra["key"], "user_explicit", expect_value_json=extra["value_json"]
-                ):
-                    deleted = True
+    if not keep_one:
+        return deleted
+    # Only rows the prompt can serve take part. A row outside its validity
+    # window, superseded or otherwise withheld is never the survivor (the
+    # lesson would vanish from prompts with an active copy deleted) and is
+    # never removed here either.
+    servable = {r["key"] for r in store._eligible_rows([m[0] for m in matched], "directive")}
+    matched = [m for m in matched if m[0]["key"] in servable]
+    # A row's record metadata (validity window, subject, scope facets) is
+    # part of the lesson as well: two rows that differ in any of it are not
+    # copies, so a copy valid for longer is never traded for one that expires.
+    facets = {
+        r["key"]: json.dumps(r.get("record_metadata") or {}, sort_keys=True)
+        for r in store.with_record_metadata([m[0] for m in matched])
+    }
+    groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for e, identity in matched:
+        groups.setdefault((identity, facets[e["key"]]), []).append(e)
+    for rows in groups.values():
+        rows.sort(key=lambda r: (str(r.get("created_at") or ""), str(r["key"])))
+        if len(rows) < 2:
+            continue
+        # The rows are a snapshot. A survivor whose body differs from the
+        # snapshot (a clause attached, a re-tier) may not be a copy of the
+        # others, so the group is left alone; each extra is a
+        # COMPARE-AND-DELETE on the body read here, so a copy enriched
+        # since is kept, not tombstoned.
+        survivor = store.get_semantic(rows[0]["key"])
+        if survivor is None or survivor.get("value_json") != rows[0]["value_json"]:
+            continue
+        for extra in rows[1:]:
+            if store.delete_semantic(
+                extra["key"], "user_explicit", expect_value_json=extra["value_json"]
+            ):
+                deleted = True
     return deleted
 
 
@@ -892,6 +905,52 @@ def _keep_one_identity(val: object) -> str:
     return json.dumps(["value", norm], sort_keys=True, default=repr)
 
 
+def _with_topic_index(
+    store: VectorMemoryStore,
+    block: str,
+    directives: list[tuple[dict, str]],
+    kept: list[tuple[object, str]],
+    mode: str,
+    hard_cap: int,
+) -> str:
+    """*block* with the topic index of the rules it left out, under ``enforce``.
+
+    Under ``shadow`` the block is returned unchanged and the index ``enforce``
+    would add is recorded on the receipt. The index fits the room *hard_cap*
+    leaves after the block (0: no ceiling), so the ceiling that bounds the lesson
+    blocks still holds. A failure leaves the block unchanged.
+    """
+    # One for the newline the index adds before itself.
+    room = hard_cap - len(block) - 1 if hard_cap else _topic_index.INDEX_CHARS_CAP
+    if room <= 0:
+        return block
+    kept_ids = {id(row) for row, _ in kept}
+    omitted = [entry for entry in directives if id(entry[0]) not in kept_ids]
+    try:
+        # shortcut: a vector of the store's width from an older embedding space
+        # still groups (labels come from the text, so the index stays readable);
+        # check the recorded space if a provider switch leaves many such rows.
+        topics = _topic_index.group(omitted, directives, dim=int(store._embedding_dim))
+        index, shown = _topic_index.render(topics, len(omitted), room)
+    except Exception:  # noqa: BLE001 -- an index is optional; the rule block is not
+        logger.warning("Could not build the lesson topic index", exc_info=True)
+        return block
+    if not index:
+        return block
+    if mode == _topic_index.MODE_SHADOW:
+        injection_receipts.record_stage(
+            injection_receipts.LESSON_TOPIC_INDEX,
+            mode=mode,
+            policy=_topic_index.POLICY_VERSION,
+            chars=len(index) + 1,
+            topics=_topic_index.receipt_topics(shown),
+        )
+        return block
+    # The omission notice ends the block with a blank line; the index sits after
+    # the notice and keeps that blank line after itself.
+    return block.rstrip("\n") + "\n" + index + "\n\n"
+
+
 def get_lessons_context(
     store: VectorMemoryStore,
     query_text: str = "",
@@ -906,6 +965,7 @@ def get_lessons_context(
     authority_order: str = "off",
     lesson_fold: str = "off",
     relevance_rule: str = "off",
+    lesson_topic_index: str = "off",
 ) -> str:
     """Format lessons for prompt injection, most relevant first.
 
@@ -941,21 +1001,21 @@ def get_lessons_context(
             ``repo_scope`` gate. Omitting it withholds every scoped lesson.
         authority_order: ``memory.rule_authority_order`` for a background
             read (:mod:`kiro_crew.memory_rule_authority`). ``off`` keeps the
-            rule block's order; ``shadow`` keeps it and records in the
-            injection receipt which ids the authority order would add or drop;
-            ``enforce`` orders the rule block by authority level, keeping the
+            rule block's order; ``enforce`` orders the rule block by authority level, keeping the
             authored-before-untagged split and request relevance inside a level.
         lesson_fold: ``memory.lesson_fold`` for a background read
             (:mod:`kiro_crew.memory_lesson_fold`). ``off`` keeps the rule block;
-            ``shadow`` keeps it and records in the injection receipt which ids
-            would fold into which; ``enforce`` leaves folded rows out of the rule
-            block and says how many.
+            ``enforce`` leaves folded rows out of the rule block and says how
+            many.
         relevance_rule: ``memory.relevance_rule`` for a background read
             (:mod:`kiro_crew.memory_relevance_rule`). ``off`` admits the
-            findings tier on any shared stemmed word; ``shadow`` keeps that and
-            records in the injection receipt the finding ids the shared token
-            rule would drop; ``enforce`` admits the tier only on a shared token
-            of that rule. The rule block is the same under every mode.
+            findings tier on any shared stemmed word; ``enforce`` admits the
+            tier only on a shared token of that rule. The rule block is the same under every mode.
+        lesson_topic_index: ``memory.lesson_topic_index`` for a background read
+            (:mod:`kiro_crew.memory_lesson_topic_index`). ``off`` adds nothing;
+            ``shadow`` records the index on the receipt and adds nothing;
+            ``enforce`` adds the index of the rules the budget left out after the
+            rule block. What the rule block keeps is the same under every mode.
     """
     # Scope is applied BEFORE the counts are taken, so a lesson withheld as
     # out-of-scope is not reported as "omitted" -- omitted means "did not fit
@@ -1028,9 +1088,8 @@ def get_lessons_context(
         # which still holds inside a level, as does request relevance. Same rows,
         # so the room below is the same under every mode.
         directives = authored + untagged
-        by_level = _rule_authority.by_authority(directives)
         if order_mode == _rule_authority.MODE_ENFORCE:
-            directives = by_level
+            directives = _rule_authority.by_authority(directives)
         fold_header = ""
         if fold_space is not None:
             # The kept copy is chosen by authority, then recency, not by request
@@ -1039,9 +1098,8 @@ def get_lessons_context(
             space, dim = fold_space
             pairs = _lesson_fold.fold_pairs(directives, entries, space=space, dim=dim)
             folded = {key for _, key in pairs}
-            if fold_mode == _lesson_fold.MODE_ENFORCE and folded:
+            if folded:
                 directives = [e for e in directives if e[0].get("key") not in folded]
-                by_level = [e for e in by_level if e[0].get("key") not in folded]
                 fold_header = "\n" + _lesson_fold.FOLD_NOTICE.format(count=len(folded))
             injection_receipts.record_stage(
                 injection_receipts.LESSON_FOLD,
@@ -1054,12 +1112,8 @@ def get_lessons_context(
         # The model-safety ceiling bounds the two blocks TOGETHER, and the
         # directive block is served first: when room is short, a past finding
         # yields to a standing rule rather than the two sharing the shortfall.
-        directive_tier = {
-            "header": (
-                "[Learned corrections — retained rules from past mistakes.\n"
-                "Follow explicit user rules; stored inferences do not override "
-                "the current user.]" + fold_header
-            ),
+        directive_tier: dict[str, Any] = {
+            "header": LESSON_RULES_HEADER + "]" + fold_header,
             "footer": "[End of learned corrections]",
             "omission": (
                 "[Context budget: omitted {count} of {total} retained rules above the "
@@ -1084,20 +1138,25 @@ def get_lessons_context(
                 if not hard_cap or len(whole) <= hard_cap
                 else tighter_lesson_budget(cap, hard_cap)
             )
-        if order_mode == _rule_authority.MODE_SHADOW:
-            _record_authority_shadow(directives, by_level, directive_room, directive_tier)
-        elif order_mode == _rule_authority.MODE_ENFORCE:
+        if order_mode == _rule_authority.MODE_ENFORCE:
             injection_receipts.record_stage(
                 injection_receipts.RULE_AUTHORITY_ORDER,
                 mode=order_mode,
                 policy=_rule_authority.POLICY_VERSION,
             )
+        kept_directives: list[tuple[object, str]] = []
         directive_block, directive_omitted = render_lesson_tier(
             directives,
             directive_room,
             omission_kind=context_omissions.LESSON_RULES,
+            kept_out=kept_directives,
             **directive_tier,
         )
+        topic_mode = lesson_topic_index_mode_from(lesson_topic_index)
+        if directive_omitted and topic_mode != _topic_index.MODE_OFF:
+            directive_block = _with_topic_index(
+                store, directive_block, directives, kept_directives, topic_mode, hard_cap
+            )
         # ``max(1, …)`` rather than the bare remainder: ``tighter_lesson_budget``
         # reads 0 as "no limit from this source", so a directive block that
         # consumed the whole ceiling would hand the experience tier an
@@ -1121,7 +1180,8 @@ def get_lessons_context(
             and relevance_mode != _relevance_rule.MODE_OFF
             and not store._any_lesson_overlap(experiences, query_text, significant=True)
         )
-        if withheld or (withheld_by_rule and relevance_mode == _relevance_rule.MODE_ENFORCE):
+        kept_experiences: list[tuple[object, str]] = []
+        if withheld or withheld_by_rule:
             # Nothing here is about this request, so spend none of the allowance
             # on it. A finding is DEFINED as material worth having when the task
             # touches it; newest-first filler is not a weaker version of that, it
@@ -1150,6 +1210,7 @@ def get_lessons_context(
                 experiences,
                 experience_room,
                 omission_kind=context_omissions.LESSON_FINDINGS,
+                kept_out=kept_experiences,
                 header=(
                     "[Learned experience — past findings, relevant ones first.\n"
                     "Reference material, not standing rules; call memory_recall for more.]"
@@ -1161,24 +1222,6 @@ def get_lessons_context(
                     "judgement that they stopped applying: call memory_recall or "
                     "learn_list for the rest.]"
                 ),
-            )
-        if relevance_mode == _relevance_rule.MODE_SHADOW:
-            # The rows this block carries only because the old test admitted it,
-            # read from this render's own receipt before anything replaces it.
-            shown = injection_receipts.current_ids(injection_receipts.FINDINGS)
-            injection_receipts.record_stage(
-                injection_receipts.RELEVANCE_RULE,
-                mode=relevance_mode,
-                policy=_relevance_rule.POLICY_VERSION,
-                would_drop=sorted(shown) if withheld_by_rule else (),
-                part=_relevance_rule.PART_FINDINGS,
-            )
-        elif relevance_mode == _relevance_rule.MODE_ENFORCE:
-            injection_receipts.record_stage(
-                injection_receipts.RELEVANCE_RULE,
-                mode=relevance_mode,
-                policy=_relevance_rule.POLICY_VERSION,
-                part=_relevance_rule.PART_FINDINGS,
             )
         # Observability without new state: the two blocks are separately
         # labelled in the prompt and each omission notice names its own
@@ -1197,6 +1240,7 @@ def get_lessons_context(
             len(experiences),
             len(experience_block),
         )
+        memory_usage.note_lessons(store, [*kept_directives, *kept_experiences])
         return directive_block + experience_block
     total = len(entries)
     ranked = (
@@ -1207,10 +1251,7 @@ def get_lessons_context(
     order = "most relevant" if query_text else "most recent"
 
     def render(rows: list[tuple[dict, str]]) -> str:
-        header = (
-            "[Learned corrections — user-taught rules from past mistakes.\n"
-            "ALWAYS follow these. They override default behavior."
-        )
+        header = LESSON_RULES_HEADER
         if len(rows) < total:
             header += (
                 f"\nShowing {len(rows)} of {total} lessons, {order} first; "
@@ -1220,9 +1261,13 @@ def get_lessons_context(
         return f"{header}]\n{body}\n{_EXPLICIT_LESSONS_FOOTER}"
 
     if not cap:
+        injection_receipts.note_recalled_lessons(ranked)
+        memory_usage.note_lessons(store, ranked)
         return render(ranked)
     whole = render(ranked)
     if len(whole) <= cap:
+        injection_receipts.note_recalled_lessons(ranked)
+        memory_usage.note_lessons(store, ranked)
         return whole
 
     # Each entry is judged against the RENDERED block, frame included, so an
@@ -1239,34 +1284,9 @@ def get_lessons_context(
         # silent. It exceeds *cap*; ``truncate_explicit_lessons`` shortens it
         # for a caller that needs the block to fit.
         selected = ranked[:1]
+    injection_receipts.note_recalled_lessons(selected)
+    memory_usage.note_lessons(store, selected)
     return render(selected)
-
-
-def _record_authority_shadow(
-    current: list[tuple[dict, str]],
-    by_level: list[tuple[dict, str]],
-    room: int,
-    tier: dict[str, str],
-) -> None:
-    """Record which rule ids the authority order would add to or drop from the block.
-
-    Both orders are fitted to the same *room* inside private collections, so the
-    probe leaves no omission record and no receipt of its own.
-    """
-    kept: list[set[str]] = []
-    for rows in (current, by_level):
-        with context_omissions.collect(), injection_receipts.collect() as probe:
-            render_lesson_tier(rows, room, omission_kind=context_omissions.LESSON_RULES, **tier)
-        entry = probe.get(injection_receipts.LESSONS) or {}
-        kept.append(set(entry.get("ids") or ()))
-    shown, ordered = kept
-    injection_receipts.record_stage(
-        injection_receipts.RULE_AUTHORITY_ORDER,
-        mode=_rule_authority.MODE_SHADOW,
-        policy=_rule_authority.POLICY_VERSION,
-        would_add=sorted(ordered - shown),
-        would_drop=sorted(shown - ordered),
-    )
 
 
 def _renderable_entries(
@@ -1341,6 +1361,7 @@ def turn_lessons(
     max_rows: int,
     max_chars: int,
     render_lesson: Callable[[str], str] | None = None,
+    facts: dict[str, dict[str, str]] | None = None,
 ) -> list[tuple[str, str]]:
     """``(key, text)`` of the lessons a follow-up message should add, best first.
 
@@ -1357,6 +1378,9 @@ def turn_lessons(
     length, the startup order, and taken while their rendered forms fit
     *max_rows* and *max_chars*. A lesson too long for the room left is skipped,
     not a stop. No embedding is spent.
+
+    *facts*, when given, is filled with :func:`lesson_trace_facts` of each chosen
+    lesson, by key.
     """
     if not query_text.strip() or max_rows <= 0:
         return []
@@ -1400,8 +1424,32 @@ def turn_lessons(
         if used + size > max_chars:
             continue
         chosen.append((row["key"], text))
+        if facts is not None:
+            facts[row["key"]] = lesson_trace_facts(row)
         used += size
     return chosen
+
+
+def lesson_trace_facts(row: dict) -> dict[str, str]:
+    """A lesson row's ``tier``, ``source`` and ``created_at``, for a receipt; never its text.
+
+    ``tier`` is the authored ``applies`` value, ``unstated`` for a structured row
+    without one, or ``legacy`` for a row stored as a plain string. ``source`` is
+    the row's writer label (``user_explicit``, ``consolidation``, ...).
+    """
+    try:
+        decoded = json.loads(row.get("value_json") or "")
+    except (TypeError, ValueError, RecursionError):
+        decoded = None
+    if isinstance(decoded, dict):
+        tier = authored_lesson_applies(decoded.get("applies")) or LESSON_APPLIES_UNSTATED
+    else:
+        tier = "legacy"
+    return {
+        "tier": tier,
+        "source": str(row.get("source") or ""),
+        "created_at": str(row.get("created_at") or ""),
+    }
 
 
 _EXPLICIT_LESSONS_FOOTER = "[End of learned corrections]\n"
@@ -1457,7 +1505,7 @@ def startup_lesson_query(store: VectorMemoryStore, query_text: str) -> _RecallQu
         with store._db_lock:
             generation = store._space_generation
             signature = store.recorded_embedding_space()
-        vector = store._try_embed(query_text, PRIORITY_INTERACTIVE)
+        vector = store._try_embed(query_text, PRIORITY_INTERACTIVE, query=True)
     except (OSError, ValueError, RuntimeError, vector_memory.sqlite3.Error):
         logger.debug("startup lesson query embed skipped", exc_info=True)
         return _RecallQuery(None, None, None)
@@ -1512,7 +1560,7 @@ def rank_lessons(
     if recall_query is not None:
         query_emb = recall_query.vector
     elif store.embed_fn:
-        query_emb = store._try_embed(query_text, PRIORITY_INTERACTIVE)
+        query_emb = store._try_embed(query_text, PRIORITY_INTERACTIVE, query=True)
     else:
         query_emb = None
     # Same row-side derivation, and the same width rule, as the semantic scan:

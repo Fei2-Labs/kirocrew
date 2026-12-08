@@ -146,12 +146,20 @@ def _reconciled(env: SimpleNamespace) -> None:
 
 
 class _Count:
-    def __init__(self) -> None:
+    """Calls made through :meth:`wrap`; with *thread*, only those made on that thread.
+
+    A patched ``os.stat`` is process-wide, so threads other tests in the same worker
+    left running are counted too unless the count is held to the listing's thread.
+    """
+
+    def __init__(self, thread: int | None = None) -> None:
         self.calls: list = []
+        self._thread = thread
 
     def wrap(self, real):
         def counted(*args, **kwargs):
-            self.calls.append(args)
+            if self._thread is None or threading.get_ident() == self._thread:
+                self.calls.append(args)
             return real(*args, **kwargs)
 
         return counted
@@ -300,12 +308,17 @@ def test_steady_listing_op_budget(tmp_path, monkeypatch) -> None:
     os.utime(d, ns=(_BASE_NS, _BASE_NS))
     env = _attach(ConversationLog(base_dir=d))
     env.log.list_sessions_indexed()
-    stats, scans, rows = _Count(), _Count(), _Count()
+    stats, scans, rows = _Count(threading.get_ident()), _Count(), _Count()
     monkeypatch.setattr(os, "stat", stats.wrap(os.stat))
     monkeypatch.setattr(SessionListingIndex, "_scan", scans.wrap(SessionListingIndex._scan))
     monkeypatch.setattr(
         SessionCatalogProjection, "_listing_row", rows.wrap(SessionCatalogProjection._listing_row)
     )
+    # Another thread's stat, as a thread left behind by an earlier test in the same
+    # worker makes, is not the listing's work.
+    stray = threading.Thread(target=os.stat, args=(tmp_path,))
+    stray.start()
+    stray.join()
     for _ in range(3):
         assert len(env.log.list_sessions_indexed()) == 2000
     assert (len(stats.calls), len(scans.calls), len(rows.calls)) == (3, 0, 0)
@@ -422,6 +435,32 @@ def test_a_scan_error_in_a_names_pass_keeps_the_rows_and_retries(indexed, monkey
     assert log.list_sessions_indexed() == before
     assert failed
     _assert_same(log)
+
+
+def test_the_status_listing_is_incomplete_until_a_failed_names_pass_succeeds(
+    indexed, monkeypatch
+) -> None:
+    log, d = indexed.log, indexed.dir
+    assert log.list_sessions_status() == (ConversationLog(base_dir=d).list_sessions(), True)
+    log.append("dashboard:chat-8-8", "user", "a new chat")
+    failed = _fail_scandir_once(monkeypatch, d)
+    assert log.list_sessions_status() == ([], False)
+    assert failed
+    assert log.list_sessions_status() == (ConversationLog(base_dir=d).list_sessions(), True)
+
+
+def test_over_a_bound_the_status_listing_is_the_direct_scan(indexed, monkeypatch) -> None:
+    log, d = indexed.log, indexed.dir
+    monkeypatch.setattr(history_listing_index, "MAX_ROWS", 1)
+    scan = ConversationLog(base_dir=d)._catalog_projection.list_sessions_status
+    with patch.object(
+        log._catalog_projection,
+        "list_sessions_status",
+        wraps=log._catalog_projection.list_sessions_status,
+    ) as direct:
+        assert log.list_sessions_status() == scan()
+    assert direct.call_count == 1
+    assert indexed.index._built is False
 
 
 def test_a_missing_directory_empties_the_index(indexed) -> None:

@@ -29,6 +29,8 @@ from kiro_crew.acp.types import (
     OUTCOME_SELECTED,
     JsonRpcMessage,
 )
+from kiro_crew.testing.ids import UNALLOCATABLE_PID
+from kiro_crew.testing.wait import default_timeout
 
 
 @pytest.mark.parametrize(
@@ -108,9 +110,9 @@ def _make_runtime():
     proc.stdin.write = MagicMock()
     proc.stdin.drain = AsyncMock()
     proc.returncode = None
-    proc.pid = 4242
+    proc.pid = UNALLOCATABLE_PID
     rt._process = proc
-    rt._pid = 4242
+    rt._pid = UNALLOCATABLE_PID
     rt._initialized = True
     return rt, reader, proc
 
@@ -122,14 +124,14 @@ def _register(rt: AcpRuntime, *session_ids: str) -> dict[str, asyncio.Queue]:
 
 
 @pytest.fixture(autouse=True)
-def _stub_sel(monkeypatch: pytest.MonkeyPatch) -> None:
+def _stub_sel(_floor_monkeypatch: pytest.MonkeyPatch) -> None:
     import kiro_crew.sel as sel_mod
 
     class _StubSel:
         def log_tool_invocation(self, **kwargs):
             return None
 
-    monkeypatch.setattr(sel_mod, "sel", lambda: _StubSel())
+    _floor_monkeypatch.setattr(sel_mod, "sel", lambda: _StubSel())
 
 
 def test_permission_frame_session_id_rejects_missing_and_non_string() -> None:
@@ -167,7 +169,9 @@ async def test_client_always_true_sends_the_advertised_always_id(tmp_path, monke
 
     monkeypatch.setattr(permission_floor, "refusal_for", lambda _event: None)
     client = AcpClient(work_dir=tmp_path)
-    client._permission_gate_events[1] = object()
+    client._permission_gate_events[1] = SimpleNamespace(
+        offered_allow={"once": "allow", "always": "allow_always"}
+    )
     client._permission_options[1] = {"once": "allow", "always": "allow_always"}
     client._send_response = AsyncMock()
     await client.approve_tool(1, always=True)
@@ -187,7 +191,9 @@ async def test_client_allow_always_only_still_approves(tmp_path, monkeypatch) ->
 
     monkeypatch.setattr(permission_floor, "refusal_for", lambda _event: None)
     client = AcpClient(work_dir=tmp_path)
-    client._permission_gate_events[2] = object()
+    client._permission_gate_events[2] = SimpleNamespace(
+        offered_allow={"once": "allow_always", "always": "allow_always"}
+    )
     client._permission_options[2] = {"once": "allow_always", "always": "allow_always"}
     client._send_response = AsyncMock()
     await client.approve_tool(2)
@@ -205,7 +211,9 @@ async def test_handle_always_true_sends_the_advertised_always_id(monkeypatch) ->
     rt, _, proc = _make_runtime()
     q = _register(rt, "sA")
     handle = AcpSessionHandle("sA", q["sA"], rt)
-    handle._permission_gate_events[3] = object()
+    handle._permission_gate_events[3] = SimpleNamespace(
+        offered_allow={"once": "allow", "always": "allow_always"}
+    )
     handle._permission_options[3] = {"once": "allow", "always": "allow_always"}
     await handle.approve_tool(3, always=True)
     sent = json.loads(proc.stdin.write.call_args.args[0].decode())
@@ -289,7 +297,7 @@ async def test_client_dispatch_skips_missing_session_id(tmp_path) -> None:
 
     client._prompt_loop = fake_prompt_loop
     events = []
-    async for ev in client._dispatch_events(req_id=1, timeout=5.0):
+    async for ev in client._dispatch_events(req_id=1, timeout=default_timeout()):
         events.append(ev)
 
     assert EVENT_PERMISSION_REQUEST not in [e.kind for e in events]

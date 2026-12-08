@@ -95,6 +95,26 @@ def _git_strict(*args: str) -> str:
     return proc.stdout
 
 
+def _base_branch_refs() -> tuple[str, ...]:
+    """The base-branch refs to probe, nearest first.
+
+    A pull request names its base in ``GITHUB_BASE_REF``; a push names the
+    branch it landed on in ``GITHUB_REF_NAME``. A release branch is probed
+    before ``main`` so a backport is scoped against the branch it targets
+    rather than against everything ``main`` merged since the cut. ``main`` is
+    always kept as the last resort: a ref this checkout does not have makes git
+    fail, and the probe then moves on to the next one, so a run outside CI (or
+    a test repository with only ``main``) behaves exactly as before.
+    """
+    branch = os.environ.get("GITHUB_BASE_REF", "").strip()
+    if not branch and os.environ.get("GITHUB_EVENT_NAME") == "push":
+        branch = os.environ.get("GITHUB_REF_NAME", "").strip()
+    head: tuple[str, ...] = ()
+    if branch and branch != "main":
+        head = (f"origin/{branch}", branch)
+    return (*head, "origin/main", "main")
+
+
 def _first_parent_is_base() -> bool:
     """True when HEAD's FIRST parent is the base branch's commit.
 
@@ -109,14 +129,15 @@ def _first_parent_is_base() -> bool:
 
     Which shape this is is decided by which parent the base branch can reach:
     on the CI shape ``HEAD^1`` IS a commit of the base. The base refs tried
-    here are the same pair, in the same order, as the three-dot fallback's, so
+    here are the same list (:func:`_base_branch_refs`), in the same order, as
+    the three-dot fallback's, so
     a checkout with only a local ``main`` (a merge made ON main has its prior
     tip as ``HEAD^1``, which ``main`` reaches) still recognises the shape. A
     failing git -- neither ref resolvable -- answers False, so an
     unrecognisable merge falls through to the three-dot attempts rather than
     trusting a parent order nothing verified.
     """
-    for base in ("origin/main", "main"):
+    for base in _base_branch_refs():
         code, _ = _git("merge-base", "--is-ancestor", "HEAD^1", base)
         if code == 0:
             return True
@@ -187,6 +208,8 @@ def changed_paths() -> tuple[set[str] | None, str]:
     code, out = _git("rev-list", "--parents", "-n", "1", "HEAD")
     is_merge = code == 0 and len(out.split()) >= 3
     attempts: list[tuple[str, list[str]]] = []
+    # `-z` prints each path verbatim; line output C-quotes a non-ASCII name, and
+    # the quoted spelling matches no file a gate then reads.
     if is_merge and _first_parent_is_base():
         # No second endpoint, so the diff runs to the WORKING TREE. On CI's
         # merge ref the tree is clean and this is identical to `HEAD^1 HEAD`;
@@ -195,9 +218,9 @@ def changed_paths() -> tuple[set[str] | None, str]:
         # puts a violation's line numbers and the added-line set in different
         # files. Under-scoping is the direction that lets a local run pass what
         # CI then fails, so the tree wins.
-        attempts.append(("merge HEAD^1..HEAD", ["diff", "--name-only", "HEAD^1"]))
-        attempts.append(("merge parents", ["diff", "--name-only", "HEAD^1", "HEAD^2"]))
-    for base in ("origin/main", "main"):
+        attempts.append(("merge HEAD^1..HEAD", ["diff", "--name-only", "-z", "HEAD^1"]))
+        attempts.append(("merge parents", ["diff", "--name-only", "-z", "HEAD^1", "HEAD^2"]))
+    for base in _base_branch_refs():
         # `{base}...HEAD` is `merge-base(base, HEAD)..HEAD`, so the base is
         # resolved explicitly and the diff left with ONE endpoint -- it then
         # runs to the working tree, which is what every consuming gate scans.
@@ -208,11 +231,11 @@ def changed_paths() -> tuple[set[str] | None, str]:
         # asked when the ref exists, and the diff then fails like any other
         # attempt whose endpoint is missing.
         if _git("rev-parse", "--verify", "--quiet", base)[0] == 0:
-            attempts.append((f"{base}...HEAD", ["diff", "--name-only", resolve_base(base)]))
+            attempts.append((f"{base}...HEAD", ["diff", "--name-only", "-z", resolve_base(base)]))
     for label, args in attempts:
         code, out = _git(*args)
         if code == 0:
-            return {line.strip() for line in out.splitlines() if line.strip()}, label
+            return {path for path in out.split("\0") if path.strip()}, label
     return None, "undeterminable (judging the whole tree)"
 
 

@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from typing import FrozenSet, Mapping
 
 from kiro_crew.agent_sdk.backends import (
+    ACP_BACKEND_ANTIGRAVITY,
     ACP_BACKEND_CLAUDE,
     ACP_BACKEND_CODEX,
     ACP_BACKEND_COPILOT,
@@ -26,6 +27,7 @@ from kiro_crew.agent_sdk.backends import (
     ACP_BACKEND_GOOSE,
     ACP_BACKEND_KAS,
     ACP_BACKEND_KIRO,
+    ACP_BACKEND_MIMOCODE,
     ACP_BACKEND_OPENCODE,
     ACP_BACKEND_PI,
     ACP_BACKEND_STRANDS,
@@ -64,6 +66,9 @@ from kiro_crew.agent_sdk.backends import (
 # tool executors from inside the same process -- it is not an OS sandbox that Crew's
 # seatbelt would nest inside, and it does not carry Crew's credential mask. Skipping
 # Crew's layer for it would drop the compensating control for its passive reads.
+# mimocode is excluded on opencode's ground, unchanged by the fork: it is the same
+# single binary with no OS sandbox of its own, and Crew's layer carries the
+# credential mask that stands in for the reads it never asks about.
 ACP_BACKENDS_INTERNAL_SANDBOX = frozenset({ACP_BACKEND_KIRO})
 
 # Backends whose kiro-cli RELAY route carries kiro-cli's internal sandbox, so a
@@ -91,6 +96,18 @@ ACP_BACKENDS_INTERNAL_SANDBOX = frozenset({ACP_BACKEND_KIRO})
 # the chain, and KAS's own sandbox stays off because nothing passes it a
 # ``--sandbox`` argument (:mod:`kiro_crew.acp.kas_transport`).
 ACP_BACKENDS_RELAY_INTERNAL_SANDBOX = frozenset({ACP_BACKEND_KAS})
+
+# Backends that authenticate to a model provider with the OPERATOR's own API key
+# (bring-your-own-key) rather than the backend's built-in subscription. Such a
+# backend reads the key from its own process environment, so membership here is
+# what makes the spawn path inject the owner-only BYOK store (``acp.byok``) into
+# the child's environment. Opt-in like every capability set (harness-parity
+# H6/H7): GitHub Copilot CLI's ``--acp`` mode reads ``OPENAI_API_KEY``,
+# ``ANTHROPIC_API_KEY`` and their peers from its environment; kiro-cli
+# authenticates with its own ``KIRO_API_KEY`` and is deliberately NOT a member
+# (it must never receive a foreign provider key), and the claude seam has its
+# own credential path.
+ACP_BACKENDS_BYOK = frozenset({ACP_BACKEND_COPILOT})
 
 
 # Backends whose pod-spawned child has its ambient ``HOME`` relocated onto the
@@ -125,6 +142,10 @@ ACP_BACKENDS_RELAY_INTERNAL_SANDBOX = frozenset({ACP_BACKEND_KAS})
 # override and a ``$HOME`` relocation reaches nothing the override does not.
 # KAS is excluded although Crew spawns it through ``kiro-cli`` too: where KAS keeps
 # its MCP OAuth grants is not measured, so it stays out under the rule above.
+# mimocode is excluded for opencode's reason: its credential follows ``XDG_DATA_HOME``,
+# which its auth declaration names. Its second override, ``MIMOCODE_HOME``, moves the
+# file to a spelling the floor cannot re-anchor, so the launch refuses a session
+# that sets it rather than relying on a ``$HOME`` relocation to reach it.
 ACP_BACKENDS_POD_HOME_REMAP = frozenset({ACP_BACKEND_KIRO})
 
 
@@ -143,6 +164,10 @@ class SelfServedLaunch:
     sentence is what stops the wrong install. It is appended to the shared not-found
     message rather than replacing it.
 
+    ``install_dirs`` are the folders the harness's own installer puts the binary in
+    and adds to PATH only for new shells, so a gateway started before the install
+    never sees them on PATH. ``{home}`` is the user's home. Searched after PATH.
+
     Frozen because the table is module state every spawn reads: a mutation from one
     session would follow every session after it.
     """
@@ -154,6 +179,7 @@ class SelfServedLaunch:
     install_command: str
     protocol_version: int
     missing_hint: str
+    install_dirs: tuple[str, ...] = ()
 
     @property
     def spawn_label(self) -> str:
@@ -174,16 +200,24 @@ COPILOT_VERIFIED_VERSION = "1.0.100"
 #: Python-project ACP server forwards a Strands interrupt as
 #: ``session/request_permission`` and refuses a non-empty ``session/new``
 #: ``mcpServers`` array, and its worker reads the project and session overrides the
-#: gate module depends on. Measured on 0.2.3; the published 0.2.4 package differs
-#: from it only in its version. The install hint pins it; another release is named
+#: gate module depends on (``session={"id", "dir"}`` passed to ``create_agent``).
+#: Measured on 0.6.0. The install hint pins it; another release is named
 #: at the handshake (``acp.harness.strands``). Re-measure against a fresh capture
 #: before raising it to a release whose code differs.
-STRANDS_VERIFIED_VERSION = "0.2.4"
+STRANDS_VERIFIED_VERSION = "0.6.0"
 #: The Python packages the Strands CLI's project worker imports, at the versions the
 #: gate was measured on. Installed into the project environment Crew runs Strands in.
-STRANDS_PYTHON_REQUIREMENT = "strands-harness==0.3.3"
+#: strands-harness loads each provider's SDK only through its own extra, so the
+#: requirement carries one extra for every ``agent.strands_provider`` but ``bedrock``
+#: (``openai`` serves both ``openai`` and ``bedrock-mantle``, ``gemini`` serves
+#: ``google``).
+STRANDS_PYTHON_REQUIREMENT = "strands-harness[anthropic,gemini,litellm,ollama,openai]==0.6.0"
+#: botocore's CRT extra, installed beside it: boto3's credential chain refuses an AWS
+#: profile using the ``login`` provider without it, and the worker dies before it
+#: loads the gate.
+STRANDS_PYTHON_CRT_REQUIREMENT = "botocore[crt]"
 #: The CLI's own ``engines.node`` floor.
-STRANDS_NODE_FLOOR = (22, 0, 0)
+STRANDS_NODE_FLOOR = (22, 12, 0)
 
 #: Harness id -> the fixed facts of LAUNCHING it, for the harnesses whose own binary
 #: serves ACP.
@@ -220,6 +254,8 @@ ACP_BACKEND_LAUNCH: Mapping[str, SelfServedLaunch] = {
         install_command="npm i -g opencode-ai@1",
         protocol_version=1,
         missing_hint="No adapter package is needed: this harness serves ACP itself.",
+        # The folder OpenCode's own installer (opencode.ai/install) uses.
+        install_dirs=("{home}/.opencode/bin",),
     ),
     ACP_BACKEND_GOOSE: SelfServedLaunch(
         label="goose",
@@ -285,6 +321,18 @@ ACP_BACKEND_LAUNCH: Mapping[str, SelfServedLaunch] = {
             "not used, Kiro Crew starts it on a Python project it gates."
         ),
     ),
+    ACP_BACKEND_MIMOCODE: SelfServedLaunch(
+        label="MiMo Code",
+        binary="mimo",
+        acp_args=("acp",),
+        bin_env_var="MIMO_BIN",
+        # Pinned to the tested 0.1 line, for opencode's reason: an unpinned name
+        # installs the latest release, which the version gate in
+        # acp/harness/mimocode.py refuses until it has been measured.
+        install_command="npm i -g @mimo-ai/cli@0.1",
+        protocol_version=1,
+        missing_hint="No adapter package is needed: this harness serves ACP itself.",
+    ),
 }
 
 #: The harnesses whose whole launch is described by :data:`ACP_BACKEND_LAUNCH`.
@@ -315,6 +363,8 @@ ACP_BACKENDS_SELF_SERVED_ACP: FrozenSet[str] = frozenset(ACP_BACKEND_LAUNCH)
 #: and the claude, codex and pi adapters are Node entry scripts whose basenames live
 #: with their resolvers in the ACP layer, which this module must not import.
 ACP_BACKEND_PROCESS_NAMES: Mapping[str, str] = {
+    # The platform-specific archive member shares this executable stem.
+    ACP_BACKEND_ANTIGRAVITY: "agy_acp_server",
     ACP_BACKEND_KIRO: "kiro-cli",
     ACP_BACKEND_KAS: "kiro-cli",
     ACP_BACKEND_CLAUDE: "claude-agent-acp",

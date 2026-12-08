@@ -1,5 +1,6 @@
 import { act, fireEvent, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
+import { useState } from 'react'
 import { beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import type {
   AgentImportApplyResponse,
@@ -346,6 +347,7 @@ describe('AgentImportFlow', () => {
     // chapters (and route through the mandatory Privacy chapter) rather than
     // continue into Customize as a plain "Skip import" would.
     await waitFor(() => expect(onSkipAll).toHaveBeenCalledTimes(1))
+    expect(onSkipAll).toHaveBeenCalledWith('skip')
     expect(onComplete).not.toHaveBeenCalled()
   })
 
@@ -442,6 +444,38 @@ describe('AgentImportFlow', () => {
     expect(onComplete).not.toHaveBeenCalled()
     resolveState?.({ ok: true })
     await waitFor(() => expect(onComplete).toHaveBeenCalledOnce())
+    expect(onComplete).toHaveBeenCalledWith('done')
+  })
+
+  it('ends as done when an import ran, even if a later scan finds nothing and the chapter closes by itself', async () => {
+    mockSuccessfulRequests()
+    const onComplete = vi.fn()
+    renderWithProviders(<AgentImportFlow initialOpen onComplete={onComplete} />)
+
+    await startImport()
+    await screen.findByText('Import complete')
+    vi.mocked(api.onboardingImportScan).mockResolvedValue({ sources: [], skipped: [], merge_only: true })
+    await userEvent.click(screen.getByRole('button', { name: 'Import another' }))
+
+    await waitFor(() => expect(onComplete).toHaveBeenCalledOnce())
+    expect(onComplete).toHaveBeenCalledWith('done')
+  })
+
+  it('starts a new opening with no import run', async () => {
+    mockSuccessfulRequests()
+    const onComplete = vi.fn()
+    const { rerender } = renderWithProviders(<AgentImportFlow initialOpen onComplete={onComplete} />)
+    await startImport()
+    await screen.findByText('Import complete')
+    await userEvent.click(screen.getByRole('button', { name: 'Continue' }))
+    await waitFor(() => expect(onComplete).toHaveBeenLastCalledWith('done'))
+
+    rerender(<AgentImportFlow initialOpen={false} onComplete={onComplete} />)
+    rerender(<AgentImportFlow initialOpen onComplete={onComplete} />)
+    await screen.findByRole('heading', { name: 'Choose sources' })
+    await userEvent.click(screen.getByRole('button', { name: 'Skip import' }))
+
+    await waitFor(() => expect(onComplete).toHaveBeenLastCalledWith('skip'))
   })
 
   it('keeps state errors visible and does not complete until retry succeeds', async () => {
@@ -511,6 +545,8 @@ describe('AgentImportFlow', () => {
       expect(onComplete).toHaveBeenCalledOnce()
       expect(screen.queryByRole('dialog', { name: 'Import agent setup' })).not.toBeInTheDocument()
     }, namedCeiling('AUTO_COMPLETE_CLOSED', 5000))
+    // The host is told the chapter passed by itself.
+    expect(onComplete).toHaveBeenCalledWith('empty')
   })
   // The scan runs because the user asked for it (Settings, Import from another
   // agent), not because first run reached the chapter. First run ends the chapter
@@ -548,6 +584,7 @@ describe('AgentImportFlow', () => {
       await userEvent.click(screen.getByRole('button', { name: 'Skip import' }))
 
       await waitFor(() => expect(onComplete).toHaveBeenCalledOnce())
+      expect(onComplete).toHaveBeenCalledWith('skip')
       expect(api.onboardingImportState).toHaveBeenCalledOnce()
       expect(api.onboardingImportState).toHaveBeenCalledWith({ completed: true })
     })
@@ -766,6 +803,12 @@ describe('AgentImportFlow', () => {
     await screen.findByText('2 items already exist with different content.')
     const keepBoth = screen.getByRole('button', { name: 'Keep both' })
     expect(screen.getByRole('button', { name: 'Replace mine' })).toBeInTheDocument()
+    // The stock transparent Btn has no edge on the conflict note's warn tint until hovered.
+    for (const name of ['Keep both', 'Replace mine']) {
+      expect(screen.getByRole('button', { name })).toHaveClass('bg-bg-elevated', 'border-border-strong')
+      expect(screen.getByRole('button', { name })).not.toHaveClass('bg-transparent')
+      expect(screen.getByRole('button', { name })).not.toHaveClass('border-border')
+    }
 
     await userEvent.click(keepBoth)
 
@@ -964,5 +1007,123 @@ describe('AgentImportFlow', () => {
       expect(within(dialog).getByRole('checkbox', { name: /Claude Code/ })).toBeChecked()
     })
     expect(within(dialog).queryByText('Exotic Agent')).not.toBeInTheDocument()
+  })
+
+  describe('Ask the agent hands the user to chat', () => {
+    const scanFailure = () =>
+      new ApiError(500, 'request failed', '{"error":"request failed","code":"scan_failed"}')
+
+    it('closes the scan-failed dialog and tells the host', async () => {
+      vi.mocked(api.onboardingImportScan).mockRejectedValue(scanFailure())
+      const onDismiss = vi.fn()
+      const onComplete = vi.fn()
+      renderWithProviders(<AgentImportFlow initialOpen onComplete={onComplete} onDismiss={onDismiss} />)
+      await screen.findByRole('heading', { name: 'We could not scan agent setup' })
+
+      await userEvent.click(within(screen.getByTestId('agent-import-scan-error')).getByText('Ask the agent'))
+
+      expect(onDismiss).toHaveBeenCalledOnce()
+      // Leaving to chat finishes nothing: the chapter is neither done nor skipped.
+      expect(onComplete).not.toHaveBeenCalled()
+      expect(screen.queryByRole('heading', { name: 'We could not scan agent setup' })).not.toBeInTheDocument()
+    })
+
+    it('does the same from the notice shown after an import whose completed flag failed to save', async () => {
+      mockSuccessfulRequests()
+      vi.mocked(api.onboardingImportState).mockRejectedValue(
+        new ApiError(500, 'request failed', '{"error":"request failed","code":"state_failed"}'),
+      )
+      const onDismiss = vi.fn()
+      const onComplete = vi.fn()
+      renderWithProviders(<AgentImportFlow initialOpen onComplete={onComplete} onDismiss={onDismiss} />)
+      await startImport()
+      await screen.findByText('Import complete')
+      await userEvent.click(screen.getByRole('button', { name: 'Continue' }))
+
+      await userEvent.click(within(await screen.findByTestId('agent-import-completion-error')).getByText('Ask the agent'))
+
+      expect(onDismiss).toHaveBeenCalledOnce()
+      expect(onComplete).not.toHaveBeenCalled()
+      expect(screen.queryByRole('dialog', { name: 'Import agent setup' })).not.toBeInTheDocument()
+    })
+
+    it('can be opened again afterwards, which needs the host to drop its open signal', async () => {
+      vi.mocked(api.onboardingImportScan).mockRejectedValue(scanFailure())
+      function Host() {
+        // The shape of the first-run host: it owns the open signal and the flow
+        // opens only when that signal goes from false to true.
+        const [show, setShow] = useState(true)
+        return (
+          <>
+            <AgentImportFlow initialOpen={show} onComplete={vi.fn()} onDismiss={() => setShow(false)} />
+            <button type="button" onClick={() => setShow(true)}>Import setup</button>
+          </>
+        )
+      }
+      renderWithProviders(<Host />)
+      await screen.findByRole('heading', { name: 'We could not scan agent setup' })
+      await userEvent.click(within(screen.getByTestId('agent-import-scan-error')).getByText('Ask the agent'))
+      await waitFor(() => {
+        expect(screen.queryByRole('heading', { name: 'We could not scan agent setup' })).not.toBeInTheDocument()
+      })
+
+      await userEvent.click(screen.getByRole('button', { name: 'Import setup' }))
+
+      expect(await screen.findByRole('heading', { name: 'We could not scan agent setup' })).toBeInTheDocument()
+    })
+
+    const NOTHING_FOUND: AgentImportScanResponse = {
+      sources: [{ id: 'codex', name: 'Codex', detected: false, categories: [] }],
+      skipped: [],
+      merge_only: true,
+    }
+
+    const UNREADABLE_ONLY: AgentImportScanResponse = {
+      sources: [{ id: 'codex', name: 'Codex', detected: false, categories: [] }],
+      skipped: [{ source: 'Codex', category: '', reason: 'source_unreadable' }],
+      merge_only: true,
+    }
+
+    it('does the same from the notice on the unreadable-source panel', async () => {
+      mockSuccessfulRequests(UNREADABLE_ONLY)
+      const onDismiss = vi.fn()
+      renderWithProviders(<AgentImportFlow initialOpen onComplete={vi.fn()} onDismiss={onDismiss} />)
+
+      await userEvent.click(
+        within(await screen.findByTestId('agent-import-unreadable-error')).getByText('Ask the agent'),
+      )
+
+      expect(onDismiss).toHaveBeenCalledOnce()
+      expect(screen.queryByTestId('agent-import-unreadable-error')).not.toBeInTheDocument()
+    })
+
+    it.each([
+      ['unreadable-source panel', UNREADABLE_ONLY, false],
+      ['nothing-found panel', NOTHING_FOUND, true],
+    ])('does the same from the save-failed notice on the %s', async (_name, scan, keepOpen) => {
+      mockSuccessfulRequests(scan)
+      vi.mocked(api.onboardingImportState).mockRejectedValue(
+        new ApiError(500, 'request failed', '{"error":"request failed","code":"state_failed"}'),
+      )
+      const onDismiss = vi.fn()
+      const onComplete = vi.fn()
+      renderWithProviders(
+        <AgentImportFlow
+          initialOpen
+          keepOpenWhenEmpty={keepOpen}
+          onComplete={onComplete}
+          onDismiss={onDismiss}
+        />,
+      )
+      await userEvent.click(await screen.findByRole('button', { name: 'Skip import' }))
+
+      await userEvent.click(
+        within(await screen.findByTestId('agent-import-completion-error')).getByText('Ask the agent'),
+      )
+
+      expect(onDismiss).toHaveBeenCalledOnce()
+      expect(onComplete).not.toHaveBeenCalled()
+      expect(screen.queryByTestId('agent-import-completion-error')).not.toBeInTheDocument()
+    })
   })
 })

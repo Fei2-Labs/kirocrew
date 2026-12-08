@@ -15,7 +15,13 @@
 
 const { ipcMain } = require("electron");
 const http = require("http");
+const { hostOwnsAppWindows } = require("../app-window-host-rules");
 const { sessionCookieHeader } = require("../mochi-session-token");
+const { linkTokenIsStale } = require("../link-token-age");
+const {
+  hostsDashboard: sharedHostsDashboard,
+  openDashboardSession: sharedOpenDashboardSession,
+} = require("../dashboard-session");
 
 const {
   closePanelWindow,
@@ -46,6 +52,7 @@ const {
   registerOverlayIpc,
   stopHitboxPoll,
 } = require("./petOverlay");
+const { seedHostDisplayMemory } = require("./displayHandOff");
 
 const APP_NAME = "crew-companion";
 
@@ -88,13 +95,15 @@ let suspended = false;
  * live, full-privilege sign-in links existed at any moment purely as a
  * side-effect of asking whether an app is enabled.
  *
- * Reuse is the normal path and a re-resolve the exception: only an actual auth
- * refusal invalidates the cache. A link token (local mint or ssh fetch) is
- * refused once its short first-load expiry passes, which costs one re-resolve
- * every few minutes; a borrowed session cookie lasts until the session expires.
+ * Reuse is the normal path and a re-resolve the exception. A link token (local
+ * mint or ssh fetch) is re-resolved before the gateway's 300 s window would
+ * refuse it (../link-token-age.js), which costs one mint every few minutes; a
+ * borrowed session cookie lasts until the session expires. An auth refusal
+ * still invalidates the cache.
  */
 const NO_AUTH = Object.freeze({ value: "", viaCookie: false });
 let cachedAuth = NO_AUTH;
+let cachedAuthAt = 0;
 
 /**
  * How long an EMPTY answer from the credential chain is trusted before asking again.
@@ -116,10 +125,13 @@ let emptyAuthAt = 0;
  * @returns {Promise<{value: string, viaCookie: boolean}>}
  */
 async function authForProbe(forceMint) {
-  if (!forceMint && cachedAuth.value) return cachedAuth;
+  if (!forceMint && cachedAuth.value && !linkTokenIsStale(cachedAuth, cachedAuthAt, Date.now())) {
+    return cachedAuth;
+  }
   if (!forceMint && emptyAuthAt && Date.now() - emptyAuthAt < EMPTY_AUTH_RETRY_MS) {
     return NO_AUTH;
   }
+  cachedAuthAt = Date.now();
   try {
     const auth = fetchGatewayAuth && (await fetchGatewayAuth());
     cachedAuth = auth && typeof auth.value === "string" && auth.value
@@ -172,6 +184,8 @@ function noteCredential(present) {
  * it, in which case the CTA reports that it could not act rather than pretending.
  */
 let getDashboardWindow = null;
+// The macOS app show/focus hooks main.js passes for a user-intent show.
+let surfaceApp = {};
 
 /**
  * Ask the gateway whether the app is enabled.
@@ -180,7 +194,10 @@ let getDashboardWindow = null;
  * gateway has stopped accepting can be re-minted exactly once, instead of
  * either wedging the poll forever or going back to minting every tick.
  *
- * @returns {Promise<"enabled"|"disabled"|"unauthorized"|"unknown">}
+ * ``released`` means the row is no longer this built-in's (see below): the windows
+ * close as for ``disabled``, whatever the row's enabled flag says.
+ *
+ * @returns {Promise<"enabled"|"disabled"|"released"|"unauthorized"|"unknown">}
  */
 function probeEnabled(auth) {
   const { value, viaCookie } = auth || NO_AUTH;
@@ -216,6 +233,18 @@ function probeEnabled(auth) {
           // builtin, or a response shape we did not expect, must not be read as
           // an instruction to tear the windows down.
           if (!row) return resolve("unknown");
+          // A row the gateway no longer runs as this built-in (an adopted copy is a
+          // registry app) is drawn by the desktop window host from that app's own
+          // manifest, so these windows would be a second avatar and a second
+          // notification owner. A row without `origin` predates the field and is
+          // the built-in's, as before.
+          if (typeof row.origin === "string" && row.origin !== "builtin") {
+            return resolve("released");
+          }
+          // A record the desktop window host serves (its manifest declares a
+          // `desktop` block) is drawn by the host, on or off: these windows
+          // stand down so the two never show at once.
+          if (hostOwnsAppWindows(rows, APP_NAME) === true) return resolve("released");
           resolve(row.enabled ? "enabled" : "disabled");
         } catch {
           resolve("unknown");
@@ -231,144 +260,24 @@ function probeEnabled(auth) {
 }
 
 /**
- * True when *wc* currently hosts the dashboard itself.
- *
- * The `navigate` message is only listened for by the dashboard SPA. Every other
- * page this view can hold drops it silently: the boot and recovery splashes
- * (`loading.html`, loaded as `file://`), an error page, or a view still blank
- * mid-load. Sending into one of those and returning true would tell the overlay
- * the session had been opened, and the caller dismisses a sticky notification on
- * that word — so the notification is lost and the session never opens.
- *
- * Matched on ORIGIN rather than on a full URL, because the dashboard's address
- * carries a `?token=` and any in-app route: same origin is exactly the property
- * that decides whether the SPA — and therefore the listener — is loaded.
- *
- * The kirocrew:// deep-link handler in main.js shares this check and passes its
- * own *base*: a link can arrive before this module is initialised.
- *
- * @param {object} wc the view's webContents.
- * @param {string} [base] the backend URL to match; defaults to the one this
- *   module was initialised with.
- * @returns {boolean} true only for a page served from the dashboard's origin.
+ * True when *wc* currently hosts the dashboard itself; see dashboard-session.js.
+ * The kirocrew:// deep-link handler in main.js passes its own *base*: a link can
+ * arrive before this module is initialised.
  */
 function hostsDashboard(wc, base = backendUrl) {
-  if (!base) return false;
-  let current = "";
-  try {
-    current = (wc.getURL && wc.getURL()) || "";
-  } catch {
-    return false; // torn down between the isDestroyed() check and here
-  }
-  try {
-    return new URL(current).origin === new URL(base).origin;
-  } catch {
-    return false; // "", about:blank, or a file:// splash — not the dashboard
-  }
+  return sharedHostsDashboard(wc, base);
 }
 
 /**
- * True when the view holds a page from some OTHER web origin.
- *
- * The complement of :func:`hostsDashboard` is not one state but two, and only
- * one of them is a security problem:
- *
- * * the app's own local shell -- "", `about:blank`, or the `file://` splash --
- *   is this window on its way to becoming the dashboard. Nothing foreign is
- *   displayed and nothing has been navigated away from.
- * * an `http(s)` origin that is not the backend's is a page the dashboard
- *   window is not supposed to be showing at all.
- *
- * `hostsDashboard` answers false for both, which is right for ROUTING (neither
- * can receive a `navigate`) and wrong for AUTHORIZATION (only the second means
- * the caller must be refused). This predicate isolates the second.
- *
- * @param {object} wc the view's webContents.
- * @returns {boolean} true only for a committed non-backend web origin.
- */
-function showsForeignOrigin(wc) {
-  let current = "";
-  try {
-    current = (wc.getURL && wc.getURL()) || "";
-  } catch {
-    return false; // torn down; the isDestroyed() check owns that case
-  }
-  let url;
-  try {
-    url = new URL(current);
-  } catch {
-    return false; // "", about:blank, or a relative shell path — not foreign
-  }
-  if (url.protocol !== "http:" && url.protocol !== "https:") return false;
-  if (!backendUrl) return true; // a web page with no backend to compare against
-  // Same rule as the routing check above, and the same rule the mint dials by, so
-  // a window this app opened at the minted origin is never read as foreign while
-  // the configured URL still spells the host `localhost`. A v6 spelling is NOT
-  // covered: that is a different listener.
-  return url.origin !== new URL(backendUrl).origin;
-}
-
-/**
- * Surface the dashboard for a notification's session.
- *
- * The overlay cannot do this itself: it is a full-display, non-focusable window
- * that knows nothing about the dashboard's windows, so — exactly like the panel's
- * `crew-companion:panel-open` — it asks the main process to raise the right one.
- * The route is the dashboard's own session deep link, the same `?sid=` the System
- * page's session rows and the app SDK build.
- *
- * An empty *slotKey* means the notification names no session (an approval raised
- * with no owning conversation carries `slot: ""`). The dashboard is still
- * surfaced — that is where the approvals surface lives — but nothing is routed,
- * because navigating away from whatever the user had open would claim to have
- * opened a session that was never identified.
+ * Surface the dashboard for a notification's session; see dashboard-session.js.
  *
  * @param {string} slotKey dashboard slot key, or "" when there is no session.
- * @returns {boolean} true when the dashboard was surfaced; false when there was
- *   no window able to receive the request, so the caller can KEEP a notification
- *   it could not act on instead of dismissing it.
+ * @returns {boolean} true when the dashboard was surfaced and can show it.
  */
 function openDashboardSession(slotKey) {
-  const win = getDashboardWindow && getDashboardWindow();
-  if (!win || win.isDestroyed()) return false;
-  // Resolved BEFORE the window is raised: a routing request that cannot be
-  // delivered must fail whole, not leave the dashboard focused on the wrong
-  // session while the overlay is told the session was opened.
-  const view = win._mcView;
-  const wc = view && view.webContents;
-  // Caller authorization and slot routing are SEPARATE questions, and only the
-  // second one depends on naming a session.
-  //
-  // Unconditional: a missing or destroyed view, and a view showing a foreign web
-  // origin, are both refusals whether or not a slot was named. Gating the whole
-  // check on a non-empty slotKey let a slot-less approval land on whatever a
-  // focused secondary window happened to be showing and still answer true — so
-  // the overlay dismissed a sticky notification it had never acted on while the
-  // gateway stayed blocked. `getDashboardWindow` cannot prevent this on its own:
-  // it takes the focused window whenever it merely HAS an `_mcView`.
-  if (!wc || wc.isDestroyed() || showsForeignOrigin(wc)) return false;
-  // Is the SPA — and therefore the approvals surface and the navigate listener —
-  // actually there? The local shell ("", about:blank, the file:// splash) is
-  // this window on its way to the dashboard, so it is ours to raise but has
-  // nothing loaded yet.
-  const ready = hostsDashboard(wc);
-  // A request that NAMES a session must fail whole, before the window moves: a
-  // route that cannot be delivered must not leave the dashboard focused while
-  // the overlay is told the session was opened.
-  if (slotKey && !ready) return false;
-  if (win.isMinimized()) win.restore();
-  win.show();
-  win.focus();
-  // SURFACING and ACKNOWLEDGING are different answers, and the return value is
-  // the second one — the overlay dismisses a sticky notification on true.
-  // Raising a loading window is honest and useful; claiming the approval has
-  // somewhere to be acted on is not, because the surface that would show it has
-  // not loaded. Answering true here dropped the user's only pointer to work the
-  // gateway is still blocked on. So the window comes forward and the
-  // notification STAYS.
-  if (!ready) return false;
-  if (slotKey) wc.send("navigate", `/chat?sid=${encodeURIComponent(slotKey)}`);
-  return true;
+  return sharedOpenDashboardSession(
+    getDashboardWindow && getDashboardWindow(), backendUrl, slotKey, surfaceApp,
+  );
 }
 
 async function reconcileOnce() {
@@ -407,12 +316,14 @@ async function reconcileOnce() {
     // resume here and reopen the overlay we just closed for the update quit.
     if (suspended) return;
     if (state === "unknown") return; // leave every window exactly as it is
-    if (state === "disabled") {
+    if (state === "disabled" || state === "released") {
       if (petWindowCount() > 0) {
         closePanelWindow();
         closeGalleryWindow();
         closePetWindow();
-        log("crew-companion: disabled — overlays closed");
+        log(state === "released"
+          ? "crew-companion: the app's own copy is installed; built-in overlays closed"
+          : "crew-companion: disabled, overlays closed");
       }
       return;
     }
@@ -456,6 +367,14 @@ function initCrewCompanion(deps) {
   reportedNoCredential = false;
   log = (deps && deps.glog) || (() => {});
   getDashboardWindow = (deps && deps.getDashboardWindow) || null;
+  surfaceApp = (deps && deps.surfaceApp) || {};
+  // Before main.js starts the window host, which reads its display memory once, on
+  // first use: the built-in avatar's display carries over to the app's own copy.
+  try {
+    seedHostDisplayMemory(deps && deps.userDataDir, deps && deps.displayMemoryPath);
+  } catch (error) {
+    log("crew-companion: display hand-off failed: " + (error && error.message));
+  }
   setOverlayLogger(log);
   setPanelLogger(log);
   setGalleryLogger(log);

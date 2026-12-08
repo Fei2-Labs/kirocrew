@@ -12,6 +12,7 @@ from urllib.parse import quote
 
 from kiro_crew.constants import reflow_and_label_glued_option_marker
 from kiro_crew.dashboard.chat_utils import TRANSIENT_RETRY_KIND, chunk_generation, slot_history_key
+from kiro_crew.dashboard.slot_persistence.message_entries import text_as_written
 from kiro_crew.dashboard.state import row_mid
 from kiro_crew.notifications.bus import NotificationValidationError, payload_from_legacy
 from kiro_crew.security import redact
@@ -120,23 +121,14 @@ async def _persist_partial_reply(turn, reason: str = "") -> None:
         # Records come out of the same pass for the reason _redact_segment
         # gives: after this line only the placeholder exists, so an
         # interrupted reply would otherwise lose what it explains for good.
-        _ordered: list[bool] = []
-        _redacted, _blocked, _redactions = _redact_segment(
-            slot, turn.assistant_text, _ordered_out=_ordered
-        )
+        _redacted, _redactions = _redact_segment(slot, turn.assistant_text)
         _note_reply_row(
             slot,
             slot.append(
                 "assistant",
                 _redacted,
                 "msg msg-a",
-                meta=_segment_row_meta(
-                    slot,
-                    _blocked,
-                    _redactions,
-                    links_ordered=_ordered == [True],
-                    text=_redacted,
-                ),
+                meta=_segment_row_meta(slot, _redactions, text=_redacted),
             ),
         )
         # Saved once per turn: a recovery arm saves it here, and a cancel
@@ -280,7 +272,9 @@ def _stamp_abnormal_turn_footer(turn) -> tuple[bool, tuple[TurnUsage, int] | Non
             turn._turn_elapsed_ms,
             model=turn._turn_model,
             ttft_ms=_ttft_visible.ms,
+            first_event_ms=turn._first_event.ms,
             cache_rewrite=turn._turn_cache_rewrite,
+            cache_likely=turn._turn_cache_likely,
         )
         return stamped, None
     if slot._acp_client is None:
@@ -311,7 +305,9 @@ def _attach_abnormal_turn_stats(
     *,
     model: str | None = None,
     ttft_ms: int = 0,
+    first_event_ms: int = 0,
     cache_rewrite: bool = False,
+    cache_likely: bool = False,
 ) -> bool:
     """Put ``meta.turn_stats`` on the last reply row of a turn that ended abnormally.
 
@@ -328,9 +324,11 @@ def _attach_abnormal_turn_stats(
     ``ttft_ms`` and ``cache_rewrite`` are the served model, the first-output
     latency and the prompt-cache rewrite flag EVENT_COMPLETE already read, when
     it did: a cut after the completion keeps the footer the completion would
-    have written, all three included. A turn the seam bills itself reads the
+    have written, all three included, with ``first_event_ms`` beside
+    ``ttft_ms``. A turn the seam bills itself reads the
     model here and, as before, records no ``ttft_ms``; it was never judged
     against the previous turn's cache, so it carries no rewrite flag either.
+    ``cache_likely``, the estimated flag, is carried the same way as ``cache_rewrite``.
     Returns whether a row received the footer.
 
     The row is mutated in place, so this marks the slot dirty itself, as every
@@ -356,13 +354,21 @@ def _attach_abnormal_turn_stats(
             )
             or "",
             cache_rewrite=cache_rewrite,
+            cache_likely=cache_likely,
         )
         row = _last_reply_row(slot, turn._turn_msg_boundary, turn._turn_start_mid)
         if stats is None or row is None:
             return False
         if ttft_ms > 0:
             stats["ttft_ms"] = int(ttft_ms)
+        if first_event_ms > 0:
+            stats["first_event_ms"] = int(first_event_ms)
         row.setdefault("meta", {})["turn_stats"] = stats
+        # Imported here: this body runs on the chat runner module's globals.
+        from kiro_crew.dashboard.engine_subagent_record import attach_engine_record
+
+        # The turn's engine sub-agents, recorded on the row its footer went on.
+        attach_engine_record(slot, row)
         slot._dirty = True
     except Exception:
         logger.debug(
@@ -377,12 +383,16 @@ def _flush_text_stream(turn) -> None:
     """Emit the redactor's withheld tail as a final chat_chunk before a
     segment is finalized, so WS/SSE viewers see the complete (redacted) text
     and never a truncated stream. No-op when the buffer is empty."""
-    _ttft_visible = turn._ttft_visible
     _wsred = turn._wsred
+    continued = _held_continued(turn)
+    _emit_wire(turn, _settle_held(turn, _wsred.flush(), continued=continued))
+
+
+def _emit_wire(turn, wire: str) -> None:
+    """Broadcast *wire*, redacted stream output, as one chat_chunk; no-op when empty."""
+    _ttft_visible = turn._ttft_visible
     slot = turn.slot
     state = turn.state
-    continued = _held_continued(turn)
-    wire = _settle_held(turn, _wsred.flush(), continued=continued)
     if not wire:
         return
     _ttft_visible.mark(wire)
@@ -482,6 +492,13 @@ def _cut_segment(turn, *, broadcast: bool = True) -> None:
     _wsred = turn._wsred
     slot = turn.slot
     state = turn.state
+    # The detectors' fixed tail hold ends here: what only it held goes out now,
+    # redacted, so the row's last words show at the cut as they do with the
+    # detectors off. A run the passes or an undecided unit hold stays held, and
+    # an empty release leaves the runs earlier cuts hold where they are.
+    released = _wsred.release_at_boundary()
+    if released:
+        _emit_wire(turn, _settle_held(turn, released, continued=True))
     run = "" if _wsred.discarding else _wsred.held
     before = "".join(piece for _, piece, _, _ in turn._held_runs)
     own = run[len(before) :] if run.startswith(before) else ""
@@ -707,8 +724,11 @@ def _turn_reply_segments(turn: "_ChatTurn") -> list[str]:
     if not isinstance(mids, list) or not mids:
         return []
     wanted = set(mids)
+    # A saved row names the session's stored copy of each picture. The mirror may
+    # send a picture only from where the agent works, so it reads the paths the
+    # agent wrote; its gates then judge those.
     parts = [
-        row.get("content", "")
+        text_as_written(row_mid(row), row.get("content", ""))
         for row in slot.messages
         if row_mid(row) in wanted and row.get("role") == "assistant"
     ]

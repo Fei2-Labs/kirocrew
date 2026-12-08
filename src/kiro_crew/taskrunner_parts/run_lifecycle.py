@@ -41,12 +41,16 @@ from kiro_crew.taskrunner_parts.run_inputs import (
     _read_spec_text,
     _resolve_workspace_dir,
 )
+from kiro_crew.taskrunner_parts.run_reporting import decompose_recording_refusal
 from kiro_crew.taskrunner_parts.run_scope import _SESSION_PREFIX
 from kiro_crew.taskrunner_parts.run_steps import _MonotonicAge
 from kiro_crew.workflow_memory import capture_admission_execution
 
 if TYPE_CHECKING:
     from kiro_crew.taskrunner import TaskRunner
+
+#: ``run.error`` of a run whose spec decomposed into no tasks.
+_NO_PLAN = "Failed to decompose spec into tasks"
 
 
 # The facade's logger: records keep the name ``kiro_crew.taskrunner``.
@@ -104,6 +108,9 @@ async def _reserve_start(self: TaskRunner, task_id: str) -> None:
         prior = self._tasks.get(task_id)
         if prior is not None and not prior.done():
             raise ValueError("Cannot start while the previous run is still finishing")
+        settling = self._stop_settles.get(task_id)
+        if settling is not None and not settling.done():
+            raise ValueError("Cannot start while the previous run is still finishing")
         self._start_ids_in_flight.add(task_id)
 
 
@@ -142,7 +149,9 @@ async def run(
         raise ValueError("Spec file is empty")
     if not task_id:
         task_id = f"{spec_path.stem}_{int(time.time())}"
-    self._refresh_from_config()
+    sized = await self._live_config_with_cap()
+    if sized is not None:
+        self._refresh_from_config(*sized)
     _override = _resolve_workspace_dir(workspace_dir)
     _effective_ws = _override or self._workspace_dir
     task_dir = Path(_effective_ws) if _effective_ws else self._work_dir / spec_path.stem
@@ -156,6 +165,8 @@ async def run(
         status="running",
         source=source,
         agent=existing.agent if existing else "",
+        include_memory=existing.include_memory if existing else True,
+        memory_default=existing.memory_default if existing else False,
         workflow_run_id=existing.workflow_run_id if existing else "",
         workflow_id=existing.workflow_id if existing else "",
         workflow_slug=existing.workflow_slug if existing else "",
@@ -178,7 +189,7 @@ async def run(
         await self._workflow_begin(run)
         await self._workflow_rebind(run)
         await self._apersist_runs()  # persist immediately so crash recovery works
-        await self._notify("\U0001f680 Task started", f"Spec: `{spec_path.name}`", run=run)
+        await self._notify("Task started", f"Spec: `{spec_path.name}`", run=run)
         if source == "yaml":
             run.tasks = _decompose_yaml_with_audit(
                 spec_content, task_id, source=source, spec_name=spec_path.name
@@ -203,15 +214,17 @@ async def run(
                     "YAML spec %s is not in workflow format; falling back to LLM decomposition",
                     spec_path.name,
                 )
-                run.tasks = await self._decompose(
-                    spec_content, run.work_dir, task_id, agent=run.agent
+                run.tasks = await decompose_recording_refusal(
+                    self, run, _NO_PLAN, spec_content, run.work_dir, task_id, agent=run.agent
                 )
         else:
-            run.tasks = await self._decompose(spec_content, run.work_dir, task_id, agent=run.agent)
+            run.tasks = await decompose_recording_refusal(
+                self, run, _NO_PLAN, spec_content, run.work_dir, task_id, agent=run.agent
+            )
         if not run.tasks:
             run.status = "failed"
-            run.error = "Failed to decompose spec into tasks"
-            await self._notify("\u274c Task failed", run.error, run=run)
+            run.error = _NO_PLAN
+            await self._notify("Error: Task failed", run.error, run=run)
             return run
         await self._workflow_set_plan(run)
         await self._apersist_runs()  # persist tasks so resume works after crash
@@ -233,17 +246,13 @@ async def run(
                     [t for t in run.tasks if t.status == TaskStatus.PASSED]
                 )
                 logger.info("Resuming: %d/%d tasks done", skipped, len(run.tasks))
-                await self._notify(
-                    "\U0001f504 Resuming", f"{skipped}/{len(run.tasks)} done", run=run
-                )
+                await self._notify("Resuming", f"{skipped}/{len(run.tasks)} done", run=run)
                 pending = [t for t in run.tasks if t.status == TaskStatus.PENDING]
                 if pending:
                     pending[0].description = resume_ctx + "\n\n" + pending[0].description
         save_progress(run)
         task_list = "\n".join(f"  {t.index}. {t.title}" for t in run.tasks)
-        await self._notify(
-            "\U0001f4cb Plan ready", f"{len(run.tasks)} task(s):\n{task_list}", run=run
-        )
+        await self._notify("Plan ready", f"{len(run.tasks)} task(s):\n{task_list}", run=run)
         await self._taskq_begin_run(run)
         watchdog_task = asyncio.create_task(self._watchdog_loop(run))
         await self._execute_tasks(run, history_key)
@@ -251,7 +260,7 @@ async def run(
             run.status = "completed"
             run.finished_at = time.time()
             await self._apersist_runs()
-            await self._notify("\u2705 Task completed", format_completion_summary(run), run=run)
+            await self._notify("Task completed", format_completion_summary(run), run=run)
     except asyncio.CancelledError:
         # Always a cancellation, never read as the stop: the stop ends a run
         # through failures, while a cancel can come from an operator by a path
@@ -269,7 +278,7 @@ async def run(
             logger.exception("Task runner error")
             run.status = "failed"
             run.error = str(exc)
-            await self._notify("\u274c Task error", str(exc), run=run)
+            await self._notify("Error: Task error", str(exc), run=run)
     finally:
         try:
             await asyncio.shield(self._cleanup_run_sessions(run))
@@ -352,6 +361,8 @@ async def start_background(
     execution_context: ExecutionContext | None = None,
     input_content: str | None = None,
     task_id: str = "",
+    include_memory: bool = True,
+    memory_default: bool = False,
 ) -> str:
     """Plan and execute *spec_path* in the background; returns the task id.
 
@@ -363,6 +374,10 @@ async def start_background(
 
     *task_id*, from :func:`mint_task_id`, is the id a caller recorded before
     the start (fair admission links it first); one already in use is refused.
+
+    *include_memory* (default on) gives every step the memory group; off, steps
+    get lessons and project context only. *memory_default* marks a run the
+    model's ``task_run`` started without naming it: agent.subagent_memory decides.
     """
     requested_id = task_id  # the pruning loops below rebind ``task_id``
     execution = await capture_admission_execution(
@@ -446,6 +461,8 @@ async def start_background(
                 source=source,
                 auto_approve=bool(auto_approve),
                 agent=agent,
+                include_memory=include_memory is True,
+                memory_default=memory_default is True,
                 execution_context=execution,
             )
             await self._bind_run_execution(
@@ -600,6 +617,58 @@ def cancel(self: TaskRunner, task_id: str | None = None, *, exact: bool = False)
                 _settle_if_stop_frozen(self, run)
 
 
+async def cancel_paused(self: TaskRunner, task_id: str) -> bool:
+    """End one named PAUSED or PLANNED run as cancelled; True only once that is persisted.
+
+    A plan waiting for approval is ``planned`` with its Workflows run paused, and has
+    no worktree yet. A paused run has no driver task to settle it, and ``cancel()`` (with or without
+    an id) must keep leaving paused runs resumable, so this is a separate, awaited
+    call for a deliberate stop. The settle is registered in ``_stop_settles`` under
+    ``_start_lock``, where ``_reserve_start`` looks: a resume cannot begin while the
+    run's worktree is being finalized, and a call that finds a start already
+    reserved, or a run that is neither, returns False. If persisting fails, the run
+    goes back to the status it had and the error propagates, so the cancel can be
+    repeated.
+    """
+    async with self._start_lock:
+        run = self._runs.get(task_id)
+        prior = self._tasks.get(task_id)
+        if (
+            run is None
+            or run.status not in ("paused", "planned")
+            or task_id in self._start_ids_in_flight
+            or task_id in self._stop_settles
+            or (prior is not None and not prior.done())
+        ):
+            return False
+        target: Project = run
+        steps = [(step, step.status) for step in target.tasks]
+        finished_at = target.finished_at
+        was = target.status
+
+        async def _end() -> None:
+            try:
+                # No git cleanup: the pause already did it, and a run recovered as
+                # paused keeps its worktree for a resume. Removing it again could
+                # delete a checkout that has since taken that path.
+                await self._settle_stopped_run(target, finalize_git=False)
+            except BaseException:
+                target.status = was
+                target.finished_at = finished_at
+                for step, status in steps:
+                    step.status = status
+                raise
+
+        target.status = "cancelling"
+        self._reset_incomplete_tasks(target)
+        settle = asyncio.ensure_future(_end())
+        self._stop_settles[task_id] = settle
+        settle.add_done_callback(_observe_background_completion)
+    # Shielded: the write finishes, or rolls back, even if this caller is cancelled.
+    await asyncio.shield(settle)
+    return True
+
+
 def pause(self: TaskRunner, task_id: str) -> None:
     """Pause a running task. Sets status to 'pausing'; the finally block sets 'paused'."""
     run = self._runs.get(task_id)
@@ -638,7 +707,7 @@ def _settle_if_stop_frozen(runner: TaskRunner, run: Project) -> None:
     settle.add_done_callback(_observe_background_completion)
 
 
-async def _settle_stopped_run(self: TaskRunner, run: Project) -> None:
+async def _settle_stopped_run(self: TaskRunner, run: Project, *, finalize_git: bool = True) -> None:
     """End a stop-frozen run as its driver's ``finally`` would have, after a pause or cancel."""
     try:
         run.status = "paused" if run.status == "pausing" else "cancelled"
@@ -646,7 +715,7 @@ async def _settle_stopped_run(self: TaskRunner, run: Project) -> None:
         save_progress(run)
         await self._apersist_runs()
         await self._taskq_end_run(run)
-        if run.branch_name:
+        if run.branch_name and finalize_git:
             try:
                 await git_coord.finalize(run)
             except Exception:
@@ -680,7 +749,7 @@ async def _ensure_resumable_workspace(self: TaskRunner, run: Project, verb: str)
     run.finished_at = time.time()
     await self._apersist_runs()
     await self._notify(
-        f"\u274c {verb.capitalize()} failed",
+        f"Error: {verb.capitalize()} failed",
         "Workspace could not be restored",
         run=run,
     )

@@ -59,6 +59,7 @@ import { fmtList } from '../i18n/format'
 import { i18nT } from '../i18n/t'
 import { pullRequestErrorDetails } from '../utils/pullRequestErrors'
 import ErrorNotice from './ErrorNotice'
+import { useLatestMutationError } from '../utils/latestMutationError'
 const CHECK_POLL_BASE_MS = 10_000
 const CHECK_POLL_MAX_MS = 60_000
 /** How long an UNMOUNTED detail payload survives in the query cache. React
@@ -544,6 +545,9 @@ function ChangeRow({ file }: { file: PullRequestFile }) {
       >
         {open ? <ChevronDown className="lucide-inline shrink-0 text-muted" /> : <ChevronRight className="lucide-inline shrink-0 text-muted" />}
         <span className="text-[13px] text-text truncate min-w-0 flex-1">{file.path}</span>
+        {file.symlink && (
+          <span className="text-[11px] text-muted shrink-0" data-testid="pr-file-symlink">{i18nT('components.pullRequestPanel.file_symlink')}</span>
+        )}
         <span className="text-[11px] text-muted shrink-0">{i18nT(FILE_STATUS_LABEL_KEY[file.status?.toLowerCase()] ?? 'components.pullRequestPanel.file_status_changed')}</span>
         <span className="text-[11px] shrink-0"><span className="text-ok">+{file.additions}</span> <span className="text-danger">-{file.deletions}</span></span>
       </Btn>
@@ -724,6 +728,9 @@ export function PullRequestActions({ source }: { source: PullRequestSource }) {
     autoMergeMutation.reset()
   }
 
+  // A hook, so it runs before the early returns below.
+  const actionError = useLatestMutationError(readyMutation, autoMergeMutation)
+
   if (!pullRequestIsLive(source)) return null
   // Ready-for-review and auto-merge are writes. A provider whose gateway plugin
   // does not implement them must not get buttons that can only return
@@ -732,7 +739,7 @@ export function PullRequestActions({ source }: { source: PullRequestSource }) {
   if (!(meta.capabilities.mergeActions ?? meta.capabilities.mergeState)) return null
   const showReady = source.draft
   const showAutoMerge = !source.draft && !source.autoMerge
-  const errorDetails = pullRequestErrorDetails(readyMutation.error || autoMergeMutation.error)
+  const errorDetails = pullRequestErrorDetails(actionError)
   // The immediate-merge refusal is rendered as its own confirmation prompt, so
   // repeating it as a failure would read as a dead end rather than a question.
   const error = immediateMergeWarning ? '' : errorDetails.message
@@ -1409,7 +1416,8 @@ export default function PullRequestPanel({
                 <Btn
                   type="button"
                   onClick={() => onAddToChat(mergeBlocker.handoff!)}
-                  className="text-[11px] shrink-0 px-2 py-1 rounded-md border border-border bg-transparent text-muted hover:text-text hover:bg-bg-hover cursor-pointer"
+                  // Filled, with the strong edge: the plain edge vanishes on the tint.
+                  className="text-[11px] shrink-0 px-2 py-1 rounded-md border border-border-strong bg-bg-elevated text-muted hover:text-text hover:bg-bg-hover cursor-pointer"
                 >
                   {i18nT('components.pullRequestPanel.add_to_chat')}
                 </Btn>

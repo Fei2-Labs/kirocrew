@@ -25,7 +25,8 @@ Two halves, split the way :mod:`handlers.member_self` is:
   - ``DELETE /api/members/{slug}/goals/key-results/{kr_id}`` and
     ``POST .../{kr_id}/restore`` -- remove one key result, and its one Undo.
   - ``PUT /api/members/{slug}/goals/schedules`` -- ``{member, daily?, weekly?,
-    monthly?, heartbeat?, time?, timezone?, weekday?, month_day?, interval?}``:
+    monthly?, heartbeat?, time?, timezone?, weekday?, month_day?, interval?,
+    active_from?, active_to?}``:
     the four check-in switches, each keeping exactly one schedule of its own in
     step (:mod:`kiro_crew.dashboard.goal_reminder`). This route and the
     ``crewmate.check_ins`` card it applies are the only writers of a switch, so
@@ -131,6 +132,72 @@ async def _view(request: web.Request, slug: str, rec: dict[str, Any]) -> dict[st
     return view
 
 
+def work_spend(value: Any) -> dict[str, Any]:
+    """The credits a Bot's work used, from its ``workstreams`` fold value.
+
+    Each task row names its worker session by a ``spender`` alias that is stable
+    within one render, so a worker that served several tasks is counted once. A
+    total with no reported charge is ``not_reported``, never ``0``: an unmetered
+    provider writes no credits, and showing zero would claim a measurement. A fold
+    that dropped boards, tasks, units or spenders says ``partial``, so the page
+    reads "at least".
+    """
+    if not isinstance(value, dict):
+        return {"status": "not_reported", "partial": False}
+    boards = value.get("items")
+    boards = boards if isinstance(boards, list) else []
+    partial = any(
+        isinstance(value.get(key), int) and value[key] > 0
+        for key in ("omitted", "units_omitted", "spenders_omitted")
+    )
+    spent: dict[str, float] = {}
+    for board in boards:
+        if not isinstance(board, dict):
+            continue
+        if isinstance(board.get("tasks_omitted"), int) and board["tasks_omitted"] > 0:
+            partial = True
+        tasks = board.get("tasks")
+        for task in tasks if isinstance(tasks, list) else []:
+            if not isinstance(task, dict) or task.get("credits_reported") is not True:
+                continue
+            spender, credits = task.get("spender"), task.get("credits")
+            if isinstance(spender, str) and isinstance(credits, (int, float)):
+                spent[spender] = float(credits)
+    if not spent:
+        return {"status": "not_reported", "partial": partial}
+    return {"status": "reported", "credits": round(sum(spent.values()), 6), "partial": partial}
+
+
+def _read_work_spend(cfg: KiroCrewConfig, slug: str, member: str) -> dict[str, Any] | None:
+    """:func:`work_spend` for the Bot's own thread slot, or ``None`` when it cannot
+    be read. FILE I/O: call off the loop.
+
+    The request path never folds cold: a slot with no warm cell reads ``pending``
+    and asks one background prime, so the next open of the tab has the number.
+    """
+    from kiro_crew.crew_log import projection, slot_prime
+    from kiro_crew.crew_log.projection_catalogue import WORKSTREAMS_FOLD_NAME
+    from kiro_crew.dashboard.handlers.members import _member_thread_slot
+
+    try:
+        slot, _store = _member_thread_slot(cfg, member, slug)
+        # The thread's own binding must name this Bot and this slot. A slug two
+        # Bots share, or one a deleted Bot left behind, derives the same slot, and
+        # its spend is that thread owner's, never the requester's.
+        binding = members_mod.read_dm_binding(slug)
+        if binding is None or binding.get("member") != member or binding.get("slot_key") != slot:
+            return None
+        try:
+            folded = projection.read_slot_projection(slot, WORKSTREAMS_FOLD_NAME, cold=False)
+        except projection.SlotFoldNotReady:
+            slot_prime.schedule(slot, WORKSTREAMS_FOLD_NAME, for_reader=True)
+            return {"status": "pending"}
+        return work_spend(folded.value)
+    except Exception:
+        logger.debug("no work spend for %r", slug, exc_info=True)
+        return None
+
+
 # ── owner half ──
 
 
@@ -138,14 +205,21 @@ async def _owner_member(
     request: web.Request, operation: str, member: Any, *, write: bool
 ) -> tuple[str, str, KiroCrewConfig] | web.Response:
     """``(slug, member, config)`` for an owner request, or the refusal to send."""
-    from kiro_crew.dashboard.handlers.members import _deny_app_caller, _member_names_for_slug
+    from kiro_crew.dashboard.handlers.members import (
+        _deny_app_caller,
+        _member_names_for_slug,
+        _teammate_admitted,
+    )
 
     denied = await _deny_app_caller(request, "members.goals")
     if denied is not None:
         return denied
-    owner_denied = await require_owner_dashboard_request(request, operation)
-    if owner_denied is not None:
-        return owner_denied
+    # A team Crew teammate reads a person-created Bot's goals; every goal write stays
+    # owner-only, as cron writes are for them.
+    if write or not await _teammate_admitted(request, operation, slug=request.match_info["slug"]):
+        owner_denied = await require_owner_dashboard_request(request, operation)
+        if owner_denied is not None:
+            return owner_denied
     slug = request.match_info["slug"]
     try:
         members_mod.validate_slug(slug)
@@ -175,18 +249,30 @@ async def _body(request: web.Request) -> dict[str, Any] | web.Response:
 
 
 async def api_member_goals_get(request: web.Request) -> web.Response:
-    """GET /api/members/{slug}/goals?member=<name> — the crewmate's goal record."""
+    """GET /api/members/{slug}/goals?member=<name> — the crewmate's goal record.
+
+    An app token gets its own trimmed view instead (``members_app.app_bot_goals``,
+    behind ``permissions.bots: read`` and the owner's ticked Bots), or a 404.
+    """
+    if request.get("app", ""):
+        from kiro_crew.dashboard.handlers.members import app_bot_goals
+
+        return await app_bot_goals(request)
     who = await _owner_member(
         request, "members.goals.read", request.query.get("member", ""), write=False
     )
     if isinstance(who, web.Response):
         return who
-    slug, member, _cfg = who
+    slug, member, cfg = who
     try:
         rec = await asyncio.to_thread(member_goals.read_goals, slug, member)
     except member_goals.GoalsUnreadable:
         return _unreadable()
-    return web.json_response({"slug": slug, "member": member, **(await _view(request, slug, rec))})
+    # Read on the GET only: a goal write answers with the record, and the tab keeps
+    # the spend line it already has rather than every save reading the crew log.
+    spend = await asyncio.to_thread(_read_work_spend, cfg, slug, member)
+    view = await _view(request, slug, rec)
+    return web.json_response({"slug": slug, "member": member, **view, "spend": spend})
 
 
 async def _owner_write(
@@ -415,6 +501,9 @@ async def api_member_goals_key_results(request: web.Request) -> web.Response:
             from kiro_crew.dashboard import goal_setup
 
             goal_setup.schedule_milestones_nudge(request.app.get("state"), *written[0])
+            from kiro_crew.dashboard.mate_user_actions import REQ_CARD_OWN_WAKE
+
+            request[REQ_CARD_OWN_WAKE] = True
     return resp
 
 
@@ -470,7 +559,8 @@ async def api_member_goals_schedules(request: web.Request) -> web.Response:
     """PUT /api/members/{slug}/goals/schedules — the check-in switches and their timing.
 
     Body: ``{member, daily?, weekly?, monthly?, heartbeat?, time?, timezone?,
-    weekday?, month_day?, interval?}``. Turning a switch on needs a goal (409 ``no_goal``).
+    weekday?, month_day?, interval?, active_from?, active_to?}`` (the last two are
+    the heartbeat's active hours). Turning a switch on needs a goal (409 ``no_goal``).
     The record is written first, then the schedules are made to match it; when
     they cannot be written the switches turned on by this request are turned back
     off and the answer is 503, so no switch shows a check-in nothing will send.
@@ -721,4 +811,11 @@ async def api_member_self_notes(request: web.Request) -> web.Response:
         status = 400 if exc.code in ("invalid_notes", "notes_too_long") else 500
         return _deny(status, exc.code, str(exc))
     _audit(sk, OP_GOAL_WRITE, "ok", "notes")
+    # The agent catalog counts notes as the crewmate's own setup, which decides whether
+    # a picker hides it as covered by its template, so every picker re-reads it.
+    # Best-effort: the write LANDED, and a reconnect re-reads the catalog.
+    try:
+        request.app["state"].push_refresh("agents")
+    except Exception:
+        logger.debug("could not announce the notes write to the agent pickers", exc_info=True)
     return web.json_response({"ok": True, "chars": written})

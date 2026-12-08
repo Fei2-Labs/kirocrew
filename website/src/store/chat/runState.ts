@@ -9,6 +9,18 @@ import { isUnsafeKey, safeKey } from './wire'
 import { jsonEqual } from '../../utils/structuralEqual'
 import { boundSlotWindow, parkActiveTranscript, setPagingCursor } from './slotCache'
 
+/** A new parent turn on *slot* adopts its still-running subagents again, so the
+ *  "parent stopped" mark a Stop left on them is lifted. Both maps, as
+ *  `sseParentStopped` marks both. */
+function clearParentStopped(state: ChatState, slot: string) {
+  if (isUnsafeKey(slot)) return
+  const key = safeKey(slot)
+  const maps = [state.slotActivity[key]?.subagents, key === state.activeSlot ? state.subagents : undefined]
+  for (const subs of maps) {
+    for (const a of Object.values(subs ?? {})) if (a.parentStopped) delete a.parentStopped
+  }
+}
+
 export function pushHistory(history: string[], key: string): string[] {
   const deduped = history.filter(k => k !== key)
   deduped.push(key)
@@ -30,12 +42,16 @@ export function syncOriginRun(state: ChatState, slot: string, runState: SlotStat
   o.run = { state: runState, running: runState !== 'idle', stopping: runState === 'stopping' }
 }
 
-/** Count one turn START for `slot` (see `ChatState.runEpoch`). */
+/** Count one turn START for `slot` (see `ChatState.runEpoch`). Every detected
+ *  turn start comes through here (a local send, an inject frame, a cron or
+ *  Slack turn seen by the slots sync), so it also lifts the "parent stopped"
+ *  mark: the new parent turn owns the slot's subagents again. */
 export function bumpRunEpoch(state: ChatState, slot: string | null): void {
   if (!slot || isUnsafeKey(slot)) return
   if (!state.runEpoch) state.runEpoch = {}
   const k = safeKey(slot)
   state.runEpoch[k] = (state.runEpoch[k] ?? 0) + 1
+  clearParentStopped(state, slot)
 }
 
 /** The ONE writer of an OBSERVED `slotRun` state transition (see the field's
@@ -305,6 +321,9 @@ export const runStateReducers = {
     state.pendingTurnSlot = null
   },
   setSlotRunning(state: ChatState, action: PayloadAction<boolean>) {
+    // Only an idle -> running flip is a new parent turn; a repeat `true` while a
+    // Stop is still settling must not lift the parent-stopped mark.
+    if (action.payload && !state.slotRunning && state.activeSlot) clearParentStopped(state, state.activeSlot)
     state.slotRunning = action.payload
     if (!action.payload) state.pendingTurnSlot = null
   },
@@ -422,8 +441,8 @@ export const runStateReducers = {
    *  it (the active mirror or a background slot's `slotRun`), so the
    *  composer stops offering a Stop button that can never do anything and
    *  the press has a visible result (#9547). */
-  settleStopNotRunning(state: ChatState, action: PayloadAction<{ slot: string; epoch?: number }>) {
-    const { slot, epoch } = action.payload
+  settleStopNotRunning(state: ChatState, action: PayloadAction<{ slot: string; epoch?: number; sendCancelled?: boolean }>) {
+    const { slot, epoch, sendCancelled } = action.payload
     if (isUnsafeKey(slot)) return
     // A turn that STARTED after the press was made is not the one the
     // backend answered about: a delayed reply must not idle it.
@@ -435,8 +454,13 @@ export const runStateReducers = {
       // the composer mid-send and invite a duplicate turn; the same guard
       // syncSlotRunningFromServer applies to a stale snapshot applies to this
       // answer. startLocalTurn/endLocalTurn and the first live frame own the
-      // mark's lifecycle.
-      if (state.pendingTurnSlot === slot) return
+      // mark's lifecycle. A Stop that cancelled that send settles it too: a
+      // POST that still reached the gateway turns the pane busy again with its
+      // first live frame.
+      if (state.pendingTurnSlot === slot) {
+        if (!sendCancelled) return
+        state.pendingTurnSlot = null
+      }
       state.slotRunning = false
       state.slotStopping = false
       state.slotState = 'idle'
@@ -445,6 +469,9 @@ export const runStateReducers = {
       return
     }
     const run = state.slotRun?.[safeKey(slot)]
+    // A send this Stop cancelled leaves no pending mark behind, even when the
+    // slot was switched away from while the stop was in flight.
+    if (run && sendCancelled) delete run.pendingTurn
     if (!run || run.state === 'idle') return
     setRunState(run, 'idle')
     run.lastChunkSeq = undefined

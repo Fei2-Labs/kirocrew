@@ -25,6 +25,7 @@ if TYPE_CHECKING:
         _apply_restored_open_slot,
         _build_kiro_model_map,
         _ChatSlot,
+        _commit_tab_id_backfills,
         _deletion_during_read,
         _has_validated_effort_marker,
         _load_restore_cfg,
@@ -33,6 +34,7 @@ if TYPE_CHECKING:
         _prefetch_recent_session,
         _prefetch_rehydrate_inputs,
         _read_mcp_app_claims,
+        _read_open_slot_focus,
         _read_open_slots_snapshot,
         _recent_session_slot_name,
         _reconcile_mcp_app_claims,
@@ -41,8 +43,10 @@ if TYPE_CHECKING:
         _sanitize_open_slot_key,
         _sync_dashboard_slots,
         _transcripts_may_be_remote_only,
+        _window_tail,
         crew_bound_on_disk,
         effective_session_key,
+        foreground_slot_keys,
         live_loop_slot_keys,
         logger,
         notify_left_in_history,
@@ -225,7 +229,11 @@ def _prefetch_open_slot_inputs(
                 )
     return (
         *_prefetch_rehydrate_inputs(
-            conv_log, history_key, kiro_model_map=kiro_model_map, with_status=True
+            conv_log,
+            history_key,
+            kiro_model_map=kiro_model_map,
+            with_status=True,
+            tail_window_above=_window_tail.TAIL_WINDOW_THRESHOLD_BYTES,
         ),
         None,
     )
@@ -264,13 +272,15 @@ def _loop_slot_keys() -> set[str] | None:
 def _open_slot_restore_plan(
     conv_log: ConversationLog, keys: list[object]
 ) -> tuple[list[object], set[str] | None]:
-    """Order the open-tab keys newest first and read which tabs a loop drives. BLOCKING.
+    """Order the open-tab keys focus first and read which tabs a loop drives. BLOCKING.
 
-    Newest is the transcript's mtime, which advances on every message, so the
-    tabs the restore budget keeps are the ones most recently used. The second
-    value is the set of slot keys an armed auto-nudge loop drives (always
-    restored), or ``None`` when the loop store cannot be read; the restore then
-    applies no budget rather than leave a loop's tab unbuilt, which ends the loop.
+    The tab focused at the last shutdown comes first, then the tabs that were
+    visible beside it, then the rest newest first. Newest is the transcript's
+    mtime, which advances on every message, so the tabs the restore budget keeps
+    are the ones most recently used. The second value is the set of slot keys an
+    armed auto-nudge loop drives (always restored), or ``None`` when the loop
+    store cannot be read; the restore then applies no budget rather than leave a
+    loop's tab unbuilt, which ends the loop.
     """
 
     def _mtime(raw: object) -> float:
@@ -280,7 +290,50 @@ def _open_slot_restore_plan(
         mtime = conv_log.session_mtime(slot_transcript_key(key))
         return float(mtime) if isinstance(mtime, (int, float)) else 0.0
 
-    return sorted(keys, key=_mtime, reverse=True), _loop_slot_keys()
+    focus, visible = _read_open_slot_focus()
+    rank: dict[str, int] = {}
+    for position, raw in enumerate([focus, *visible]):
+        name = _sanitize_open_slot_key(raw)
+        if name is not None:
+            rank.setdefault(name, position)
+
+    def _order(raw: object) -> tuple[int, float]:
+        name = _sanitize_open_slot_key(raw)
+        if name in rank:
+            return (0, float(rank[name]))
+        return (1, -_mtime(raw))
+
+    return sorted(keys, key=_order), _loop_slot_keys()
+
+
+def _restore_queue(state: DashboardState, keys: list[object]) -> "Iterator[tuple[int, object]]":
+    """Yield ``(index, key)`` in restore order, pulling forward tabs a client focused.
+
+    A tab focused while the restore still owes it moves to the front of what is
+    left. *keys* is reordered in place, so ``keys[index:]`` is always the unread
+    remainder, which the abort path carries.
+    """
+    # A focus reported before the owed keys were published (while the snapshot was
+    # still being read) was not enqueued by the report; the live foreground is the
+    # newer answer, so it goes ahead of the saved focus.
+    owed = state.restoring_open_slot_keys
+    live = foreground_slot_keys(state)
+    for name in sorted(live, key=lambda k: k != state.last_focused_slot):
+        if name in owed and name not in state._slots and name not in state.restore_front_keys:
+            state.restore_front_keys.append(name)
+    index = 0
+    while index < len(keys):
+        asked = state.restore_front_keys
+        moved = 0
+        while asked:
+            wanted = asked.pop(0)
+            for at in range(index + moved, len(keys)):
+                if _sanitize_open_slot_key(keys[at]) == wanted:
+                    keys.insert(index + moved, keys.pop(at))
+                    moved += 1
+                    break
+        yield index, keys[index]
+        index += 1
 
 
 def _over_restore_budget(state: DashboardState, key: str, looped: set[str] | None) -> bool:
@@ -318,12 +371,7 @@ def _report_restore_budget(state: DashboardState, skipped: int) -> None:
         skipped,
         RESTORE_SLOT_BUDGET,
     )
-    notify_left_in_history(
-        state,
-        skipped,
-        f"{skipped} older open tab(s) were left in History at startup to keep "
-        f"{RESTORE_SLOT_BUDGET} sessions open at most.",
-    )
+    notify_left_in_history(state, "moved_to_history_startup", skipped, limit=RESTORE_SLOT_BUDGET)
 
 
 def _restore_open_slots_steps(state: DashboardState) -> "Iterator[int]":
@@ -657,6 +705,14 @@ async def restore_open_slots_async(state: DashboardState) -> int:
         # copy of this line gives: the latch in the finally reads it, and so does the
         # report, which is a measured zero or an unknowable set depending on it.
         state.open_slots_knowable = known
+        # The tabs this restore still owes, published before any further await so a
+        # send naming one is told the session is loading instead of minting a fresh
+        # slot under its key (``session_still_loading``).
+        state.restoring_open_slot_keys = frozenset(
+            k for k in map(_sanitize_open_slot_key, keys) if k
+        )
+        if (known_event := getattr(state, "owed_slot_keys_known", None)) is not None:
+            known_event.set()
         if not keys:
             enumerated = True
             # Both ways, like the generator: a readable registry with no keys reports
@@ -686,7 +742,7 @@ async def restore_open_slots_async(state: DashboardState) -> int:
             kiro_model_map = await asyncio.to_thread(_build_kiro_model_map)
             # main's restore budget plan, kept.
             keys, looped = await asyncio.to_thread(_open_slot_restore_plan, conv_log, keys)
-            for reached, raw in enumerate(keys):
+            for reached, raw in _restore_queue(state, keys):
                 key = _sanitize_open_slot_key(raw)
                 if key is None or key in state._slots:
                     continue
@@ -784,29 +840,8 @@ async def restore_open_slots_async(state: DashboardState) -> int:
             # Copied here, on the loop: the report runs in a worker thread.
             deferred=frozenset(state.deferred_member_slot_keys),
         )
-        # Commit the tab-id backfills (each an os.replace) BEFORE returning: on
-        # Windows a caller's on-loop read of a file still mid-replace raises
-        # PermissionError. Awaited one at a time off the loop.
-        #
-        # ``update_metadata_if(require_existing=True)``, not ``update_metadata``:
-        # a ``DELETE /api/sessions/{key}`` during the restore must not be undone
-        # by recreating a metadata-only transcript that reopens as an empty tab.
-        # Best-effort: the slot already holds this metadata, so failures are logged.
-        for _bk_key, _bk_fields in pending_backfills:
-            try:
-                await asyncio.to_thread(
-                    conv_log.update_metadata_if,
-                    _bk_key,
-                    _bk_fields,
-                    lambda _meta: True,
-                    require_existing=True,
-                )
-            except Exception:  # noqa: BLE001 - best-effort metadata backfill
-                logger.warning(
-                    "restore_open_slots: tab-id backfill failed for %s",
-                    _bk_key,
-                    exc_info=True,
-                )
+        # Committed BEFORE returning; see _commit_tab_id_backfills.
+        await _commit_tab_id_backfills(conv_log, pending_backfills, driver="restore_open_slots")
     finally:
         # Always clear, even if a rehydrate raises — a stuck flag would silently
         # disable open-tab persistence for the rest of the process's life.
@@ -1028,29 +1063,10 @@ async def restore_recent_sessions_async(
                 await _recover_mcp_app_claims_async(_recovered_slot)
             await asyncio.sleep(0)
         _sync_dashboard_slots(state)
-        # Commit the tab-id backfills (each an os.replace) BEFORE returning: on
-        # Windows a caller's on-loop read of a file still mid-replace raises
-        # PermissionError. Awaited one at a time off the loop.
-        #
-        # ``update_metadata_if(require_existing=True)``, not ``update_metadata``:
-        # a ``DELETE /api/sessions/{key}`` during the restore must not be undone
-        # by recreating a metadata-only transcript that reopens as an empty tab.
-        # Best-effort: the slot already holds this metadata, so failures are logged.
-        for _bk_key, _bk_fields in pending_backfills:
-            try:
-                await asyncio.to_thread(
-                    conv_log.update_metadata_if,
-                    _bk_key,
-                    _bk_fields,
-                    lambda _meta: True,
-                    require_existing=True,
-                )
-            except Exception:  # noqa: BLE001 - best-effort metadata backfill
-                logger.warning(
-                    "restore_recent_sessions: tab-id backfill failed for %s",
-                    _bk_key,
-                    exc_info=True,
-                )
+        # Committed BEFORE returning; see _commit_tab_id_backfills.
+        await _commit_tab_id_backfills(
+            conv_log, pending_backfills, driver="restore_recent_sessions"
+        )
     finally:
         state.restoring_open_slots = False
     return restored

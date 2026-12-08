@@ -11,6 +11,17 @@ and the gateway installs the pinned engine if it is missing
 The rule, in order:
 
 1. ``agent.kas_bundle`` on: the bundle route, as configured.
+1a. The ``chat_runtime_sharing`` feature preview on, the route open to the switch
+   (rule 2) and no ``KIROCREW_KIRO_BIN`` (rule 4): the bundle route
+   (:func:`sharing_preview_selects_bundle`). A spawn whose engine cannot be
+   installed or started continues with the rules below.
+1b. ``agent.kas_bundle`` unset in a packaged build that prefers the engine
+   (:mod:`kiro_crew.acp.kas_build_default`), the route open to the switch (rules 2
+   and 4) and a usable Kiro Crew sign-in: the bundle route
+   (:func:`build_default_selects_bundle`). kiro-cli's sign-in is never copied, so
+   a host signed in only to kiro-cli keeps the relay until Kiro Crew is signed in.
+   While a failed first switch cools down, a host the engine never ran on keeps
+   the relay too.
 2. The harness choice stored as the Kiro CLI pick (``"kiro"``): the relay. The
    choice is the session's own Bot pin (``agents.<name>.acp_backend``) when it
    has one, else ``agent.acp_backend``. That pick runs on KAS only because
@@ -21,9 +32,9 @@ The rule, in order:
 4. kiro-cli resolves, and is not the operator's own ``KIROCREW_KIRO_BIN`` (that
    binary is never second-guessed), but cannot run a session: kiro-cli's own sign-in is proven
    absent (its store read and empty, no ``KIRO_API_KEY``), and the relay cannot
-   use Kiro Crew's sign-in in its place (no vault identity, or no
-   ``kiro-cli-chat`` entry that skips the launcher's own sign-in check). The
-   bundle route.
+   use Kiro Crew's sign-in in its place (no vault identity, or an entry that
+   passes the launcher's own sign-in check: a ``kiro-cli`` below 3.0.0 with no
+   ``kiro-cli-chat`` beside it). The bundle route.
 5. Otherwise the relay.
 
 The switch is never silent: the harness logs it at each change of route, and the
@@ -39,25 +50,36 @@ from __future__ import annotations
 import logging
 import os
 import sys
+import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
+from kiro_crew import lts_sign_in as sign_in
 from kiro_crew.acp_backends import STORED_BACKEND_KIRO
 
 logger = logging.getLogger(__name__)
 
 __all__ = [
+    "REASON_BUILD_DEFAULT",
     "REASON_CONFIGURED",
     "REASON_KIRO_CLI_LAUNCHER",
     "REASON_KIRO_CLI_SIGNED_OUT",
     "REASON_NO_KIRO_CLI",
+    "REASON_SHARING_PREVIEW",
     "KasRoute",
+    "build_default_selects_bundle",
+    "bundle_route_lacks_sign_in",
+    "crew_sign_in_lapsed",
+    "crew_sign_in_moves_to_bundle",
+    "crew_sign_in_starts_spawn",
     "kiro_cli_signed_out",
     "last_spawn_route",
+    "note_preview_bundle_failed",
     "note_spawn_route",
     "relay_unusable_reason",
     "resolve_kas_route",
+    "sharing_preview_selects_bundle",
 ]
 
 #: ``agent.kas_bundle`` is on.
@@ -71,9 +93,20 @@ REASON_KIRO_CLI_SIGNED_OUT = "kiro_cli_signed_out"
 #: (the operator's ``KIROCREW_KIRO_BIN``, or a stored Kiro CLI pick): only
 #: kiro-cli's own sign-in starts it, so its remedy is ``kiro-cli login``.
 REASON_KIRO_CLI_LAUNCHER = "kiro_cli_launcher"
+#: The ``chat_runtime_sharing`` feature preview is on: a shared chat must run on
+#: an engine that answers several chats at once, and Crew's pinned engine is the
+#: one Crew can vouch for, so the preview moves KAS onto it without
+#: ``agent.kas_bundle``. A spawn falls back to the default route when the engine
+#: cannot be installed or started (``KasHarness.resolve_spawn``).
+REASON_SHARING_PREVIEW = "chat_runtime_sharing"
+#: ``agent.kas_bundle`` is unset, this packaged build prefers Crew's engine and Kiro
+#: Crew is signed in (rule 1b, :mod:`kiro_crew.acp.kas_build_default`).
+REASON_BUILD_DEFAULT = "build_default"
 
 _REASON_TEXT = {
     REASON_CONFIGURED: "agent.kas_bundle is on",
+    REASON_SHARING_PREVIEW: "the ACP runtime sharing preview is on",
+    REASON_BUILD_DEFAULT: "it is this build's default",
     REASON_NO_KIRO_CLI: "kiro-cli is not installed",
     REASON_KIRO_CLI_SIGNED_OUT: "kiro-cli is not signed in",
     REASON_KIRO_CLI_LAUNCHER: "it needs kiro-cli's own sign-in",
@@ -87,13 +120,31 @@ class KasRoute:
     bundle: bool
     reason: str = ""
     #: On the launcher relay: whether Crew's vault answers the engine's credential
-    #: callback too, so either sign-in can be the one that failed.
+    #: callback too, so either sign-in can be the one that failed. On a relay
+    #: :func:`resolve_kas_route` predicts with the automatic switch open: whether
+    #: the spawn enters through ``kiro-cli-chat`` on Crew's vault, so Crew's
+    #: sign-in alone starts it. A spawn records it only on the launcher relay.
     crew_auth: bool = False
+    #: On the bundle route: ``agent.kas_api_key_sign_in`` is on and ``KIRO_API_KEY``
+    #: is set, but the engine was started on the sign-in stored in Kiro Crew, which
+    #: wins over the key (``auth.bridge.api_key_waits_on_sign_out``). A sign-in
+    #: message for that engine then names the sign-out that lets the key in.
+    key_waits: bool = False
 
     @property
     def automatic(self) -> bool:
-        """Whether the bundle route was chosen because the relay cannot run."""
-        return self.bundle and self.reason in (REASON_NO_KIRO_CLI, REASON_KIRO_CLI_SIGNED_OUT)
+        """Whether the bundle route was chosen without ``agent.kas_bundle``.
+
+        The relay cannot run here, or the ``chat_runtime_sharing`` preview picked
+        Crew's engine: either way the setting is off and the gateway installs the
+        engine at the first chat.
+        """
+        return self.bundle and self.reason in (
+            REASON_NO_KIRO_CLI,
+            REASON_KIRO_CLI_SIGNED_OUT,
+            REASON_SHARING_PREVIEW,
+            REASON_BUILD_DEFAULT,
+        )
 
     @property
     def name(self) -> str:
@@ -127,6 +178,19 @@ class KasRoute:
 RELAY = KasRoute(bundle=False)
 
 
+def kiro_cli_api_key_set(environ: Mapping[str, str]) -> bool:
+    """Whether a ``KIRO_API_KEY`` reaches kiro-cli: inherited, or in the data home's ``.env``.
+
+    The key is a whole kiro-cli login on its own, with nothing in kiro-cli's
+    identity store. Blocking file IO; raises when the ``.env`` cannot be read.
+    """
+    from kiro_crew.config.loader import CRED_KIRO_API_KEY, read_env_file_credential
+
+    if (environ.get(CRED_KIRO_API_KEY) or "").strip():
+        return True
+    return bool(read_env_file_credential(CRED_KIRO_API_KEY))
+
+
 def kiro_cli_signed_out(*, environ: Mapping[str, str], home: Path) -> bool:
     """Whether kiro-cli's own sign-in is PROVEN absent on this host.
 
@@ -136,12 +200,8 @@ def kiro_cli_signed_out(*, environ: Mapping[str, str], home: Path) -> bool:
     a store that will not open, or a login this reader cannot identify, keeps
     the relay. Blocking file IO, SEL-audited by the store reader.
     """
-    from kiro_crew.config.loader import CRED_KIRO_API_KEY, read_env_file_credential
-
-    if (environ.get(CRED_KIRO_API_KEY) or "").strip():
-        return False
     try:
-        if read_env_file_credential(CRED_KIRO_API_KEY):
+        if kiro_cli_api_key_set(environ):
             return False
         from kiro_crew.kiro_prerequisite import (
             identity_fingerprint,
@@ -162,6 +222,19 @@ def kiro_cli_signed_out(*, environ: Mapping[str, str], home: Path) -> bool:
     return fingerprint == "" and definitive == [True]
 
 
+def _crew_holds_usable_sign_in() -> bool:
+    """Whether Kiro Crew's own sign-in can serve a spawn. Raises on an unreadable vault.
+
+    A workload-identity host (:mod:`kiro_crew.workload_identity`) answers True
+    without reading the vault: its JWT-SVID is the Crew's sign-in.
+    """
+    from kiro_crew import workload_identity
+
+    if workload_identity.active():
+        return True
+    return sign_in.resolve(policy=sign_in.OSS).source is sign_in.Source.VAULT
+
+
 def relay_unusable_reason(
     *,
     kiro_bin: str | None,
@@ -172,8 +245,8 @@ def relay_unusable_reason(
 ) -> str:
     """Why the relay cannot run a session here (rules 3 and 4), or ``""``.
 
-    *crew_entry_skips_launcher* is whether a Crew-owned relay spawn enters
-    through ``kiro-cli-chat`` and so skips the launcher's own sign-in check.
+    *crew_entry_skips_launcher* is whether a Crew-owned relay spawn skips the
+    launcher's own sign-in check (:func:`crew_entry_skips_launcher`).
     """
     if not kiro_bin:
         return REASON_NO_KIRO_CLI
@@ -208,17 +281,191 @@ def automatic_switch_allowed(pin: str = "") -> bool:
     return not _stored_as_kiro_pick()
 
 
+def sharing_preview_selects_bundle(
+    *, pin: str = "", environ: Mapping[str, str] | None = None
+) -> bool:
+    """Whether the ``chat_runtime_sharing`` preview moves this KAS spawn onto the bundle.
+
+    True only with the preview on, a route still open to the switch (rule 2: a
+    stored Kiro CLI pick stays on kiro-cli), no ``KIROCREW_KIRO_BIN`` (rule 4:
+    the operator's binary is never second-guessed), a usable Kiro Crew sign-in
+    (the bundle runs no kiro-cli, so it starts on Crew's sign-in alone; a host
+    signed in only through kiro-cli keeps the relay), and no preview-selected
+    engine start that failed within :data:`PREVIEW_BUNDLE_COOLDOWN_SECS`
+    (:func:`note_preview_bundle_failed`). Off, routing is exactly the rules above.
+    Blocking (reads config and the vault); never raises, and an unreadable config
+    or sign-in answers False.
+    """
+    environ = os.environ if environ is None else environ
+    if (environ.get("KIROCREW_KIRO_BIN") or "").strip() or _preview_bundle_cooling_down():
+        return False
+    try:
+        from kiro_crew.acp.chat_runtime_sharing import (
+            chat_runtime_sharing_enabled,
+            chat_runtime_sharing_harness_enabled,
+        )
+        from kiro_crew.agent_sdk.backends import ACP_BACKEND_KAS
+        from kiro_crew.config.loader import KiroCrewConfig
+
+        # KAS's own switch under the preview off: no KAS chat can share, so the
+        # spawn keeps its default route rather than moving to the bundle.
+        cfg = KiroCrewConfig.load()
+        if not (
+            chat_runtime_sharing_enabled(cfg)
+            and chat_runtime_sharing_harness_enabled(cfg, ACP_BACKEND_KAS)
+        ):
+            return False
+    except Exception:  # noqa: BLE001 - an unreadable config keeps the default route
+        logger.debug("could not read the chat_runtime_sharing preview", exc_info=True)
+        return False
+    if not automatic_switch_allowed(pin):
+        return False
+    try:
+        crew_signed_in = _crew_holds_usable_sign_in()
+    except Exception:  # noqa: BLE001 - an unreadable vault proves no Crew sign-in
+        crew_signed_in = False
+    if not crew_signed_in:
+        _log_preview_skip("Kiro Crew has no usable sign-in; KAS keeps its default route")
+    return crew_signed_in
+
+
+#: Why the preview last kept KAS off the bundle, so the reason is logged once per
+#: change rather than at every spawn.
+_PREVIEW_SKIP_LOGGED = ""
+#: The error of the last preview-selected bundle start that failed in this
+#: process, or ``""``, and when it failed (``time.monotonic``). While
+#: :data:`PREVIEW_BUNDLE_COOLDOWN_SECS` have not passed since, the preview does
+#: not choose the bundle (and the sharing gate, which reads the same route, does
+#: not share); after that the next spawn tries the engine again.
+_PREVIEW_BUNDLE_FAILED = ""
+_PREVIEW_BUNDLE_FAILED_AT = 0.0
+#: How long one failed preview-selected engine start keeps KAS on its default route.
+PREVIEW_BUNDLE_COOLDOWN_SECS = 600.0
+
+
+def _build_default_open(pin: str, environ: Mapping[str, str], *, cooldown: bool = True) -> bool:
+    """Every condition of rule 1b except Kiro Crew's sign-in, and the first-switch
+    cooldown only with *cooldown*. Blocking; never raises."""
+    from kiro_crew.acp import kas_build_default as build_default
+
+    if (environ.get("KIROCREW_KIRO_BIN") or "").strip():
+        return False
+    try:
+        from kiro_crew.config.loader_document import kas_bundle_declared
+
+        if kas_bundle_declared():
+            return False
+    except Exception:  # noqa: BLE001 - an unreadable config keeps the default route
+        logger.debug("could not read agent.kas_bundle", exc_info=True)
+        return False
+    if not build_default.kas_bundle_preferred_by_build():
+        return False
+    if (
+        cooldown
+        and build_default.first_switch_cooling_down()
+        and not build_default.engine_has_run()
+    ):
+        return False
+    # A preview-chosen start that just failed respawns through here: it keeps the
+    # relay for the preview's cooldown too, so the fallback is not undone.
+    if _preview_bundle_cooling_down():
+        return False
+    return automatic_switch_allowed(pin)
+
+
+def _crew_signed_in() -> bool:
+    try:
+        return _crew_holds_usable_sign_in()
+    except Exception:  # noqa: BLE001 - an unreadable vault proves no Crew sign-in
+        return False
+
+
+def build_default_selects_bundle(
+    *, pin: str = "", environ: Mapping[str, str] | None = None, cooldown: bool = True
+) -> bool:
+    """Rule 1b: whether this packaged build's preference moves this KAS spawn to the bundle.
+
+    True only with ``agent.kas_bundle`` unset (a saved value always wins), a build
+    that prefers the engine, no ``KIROCREW_KIRO_BIN`` (rule 4), a route open to the
+    switch (rule 2: a stored Kiro CLI pick stays on kiro-cli), a usable Kiro Crew
+    sign-in, and no failed first switch cooling down on a host the engine never ran
+    on. A host the engine already ran on keeps it without the sign-in: it is fixed
+    in place, so a lapsed sign-in shows the Kiro sign-in prompt
+    (``bundle_route_lacks_sign_in``) instead of moving chats back to kiro-cli.
+    Blocking (reads config and the vault); never raises, and anything it cannot
+    read answers False, which keeps the rules below.
+    """
+    from kiro_crew.acp import kas_build_default as build_default
+
+    environ = os.environ if environ is None else environ
+    if not _build_default_open(pin, environ, cooldown=cooldown):
+        return False
+    return _crew_signed_in() or build_default.engine_has_run()
+
+
+def crew_sign_in_moves_to_bundle(
+    *, environ: Mapping[str, str] | None = None, home: Path | None = None
+) -> bool:
+    """Whether signing in to Kiro Crew would move the next KAS spawn onto the engine.
+
+    True when rule 1b holds but for the sign-in, and the spawn now keeps kiro-cli's
+    relay: kiro-cli is signed in here and Kiro Crew is not. The dashboard asks the
+    person to sign in once; kiro-cli's own login is never copied. Blocking; never
+    raises.
+    """
+    environ = os.environ if environ is None else environ
+    try:
+        if not _build_default_open("", environ) or _crew_signed_in():
+            return False
+        return not resolve_kas_route(environ=environ, home=home).bundle
+    except Exception:  # noqa: BLE001 - unknown answers False, never a prompt
+        return False
+
+
+def _preview_bundle_cooling_down() -> bool:
+    if not _PREVIEW_BUNDLE_FAILED:
+        return False
+    return time.monotonic() - _PREVIEW_BUNDLE_FAILED_AT < PREVIEW_BUNDLE_COOLDOWN_SECS
+
+
+def _log_preview_skip(why: str) -> None:
+    global _PREVIEW_SKIP_LOGGED
+    if why != _PREVIEW_SKIP_LOGGED:
+        _PREVIEW_SKIP_LOGGED = why
+        logger.warning("chat-runtime-sharing: %s", why)
+
+
+def note_preview_bundle_failed(detail: str) -> None:
+    """Record that a start the preview put on the bundle failed; spawns fall back for a while."""
+    global _PREVIEW_BUNDLE_FAILED, _PREVIEW_BUNDLE_FAILED_AT
+    _PREVIEW_BUNDLE_FAILED = detail or "start failed"
+    _PREVIEW_BUNDLE_FAILED_AT = time.monotonic()
+    _log_preview_skip(
+        f"Crew's KAS engine failed to start ({_PREVIEW_BUNDLE_FAILED}); KAS keeps its "
+        f"default route and chats keep their own process for {PREVIEW_BUNDLE_COOLDOWN_SECS:g}s"
+    )
+
+
 def resolve_kas_route(
     *,
     environ: Mapping[str, str] | None = None,
     home: Path | None = None,
+    pin: str = "",
 ) -> KasRoute:
     """The route the next KAS spawn takes, computed fresh. Blocking; never raises.
 
     The same rule :meth:`kiro_crew.acp.harness.kas.KasHarness.resolve_spawn`
     applies, for the callers that describe a spawn instead of making one
-    (``kirocrew doctor``, ``kirocrew kas route``, the install probe). A failed
-    kiro-cli lookup answers the relay, whose own error names the failure.
+    (``kirocrew doctor``, ``kirocrew kas route``, the install probe, the chat
+    sharing gate). A failed kiro-cli lookup answers the relay, whose own error
+    names the failure.
+    *pin* is the session's own Bot pin as stored (``crewmate_harness.route_pin``),
+    judged by rule 2 as the spawn judges it; ``""`` asks about the installation.
+    With the ``chat_runtime_sharing`` preview on, the bundle route is chosen
+    before the relay rules (:func:`sharing_preview_selects_bundle`). With the
+    automatic switch open, the relay carries ``crew_auth`` when the vault holds
+    an identity and the spawn skips the launcher (:func:`crew_entry_skips_launcher`);
+    a stored Kiro CLI pick answers the plain relay.
 
     """
     from kiro_crew.config.loader import KiroCrewConfig
@@ -230,7 +477,11 @@ def resolve_kas_route(
             return KasRoute(bundle=True, reason=REASON_CONFIGURED)
     except Exception:  # noqa: BLE001 - unreadable config keeps the default route rules
         logger.debug("could not read agent.kas_bundle", exc_info=True)
-    if not automatic_switch_allowed():
+    if sharing_preview_selects_bundle(pin=pin, environ=environ):
+        return KasRoute(bundle=True, reason=REASON_SHARING_PREVIEW)
+    if build_default_selects_bundle(pin=pin, environ=environ):
+        return KasRoute(bundle=True, reason=REASON_BUILD_DEFAULT)
+    if not automatic_switch_allowed(pin):
         return RELAY
     try:
         from kiro_crew.acp.client import _resolve_kiro_bin
@@ -255,7 +506,81 @@ def resolve_kas_route(
         vault_identity=vault_identity,
         crew_entry_skips_launcher=skips_launcher,
     )
-    return KasRoute(bundle=True, reason=reason) if reason else RELAY
+    if reason:
+        return KasRoute(bundle=True, reason=reason)
+    # The harness swaps in the chat binary only for a vault spawn that skips the launcher.
+    return KasRoute(bundle=False, crew_auth=True) if vault_identity and skips_launcher else RELAY
+
+
+def relay_can_run(*, environ: Mapping[str, str] | None = None, home: Path | None = None) -> bool:
+    """Whether kiro-cli's relay could run the next KAS spawn here (rules 3 and 4).
+
+    False with no kiro-cli, or one whose own sign-in is proven absent where Kiro
+    Crew's cannot stand in. The first-switch fallback asks this: a host with no usable
+    relay has nothing to fall back to, so its engine is fixed in place. Blocking;
+    never raises, and a failed check answers True (the relay's own error then names
+    the cause, as everywhere else).
+    """
+    environ = os.environ if environ is None else environ
+    home = Path.home() if home is None else home
+    try:
+        from kiro_crew.acp.client import _resolve_kiro_bin
+
+        kiro_bin = _resolve_kiro_bin(environ=environ, home=home)
+        vault_identity = False
+        skips_launcher = False
+        if kiro_bin:
+            from kiro_crew.auth.bridge import vault_holds_identity
+
+            vault_identity = vault_holds_identity()
+            skips_launcher = crew_entry_skips_launcher(kiro_bin, environ)
+        return not relay_unusable_reason(
+            kiro_bin=kiro_bin,
+            environ=environ,
+            home=home,
+            vault_identity=vault_identity,
+            crew_entry_skips_launcher=skips_launcher,
+        )
+    except Exception:  # noqa: BLE001 - an unknown keeps the relay's own error
+        logger.debug("could not tell whether the KAS relay can run", exc_info=True)
+        return True
+
+
+def relay_runs_on_kiro_cli_sign_in(*, environ: Mapping[str, str], home: Path) -> bool:
+    """Would a KAS session with no Kiro Crew sign-in run on kiro-cli's own sign-in?
+
+    For a surface that tells a person which sign-in their sessions use, before or
+    after Kiro Crew's own is removed. True only when the bundle is not configured,
+    kiro-cli is found, and the relay could run without a vault identity
+    (:func:`relay_unusable_reason`). Every failed check answers False, so nothing is
+    promised that a spawn might not do. Blocking; never raises.
+    """
+    from kiro_crew.config.loader import KiroCrewConfig
+
+    try:
+        if KiroCrewConfig.load().agent.kas_bundle:
+            return False
+        # Rule 1b keeps the engine with no Kiro Crew sign-in on a host it already ran
+        # on: such a session never runs on kiro-cli's sign-in.
+        from kiro_crew.acp import kas_build_default
+
+        if _build_default_open("", environ) and kas_build_default.engine_has_run():
+            return False
+        from kiro_crew.acp.client import _resolve_kiro_bin
+
+        kiro_bin = _resolve_kiro_bin(environ=environ, home=home)
+        if not kiro_bin:
+            return False
+        return not relay_unusable_reason(
+            kiro_bin=kiro_bin,
+            environ=environ,
+            home=home,
+            vault_identity=False,
+            crew_entry_skips_launcher=False,
+        )
+    except Exception:  # noqa: BLE001 - an unknown route promises nothing
+        logger.debug("could not tell whether the relay runs on kiro-cli's sign-in", exc_info=True)
+        return False
 
 
 def is_operator_override(binary: str, environ: Mapping[str, str]) -> bool:
@@ -283,23 +608,127 @@ def is_operator_override(binary: str, environ: Mapping[str, str]) -> bool:
 
 
 def crew_entry_skips_launcher(kiro_bin: str, environ: Mapping[str, str]) -> bool:
-    """Whether a Crew-owned relay spawn of *kiro_bin* enters through ``kiro-cli-chat``.
+    """Whether a Crew-owned relay spawn of *kiro_bin* skips a launcher's own sign-in check.
 
     True when *kiro_bin* already is the chat binary (the desktop's bundled entry,
-    or Windows's one ``kiro-cli.exe``), or when the harness swaps the launcher for
-    its ``kiro-cli-chat`` sibling; never for the operator's ``KIROCREW_KIRO_BIN``.
-    Blocking (a stat).
+    Windows's one ``kiro-cli.exe``, or a standalone ``kiro-cli`` 3.0.0 or later,
+    :func:`kiro_cli.standalone_kiro_cli`), or when the harness swaps the launcher
+    for its ``kiro-cli-chat`` sibling; never for the operator's ``KIROCREW_KIRO_BIN``.
+    Blocking: a stat, then for a ``kiro-cli`` with no sibling its version
+    (:func:`kiro_cli.resolved_kiro_cli_version`: the pin's own read, or the
+    sandboxed read of a file found only through ``PATH``); an unread version
+    keeps it a launcher.
     """
     if is_operator_override(kiro_bin, environ):
         return False
-    from kiro_crew.kiro_cli import chat_sibling
+    from kiro_crew.kiro_cli import (
+        KIRO_CLI_NAME,
+        chat_sibling,
+        resolved_kiro_cli_version,
+        standalone_kiro_cli,
+    )
     from kiro_crew.kiro_cli_bundle import BUNDLED_KIRO_CLI_ENTRY
 
     # Already the chat binary (the desktop's bundled entry), or Windows, whose one
     # ``kiro-cli.exe`` is the chat binary itself: there is no launcher to skip.
     if sys.platform == "win32" or os.path.basename(kiro_bin) == BUNDLED_KIRO_CLI_ENTRY:
         return True
-    return chat_sibling(kiro_bin) is not None
+    if chat_sibling(kiro_bin) is not None:
+        return True
+    return os.path.basename(kiro_bin) == KIRO_CLI_NAME and standalone_kiro_cli(
+        resolved_kiro_cli_version(kiro_bin)
+    )
+
+
+def crew_sign_in_starts_spawn(
+    *,
+    environ: Mapping[str, str] | None = None,
+    home: Path | None = None,
+) -> bool:
+    """Whether the next KAS spawn starts on Kiro Crew's own usable sign-in alone.
+
+    The bundle route runs no kiro-cli, and the relay entered through
+    ``kiro-cli-chat`` skips the launcher's own sign-in check; any other relay
+    spawn passes that check, so it needs kiro-cli's sign-in too. The vault
+    entry must resolve (``lts_sign_in.resolve``): a lapsed one answers False,
+    where ``auth.bridge.vault_holds_identity`` still names the spawn
+    Crew-owned. Blocking (vault, kiro-cli store and config reads); never raises.
+    """
+    environ = os.environ if environ is None else environ
+    home = Path.home() if home is None else home
+    try:
+        if not _crew_holds_usable_sign_in():
+            return False
+        # Local, as in resolve_kas_route: this module loads while acp.client imports.
+        from kiro_crew.acp.client import _resolve_kiro_bin
+
+        kiro_bin = _resolve_kiro_bin(environ=environ, home=home)
+        if kiro_bin and crew_entry_skips_launcher(kiro_bin, environ):
+            return True
+        return resolve_kas_route(environ=environ, home=home).bundle
+    except Exception:  # noqa: BLE001 - no usable Crew sign-in keeps kiro-cli's in play
+        return False
+
+
+def bundle_route_lacks_sign_in(
+    *,
+    environ: Mapping[str, str] | None = None,
+    home: Path | None = None,
+    pin: str = "",
+) -> bool:
+    """Whether the next KAS spawn takes the bundle route with no usable Crew sign-in.
+
+    That chat cannot start: the bundle runs no kiro-cli, so Kiro Crew's own
+    sign-in is the only one it takes. False in KAS machine mode, where the host's
+    token file is the engine's sign-in, where ``agent.kas_api_key_sign_in`` has the
+    engine sign in with ``KIRO_API_KEY``, and whenever the answer cannot be worked
+    out (an unreadable store, a failed route check), so a guess never asks anyone
+    to sign in. *pin* is a Bot's own pin, as :func:`resolve_kas_route` takes it.
+    Blocking (vault, kiro-cli store and config reads); never raises.
+    """
+    try:
+        from kiro_crew.agent_sdk.kas_machine import configured_machine_auth
+
+        if configured_machine_auth() is not None:
+            return False
+        try:
+            if _crew_holds_usable_sign_in():
+                return False
+        except sign_in.SignInError:
+            pass  # no usable sign-in: the route decides
+        if not resolve_kas_route(environ=environ, home=home, pin=pin).bundle:
+            return False
+        # agent.kas_api_key_sign_in: the engine signs in with KIRO_API_KEY, so the
+        # chat starts. warn=False: the dashboard asks this on a timer.
+        from kiro_crew.auth.bridge import api_key_sign_in_applies
+
+        return not api_key_sign_in_applies(os.environ if environ is None else environ, warn=False)
+    except Exception:  # noqa: BLE001 - unknown answers False, never a prompt
+        return False
+
+
+def crew_sign_in_lapsed() -> bool:
+    """Whether the stored Kiro Crew sign-in a KAS spawn takes does not resolve.
+
+    A stored entry makes every KAS spawn Crew-owned, on the relay too
+    (``auth.bridge.vault_holds_identity``), so one that lapsed (expired with nothing
+    to renew it, or a renewal Kiro refused once it expired) stops it, and so does one
+    that cannot be read: the spawn takes it and fails on it. False in KAS machine
+    mode and on a workload-identity host, whose spawns never take it, and on any
+    other failure. Blocking (config and vault reads); never raises.
+    """
+    try:
+        from kiro_crew.agent_sdk.kas_machine import configured_machine_auth
+        from kiro_crew.auth.bridge import vault_holds_identity
+
+        if configured_machine_auth() is not None or not vault_holds_identity(warn=False):
+            return False
+        try:
+            return not _crew_holds_usable_sign_in()
+        except sign_in.SignInError:
+            return True
+    except Exception:  # noqa: BLE001 - unknown answers False, never a prompt
+        return False
 
 
 #: The route the last KAS spawn in this process took, ``None`` before the first.

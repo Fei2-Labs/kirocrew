@@ -15,6 +15,9 @@ import pytest
 
 from kiro_crew.browser_harness import decide, dom_census, helper_worker, ops
 
+#: The walker as written: its section comments are dropped from ``ops.WALKER_SOURCE``.
+_WALKER_FILE = ops.WALKER_PATH.read_text(encoding="utf-8")
+
 
 class _Frames:
     """A frame inspector (a live stream holds the tab) answering *count* for children."""
@@ -149,9 +152,12 @@ async def test_a_page_with_only_readable_frames_and_no_inspector_still_gets_its_
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("children", [0, 1])
-async def test_the_live_view_does_not_lift_the_frame_rule(tmp_path: Path, children: int) -> None:
-    # The live stream's frame inspector does not prove it checked every frame yet,
-    # so an unreadable frame refuses with the live view open too.
+async def test_an_inspector_that_cannot_prove_coverage_does_not_lift_the_frame_rule(
+    tmp_path: Path, children: int
+) -> None:
+    # This inspector answers counts but has no coverage proof, so an unreadable
+    # frame still refuses with the live view open (test_browser_frame_coverage.py
+    # covers an inspector that proves it).
     ctx, calls = _ctx(tmp_path, main=0, isolated=0, unreadable=1, frames=_Frames(children))
     out = await ops.run_op("screenshot", {}, ctx)
     assert out.get("code") == "unreadable_frame_on_page", out
@@ -240,7 +246,7 @@ def test_the_walker_counts_unreadable_frames() -> None:
     # The page-side half: a frame whose document this world cannot read is counted.
     assert "unreadableFrames: function" in ops.WALKER_SOURCE
     assert "framesSeen: function" in ops.WALKER_SOURCE
-    body = ops.WALKER_SOURCE.split("function scanFrames()", 1)[1].split("var api = {", 1)[0]
+    body = _WALKER_FILE.split("function scanFrames(", 1)[1].split("// -- the `read` op", 1)[0]
     # Every unreadable frame counts, hidden or not: visibility is no proof the
     # page will not show it for the moment the image is taken.
     assert "(!inner || !isFrame(el))" in body and "draws(" not in body and "d >= 8" in body
@@ -470,7 +476,7 @@ def test_the_worker_refuses_a_malformed_document(reply: dict[str, Any]) -> None:
 def test_a_readable_object_document_still_counts_as_unchecked() -> None:
     # The field counts do not walk into an object's document, so a readable HTML
     # object is unchecked: the walker counts it as unreadable.
-    body = ops.WALKER_SOURCE.split("function scanFrames()", 1)[1].split("var api = {", 1)[0]
+    body = _WALKER_FILE.split("function scanFrames(", 1)[1].split("// -- the `read` op", 1)[0]
     assert "(!inner || !isFrame(el))" in body
 
 

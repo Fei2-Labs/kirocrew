@@ -20,7 +20,10 @@ stop work that only served it, and propose dropping or relinking milestones
 left serving no goal. The setup nudge names the goal
 that changed by its number and lists every goal. When the crewmate is
 busy the nudge waits for its thread to go idle, for a bounded time, and one
-crewmate holds at most one waiting nudge: a newer save replaces it.
+crewmate holds at most one waiting nudge: a newer save replaces it. After a
+person's Stop in the thread it also waits for the next turn that starts in the
+thread (a person's message, a scheduled check-in, a cron or patrol turn, a queued
+entry) to end, and the bound starts again when that turn ends the hold.
 
 Every nudge names the ``kirocrew-mate`` card tools only when the crewmate's
 sessions load them (:func:`kiro_crew.member_mate_tools.member_has_mate_tools`);
@@ -147,6 +150,7 @@ Build = Callable[[dict[str, Any], bool], str | None]
 
 
 async def _wait_and_send(state: Any, slug: str, member: str, build: Build) -> str:
+    from kiro_crew.dashboard import mate_thread_wakes
     from kiro_crew.dashboard.goal_reminder import _idle_thread
     from kiro_crew.dashboard.mate_welcome import dispatch_hidden_turn
 
@@ -156,6 +160,9 @@ async def _wait_and_send(state: Any, slug: str, member: str, build: Build) -> st
         binding = await asyncio.to_thread(members_mod.read_dm_binding, slug)
         slot_key = binding.get("slot_key", "") if binding else ""
         slot, skip = _idle_thread(state, slot_key, member)
+        if mate_thread_wakes.stop_held(state, slot_key):
+            slot = None  # a person's Stop: wait for the thread's next turn to end
+            deadline = loop.time() + WAIT_SECS  # the bound starts again after the hold
         if slot is not None:
             try:
                 rec = await asyncio.to_thread(member_goals.read_goals, slug, member)
@@ -170,6 +177,8 @@ async def _wait_and_send(state: Any, slug: str, member: str, build: Build) -> st
                 return "skipped: nothing left to talk about"
             # The read ran off the loop: a turn may have started meanwhile.
             again, skip = _idle_thread(state, slot_key, member)
+            if mate_thread_wakes.stop_held(state, slot_key):
+                continue  # a Stop during the reads: the next pass re-arms the bound and waits
             if again is slot:
                 dispatch_hidden_turn(state, slot, prompt, human_seen=True)
                 return "started"
@@ -340,7 +349,7 @@ def tool_access_prompt(raised: bool = True) -> str:
 
 def schedule_tool_access_nudge(
     state: Any, slot_key: str, *, app: Any = None, session_key: str = "", card_member: str
-) -> None:
+) -> bool:
     """Raise the held request, reload the crewmate's conductor, then wake it.
 
     The opt-in card (``kiro_crew.mate_tool_access``) turned on this crewmate's
@@ -353,17 +362,18 @@ def schedule_tool_access_nudge(
     what happened.
     Only a crewmate's own pinned thread is told, and only for a card that turned
     on THAT crewmate's flag (*card_member*, the card's ``params.name``): a card for
-    another crewmate raised in this thread wakes nobody here.
+    another crewmate raised in this thread wakes nobody here. Returns whether the
+    wake was scheduled.
     """
     from kiro_crew.dashboard.crewmate_worker_reload import reload_if_idle
     from kiro_crew.dashboard.mate_thread_wakes import is_crewmate_thread
 
     slot = state.get_slot(slot_key) if state is not None else None
     if slot is None or not is_crewmate_thread(slot):
-        return
+        return False
     member = slot.agent
     if not member or card_member != member:
-        return
+        return False
 
     async def start() -> None:
         raised = False
@@ -392,24 +402,26 @@ def schedule_tool_access_nudge(
     task = asyncio.get_running_loop().create_task(start())
     _tasks(state)[f"{slot_key}:tool-access-start"] = task
     task.add_done_callback(lambda _t: _tasks(state).pop(f"{slot_key}:tool-access-start", None))
+    return True
 
 
-def schedule_capabilities_nudge(state: Any, slot_key: str, added: str, *, card_member: str) -> None:
+def schedule_capabilities_nudge(state: Any, slot_key: str, added: str, *, card_member: str) -> bool:
     """Tell the crewmate of thread *slot_key* that its capabilities card was applied.
 
     Once its thread is idle, through the same wait as the other goal nudges.
     Only a crewmate's own pinned thread is told, and only for a card that changed
     THAT crewmate's worker (*card_member*, the card's ``params.member``): a card
-    for another crewmate raised in this thread wakes nobody here.
+    for another crewmate raised in this thread wakes nobody here. Returns whether
+    the wake was scheduled.
     """
     from kiro_crew.dashboard.mate_thread_wakes import is_crewmate_thread
 
     slot = state.get_slot(slot_key) if state is not None else None
     if slot is None or not is_crewmate_thread(slot):
-        return
+        return False
     member = slot.agent
     if not member or card_member != member:
-        return
+        return False
 
     async def start() -> None:
         # The slug read loads the config, so it runs off the loop.
@@ -426,6 +438,7 @@ def schedule_capabilities_nudge(state: Any, slot_key: str, added: str, *, card_m
     task = asyncio.get_running_loop().create_task(start())
     _tasks(state)[f"{slot_key}:capabilities-start"] = task
     task.add_done_callback(lambda _t: _tasks(state).pop(f"{slot_key}:capabilities-start", None))
+    return True
 
 
 def removed_prompt(rec: dict[str, Any], goal_id: str, *, has_mate_tools: bool = True) -> str | None:

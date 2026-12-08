@@ -364,9 +364,11 @@ describe('useWebSocket frame router', () => {
 
   it('refreshes the pending-skill queues when a candidate is staged', () => {
     const { ws } = mount()
+    const invalidateSpy = vi.spyOn(testQueryClient, 'invalidateQueries')
     act(() => { ws.simulateMessage({ type: 'skills.pending_changed', data: {} }) })
-    // Nothing to assert on the store: the arm exists to invalidate react-query
-    // caches, and reaching it without throwing is the contract.
+    const keys = invalidateSpy.mock.calls.map(([filters]) => filters?.queryKey)
+    // The overlap audit is refreshed too, so related-skill hints never go stale.
+    expect(keys).toEqual(expect.arrayContaining([['skills-pending'], ['skills'], ['skills-audit']]))
     expect(dash().connected).toBe(true)
   })
 
@@ -1458,6 +1460,16 @@ describe('useWebSocket frame router', () => {
     const steers = chat().messages.filter(m => m.meta?.steer === true)
     expect(steers[0]?.meta?.quote).toEqual(quote)
     expect(steers[1]?.meta?.quote).toBeUndefined()
+  })
+
+  it('a teammate steer echo keeps its server-named author, so it draws as theirs', () => {
+    const { ws } = mount()
+    const author = { id: 'kiro_relay:u-7', kind: 'human', display: { name: 'teammate@example.com', login: '', captured_at: null } }
+    act(() => {
+      ws.simulateMessage({ type: 'steer_push', data: { slot: ACTIVE, content: 'B mid-turn', ts: '32', meta: { author } } })
+    })
+    const steer = chat().messages.find(m => m.content === 'B mid-turn')
+    expect(steer?.meta?.author).toEqual(author)
   })
 
   it('records a tool call and its result against the slot', () => {

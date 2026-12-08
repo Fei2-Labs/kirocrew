@@ -13,7 +13,7 @@ from kiro_crew import _facade_mirror
 # binds the name, and a write -- ``monkeypatch.setattr``, ``mock.patch`` -- reaches every
 # owner holding it (:mod:`kiro_crew._facade_mirror`). Owners never import this module, and it
 # keeps no code of its own. New work goes to the owner of its responsibility:
-#   ``knowledge_access`` -- the owner gate, the SEL audit, the store, pipeline and task handles
+#   ``knowledge_access`` -- the SEL audit, the store, pipeline and task handles
 #   ``knowledge_library`` -- namespaces, items, entities, the graph, counts and statistics
 #   ``knowledge_sync`` -- a source's sync status, the sync claim and the sync tasks
 #   ``knowledge_sources`` -- registering and managing sources, the folder picker, file rows
@@ -45,7 +45,6 @@ __all__ = sorted(n for n in set(globals()) | set(_EXPORTS) if not n.startswith("
 if TYPE_CHECKING:  # every owner-defined name in _EXPORTS, for type checkers and IDEs
     from kiro_crew.dashboard.handlers.knowledge_access import _audited_write  # noqa: F401
     from kiro_crew.dashboard.handlers.knowledge_access import _pipeline  # noqa: F401
-    from kiro_crew.dashboard.handlers.knowledge_access import _require_knowledge_owner  # noqa: F401
     from kiro_crew.dashboard.handlers.knowledge_access import _sel_log  # noqa: F401
     from kiro_crew.dashboard.handlers.knowledge_access import _store  # noqa: F401
     from kiro_crew.dashboard.handlers.knowledge_access import _task_registry  # noqa: F401
@@ -139,6 +138,8 @@ if TYPE_CHECKING:  # every owner-defined name in _EXPORTS, for type checkers and
     )
     from kiro_crew.dashboard.handlers.knowledge_sources import _ADD_SOURCE_TEXT_FIELDS  # noqa: F401
     from kiro_crew.dashboard.handlers.knowledge_sources import _FOLDER_DIALOG_TIMEOUT  # noqa: F401
+    from kiro_crew.dashboard.handlers.knowledge_sources import _MAX_IGNORE_PATTERN_LEN  # noqa: F401
+    from kiro_crew.dashboard.handlers.knowledge_sources import _MAX_IGNORE_PATTERNS  # noqa: F401
     from kiro_crew.dashboard.handlers.knowledge_sources import _MAX_SOURCE_NAME_LEN  # noqa: F401
     from kiro_crew.dashboard.handlers.knowledge_sources import _REMOTE_URI_PREFIXES  # noqa: F401
     from kiro_crew.dashboard.handlers.knowledge_sources import _add_source_path_checks  # noqa: F401
@@ -147,6 +148,7 @@ if TYPE_CHECKING:  # every owner-defined name in _EXPORTS, for type checkers and
     from kiro_crew.dashboard.handlers.knowledge_sources import _create_source_audited  # noqa: F401
     from kiro_crew.dashboard.handlers.knowledge_sources import _file_path_restricted  # noqa: F401
     from kiro_crew.dashboard.handlers.knowledge_sources import _folder_file_rows  # noqa: F401
+    from kiro_crew.dashboard.handlers.knowledge_sources import _folder_spellings  # noqa: F401
     from kiro_crew.dashboard.handlers.knowledge_sources import _insert_bedrock_source  # noqa: F401
     from kiro_crew.dashboard.handlers.knowledge_sources import _LocalUriProbe  # noqa: F401
     from kiro_crew.dashboard.handlers.knowledge_sources import _pause_source_row  # noqa: F401
@@ -170,6 +172,7 @@ if TYPE_CHECKING:  # every owner-defined name in _EXPORTS, for type checkers and
     from kiro_crew.dashboard.handlers.knowledge_sources import (  # noqa: F401
         _bedrock_registration_identity,
         _folder_picker_available,
+        _ignore_patterns_limit_error,
         _mark_bedrock_searchable,
         _reclaim_rowless_attestations,
         _set_ignore_patterns_row,
@@ -185,6 +188,7 @@ if TYPE_CHECKING:  # every owner-defined name in _EXPORTS, for type checkers and
     from kiro_crew.dashboard.handlers.knowledge_sync import _hand_off_under_gate  # noqa: F401
     from kiro_crew.dashboard.handlers.knowledge_sync import _ingest_local_file_task  # noqa: F401
     from kiro_crew.dashboard.handlers.knowledge_sync import _is_syncable  # noqa: F401
+    from kiro_crew.dashboard.handlers.knowledge_sync import _remove_staged_file  # noqa: F401
     from kiro_crew.dashboard.handlers.knowledge_sync import _resolved_is_sensitive  # noqa: F401
     from kiro_crew.dashboard.handlers.knowledge_sync import _set_sync_status  # noqa: F401
     from kiro_crew.dashboard.handlers.knowledge_sync import _source_row  # noqa: F401
@@ -204,6 +208,7 @@ if TYPE_CHECKING:  # names it serves from outside the family, from their homes
     from kiro_crew._sqlite_compat import sqlite3  # noqa: F401
     from kiro_crew.artifacts import get_default_store  # noqa: F401
     from kiro_crew.config import live  # noqa: F401
+    from kiro_crew.config.fields import _coerce_bool  # noqa: F401
     from kiro_crew.config.loader import KiroCrewConfig  # noqa: F401
     from kiro_crew.config.loader import coerce_config_field  # noqa: F401
     from kiro_crew.config.loader import config_dir  # noqa: F401
@@ -252,6 +257,7 @@ if TYPE_CHECKING:  # names it serves from outside the family, from their homes
     from kiro_crew.knowledge.ingestion import rebuild_embeddings  # noqa: F401
     from kiro_crew.knowledge.ingestion import reclaim_interrupted_ingest_jobs  # noqa: F401
     from kiro_crew.knowledge.ingestion import start_rebuild_job  # noqa: F401
+    from kiro_crew.knowledge.kiroignore import MAX_RULES  # noqa: F401
     from kiro_crew.knowledge.llm_pool import DEFAULT_EXTRACTION_EFFORT  # noqa: F401
     from kiro_crew.knowledge.llm_pool import LLMPool  # noqa: F401
     from kiro_crew.knowledge.readers import FileReader  # noqa: F401

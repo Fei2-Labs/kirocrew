@@ -52,7 +52,7 @@ UNSTATED_OPT_IN = False
 
 #: Bounds on the names one read returns. The answer is kept for a session's life
 #: (``AcpClient._mcp_json_names``, the runtime's guard hand-off) and read on the
-#: event loop by the cron wait and the ref guard, and both files can be written by
+#: event loop by the unattended-run MCP wait and the ref guard, and both files can be written by
 #: the checkout or the agent, so neither the count nor a name's length is left to
 #: them. A longer name is left out whole, not cut, because a cut name would name a
 #: different server. A server the spec's ``tools`` refs by name is kept past both
@@ -77,6 +77,42 @@ def includes_mcp_json(spec: Any, backend: str) -> bool:
 
     stated = include_mcp_json(spec)
     return UNSTATED_OPT_IN if stated is None else stated
+
+
+def spec_opts_into_mcp_json(backend: str) -> bool:
+    """Whether *backend* mounts ``mcp.json`` servers when an agent spec opts in.
+
+    kiro-cli and KAS; for them the folder's ``.kiro/settings/mcp.json`` loads only
+    on that opt-in (:func:`agent_includes_mcp_json`).
+    """
+    return backend in _MCP_JSON_HOSTS
+
+
+def agent_includes_mcp_json(agent: str, backend: str, work_dir: str) -> bool:
+    """:func:`includes_mcp_json` for the spec a session of *agent* in *work_dir* reads.
+
+    The spec is the one *backend* runs: for KAS the spec its projection hands the
+    engine (``acp.harness.kas.resolve_projected_spec``: a user-level spec wins over
+    a checkout spec of the same name, and a checkout-only spec keeps only the keys
+    KAS honours from a checkout); for kiro-cli the one the session projection
+    reads (``acp.session_mcp.agent_spec_snapshot``, checkout first, then user
+    level). Blocking. An unreadable spec answers False.
+    """
+    from kiro_crew.acp.session_mcp import agent_spec_snapshot
+
+    spec: dict[str, Any] | None
+    try:
+        if backend == ACP_BACKEND_KAS:
+            from kiro_crew.acp.harness.kas import resolve_projected_spec
+            from kiro_crew.config.paths import kiro_agents_dir
+
+            spec = resolve_projected_spec(kiro_agents_dir(), agent, work_dir)[0]
+        else:
+            spec = agent_spec_snapshot(agent, work_dir=work_dir)
+    except Exception:  # noqa: BLE001 - an unknown spec opts into nothing
+        logger.debug("mcp.json reach: spec read failed for %s", agent, exc_info=True)
+        return False
+    return includes_mcp_json(spec, backend)
 
 
 def _settings_servers(work_dir: str | Path | None) -> list[Mapping[str, Any]]:
@@ -121,9 +157,10 @@ def mcp_json_server_names(
     entries: dict[str, list[Mapping[Any, Any]]] = {}
     for servers in _settings_servers(work_dir):
         for name, entry in servers.items():
-            if isinstance(name, str) and name and name not in defined:
-                if isinstance(entry, Mapping):
-                    entries.setdefault(name, []).append(entry)
+            if not isinstance(name, str) or not name or name in defined:
+                continue
+            if isinstance(entry, Mapping):
+                entries.setdefault(name, []).append(entry)
     _grant_all, refs = parse_tools_refs(spec.get("tools"))
     referenced = set(refs)
     names: list[str] = []

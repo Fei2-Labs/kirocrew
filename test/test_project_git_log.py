@@ -9,6 +9,7 @@ from unittest.mock import MagicMock
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from test_project_git_status_log import (  # noqa: F401
+    _DUBIOUS_OWNERSHIP,
     _git,
     _make_app,
     _ProbeProcess,
@@ -163,7 +164,8 @@ class TestGitLogDiscoveryBoundary:
             data = await resp.json()
 
         assert resp.status == 503
-        assert data == self._UNAVAILABLE
+        assert data == _DUBIOUS_OWNERSHIP
+        assert str(repo) not in await resp.text()
 
     @pytest.mark.parametrize("failure", ("sandbox", "spawn"))
     @pytest.mark.asyncio

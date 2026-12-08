@@ -55,9 +55,9 @@ _CLOSE_ALL_CONCURRENCY = 8
 # SessionManager.drain_active_turns). Kept small: a restart must stay snappy, and
 # a turn that will not reach a safe boundary in this window is unlikely to in any
 # reasonable one — on timeout we fall through to the (SIGTERM-first) kill path.
-# This is the co-operative drain the empty-response-after-Make-Live incident
-# needed; the subsequent SIGTERM grace (AcpRuntime 5s / AcpClient 3s) is what
-# then lets kiro-cli release its native-session lock.
+# Without this drain a Make-Live cutover can leave a turn with an empty
+# response; the SIGTERM grace that follows (AcpRuntime 5s / AcpClient 3s) lets
+# kiro-cli release its native-session lock.
 _DRAIN_ACTIVE_TURNS_TIMEOUT_SECS = 5.0
 
 # Bound on the won-race stale-retry recursion in get_or_create. Each retry
@@ -105,6 +105,9 @@ POOL_DECISIONS: frozenset[str] = frozenset(
         "bypass_backend_override",
         "bypass_effort",
         "bypass_crew_oauth_bridge",
+        "bypass_subagent_mcp",
+        "bypass_parent_denies",
+        "bypass_session_masks",
         "bypass_model_at_launch",
         "disabled",
         "other",
@@ -360,7 +363,8 @@ def _session_model(
     through :func:`resolve_effective_model`, the resolver the dashboard's model
     chip reads, so a session and its chip cannot disagree. A caller's own model
     (a slot pin) outranks this and is handled before it is reached; below it,
-    highest first: the crew's pin, the bound template's pin, the app's
+    highest first: the crew's pin, the bound template's model (the user's
+    ``templates.<name>.model``, else the template's pin), the app's
     ``apps.<name>.model`` (*app_name*), the global ``agent.model``, the
     installed agent file. ``""`` and ``"auto"`` inherit at every tier.
 

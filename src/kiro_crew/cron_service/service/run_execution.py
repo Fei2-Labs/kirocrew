@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from contextlib import AbstractContextManager
 from typing import TYPE_CHECKING
 
 from kiro_crew import cron_inflight
@@ -34,12 +35,56 @@ from kiro_crew.cron_service.execution import (
 from kiro_crew.cron_service.model import CronJob
 from kiro_crew.cron_service.store import CronStoreBusy
 from kiro_crew.metrics.events import CRON_FIRES
+from kiro_crew.tracing import surfaces as trace_surfaces
 
 if TYPE_CHECKING:
     from kiro_crew.cron import CronService
 
 #: The cron service's logger: operators filter, and tests ``caplog``, on ``kiro_crew.cron``.
 logger = logging.getLogger("kiro_crew.cron")
+
+JOB_KIND_SCRIPT = "script"
+JOB_KIND_COMMAND = "command"
+JOB_KIND_AGENT = "agent"
+
+
+def job_kind(job: CronJob) -> str:
+    """What a run of *job* executes: a Python script, a shell command, or an agent turn."""
+    if job.script:
+        return JOB_KIND_SCRIPT
+    if job.command:
+        return JOB_KIND_COMMAND
+    return JOB_KIND_AGENT
+
+
+def _run_root(
+    job: CronJob, claim: _RunClaim | None
+) -> AbstractContextManager[trace_surfaces.Surface]:
+    """The trace root of one run of *job*: anchor ``cron <kind>``, keyed by the run."""
+    kind = job_kind(job)
+    return trace_surfaces.root(
+        trace_surfaces.TRIGGER_CRON,
+        run_name=kind,
+        run_key=(job.id, claim.marker_run) if claim is not None else (),
+        root_session_key=f"cron:{job.id}",
+        step="" if kind == JOB_KIND_AGENT else f"run {kind}",
+        attrs={"kirocrew.cron.job_id": job.id, "kirocrew.cron.job_kind": kind},
+    )
+
+
+def _run_status(job: CronJob, claim: _RunClaim | None, status: str) -> str:
+    """How a run ended, for its trace, by the scheduler's own reading of it."""
+    if claim is not None and claim.cancelled:
+        return trace_surfaces.STATUS_CANCELLED
+    # The reaper ended it on its deadline, the same failure as the wait_for one.
+    if claim is not None and claim.reaped:
+        return trace_surfaces.STATUS_FAILED
+    # A payload that never started is neither a success nor a failure of the job.
+    if job.run_never_started:
+        return trace_surfaces.STATUS_SKIPPED
+    if job.last_status == "error":
+        return trace_surfaces.STATUS_FAILED
+    return status
 
 
 async def _run_job_isolated(self: CronService, job: CronJob, claim: _RunClaim) -> None:
@@ -66,6 +111,7 @@ async def _run_job_isolated(self: CronService, job: CronJob, claim: _RunClaim) -
     exec_started_at = started_at
     # The last completed run's outcome, which a stopped run hands back (close_run).
     prior_status, prior_error = job.last_status, job.last_error
+    prior_error_kind = job.last_error_kind
     being_cancelled = False
     marker_write: "asyncio.Future[None] | None" = None
     # The finally below is the claim's only release (the timer path never
@@ -83,12 +129,7 @@ async def _run_job_isolated(self: CronService, job: CronJob, claim: _RunClaim) -
         job.auto_paused_at_start = job.auto_paused
         # Counted before the jitter sleep, so a run cancelled in jitter still
         # counts. ``script`` and ``command`` cost no tokens; ``agent`` does.
-        if job.script:
-            kind = "script"
-        elif job.command:
-            kind = "command"
-        else:
-            kind = "agent"
+        kind = job_kind(job)
         seams.emit_counter(CRON_FIRES, {"kind": kind, "trigger": trigger})
         # Apply jitter to spread execution unless strict_schedule is set or manual
         jitter = self._compute_jitter(job) if trigger != "manual" else 0
@@ -99,6 +140,8 @@ async def _run_job_isolated(self: CronService, job: CronJob, claim: _RunClaim) -
         # when a result is produced; comparing strings cannot, because a run
         # may reproduce the previous text.
         job.result_produced = False
+        # Before the jitter wait, so a run stopped in it files no earlier output.
+        job.run_output = ""
         # Likewise the failure marker: a run stopped in its jitter wait counted
         # no failure, so the merge must not judge the last run's against the limit.
         job.failure_recorded = False
@@ -106,7 +149,30 @@ async def _run_job_isolated(self: CronService, job: CronJob, claim: _RunClaim) -
         # must still reach the finally.
         if jitter > 0:
             logger.debug("Cron: applying %.0fs jitter to job '%s'", jitter, job.name)
+            # Read by the Schedule page, which shows this run as waiting until
+            # then; the refresh shows it without a reload.
+            claim.waiting_until = seams.time.time() + jitter
+            try:
+                if self._push_refresh:
+                    self._push_refresh("crons")
+            except Exception:
+                logger.debug("push_refresh failed on jitter wait start", exc_info=True)
+            # The same marker, written before the wait so a hard exit in it
+            # still leaves the claimed run on disk; the write below replaces it.
+            marker_write = asyncio.ensure_future(
+                asyncio.to_thread(
+                    cron_inflight.write_marker,
+                    self._dir,
+                    job.id,
+                    job.name,
+                    started_at,
+                    run=claim.marker_run,
+                    phase=cron_inflight.JITTER_PHASE,
+                )
+            )
+            await asyncio.shield(marker_write)
             await seams._sleep_out_jitter(jitter)
+            claim.waiting_until = None
         exec_started_at = seams.time.time()
         # The record a hard exit leaves behind: an os._exit from the loop-stall
         # watchdog skips the finally, so without it the job would look never
@@ -170,6 +236,7 @@ async def _run_job_isolated(self: CronService, job: CronJob, claim: _RunClaim) -
                 being_cancelled=being_cancelled,
                 prior_status=prior_status,
                 prior_error=prior_error,
+                prior_error_kind=prior_error_kind,
                 dispatched=claim.outcome_reset,
             )
         # The release removes the claim only while it is still this run's
@@ -207,9 +274,14 @@ async def _run_job_isolated(self: CronService, job: CronJob, claim: _RunClaim) -
                     self.defer_removal(terminal.id)
             except Exception:
                 logger.exception("Failed to merge result for job '%s'", job.name)
-            # A quiet run that ended as it should leaves no row: a gateway job
-            # ticking often would otherwise fill the shared, capped index.
-            quiet = terminal.quiet_run and status == "success"
+            # A quiet run that ended as it should leaves no row, and so does a
+            # quiet one that never started (a wait for the host sign-in that its
+            # notice already reports): a gateway job ticking often, or a one-shot
+            # retried on every timer pass, would otherwise fill the shared,
+            # capped index.
+            quiet = terminal.quiet_run and (
+                status == "success" or (status == "failure" and terminal.run_never_started)
+            )
             # The row's cause is this run's own. A stopped run with no
             # outcome carries the previous run's last_error (close_run),
             # so it gets the interruption note instead.
@@ -219,6 +291,9 @@ async def _run_job_isolated(self: CronService, job: CronJob, claim: _RunClaim) -
                 row_error = interruption_note(dispatched=claim.outcome_reset)
             try:
                 record = CronRunRecord(
+                    # The marker token: the clear above is best-effort, and a
+                    # marker it left must not be filed again (``_file_cut_run``).
+                    run_id=claim.marker_run,
                     job_id=job.id,
                     trigger=trigger,
                     started_at=started_at,
@@ -228,8 +303,10 @@ async def _run_job_isolated(self: CronService, job: CronJob, claim: _RunClaim) -
                     # Uncut: CronHistoryStore.append truncates once, keeping URLs
                     # and the outcome line.
                     summary=run_result or row_error,
-                    trace=run_result or "",
+                    # A script's printed output leads, then the result it returned.
+                    trace="\n\n".join(t for t in (terminal.run_output, run_result) if t),
                     error=row_error,
+                    last_error_kind="" if interrupted else terminal.last_error_kind,
                     idle=terminal.idle_run and status == "success",
                 )
                 if not quiet:
@@ -278,40 +355,53 @@ async def _execute_with_timeout(
     )
     # Read by the timeout handler, so a failure is not counted twice.
     job.failure_recorded = False
-    try:
-        await asyncio.wait_for(self._execute(job, claim), timeout=deadline)
-    except asyncio.TimeoutError:
-        # A timeout skips _cron_callback's alerts; _alert_timeout reports it.
-        # Dedup state is cleared so a later real error is not dropped, and a
-        # dispatched run's timeout counts toward auto-pause.
-        job.last_status = "error"
-        job.last_error = f"Timed out after {deadline}s"
-        job.last_run_ts = seams.time.time()
-        job.last_failure_hash = ""
-        job.last_failure_at = 0.0
-        # Not counted when the run already recorded its failure (one run, one
-        # failure), nor when the payload never started: a loop stall during
-        # the fire-time gate would otherwise auto-pause a job that ran nothing.
-        # _execute clears that marker before the callback, so a real overrun counts.
-        counted = not job.failure_recorded and not job.run_never_started
-        if counted:
-            job.record_failure()
-        # The deadline cancelled _execute before its one-shot disable, so it
-        # is done here (the result merge persists it). A delete_after_run
-        # one-shot is a failed run: the finally below auto-pauses it.
-        if run_parks_one_shot(job):
-            job.enabled = False
-        logger.error("Cron job '%s' timed out after %ds", job.name, deadline)
-        # Alerted on the count's own terms: a run that already recorded its
-        # failure was reported by the handler that recorded it, and a run whose
-        # payload never started is not a failure of the job.
-        if counted:
-            self._alert_timeout(job, job.last_error)
-    finally:
-        # A failed one-shot is auto-paused, not consumed; in a finally so a
-        # cancel after the failure still parks it (``freeze_terminal_record``
-        # applies the same rule on cancel or reap).
-        auto_pause_failed_one_shot(job, job.last_status)
+    # Read by the timeout handler too: set only while this run waits on an approval.
+    job.awaiting_approval = ""
+    # One trace per run (tracing/surfaces.py): a ``cron <kind>`` anchor the run's
+    # turns join, each retry the callback re-enters is the next attempt of the
+    # same turn, and a script or command run is a step span. Opened around the
+    # deadline, so a run the deadline ends is traced as failed, not cancelled.
+    with _run_root(job, claim) as surface:
+        try:
+            await asyncio.wait_for(self._execute(job, claim), timeout=deadline)
+        except asyncio.TimeoutError:
+            surface.status = trace_surfaces.STATUS_FAILED
+            # A timeout skips _cron_callback's alerts; _alert_timeout reports it.
+            # Dedup state is cleared so a later real error is not dropped, and a
+            # dispatched run's timeout counts toward auto-pause.
+            job.last_status = "error"
+            job.last_error = f"Timed out after {deadline}s"
+            if job.awaiting_approval:
+                # Nobody answered the call's prompt before the deadline: the
+                # run ended on its time limit, not on a refusal.
+                job.last_error += f" while {job.awaiting_approval} was waiting for approval"
+            job.last_run_ts = seams.time.time()
+            job.last_failure_hash = ""
+            job.last_failure_at = 0.0
+            # Not counted when the run already recorded its failure (one run, one
+            # failure), nor when the payload never started: a loop stall during
+            # the fire-time gate would otherwise auto-pause a job that ran nothing.
+            # _execute clears that marker before the callback, so a real overrun counts.
+            counted = not job.failure_recorded and not job.run_never_started
+            if counted:
+                job.record_failure()
+            # The deadline cancelled _execute before its one-shot disable, so it
+            # is done here (the result merge persists it). A delete_after_run
+            # one-shot is a failed run: the finally below auto-pauses it.
+            if run_parks_one_shot(job):
+                job.enabled = False
+            logger.error("Cron job '%s' timed out after %ds", job.name, deadline)
+            # Alerted on the count's own terms: a run that already recorded its
+            # failure was reported by the handler that recorded it, and a run whose
+            # payload never started is not a failure of the job.
+            if counted:
+                self._alert_timeout(job, job.last_error)
+        finally:
+            # A failed one-shot is auto-paused, not consumed; in a finally so a
+            # cancel after the failure still parks it (``freeze_terminal_record``
+            # applies the same rule on cancel or reap).
+            auto_pause_failed_one_shot(job, job.last_status)
+            surface.status = _run_status(job, claim, surface.status)
 
 
 def _alert_timeout(self: CronService, job: CronJob, detail: str) -> None:
@@ -339,6 +429,9 @@ def _alert_timeout(self: CronService, job: CronJob, detail: str) -> None:
 def _alert_interrupt(self: CronService, job: CronJob, detail: str) -> None:
     """Start the notice for *job*, whose run ``stop()`` cut short, and return.
 
+    The next ``start()`` sends the same notice for a run a hard exit cut
+    (:meth:`_file_cut_run`), which no ``stop()`` saw.
+
     ``stop()`` cancels every run without a cancel or reap flag, so a run that
     recorded no outcome of its own is filed ``cancelled`` with *detail* (the
     interruption note) and nothing retries it. The notice is the
@@ -359,6 +452,19 @@ def _alert_interrupt(self: CronService, job: CronJob, detail: str) -> None:
     task.add_done_callback(self._interrupt_alerts.discard)
 
 
+def _error_kind(exc: Exception) -> str:
+    """``CronJob.last_error_kind`` for a run that raised *exc*.
+
+    Read from the tags the ACP transport set from the raw error frame before it
+    worded the message, so an error whose text only quotes a throttle is no kind.
+    """
+    if getattr(exc, "throttle", None) is True:
+        return "throttle"
+    if getattr(exc, "model_unavailable", False) is True:
+        return "capacity"
+    return ""
+
+
 async def _execute(self: CronService, job: CronJob, claim: _RunClaim | None = None) -> None:
     """Run the job callback and update runtime fields (last_run_ts, last_status).
 
@@ -372,6 +478,7 @@ async def _execute(self: CronService, job: CronJob, claim: _RunClaim | None = No
     # Same for the fire-time denial marker.
     job.last_status = None
     job.last_error = None
+    job.last_error_kind = ""
     if claim is not None:
         claim.outcome_reset = True
     job.fire_time_denied = False
@@ -402,9 +509,13 @@ async def _execute(self: CronService, job: CronJob, claim: _RunClaim | None = No
             # normally here, and cancel() leaves consecutive_failures untouched.
             if claim is None or not claim.cancelled:
                 job.record_success()
+        elif job.run_never_started:
+            # Never started (``run_never_started``): a kind, not only last_error's text.
+            job.last_error_kind = "never_started"
     except Exception as exc:
         job.last_status = "error"
         job.last_error = str(exc)
+        job.last_error_kind = _error_kind(exc)
         logger.error("Cron job '%s' failed: %s", job.name, exc)
 
     job.last_run_ts = seams.time.time()

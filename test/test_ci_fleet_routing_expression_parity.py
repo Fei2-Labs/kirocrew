@@ -126,6 +126,7 @@ _CANONICAL_DISPATCH_MERGE_GROUP_EXPR = (
 # fleet's actor admission leaves any tagger outside CODEBUILD_ACTOR_IDS on the
 # shared standard pool and the tagger rotates with the on-call.
 _PERMANENT_EXCEPTIONS = {
+    ("security-scope-review.yml", "diff"),
     ("security-scope-review.yml", "generate"),
     ("security-scope-review.yml", "validate"),
     ("security-scope-review.yml", "publish"),
@@ -136,8 +137,6 @@ _PERMANENT_EXCEPTIONS = {
     ("nightly.yml", "version"),
     ("connections-l0.yml", "probe"),
     ("memory-benchmark.yml", "accept"),
-    ("fix-loop-analysis.yml", "metrics"),
-    ("fix-loop-analysis.yml", "analyze"),
     ("deferred-findings-audit.yml", "audit"),
     ("add-contributor.yml", "add"),
     ("ship-report.yml", "report"),
@@ -182,10 +181,12 @@ _PERMANENT_EXCEPTIONS = {
     # Release and publish carve off the shared standard pool for latency, not
     # for an isolation contract: they are human-blocking and low-volume, and a
     # release cannot wait on a pool nobody here can expedite. Every one is
-    # workflow_call, a v* tag push, workflow_dispatch, or (publish-installer) a
-    # path-filtered push to main, so none adds pull-request volume to the group.
+    # workflow_call, a v* tag push, workflow_dispatch, a published release
+    # (publish-helm), or (publish-installer) a path-filtered push to main, so none
+    # adds pull-request volume to the group.
     ("publish-cli.yml", "publish-cli"),
     ("publish-docker.yml", "publish-docker"),
+    ("publish-helm.yml", "publish-helm"),
     ("publish-installer.yml", "publish-installer"),
     ("publish-linux.yml", "publish-linux"),
     ("publish-windows.yml", "publish-windows"),
@@ -231,10 +232,12 @@ _HOSTED_EXCEPTION_RUNNERS: dict[tuple[str, str], object] = {
     ("ci-runner-watchdog.yml", "watchdog"): {"group": "kirocrew-runners"},
     ("merge-queue-ruleset.yml", "check"): {"group": "kirocrew-runners"},
     ("scheduled-failure-watch.yml", "surface"): _GROUP_LABEL_EXPR,
-    # The two nightly publish callees a fork can start take the LABEL spelling,
-    # for the fork-fallback reason given above; the rest are repository-only.
+    # The publish lanes a fork can start (two nightly callees, and the chart
+    # publish on a fork's own release or dispatch) take the LABEL spelling, for the
+    # fork-fallback reason given above; the rest are repository-only.
     ("publish-cli.yml", "publish-cli"): _GROUP_LABEL_EXPR,
     ("publish-docker.yml", "publish-docker"): _GROUP_LABEL_EXPR,
+    ("publish-helm.yml", "publish-helm"): _GROUP_LABEL_EXPR,
     ("publish-installer.yml", "publish-installer"): {"group": "kirocrew-runners"},
     ("publish-linux.yml", "publish-linux"): {"group": "kirocrew-runners"},
     ("publish-windows.yml", "publish-windows"): {"group": "kirocrew-runners"},
@@ -252,12 +255,6 @@ _HOSTED_EXCEPTION_RUNNERS: dict[tuple[str, str], object] = {
         "${{ github.repository == 'kirodotdev/KiroCrew' && 'kirocrew-linux-4-core' || 'ubuntu-latest' }}"
     ),
     ("deferred-findings-audit.yml", "audit"): (
-        "${{ github.repository == 'kirodotdev/KiroCrew' && 'kirocrew-linux-4-core' || 'ubuntu-latest' }}"
-    ),
-    ("fix-loop-analysis.yml", "metrics"): (
-        "${{ github.repository == 'kirodotdev/KiroCrew' && 'kirocrew-linux-4-core' || 'ubuntu-latest' }}"
-    ),
-    ("fix-loop-analysis.yml", "analyze"): (
         "${{ github.repository == 'kirodotdev/KiroCrew' && 'kirocrew-linux-4-core' || 'ubuntu-latest' }}"
     ),
     ("ship-report.yml", "report"): (
@@ -284,9 +281,12 @@ _HOSTED_EXCEPTION_RUNNERS: dict[tuple[str, str], object] = {
         "${{ github.repository == 'kirodotdev/KiroCrew' && 'kirocrew-linux-4-core' "
         "|| 'ubuntu-latest' }}"
     ),
-    # The same-repo scope lane's three non-matrix jobs: a group label is not a fleet
+    # The same-repo scope lane's four non-matrix jobs: a group label is not a fleet
     # route. The label form, not `group:`, because the workflow fires on `pull_request`
     # and a contributor's fork cannot reach an org group.
+    ("security-scope-review.yml", "diff"): (
+        "${{ github.repository == 'kirodotdev/KiroCrew' && 'kirocrew-linux-4-core' || 'ubuntu-latest' }}"
+    ),
     ("security-scope-review.yml", "generate"): (
         "${{ github.repository == 'kirodotdev/KiroCrew' && 'kirocrew-linux-4-core' || 'ubuntu-latest' }}"
     ),
@@ -405,6 +405,7 @@ _CANONICAL_DESKTOP_X64_EXPR = (
 )
 _EXPECTED_RESOLVER_CONSUMER_JOBS = {
     ("ci.yml", "lint-gate"): _CANONICAL_CONSUMER_EXPR,
+    ("ci.yml", "ai-block-hold"): _CANONICAL_CONSUMER_EXPR,
     ("ci.yml", "backend-lint"): _CANONICAL_CONSUMER_EXPR_LARGE,
     # Default Linux, not large: black is the only backend gate that needs the
     # large fleet for its process pool, and it runs in backend-lint.
@@ -419,6 +420,10 @@ _EXPECTED_RESOLVER_CONSUMER_JOBS = {
     ("ci.yml", "frontend-lint"): _CANONICAL_CONSUMER_EXPR,
     ("ci.yml", "lockfile-engines-floor"): _CANONICAL_CONSUMER_EXPR,
     ("ci.yml", "cfn-lint"): _CANONICAL_CONSUMER_EXPR,
+    # Large: the docs-only pull request's test lane can select over a thousand files.
+    ("ci.yml", "docs-contract-tests"): _CANONICAL_CONSUMER_EXPR_LARGE,
+    # Default Linux: a stdlib manifest diff, no install.
+    ("ci.yml", "metrics-schema-history"): _CANONICAL_CONSUMER_EXPR,
     # Needs the Rust toolchain step it carries: the fleet image has no `cargo`.
     ("ci.yml", "native-redaction-gate"): _CANONICAL_CONSUMER_EXPR,
     ("ci.yml", "electron-test"): _CANONICAL_CONSUMER_EXPR,
@@ -736,12 +741,18 @@ def test_merge_queue_readiness_budget_covers_ci_critical_path() -> None:
     def cap_minutes(spec: dict) -> int:
         # Like max-parallel, timeout-minutes may be a CodeBuild-routed
         # conditional; on the hosted/off-CodeBuild fallback it evaluates to the
-        # `|| N` value, which is the worst case the budget must cover.
+        # `|| N` value. A `matrix.<key> || N` cap is set per leg, so its worst
+        # case is the largest of N and every leg's own value.
         value = spec["timeout-minutes"]
         if isinstance(value, str):
             m = re.search(r"\|\|\s*(\d+)\s*\}\}", value)
             assert m, f"unparseable timeout-minutes expression: {value!r}"
-            return int(m.group(1))
+            caps = [int(m.group(1))]
+            key = re.search(r"matrix\.(\w+)\s*\|\|", value)
+            if key:
+                legs = ((spec.get("strategy") or {}).get("matrix") or {}).get("include") or []
+                caps += [int(leg[key.group(1)]) for leg in legs if key.group(1) in leg]
+            return max(caps)
         return int(value)
 
     def longest_path(job_id: str) -> int:
@@ -757,6 +768,21 @@ def test_merge_queue_readiness_budget_covers_ci_critical_path() -> None:
         f"of timeout-minutes is {critical_path} min; raise the budget with the cap"
     )
     assert int(job["timeout-minutes"]) > budget_minutes
+
+
+def test_new_test_stability_sets_each_legs_own_limit() -> None:
+    """Each leg of New-test stability fits three passes over a large test PR.
+
+    One Windows pass over about 400 files takes about 32 minutes, and one pass
+    on a slow Ubuntu runner takes 22-24 (about 15 of them collecting), so
+    neither leg may fall back to the shared 60-minute default.
+    """
+    job = yaml.safe_load((_WORKFLOWS_DIR / "ci.yml").read_text(encoding="utf-8"))["jobs"][
+        "new-test-stability"
+    ]
+    assert job["timeout-minutes"] == "${{ matrix.timeout_minutes || 60 }}"
+    caps = {leg["os"]: leg.get("timeout_minutes") for leg in job["strategy"]["matrix"]["include"]}
+    assert caps == {"ubuntu-latest": 90, "windows-latest": 150}
 
 
 def _readiness_job() -> dict:

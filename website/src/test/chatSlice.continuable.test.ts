@@ -99,6 +99,16 @@ describe('selectContinuable', () => {
     }))).toBe(true)
   })
 
+  it("reads a harness advisory as the turn's answer, and a mode report not", () => {
+    // Mirrors `test_a_turn_an_advisory_answered_does_not_read_as_interrupted`.
+    const advisory = msg('notice', '⚠️ Stop says: the test suite is still failing', { kind: 'harness_advisory' })
+    expect(selectTurnInterrupted(state({ messages: [msg('user'), advisory] }))).toBe(false)
+    expect(selectTurnInterrupted(state({ messages: [msg('user'), advisory, msg('error', 'boom')] }))).toBe(true)
+    // A held advisory the runner's teardown lands after the error row.
+    expect(selectTurnInterrupted(state({ messages: [msg('user'), msg('error', 'boom'), advisory] }))).toBe(true)
+    expect(selectTurnInterrupted(state({ messages: [msg('user'), msg('notice', 'ℹ️ This session switched to Plan mode.')] }))).toBe(true)
+  })
+
   it('is true when tool rows ran but no assistant text landed', () => {
     expect(selectContinuable(state({
       messages: [msg('user'), msg('tool_call', 'grep'), msg('tool_result', 'hit')],
@@ -154,6 +164,10 @@ describe('selectContinuable', () => {
     // `relay_archive_refusal` answers 409 `relay_archive_read_only` for
     // `executor == "remote"`, so an offer here is a button that cannot work.
     expect(selectContinuable(state({ messages: [msg('user')] }, [{ key: 'slot-1', executor: 'remote' }]))).toBe(false)
+  })
+
+  it('is false on a read-only cron run transcript — the server refuses Continue there too', () => {
+    expect(selectContinuable(state({ messages: [msg('user')] }, [{ key: 'slot-1', executor: 'local', cron_run_read_only: true }]))).toBe(false)
   })
 
   it('is false on a crew-bound slot whose relayed turn died mid-stream', () => {
@@ -583,6 +597,11 @@ describe('slotIsRemoteBound', () => {
 
   it('is false when executor is absent — an older gateway still ships it, so an absent one is a missing lookup, not a bound slot', () => {
     expect(slotIsRemoteBound({})).toBe(false)
+  })
+
+  it('is true for a cron run transcript reopened read-only — the server answers 409 `cron_run_read_only`', () => {
+    expect(slotIsRemoteBound({ executor: 'local', cron_run_read_only: true })).toBe(true)
+    expect(slotIsRemoteBound({ executor: 'local', cron_run_read_only: false })).toBe(false)
   })
 
   it('is false for a missing slot (null / undefined)', () => {

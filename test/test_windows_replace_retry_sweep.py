@@ -4,7 +4,8 @@ Each writer here publishes a temp file over its target. On Windows that rename
 raises ``PermissionError`` while another handle is open on the destination (an
 AV scanner, the search indexer, a concurrent reader), so a bare ``os.replace``
 loses the write on the first fault. These writers rename through
-``atomic_write.replace_with_retry``.
+``atomic_write.replace_with_retry`` (``rename_with_retry`` for a move that must
+never overwrite).
 
 The behaviour cases fake two faults with ``windows_sim.replace_sharing_violation``
 and ``IS_WINDOWS`` forced on, then check the write lands and no temp is left. The
@@ -18,7 +19,9 @@ from __future__ import annotations
 import ast
 import json
 import os
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import pytest
 from windows_sim import replace_sharing_violation
@@ -37,35 +40,6 @@ def _windows_without_backoff(_floor_monkeypatch: pytest.MonkeyPatch) -> None:
 
 def _temps(directory: Path) -> list[str]:
     return sorted(p.name for p in directory.iterdir() if ".tmp" in p.name)
-
-
-def test_mochi_queue_write_survives_a_contended_rename(tmp_path: Path) -> None:
-    from kiro_crew.apps.builtins.mochi import queue_file as qf
-
-    path = tmp_path / "queue.json"
-    with replace_sharing_violation(match="queue.json", times=2) as sim:
-        qf.write_queue_atomic(path, {"tasks": []})  # type: ignore[typeddict-item]
-
-    assert sim["n"] == 3
-    assert json.loads(path.read_text("utf-8")) == {"tasks": []}
-    assert _temps(tmp_path) == []
-
-
-def test_mochi_queue_write_removes_its_temp_when_the_hold_outlasts_the_retry(
-    tmp_path: Path,
-) -> None:
-    from kiro_crew.apps.builtins.mochi import queue_file as qf
-
-    path = tmp_path / "queue.json"
-    path.write_text('{"tasks": ["old"]}', encoding="utf-8")
-    with (
-        replace_sharing_violation(match="queue.json", times=aw._REPLACE_MAX_ATTEMPTS),
-        pytest.raises(PermissionError),
-    ):
-        qf.write_queue_atomic(path, {"tasks": []})  # type: ignore[typeddict-item]
-
-    assert json.loads(path.read_text("utf-8")) == {"tasks": ["old"]}
-    assert _temps(tmp_path) == []
 
 
 def test_weixin_state_write_survives_a_contended_rename(tmp_path: Path) -> None:
@@ -93,19 +67,6 @@ def test_weixin_state_write_removes_its_temp_when_the_hold_outlasts_the_retry(
         client._atomic_json_write(path, {"token": "new"})
 
     assert not path.exists()
-    assert _temps(tmp_path) == []
-
-
-def test_mochi_activity_log_write_survives_a_contended_rename(tmp_path: Path) -> None:
-    from kiro_crew.apps.builtins.mochi import activity_log as al
-
-    path = tmp_path / "activity.json"
-    store = {"date": "2026-11-02", "entries": []}
-    with replace_sharing_violation(match="activity.json", times=2) as sim:
-        assert al._write_store(path, store) is True  # type: ignore[arg-type]
-
-    assert sim["n"] == 3
-    assert json.loads(path.read_text("utf-8")) == store
     assert _temps(tmp_path) == []
 
 
@@ -271,7 +232,7 @@ _CONVERTED: list[tuple[str, str]] = [
     ("session_image_repair.py", "apply_repair"),
     ("dashboard/part_stream.py", "commit"),
     ("dashboard/session_pulse_counter.py", "increment_user_session_count"),
-    ("dashboard/revocation_gen.py", "bump_revocation_gen"),
+    ("dashboard/revocation_gen.py", "persist_next_revocation_gen"),
     ("ledger_wake.py", "_write_rate"),
     ("hook_runtime/pinned_writes.py", "_pinned_replace"),
     ("mcp_gateway/rewriter.py", "_store_fingerprint"),
@@ -282,11 +243,12 @@ _CONVERTED: list[tuple[str, str]] = [
     ("mcp_tools/control.py", "register_hook"),
     ("snapshot_restore.py", "_save"),
     ("eval/bench/safepath.py", "write_text_atomic_nofollow"),
+    ("eval/bench/provider_run.py", "_atomic_write"),
+    ("eval/tasks.py", "_copy_transcript"),
+    ("eval/tasks.py", "_write_record"),
+    ("memory_provider/migration.py", "_atomic_write"),
     ("apps/builtins/auto_improvement/backend/store.py", "write_json_atomic"),
-    ("apps/builtins/mochi/queue_file.py", "write_queue_atomic"),
-    ("apps/builtins/mochi/activity_log.py", "_write_store"),
     ("apps/builtins/crew_companion/store.py", "_save_locked"),
-    ("apps/builtins/design_tweak/backend/request_state.py", "atomic_write_json"),
     ("apps/builtins/code_review_sage/sage_lib/store.py", "atomic_write_locked"),
     ("weixin/client.py", "_atomic_json_write"),
     ("embeddings_download.py", "_install_file"),
@@ -295,6 +257,23 @@ _CONVERTED: list[tuple[str, str]] = [
     ("browser_harness/recording.py", "_write_meta"),
     ("dashboard/handlers/crewmate_import_files.py", "_stage"),
     ("apps/builtin_adoption_fetch.py", "_download_archive_sync"),
+    ("agent_plugins/convert.py", "convert_plugin"),
+    ("agent_plugins/convert.py", "_place_skills"),
+    ("appearance_packs/store.py", "save_pack"),
+    ("appearance_packs/store.py", "_recover_orphaned_backups"),
+    ("apps/plugin_import.py", "convert_plugin_package"),
+    ("acp/byok.py", "save_byok_keys"),
+    ("acp/client_claude.py", "_claim_pathname_if_ours"),
+    ("acp/node_compile_cache.py", "_relocate_prewarm_cache"),
+    ("apps/protected_app_ui.py", "record"),
+    ("apps/protected_app_ui.py", "restore"),
+    ("apps/protected_app_ui.py", "_recover_set_aside"),
+    ("browser_harness/upload.py", "stage"),
+    ("config/loader_document.py", "_replace_keeping_unreadable"),
+    ("eval/bench/own_memory.py", "_write_owner_only"),
+    ("home_path_rewrite.py", "_replace_header"),
+    ("kept_grants.py", "_write_then_commit"),
+    ("sdk_extras.py", "_swap_in"),
 ]
 
 
@@ -308,8 +287,11 @@ def _call_name(node: ast.Call) -> str:
 
 
 def _is_by_name_rename(node: ast.Call) -> bool:
-    """``os.replace(a, b)`` or ``a.replace(b)`` on a path; ``dir_fd`` renames are POSIX-only."""
-    if _call_name(node) != "replace":
+    """``os.replace``/``os.rename(a, b)`` or a path's one-argument ``.replace``/``.rename``.
+
+    ``dir_fd`` renames are POSIX-only.
+    """
+    if _call_name(node) not in {"replace", "rename"}:
         return False
     if any(kw.arg in {"src_dir_fd", "dst_dir_fd"} for kw in node.keywords):
         return False
@@ -339,9 +321,41 @@ def test_converted_writer_renames_through_the_retry(rel: str, function: str) -> 
     bare = [n.lineno for n in calls if _is_by_name_rename(n)]
     assert bare == [], f"{rel}: bare by-name rename at line(s) {bare}"
     assert any(
-        _call_name(n) in {"replace_with_retry", "replace_with_retry_checked", "_replace"}
+        _call_name(n)
+        in {"replace_with_retry", "replace_with_retry_checked", "rename_with_retry", "_replace"}
         for n in calls
     ), rel
+
+
+@pytest.mark.parametrize(
+    "module", ["kiro_crew.eval.bench.provider_run", "kiro_crew.memory_provider.migration"]
+)
+def test_memory_provider_run_file_save_survives_a_contended_rename(
+    tmp_path: Path, module: str
+) -> None:
+    import importlib
+
+    writer = importlib.import_module(module)
+    path = tmp_path / "r_0123456789ab.json"
+    path.write_text('{"state": "running"}', encoding="utf-8")
+    with replace_sharing_violation(match=path.name, times=2) as sim:
+        writer._atomic_write(path, '{"state": "done"}')
+
+    assert sim["n"] == 3
+    assert json.loads(path.read_text("utf-8")) == {"state": "done"}
+    assert [p.name for p in tmp_path.iterdir()] == [path.name]
+
+
+def test_eval_run_record_survives_a_contended_rename(tmp_path: Path) -> None:
+    from kiro_crew.eval import tasks
+
+    with replace_sharing_violation(match="result.json", times=2) as sim:
+        tasks._write_record(tmp_path, {"run_id": "r1"})
+
+    assert sim["n"] == 3
+    run_dir = tmp_path / "runs" / "r1"
+    assert json.loads((run_dir / "result.json").read_text("utf-8")) == {"run_id": "r1"}
+    assert [p.name for p in run_dir.iterdir()] == ["result.json"]
 
 
 def test_crewmate_stage_write_survives_a_contended_rename(tmp_path: Path) -> None:
@@ -406,3 +420,266 @@ def test_a_held_adoption_archive_is_a_local_failure_not_a_network_one(tmp_path: 
 
     assert refused.value.code == "stage_io_failed"
     assert list(dest.parent.iterdir()) == []
+
+
+def _hold_renames(
+    monkeypatch: pytest.MonkeyPatch, *holds: tuple[Callable[[Path, Path], bool], int]
+) -> list[int]:
+    """Fail each matched rename its count of times (-1: always); return the attempts per hold."""
+    real = os.replace
+    attempts = [0] * len(holds)
+
+    def _replace(src: Any, dst: Any, *args: Any, **kwargs: Any) -> None:
+        for i, (matches, count) in enumerate(holds):
+            if matches(Path(os.fspath(src)), Path(os.fspath(dst))):
+                attempts[i] += 1
+                if count < 0 or attempts[i] <= count:
+                    raise PermissionError(13, "Access is denied", os.fspath(src), 5)
+        real(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(os, "replace", _replace)
+    return attempts
+
+
+def _claude_package(root: Path) -> Path:
+    files = {
+        ".claude-plugin/plugin.json": json.dumps({"name": "Acme Tools", "version": "1.0.0"}),
+        "skills/lint/SKILL.md": "---\nname: lint\ndescription: Does a thing.\n---\nBody.\n",
+    }
+    for rel, text in files.items():
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (root / rel).write_text(text, encoding="utf-8")
+    return root
+
+
+def test_plugin_conversion_publish_survives_a_contended_rename(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from kiro_crew.agent_plugins.convert import convert_plugin
+
+    dest = tmp_path / "out" / "acme-tools"
+    attempts = _hold_renames(monkeypatch, (lambda _src, dst: dst == dest, 2))
+    convert_plugin(_claude_package(tmp_path / "src"), dest)
+
+    assert attempts == [3]
+    assert (dest / "skills" / "lint" / "SKILL.md").is_file()
+    assert [p.name for p in dest.parent.iterdir()] == [dest.name]
+
+
+def test_plugin_conversion_skills_swap_survives_a_contended_rename(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from kiro_crew.agent_plugins.convert import convert_plugin
+
+    dest = tmp_path / "out" / "acme-tools"
+    attempts = _hold_renames(
+        monkeypatch, (lambda src, _dst: ".skills-" in src.parent.name and src.name == "skills", 2)
+    )
+    convert_plugin(_claude_package(tmp_path / "src"), dest)
+
+    assert attempts == [3]
+    assert (dest / "skills" / "lint" / "SKILL.md").is_file()
+    assert [p.name for p in dest.parent.iterdir()] == [dest.name]
+
+
+def _pack(store: Any, marker: str) -> bool:
+    manifest = {"meta": {"id": "mine", "format": "svg", "type": "custom"}, "states": {}}
+    return store.save_pack("mine", manifest, {"idle.svg": f"<svg data-marker='{marker}'/>"})
+
+
+def test_pack_install_survives_a_contended_rename(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from kiro_crew.appearance_packs import store as ap
+
+    store = ap.AppearanceStore(tmp_path)
+    packs = tmp_path / ap.PACKS_DIRNAME
+    attempts = _hold_renames(monkeypatch, (lambda _src, dst: dst == packs / "mine", 2))
+
+    assert _pack(store, "new") is True
+    assert attempts == [3]
+    assert "new" in (packs / "mine" / "idle.svg").read_text("utf-8")
+    assert [p.name for p in packs.iterdir()] == ["mine"]
+
+
+def test_pack_overwrite_move_aside_survives_a_contended_rename(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from kiro_crew.appearance_packs import store as ap
+
+    store = ap.AppearanceStore(tmp_path)
+    packs = tmp_path / ap.PACKS_DIRNAME
+    assert _pack(store, "old") is True
+    attempts = _hold_renames(monkeypatch, (lambda _src, dst: ".old." in dst.name, 2))
+
+    assert _pack(store, "new") is True
+    assert attempts == [3]
+    assert "new" in (packs / "mine" / "idle.svg").read_text("utf-8")
+    assert [p.name for p in packs.iterdir()] == ["mine"]
+
+
+def test_pack_restore_after_a_held_install_survives_a_contended_rename(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from kiro_crew.appearance_packs import store as ap
+
+    store = ap.AppearanceStore(tmp_path)
+    packs = tmp_path / ap.PACKS_DIRNAME
+    assert _pack(store, "old") is True
+    attempts = _hold_renames(
+        monkeypatch,
+        (lambda src, dst: dst == packs / "mine" and ".old." not in src.name, -1),
+        (lambda src, dst: dst == packs / "mine" and ".old." in src.name, 2),
+    )
+
+    assert _pack(store, "new") is False
+    assert attempts == [aw._REPLACE_MAX_ATTEMPTS, 3]
+    assert "old" in (packs / "mine" / "idle.svg").read_text("utf-8")
+    assert [p.name for p in packs.iterdir()] == ["mine"]
+
+
+def test_orphaned_pack_backup_restore_survives_a_contended_rename(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from kiro_crew.appearance_packs import store as ap
+
+    packs = tmp_path / ap.PACKS_DIRNAME
+    assert _pack(ap.AppearanceStore(tmp_path), "kept") is True
+    (packs / "mine").rename(packs / "mine.old.1")
+    attempts = _hold_renames(monkeypatch, (lambda src, dst: ".old." in src.name, 2))
+
+    ap.AppearanceStore(tmp_path).load()
+
+    assert attempts == [3]
+    assert "kept" in (packs / "mine" / "idle.svg").read_text("utf-8")
+    assert [p.name for p in packs.iterdir()] == ["mine"]
+
+
+def test_plugin_import_publish_survives_a_contended_rename(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from plugin_import_helpers import _package
+
+    from kiro_crew.apps.plugin_import import convert_plugin_package
+
+    out = tmp_path / "out"
+    attempts = _hold_renames(monkeypatch, (lambda _src, dst: dst == out, 2))
+    convert_plugin_package(_package(tmp_path), out)
+
+    assert attempts == [3]
+    assert (out / "app.json").is_file()
+    assert [p.name for p in tmp_path.iterdir() if p.name.startswith(".")] == []
+
+
+def _hold_rename_calls(
+    monkeypatch: pytest.MonkeyPatch, *holds: tuple[Callable[[Path, Path], bool], int]
+) -> list[int]:
+    """``_hold_renames`` for ``os.rename`` -- a move that must never overwrite."""
+    real = os.rename
+    attempts = [0] * len(holds)
+
+    def _rename(src: Any, dst: Any, *args: Any, **kwargs: Any) -> None:
+        for i, (matches, count) in enumerate(holds):
+            if matches(Path(os.fspath(src)), Path(os.fspath(dst))):
+                attempts[i] += 1
+                if count < 0 or attempts[i] <= count:
+                    raise PermissionError(13, "Access is denied", os.fspath(src), 5)
+        real(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(os, "rename", _rename)
+    return attempts
+
+
+def test_byok_store_save_survives_a_contended_rename(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from kiro_crew.acp import byok
+
+    path = tmp_path / "byok-keys.json"
+    monkeypatch.setattr(byok, "byok_path", lambda: path)
+    with replace_sharing_violation(match="byok-keys.json", times=2) as sim:
+        byok.save_byok_keys({"OPENAI_API_KEY": "sk-test"})
+
+    assert sim["n"] == 3
+    assert json.loads(path.read_text("utf-8"))["keys"] == {"OPENAI_API_KEY": "sk-test"}
+    assert _temps(tmp_path) == []
+
+
+def test_owner_only_bench_write_survives_a_contended_rename(tmp_path: Path) -> None:
+    from kiro_crew.eval.bench import own_memory
+
+    path = tmp_path / "owner-only.json"
+    with replace_sharing_violation(match="owner-only.json", times=2) as sim:
+        own_memory._write_owner_only(path, '{"a": 1}')
+
+    assert sim["n"] == 3
+    assert json.loads(path.read_text("utf-8")) == {"a": 1}
+    assert [p.name for p in tmp_path.iterdir()] == ["owner-only.json"]
+
+
+def test_kept_grants_commit_survives_a_contended_rename(tmp_path: Path) -> None:
+    import threading
+
+    from kiro_crew import kept_grants
+
+    path = tmp_path / "grant.json"
+    with replace_sharing_violation(match="grant.json", times=2) as sim:
+        assert kept_grants._write_then_commit(path, "{}", threading.Lock(), lambda: True) is True
+
+    assert sim["n"] == 3
+    assert path.read_text("utf-8") == "{}"
+    assert _temps(tmp_path) == []
+
+
+def test_transcript_header_rewrite_survives_a_contended_rename(tmp_path: Path) -> None:
+    from kiro_crew import home_path_rewrite
+
+    transcript = tmp_path / "chat.jsonl"
+    header = json.dumps({"old": True}).encode("utf-8") + b"\n"
+    transcript.write_bytes(header + b'{"role":"user"}\n')
+    with replace_sharing_violation(match="chat.jsonl", times=2) as sim:
+        home_path_rewrite._replace_header(transcript, {"new": True}, len(header))
+
+    assert sim["n"] == 3
+    lines = transcript.read_bytes().splitlines()
+    assert json.loads(lines[0]) == {"new": True}
+    assert lines[1] == b'{"role":"user"}'
+    assert _temps(tmp_path) == []
+
+
+def test_sdk_extras_install_swap_survives_a_contended_rename(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from kiro_crew import sdk_extras
+
+    partial = tmp_path / "extra.partial"
+    target = tmp_path / "extra"
+    partial.mkdir()
+    (partial / "mod.py").write_text("x = 1\n", encoding="utf-8")
+    attempts = _hold_rename_calls(monkeypatch, (lambda _src, dst: dst == target, 2))
+
+    sdk_extras._swap_in(partial, target)
+
+    assert attempts == [3]
+    assert (target / "mod.py").read_text("utf-8") == "x = 1\n"
+    assert not partial.exists()
+
+
+def test_node_compile_cache_relocate_survives_a_contended_rename(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from kiro_crew.acp import node_compile_cache as ncc
+
+    scratch = tmp_path / "scratch"
+    cache = tmp_path / "cache"
+    tag = scratch / "v22.1.0"
+    tag.mkdir(parents=True)
+    cache.mkdir()
+    (tag / "deadbeef").write_bytes(b"x" * 64)
+    dest = cache / "v22.1.0" / "deadbeef"
+    attempts = _hold_rename_calls(monkeypatch, (lambda _src, dst: dst == dest, 2))
+
+    assert ncc._relocate_prewarm_cache(str(scratch), str(cache)) is True
+
+    assert attempts == [3]
+    assert dest.read_bytes() == b"x" * 64

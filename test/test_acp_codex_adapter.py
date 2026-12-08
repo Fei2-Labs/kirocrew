@@ -10,7 +10,6 @@ a protocol timeout, so it is deliberately absent and this test keeps it absent.
 
 from __future__ import annotations
 
-import os
 import stat
 import sys
 from pathlib import Path
@@ -33,7 +32,7 @@ def codex_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 @pytest.fixture(autouse=True)
-def _clean_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def _clean_env(_floor_monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Isolate resolution from whatever this host happens to have installed.
 
     Setting ``PATH`` alone does NOT achieve this, which is why these tests only
@@ -43,14 +42,14 @@ def _clean_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     it is handed, so a real global install is still on the search path. Redirect
     the roots those patterns expand from as well.
     """
-    monkeypatch.delenv("CODEX_ACP_BIN", raising=False)
+    _floor_monkeypatch.delenv("CODEX_ACP_BIN", raising=False)
     empty = tmp_path / "empty-path"
     empty.mkdir()
-    monkeypatch.setenv("PATH", str(empty))
+    _floor_monkeypatch.setenv("PATH", str(empty))
     # The roots augmented_path interpolates. Without these, this fixture's own
     # promise is not kept and the test reads the operator's machine.
-    monkeypatch.setenv("MISE_DATA_DIR", str(tmp_path / "no-mise"))
-    monkeypatch.setenv("HOME", str(tmp_path / "no-home"))
+    _floor_monkeypatch.setenv("MISE_DATA_DIR", str(tmp_path / "no-mise"))
+    _floor_monkeypatch.setenv("HOME", str(tmp_path / "no-home"))
     codex._argv_cache = codex._UNRESOLVED
 
 
@@ -68,9 +67,11 @@ class TestResolutionLadder:
     def test_nothing_installed_resolves_to_none(self) -> None:
         assert codex.resolve_argv() is None
 
-    def test_executable_override_runs_directly(self, tmp_path: Path) -> None:
+    def test_executable_override_runs_directly(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         exe = _make_executable(tmp_path / "codex-acp")
-        os.environ["CODEX_ACP_BIN"] = str(exe)
+        monkeypatch.setenv("CODEX_ACP_BIN", str(exe))
         assert codex.resolve_argv() == [str(exe)]
 
     @_POSIX_EXEC_PATHS_ONLY
@@ -86,16 +87,18 @@ class TestResolutionLadder:
 
         script = tmp_path / "adapter.js"
         script.write_text("console.log(1)")
-        os.environ["CODEX_ACP_BIN"] = str(script)
+        monkeypatch.setenv("CODEX_ACP_BIN", str(script))
 
         argv = codex.resolve_argv()
         assert argv is not None
         assert len(argv) == 2
         assert argv[1] == str(script.resolve())
 
-    def test_a_nonexistent_override_is_ignored(self, tmp_path: Path) -> None:
+    def test_a_nonexistent_override_is_ignored(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """A stale override must not mask the rest of the ladder or crash."""
-        os.environ["CODEX_ACP_BIN"] = str(tmp_path / "gone")
+        monkeypatch.setenv("CODEX_ACP_BIN", str(tmp_path / "gone"))
         assert codex.resolve_argv() is None
 
     def test_adapter_on_path_resolves(
@@ -190,18 +193,18 @@ class TestResolutionLadder:
 
 
 class TestResolutionCaching:
-    def test_success_is_memoised(self, tmp_path: Path) -> None:
+    def test_success_is_memoised(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         exe = _make_executable(tmp_path / "codex-acp")
-        os.environ["CODEX_ACP_BIN"] = str(exe)
+        monkeypatch.setenv("CODEX_ACP_BIN", str(exe))
         first = codex.resolve_argv_cached()
-        del os.environ["CODEX_ACP_BIN"]
+        monkeypatch.delenv("CODEX_ACP_BIN", raising=False)
         assert codex.resolve_argv_cached() == first, "success must be cached"
 
-    def test_failure_is_not_memoised(self, tmp_path: Path) -> None:
+    def test_failure_is_not_memoised(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         """Installing the adapter must not require a gateway restart."""
         assert codex.resolve_argv_cached() is None
         exe = _make_executable(tmp_path / "codex-acp")
-        os.environ["CODEX_ACP_BIN"] = str(exe)
+        monkeypatch.setenv("CODEX_ACP_BIN", str(exe))
         assert codex.resolve_argv_cached() == [str(exe)]
 
 

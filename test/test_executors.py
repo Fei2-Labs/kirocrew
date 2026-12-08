@@ -226,7 +226,7 @@ def single_worker_cron_pool(monkeypatch):
 
     def _occupy() -> None:
         entered.set()
-        release.wait(timeout=30)
+        release.wait(timeout=default_timeout())
 
     ex.cron_executor().submit(_occupy)
     assert entered.wait(timeout=5), "blocker never claimed the only worker"
@@ -363,7 +363,9 @@ async def test_execution_timeout_is_still_enforced_as_a_backstop():
     release = threading.Event()
     try:
         with pytest.raises(asyncio.TimeoutError) as excinfo:
-            await ex.run_in_cron_pool(lambda: release.wait(5), timeout=0.3, queue_timeout=10)
+            await ex.run_in_cron_pool(
+                lambda: release.wait(default_timeout()), timeout=0.3, queue_timeout=10
+            )
         assert not isinstance(excinfo.value, ex.CronQueueTimeout)
     finally:
         # Release the worker BEFORE shutting the pool down: shutdown uses
@@ -386,6 +388,29 @@ async def test_result_and_exception_pass_through():
 
         with pytest.raises(ValueError, match="from the worker"):
             await ex.run_in_cron_pool(_boom, timeout=5, queue_timeout=5)
+    finally:
+        ex.shutdown_maintenance_executor()
+
+
+def test_a_getter_whose_first_worker_cannot_start_raises_and_the_next_call_builds(monkeypatch):
+    """A refused first worker start raises from the getter, inside every fire-and-forget
+    caller's ``try``, as the stdlib's ``submit`` raised it; no pool is kept half-built."""
+    ex.shutdown_maintenance_executor()
+    real_start = threading.Thread.start
+    refused: list[str] = []
+
+    def refusing_start(thread: threading.Thread) -> None:
+        if thread.name == "mc-cron_0" and not refused:
+            refused.append(thread.name)
+            raise RuntimeError("can't start new thread")
+        real_start(thread)
+
+    monkeypatch.setattr(threading.Thread, "start", refusing_start)
+    try:
+        with pytest.raises(RuntimeError, match="can't start new thread"):
+            ex.cron_executor()
+        assert ex._cron_pool is None
+        assert ex.cron_executor().submit(int, "4").result(default_timeout()) == 4
     finally:
         ex.shutdown_maintenance_executor()
 
@@ -448,7 +473,7 @@ async def test_cancelling_the_caller_does_not_kill_a_job_already_running():
 
     def slow() -> str:
         entered.set()
-        release.wait(5)
+        release.wait(default_timeout())
         finished.set()
         return "done"
 

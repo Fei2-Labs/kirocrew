@@ -12,6 +12,8 @@ from typing import TYPE_CHECKING
 
 from aiohttp import web
 
+from kiro_crew.agent_sdk.user_rate_limit_pause import user_rate_limit_pauses_background
+from kiro_crew.background_failure_log import log_background_failure
 from kiro_crew.context import ContextBuilder
 from kiro_crew.dashboard.chat_title import _ui_language
 from kiro_crew.history import TranscriptWithheld, is_incognito_transcript
@@ -183,6 +185,7 @@ def _build_context(state: DashboardState) -> str:
                         # would have dropped it had the line been restricted then.
                         continue
                     except Exception:
+                        # Unreadable messages: the session is listed by its title or key alone.
                         pass
                     session_parts.append(line)
                 if session_parts:
@@ -278,8 +281,8 @@ async def generate_suggestions(state: DashboardState, *, ui_language: str) -> li
     # rather than surfacing it.
     try:
         text = await run_bg_oneliner(state.sessions, prompt, sel_source="suggestions", timeout=60)
-    except Exception:
-        logger.warning("Suggestions generation failed", exc_info=True)
+    except Exception as exc:
+        log_background_failure(logger, "Suggestions generation failed", exc)
         return []
 
     suggestions = _parse_suggestions(text)
@@ -292,7 +295,14 @@ async def generate_suggestions(state: DashboardState, *, ui_language: str) -> li
 
 
 async def refresh_suggestions(state: DashboardState, cache: SuggestionsCache) -> None:
-    """Background task: regenerate suggestions."""
+    """Background task: regenerate suggestions.
+
+    Not while Kiro's per-user rate limit is in force: the cache is left as it is
+    (a failed call would hold an empty set for the whole interval), so the welcome
+    screen keeps the cached set or its own cards, and the next request asks again.
+    """
+    if user_rate_limit_pauses_background(state.sessions):
+        return
     async with cache._lock:
         try:
             language = await asyncio.to_thread(_ui_language)
@@ -300,8 +310,8 @@ async def refresh_suggestions(state: DashboardState, cache: SuggestionsCache) ->
             cache.suggestions = suggestions
             cache.generated_at = time.time()
             cache.language = language
-        except Exception:
-            logger.warning("Suggestions generation failed", exc_info=True)
+        except Exception as exc:
+            log_background_failure(logger, "Suggestions generation failed", exc)
 
 
 async def maybe_refresh(

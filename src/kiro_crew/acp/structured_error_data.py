@@ -18,10 +18,21 @@ provider sentence was lost from the usage-limit row and the "temporarily
 unavailable" retry never matched. :func:`provider_data_text` returns the text
 those readers should treat as the provider field.
 
-Only this shape is read differently: a ``data`` mapping that names a string
-``errorType``, next to a ``message`` that is not the fixed ``Internal error``
-boilerplate. A string ``data``, an ``errorKind`` mapping (claude-agent-acp) and
+opencode does the same for a provider failure it relays, with its own key::
+
+    {"code": -32603,
+     "message": "Internal error: <provider text>",
+     "data": {"errorName": "APIError", "service": "session"}}
+
+so the many-image pixel cap, among others, reached the user as the raw frame.
+
+Only these shapes are read differently: a ``data`` mapping that names a string
+``errorType`` or ``errorName``, next to a ``message`` that is not the fixed
+``Internal error`` boilerplate. A string ``data``, an ``errorKind`` mapping (claude-agent-acp) and
 a frame with no ``data`` read exactly as before.
+
+The structured readers that tag an ``AcpError`` live here too: ``errorKind``
+(claude-agent-acp's provider answers) and the ACP SDK's unknown-session answer.
 
 Split out of ``transport_errors.py`` to keep that module under the file-line cap.
 """
@@ -42,7 +53,9 @@ def structured_data_prose(error: object) -> str:
     if not isinstance(error, dict):
         return ""
     data = error.get("data")
-    if not isinstance(data, Mapping) or not isinstance(data.get("errorType"), str):
+    if not isinstance(data, Mapping):
+        return ""
+    if not isinstance(data.get("errorType"), str) and not isinstance(data.get("errorName"), str):
         return ""
     message = error.get("message")
     if not isinstance(message, str):
@@ -86,3 +99,20 @@ def _error_kind_from_frame(error: object) -> str:
         kind = data_field.get("errorKind")
         return kind if isinstance(kind, str) else ""
     return ""
+
+
+def frame_is_unknown_session(error: object) -> bool:
+    """True when a raw ACP frame says the backend holds no session under the asked id.
+
+    The ACP SDK's ``RequestError.sessionNotFound``, which newer claude-agent-acp
+    releases (verified on 0.107.0) send for a session they do not hold::
+
+        {"code": -32002, "message": "Resource not found", "data": {"sessionId": "<id>"}}
+
+    The same code with ``data: {"uri": ...}`` is the SDK's generic
+    ``resourceNotFound`` and is not read as a lost session.
+    """
+    if not isinstance(error, dict) or error.get("code") != -32002:
+        return False
+    data_field = error.get("data")
+    return isinstance(data_field, dict) and isinstance(data_field.get("sessionId"), str)

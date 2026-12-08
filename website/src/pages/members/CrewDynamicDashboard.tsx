@@ -1,12 +1,14 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentProps } from 'react'
 import { useQuery } from '@tanstack/react-query'
-import { RotateCw, SendHorizontal } from 'lucide-react'
+import { RotateCw, SendHorizontal, X } from 'lucide-react'
 import { api, type DashboardManifest } from '../../api/client'
+import { RemountOnHostMove } from '../../components/AdoptPaneHost'
 import { apiErrorCode, isNotFoundError } from '../../api/apiError'
 import { retryPolicy } from '../../api/queryClient'
-import { Badge, Btn } from '../../components/ui'
+import { Badge, Btn, IconButton } from '../../components/ui'
 import ErrorNotice from '../../components/ErrorNotice'
 import { useTheme } from '../../hooks/useTheme'
+import { usePersistedBool } from '../../hooks/usePersistedBool'
 import { useSandboxDoc } from '../../hooks/useSandboxDoc'
 import { focusHostOf, useFrameLinkBridge, tiedToFrame } from '../../hooks/useFrameLinkBridge'
 import { useFrameAliveRecovery } from '../../hooks/useFrameAliveRecovery'
@@ -139,6 +141,8 @@ export function sendText(data: unknown): string | null {
  * was merely slow to parse a chart library.
  */
 const READY_TIMEOUT_MS = 6000
+/** One dismissal for every bot's tab: the notice reads the same on each. */
+const CARD_SEND_BADGE_DISMISSED_KEY = 'mc-dashboard-card-send-badge-dismissed'
 
 /**
  * How long an open Dashboard tab may go without re-reading, when no WebSocket
@@ -274,8 +278,21 @@ export function dashboardQueryKey(target: DashboardTarget): readonly string[] {
     : [SESSION_DASHBOARD_QUERY_PREFIX, target.slot]
 }
 
-export default function CrewDynamicDashboard({ target, displayName, avatar, onAct, onActKeep, onSend, preview = false, onPreviewGone, onPreviewLoaded, onOpenProfileTab, dashboardSlug = '', relayWheel = false }: {
+/** In a kept host that moves (the Dashboard tab of the chat's side panel across
+ *  a fold), the browser reloads the frame onto its spent single-use document
+ *  URL, a 404, so the dashboard starts over with a new document instead
+ *  (`RemountOnHostMove`). */
+export default function CrewDynamicDashboard(props: ComponentProps<typeof CrewDashboardFrame>) {
+  return <RemountOnHostMove><CrewDashboardFrame {...props} /></RemountOnHostMove>
+}
+
+function CrewDashboardFrame({ target, displayName, avatar, onAct, onActKeep, onSend, preview = false, onPreviewGone, onPreviewLoaded, onOpenProfileTab, onOpenLink, dashboardSlug = '', relayWheel = false }: {
   target: DashboardTarget
+  /** Claim a link the page asked for, after the link bridge's frame, URL and click
+   *  checks and before its in-app and new-tab opens: answer true for a link the
+   *  host handled. The Bots page claims artifact and workspace-file links for its
+   *  side panel. Absent: nothing is claimed. */
+  onOpenLink?: (url: string) => boolean
   /** Report the frame's horizontal wheel runs to the host (see `relayWheel` in
    *  lib/widgetSrcdoc). Only a host that listens may ask: the relay cancels the
    *  browser's back swipe over the frame. The Mates side panel does. */
@@ -283,11 +300,11 @@ export default function CrewDynamicDashboard({ target, displayName, avatar, onAc
   displayName: string
   /** The crew record's `avatar` field, verbatim, for the suggestions page's face. */
   avatar?: unknown
-  /** Put a reply the page offered into the chat box. Absent: the page's options do nothing. */
+  /** Put a reply into the chat box: a suggested prompt of the suggestions page, and
+   *  the page's own replies when `onActKeep` is absent. Absent: the options do nothing. */
   onAct?: (text: string) => void
-  /** Like `onAct`, but adds to the chat box instead of replacing an earlier
-   *  suggestion. Used when a refused send comes back after a newer reply was
-   *  already put there, so the newer one is kept. Absent: `onAct`. */
+  /** Add a reply the PAGE offered to the chat box, after any reply already there,
+   *  so a person can answer several cards in one message. Absent: `onAct`. */
   onActKeep?: (text: string) => void
   /** Send a reply the page offered into this crewmate's own thread. Resolves `'sent'`
    *  when the gateway confirmed it, `'off'` when the person turned one-click sends off,
@@ -330,8 +347,9 @@ export default function CrewDynamicDashboard({ target, displayName, avatar, onAc
   const onActKeepRef = useRef(onActKeep)
   onActKeepRef.current = onActKeep
   // A link the page asks for: the agent-page link bridge, from this frame only. A
-  // click it cannot tie to the frame gets the host's "Open <host>" button.
-  const linkChip = useFrameLinkBridge([frameRef])
+  // click it cannot tie to the frame gets the host's "Open <host>" button. The
+  // host's `onOpenLink` may claim an accepted link before the bridge opens it.
+  const linkChip = useFrameLinkBridge([frameRef], undefined, undefined, undefined, undefined, undefined, onOpenLink)
   const onSendRef = useRef(onSend)
   onSendRef.current = onSend
   const [sendFailed, setSendFailed] = useState(false)
@@ -346,9 +364,6 @@ export default function CrewDynamicDashboard({ target, displayName, avatar, onAc
   // The text of the send in flight or last accepted: a repeat of it inside the
   // interval is a double click; a different text inside it falls back to `act`.
   const lastTextRef = useRef('')
-  // A different reply was put in the chat box while the send was in flight: a late
-  // refusal then ADDS its text (`onActKeep`) so it cannot replace that newer reply.
-  const filledInFlightRef = useRef(false)
   const { theme, colorTheme, themeVersion } = useTheme()
   // eslint-disable-next-line react-hooks/exhaustive-deps
   const themeVars = useMemo(() => readThemeVars(), [theme, colorTheme, themeVersion])
@@ -490,19 +505,19 @@ export default function CrewDynamicDashboard({ target, displayName, avatar, onAc
       const win = frameRef.current?.contentWindow
       if (!win || event.source !== win) return
       const text = actText(event.data)
-      // Every fill while a send is in flight is noted, so that send's late refusal
-      // adds its text instead of replacing this newer one.
-      if (text && onActRef.current) {
-        if (sendingRef.current) filledInFlightRef.current = true
-        onActRef.current(text)
+      // Every reply the page offers ADDS to the chat box (`onActKeep`), so answers to
+      // two cards both stay; a host without it gets `onAct`.
+      const fill = (reply: string) => {
+        const keep = onActKeepRef.current
+        if (keep) keep(reply)
+        else onActRef.current?.(reply)
+      }
+      if (text && (onActKeepRef.current || onActRef.current)) {
+        fill(text)
         return
       }
       const reply = sendText(event.data)
       if (reply) {
-        const fill = () => {
-          if (sendingRef.current) filledInFlightRef.current = true
-          onActRef.current?.(reply)
-        }
         const send = onSendRef.current
         // The click must have happened INSIDE this page's frame. A recent activation
         // with the frame focused (`hasGesture`) is necessary but not sufficient: a
@@ -514,7 +529,7 @@ export default function CrewDynamicDashboard({ target, displayName, avatar, onAc
         // that focuses itself after a click elsewhere does not pass. Without both the
         // reply falls back to filling the composer (`act`). No API reads as `act` too.
         const frame = frameRef.current
-        if (!send || !frame || !hasGesture(frame) || !tiedToFrame(frame)) { fill(); return }
+        if (!send || !frame || !hasGesture(frame) || !tiedToFrame(frame)) { fill(reply); return }
         // Inside the interval of an ACCEPTED send, or while one is in flight, nothing is
         // sent. The same text again is dropped: a person's double click is one reply.
         // A different text fills the composer, so a distinct choice is never lost.
@@ -522,21 +537,17 @@ export default function CrewDynamicDashboard({ target, displayName, avatar, onAc
         // filled if refused too) instead of being lost.
         const now = Date.now()
         if (sendingRef.current || now - lastSendRef.current < SEND_MIN_INTERVAL_MS) {
-          if (reply !== lastTextRef.current) fill()
+          if (reply !== lastTextRef.current) fill(reply)
           return
         }
         sendingRef.current = true
         lastSendRef.current = now
         lastTextRef.current = reply
-        filledInFlightRef.current = false
-        // A refusal puts the reply back in the chat box. If a newer reply was put there
-        // while this one was in flight, ADD this one instead of replacing that one.
+        // A refusal puts the reply back in the chat box, added after any newer one.
         const refused = (failed: boolean) => {
           lastSendRef.current = 0
           setSendFailed(failed)
-          const keep = onActKeepRef.current
-          if (filledInFlightRef.current && keep) keep(reply)
-          else fill()
+          fill(reply)
         }
         // Indeterminate delivery: clear the interval so a deliberate retry is allowed,
         // show the uncertainty notice, and do NOT fill -- a resend could double-run it.
@@ -1217,9 +1228,12 @@ export default function CrewDynamicDashboard({ target, displayName, avatar, onAc
   // One-click send is on for this crewmate: the host offers a send only then (the
   // Members side panel passes `onSend` only when the Profile switch is on), so a card
   // button here sends at once instead of filling the chat box. Said where the person
-  // clicks, and it opens the Profile tab where the switch is.
-  const cardSendBadge = onSend && target.kind === 'member' && !preview ? (
-    <div className="shrink-0 flex justify-end px-2 pt-1">
+  // clicks, and it opens the Profile tab where the switch is. The person who turned
+  // the switch on needs telling once, not on every page of every bot, so Dismiss
+  // hides it for good on this browser; the switch itself stays on Profile.
+  const [cardSendBadgeDismissed, setCardSendBadgeDismissed] = usePersistedBool(CARD_SEND_BADGE_DISMISSED_KEY, false)
+  const cardSendBadge = onSend && target.kind === 'member' && !preview && !cardSendBadgeDismissed ? (
+    <div className="shrink-0 flex justify-end items-center gap-1 px-2 pt-1">
       {onOpenProfileTab ? (
         <Btn
           type="button"
@@ -1243,6 +1257,14 @@ export default function CrewDynamicDashboard({ target, displayName, avatar, onAc
           {i18nT('pages.membersPage.dashboard_card_send_badge')}
         </Badge>
       )}
+      <IconButton
+        onClick={() => setCardSendBadgeDismissed(true)}
+        className="p-[6px] rounded-full focus-ring"
+        aria-label={i18nT('app.dismiss')}
+        data-testid="crew-dashboard-card-send-badge-dismiss"
+      >
+        <X size={14} aria-hidden="true" />
+      </IconButton>
     </div>
   ) : null
   // The badge rows above the page, so the floating Download control sits below them.

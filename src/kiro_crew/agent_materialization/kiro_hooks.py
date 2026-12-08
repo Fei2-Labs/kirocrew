@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
 from collections.abc import Callable, Sequence
 from contextvars import ContextVar
 from pathlib import Path
@@ -29,15 +30,13 @@ from kiro_crew import agent as agent_mod
 from kiro_crew import platform_compat
 from kiro_crew.hooks import is_unc_shape, unc_probe_allowed
 
-# Allowlist for hook-command paths (config.json is LLM-writable, so this guards
-# against indirect command injection). The intent is to reject shell
-# metacharacters (; | & $ ` spaces quotes ( ) etc.) — the path is later exec'd as
-# an argv element, never through a shell. On Windows an absolute path is
-# `D:\Users\...`, so backslash and the drive-letter colon MUST be allowed there or
-# EVERY Windows hook path is rejected (autoimport silently loads nothing). `\` and
-# `:` are not shell-injection vectors for an argv path, and the is_sensitive_path
-# + absolute-path + resolve() checks below still apply. A Windows profile folder is
-# often named after its owner (`C:\Users\José`), and autoimport scans under it, so
+# Allowlist for hook-command paths (config.json is LLM-writable, so this guards against
+# indirect command injection). kiro-cli and run_script_hook run the command through a shell, so
+# the class refuses every character a shell reads as syntax, and on POSIX _merge_kiro_hooks also
+# writes the path shell-quoted. Windows needs the `\` and drive colon of `D:\Users\...`, which
+# cmd and PowerShell read literally, or EVERY Windows hook path is rejected (autoimport loads
+# nothing); the is_sensitive_path + absolute-path + resolve() checks below still apply. A Windows
+# profile folder is often named after its owner (`C:\Users\José`); autoimport scans under it, so
 # the Windows class also admits Unicode letters and digits: `\w` in a str pattern,
 # which still refuses the space, every shell metacharacter and their fullwidth
 # forms. POSIX keeps the original, tighter allowlist (ASCII, no backslash/colon).
@@ -47,6 +46,14 @@ else:
     _SAFE_PATH_RE = re.compile(r"^[a-zA-Z0-9/_.\-]+$")
 _SAFE_MATCHER_RE = re.compile(r"^[a-zA-Z0-9_.*\-]+$")
 _MAX_MATCHER_LEN = 200
+# kiro-cli's own matcher for MCP tools: ``@server`` (every tool of one server) or
+# ``@server/tool`` (one tool, where the tool part may glob with ``*``). kiro-cli
+# documents both, and ``_SAFE_MATCHER_RE`` has no ``@`` or ``/``, so this pattern is
+# what lets a config hook scoped to an MCP server reach the materialized spec.
+# The server part takes a non-leading ``:`` because an app's bridge is keyed
+# ``<app>:<server>`` in the spec (``action-radar:ledger``); it never holds a ``/``,
+# which ``mcp_server_alias`` strips from every key.
+_KIRO_CLI_MCP_MATCHER_RE = re.compile(r"@[A-Za-z0-9_.\-][A-Za-z0-9_.:\-]*(?:/[A-Za-z0-9_.*\-]+)?")
 
 
 def _first_refused_char(text: str) -> str:
@@ -130,7 +137,13 @@ def _validate_hook_command(command: str, event: str) -> str | None:
 # specs (kiro-cli rejects unknown keys). Excluded when deriving _VALID_HOOK_EVENTS
 # from bundled defaults below, so an internal key never round-trips as an event.
 _INTERNAL_HOOK_KEYS = frozenset(
-    {"auto_approve_tools", "auto_deny_tools", "auto_replies", "transforms"}
+    {
+        "auto_approve_tools",
+        "auto_approve_tool_identities",
+        "auto_deny_tools",
+        "auto_replies",
+        "transforms",
+    }
 )
 
 # Valid kiro-cli hook event names — the UNION of the hardcoded baseline (kiro-cli's
@@ -230,10 +243,10 @@ _HOOK_EVENT_CANONICAL = {
 #
 # Canonical KAS trigger for every spelling a spec may carry, transcribed from
 # kiro-agent's own alias table: ``packages/kiro-agent/src/hooks/trigger-names.ts``
-# at blob ``2d4a3127e32e5e81e68d5c2ea406a6a5728f6d78``, which is the version this
-# table is verified against and the one to re-read when adding a name. It holds
-# twelve canonical triggers with their identity rows, the IDE's legacy camelCase
-# spellings, the CLI aliases, and one Open Plugins legacy alias.
+# at blob ``2d4a3127e32e5e81e68d5c2ea406a6a5728f6d78`` (twelve canonical triggers with
+# their identity rows, the IDE's legacy camelCase spellings, the CLI aliases and one
+# Open Plugins legacy alias), plus ``PreCompact`` and ``PostCompact`` from the same table
+# in the pinned engine 0.66.117's bundle: fourteen in all. Re-read both to add a name.
 #
 # One deliberate difference: kiro-agent matches the spelling exactly, while the
 # keys here are lowercased so a spec's casing does not matter — the same leniency
@@ -253,6 +266,8 @@ _KAS_TRIGGER_CANONICAL = {
     "postfilesave": "PostFileSave",
     "postfiledelete": "PostFileDelete",
     "manual": "Manual",
+    "precompact": "PreCompact",
+    "postcompact": "PostCompact",
     # IDE legacy camelCase, as a .kiro.hook ``when.type`` emits it
     "agentstop": "Stop",
     "promptsubmit": "UserPromptSubmit",
@@ -268,11 +283,11 @@ _KAS_TRIGGER_CANONICAL = {
     "afterfileedit": "PostFileSave",
 }
 
-# The KAS triggers a kiro-cli hook event can express. The other seven
+# The KAS triggers a kiro-cli hook event can express. The other nine
 # (``SessionEnd``, ``PreTaskExec``, ``PostTaskExec``, ``PostFileCreate``,
-# ``PostFileSave``, ``PostFileDelete``, ``Manual``) have no kiro-cli event name, so
-# a document carrying one stays in Crew's stored spec and is left out of the
-# kiro-cli emission.
+# ``PostFileSave``, ``PostFileDelete``, ``Manual``, ``PreCompact``,
+# ``PostCompact``) have no kiro-cli event name, so a document carrying one stays
+# in Crew's stored spec and is left out of the kiro-cli emission.
 #
 # plugin_import.AGENT_HOOK_EVENT_EQUIVALENT is the same map minus ``SessionStart``.
 # This map has it because ``agentSpawn`` is kiro-cli's name for that trigger. Plugin
@@ -358,6 +373,24 @@ def _hook_matcher_ok(matcher: object) -> bool:
         isinstance(matcher, str)
         and len(matcher) <= _MAX_MATCHER_LEN
         and bool(_SAFE_MATCHER_RE.match(matcher))
+    )
+
+
+def _kiro_cli_matcher_ok(matcher: object) -> bool:
+    """Whether ``matcher`` can go into the spec kiro-cli runs itself.
+
+    The object form's rules (:func:`_hook_matcher_ok`), plus kiro-cli's MCP forms
+    ``@server`` and ``@server/tool`` under the same length cap. Only the paths that
+    write the kiro-cli spec use it: the config merge, the config array form and
+    autoimport headers. Hooks Crew fires itself keep their own rule
+    (``agent_sdk.spec_hooks._matcher_ok``).
+    """
+    if _hook_matcher_ok(matcher):
+        return True
+    return (
+        isinstance(matcher, str)
+        and len(matcher) <= _MAX_MATCHER_LEN
+        and _KIRO_CLI_MCP_MATCHER_RE.fullmatch(matcher) is not None
     )
 
 
@@ -599,7 +632,7 @@ def _resolved_hook_command(command: object) -> str | None:
         )
         return None
     try:
-        return str(Path(os.path.expanduser(command)).resolve())
+        return str(platform_compat.resolve_refusing_loops(Path(os.path.expanduser(command))))
     except (OSError, ValueError, RuntimeError):
         agent_mod.logger.debug("kiro_hooks: cannot resolve a hook command", exc_info=True)
         return None
@@ -707,6 +740,16 @@ def hook_document_unsent_reason(doc: dict) -> str | None:
     return None
 
 
+def _normalize_config_hook_documents(value: object) -> list[dict]:
+    """:func:`normalize_spec_hooks` for an ``agent.kiro_hooks`` array.
+
+    That array is written into the spec kiro-cli runs, so its matchers are held to
+    kiro-cli's rule (:func:`_kiro_cli_matcher_ok`). Install and the Hooks page both
+    read it through here, so the two cannot disagree on which documents are valid.
+    """
+    return normalize_spec_hooks(value, matcher_ok=_kiro_cli_matcher_ok)
+
+
 def unsent_hook_documents(hooks: object) -> list[dict]:
     """The documents in an array-form ``hooks`` that validate but reach no kiro-cli spec.
 
@@ -714,7 +757,7 @@ def unsent_hook_documents(hooks: object) -> list[dict]:
     :func:`hook_document_unsent_reason`. Empty for the object form, which drops
     nothing for these reasons, and for anything that is not a list.
 
-    Validation runs exactly as on install, through :func:`normalize_spec_hooks`,
+    Validation runs exactly as on install, through :func:`_normalize_config_hook_documents`,
     with its warnings and audit lines muted: the install pass already wrote them,
     and this is a read the Hooks page makes on every load. A document that fails
     validation is not here, because it is not a hook Crew accepted.
@@ -723,7 +766,7 @@ def unsent_hook_documents(hooks: object) -> list[dict]:
         return []
     token = _document_audit_muted.set(True)
     try:
-        documents = normalize_spec_hooks(hooks)
+        documents = _normalize_config_hook_documents(hooks)
     finally:
         _document_audit_muted.reset(token)
     unsent: list[dict] = []
@@ -773,7 +816,7 @@ def hook_documents_to_object_form(docs: Sequence[dict]) -> dict[str, list[dict]]
     """Derive the kiro-cli object form from normalized hook documents.
 
     Only a ``command`` action on one of the five triggers kiro-cli names is
-    expressible. An ``agent`` action, one of the seven triggers kiro-cli has no
+    expressible. An ``agent`` action, one of the nine triggers kiro-cli has no
     name for, and the per-document ``name``, ``description`` and ``timeout`` have
     no object-form slot, so they are dropped HERE, on the emission path, and kept
     in Crew's stored spec.
@@ -864,7 +907,10 @@ _FILENAME_EVENT_SUFFIXES: tuple[tuple[str, str], ...] = (
 
 # Header parsing — only inspect the first few lines so the scan stays O(K).
 _HOOK_HEADER_SCAN_LINES = 5
-_HOOK_HEADER_RE = re.compile(r"^\s*#\s*(event|matcher)\s*:\s*(\S.*?)\s*$", re.IGNORECASE)
+# The value ends on a non-space, so the trailing ``\s*`` is the only reader of
+# the whitespace after it: a lazy value beside ``\s*$`` rescanned that run once
+# per character, quadratic on a long header line. The captured value is unchanged.
+_HOOK_HEADER_RE = re.compile(r"^\s*#\s*(event|matcher)\s*:\s*(\S(?:.*\S)?)\s*$", re.IGNORECASE)
 
 
 def _parse_hook_script_headers(path: Path) -> tuple[str | None, str | None]:
@@ -930,7 +976,8 @@ def _autoimport_kiro_hooks(hooks_dir: Path) -> dict[str, list[dict[str, str]]]:
 
     Security parity with the explicit config path:
       * Each script's resolved path goes through ``_validate_hook_command``.
-      * ``# matcher:`` headers are validated against ``_SAFE_MATCHER_RE`` / ``_MAX_MATCHER_LEN``.
+      * ``# matcher:`` headers are validated by ``_kiro_cli_matcher_ok`` (``_SAFE_MATCHER_RE``
+        or kiro-cli's ``@server`` / ``@server/tool`` form, capped at ``_MAX_MATCHER_LEN``).
       * Non-executable files are skipped (INFO log).
       * Sensitive paths are skipped (via ``_validate_hook_command``).
 
@@ -1088,7 +1135,7 @@ def _autoimport_kiro_hooks(hooks_dir: Path) -> dict[str, list[dict[str, str]]]:
 
         entry_dict: dict[str, str] = {"command": validated_command}
         if matcher_header is not None:
-            if len(matcher_header) > _MAX_MATCHER_LEN or not _SAFE_MATCHER_RE.match(matcher_header):
+            if not _kiro_cli_matcher_ok(matcher_header):
                 # An invalid matcher is treated as a validation failure:
                 # promoting a tool-scoped hook to unscoped (firing on every
                 # tool call) would be a silent privilege expansion.
@@ -1228,18 +1275,17 @@ def _merge_kiro_hooks(hooks: dict, user_hooks: dict) -> dict:
                 )
                 agent_mod._sel_hook_rejected(event, entry["command"], "non-string matcher")
                 continue
-            if isinstance(matcher, str) and (
-                len(matcher) > _MAX_MATCHER_LEN or not _SAFE_MATCHER_RE.match(matcher)
-            ):
+            if isinstance(matcher, str) and not _kiro_cli_matcher_ok(matcher):
                 agent_mod.logger.warning(
                     "kiro_hooks[%s]: matcher contains disallowed characters or is too long, skipping",
                     event,
                 )
                 agent_mod._sel_hook_rejected(event, entry["command"], "invalid matcher")
                 continue
-            key = (resolved, matcher)
+            command = resolved if platform_compat.IS_WINDOWS else shlex.quote(resolved)
+            key = (command, matcher)
             if key not in existing_keys:
-                sanitized = {"command": resolved}
+                sanitized = {"command": command}
                 if isinstance(matcher, str):
                     sanitized["matcher"] = matcher
                 existing.append(sanitized)
@@ -1436,7 +1482,7 @@ def _apply_user_kiro_hooks(config: dict, mc_cfg: dict) -> None:
         # Every other value, a list included, goes through the normalizer, so a
         # ``hooks`` that is neither shape is audited rather than dropped in
         # silence.
-        documents = normalize_spec_hooks(user_hooks)
+        documents = _normalize_config_hook_documents(user_hooks)
         explicit_hooks = hook_documents_to_object_form(documents)
         # Read from the raw value, BEFORE validation: a document that says
         # ``enabled: false`` and is rejected for an unrelated field must still

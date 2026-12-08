@@ -16,6 +16,7 @@ import argparse
 import json
 import sys
 
+from kiro_crew.cloud import aws
 from kiro_crew.cloud import connect as connect_mod
 from kiro_crew.cloud import ec2, iam
 from kiro_crew.cloud import login as login_mod
@@ -46,6 +47,28 @@ def _resolve(args: argparse.Namespace) -> tuple[str, str]:
     profile = getattr(args, "profile", "") or state.profile
     region = getattr(args, "region", "") or state.region or DEFAULT_REGION
     return profile, region
+
+
+def _region_is_unchosen_default(args: argparse.Namespace, region: str) -> bool:
+    """Whether *region* is the default only because nothing chose one.
+
+    ``--region`` chooses a Region, and so does a crew the last launch left on record.
+    """
+    return (
+        not getattr(args, "region", "")
+        and region == DEFAULT_REGION
+        and not LaunchState.load().last_tag
+    )
+
+
+def _note_unchosen_region(args: argparse.Namespace, region: str, verb: str) -> None:
+    """Say that an unchosen Region is the default, since no verb reads the dashboard's."""
+    if _region_is_unchosen_default(args, region):
+        ui.warn(f"No --region given: using Kiro Crew's default Region {region}.")
+        ui.detail(
+            "A Region set in the dashboard (Settings > Remote Crew) is not used here; "
+            f"run `kirocrew cloud {verb} --region <region>` to use it."
+        )
 
 
 def _resolve_tag(args: argparse.Namespace) -> str:
@@ -121,9 +144,16 @@ def _resolve_login_target(args: argparse.Namespace, *, inherit: bool) -> "KiroLo
 
 def _cloud_launch(args: argparse.Namespace) -> int:
     profile, region = _resolve(args)
+    skip_login = bool(getattr(args, "no_login", False))
     try:
-        login_target = _resolve_login_target(
-            args, inherit=not getattr(args, "no_inherit_identity", False)
+        # No sign-in, no identity to resolve: --no-login must not fail on a
+        # local whoami it never needs.
+        login_target = (
+            None
+            if skip_login
+            else _resolve_login_target(
+                args, inherit=not getattr(args, "no_inherit_identity", False)
+            )
         )
     except LoginTargetError as exc:
         ui.fail(f"Kiro identity target rejected: {exc}")
@@ -139,6 +169,7 @@ def _cloud_launch(args: argparse.Namespace) -> int:
     except ValidationError as exc:
         ui.fail(f"Invalid launch option: {exc}")
         return 2
+    _note_unchosen_region(args, region, "launch")
     return wizard.launch(
         profile=profile,
         region=region,
@@ -152,11 +183,13 @@ def _cloud_launch(args: argparse.Namespace) -> int:
         ami_id=ami_id,
         extra_packages=extra_packages,
         ssm_kms_key_arn=ssm_kms_key_arn,
+        skip_login=skip_login,
     )
 
 
 def _cloud_list(args: argparse.Namespace) -> int:
     profile, region = _resolve(args)
+    _note_unchosen_region(args, region, "list")
     try:
         rows = ec2.list_instances(profile, region)
     except AWSError as exc:
@@ -319,7 +352,7 @@ def _cloud_login(args: argparse.Namespace) -> int:
         ui.detail(f"Verification code: {prompt.code}")
     # Keep the login daemon polling on the box so approval completes, then wait.
     login_mod.resume_login_daemon(instance_id, profile, region, target=target)
-    with ui.Spinner("Waiting for sign-in approval…"):
+    with ui.Spinner(f"Waiting for sign-in approval (up to {login_mod.signin_wait_limit()})…"):
         signed = login_mod.wait_until_logged_in(instance_id, profile, region, target=target)
     if signed:
         ui.ok(
@@ -414,6 +447,12 @@ def _cloud_destroy(args: argparse.Namespace) -> int:
             ui.info("Aborted — nothing was deleted.")
             return 0
 
+    ui.detail(
+        "Deleting usually takes a few minutes. AWS keeps going even if you close this terminal."
+    )
+    ui.detail(
+        "Wait here anyway: this command's own cleanup runs only after AWS confirms the delete."
+    )
     try:
         with ui.Spinner("Deleting the CloudFormation stack…"):
             res = ec2.destroy(tag, profile, region)
@@ -590,7 +629,9 @@ def _cloud_iam_boundary(args: argparse.Namespace) -> int:
     if failed:
         ui.detail(
             "Keep the iam:CreatePolicy action in the IamInstanceBoundaryCreateOnce "
-            "statement until every boundary above is ready, then re-run this step."
+            "statement in the applied launcher policy (the one `kirocrew cloud "
+            "iam-policy` prints) until every boundary above is ready, then re-run "
+            "this step."
         )
         return 1
     ui.detail(
@@ -684,11 +725,20 @@ def _cloud_doctor(args: argparse.Namespace) -> int:
             ui.detail(f"Install it with: {install}")
             ui.detail("Then rerun `kirocrew cloud doctor`.")
         else:
-            ui.detail(ssm.session_manager_plugin_install_hint(rerun="kirocrew cloud doctor"))
+            ui.detail(
+                ssm.session_manager_plugin_install_hint(retry="rerun `kirocrew cloud doctor`")
+            )
     # AWS reachability.
     reach = iam.reachability_check(profile, region)
     if reach["reachable"]:
         ui.ok(f"AWS reachable — account {reach['account']} · {region}")
+        if _region_is_unchosen_default(args, region):
+            configured = aws.configured_region(profile)
+            if configured and configured != region:
+                ui.warn(
+                    f"Your AWS profile sets Region {configured}; Kiro Crew uses its default "
+                    f"{region} unless you pass --region {configured}."
+                )
         for svc in ("ec2", "cloudformation", "ssm"):
             key = f"{svc}_reachable"
             (ui.ok if reach[key] else ui.warn)(
@@ -716,17 +766,21 @@ def _ensure_session_manager_plugin() -> bool:
         ui.fail(ssm.session_manager_plugin_unavailable_message())
         return False
     ui.warn("session-manager-plugin is required for SSM dashboard tunnels.")
-    ui.detail("KiroCrew can install AWS's official Session Manager plugin locally.")
-    if not ui.confirm("Install session-manager-plugin now?", default=True):
-        ui.detail("Install it later with: kirocrew cloud doctor")
-        return False
-    ui.info("Installing session-manager-plugin locally. Sudo may ask for your password.")
-    result = ssm.install_session_manager_plugin()
-    if result.ok:
-        ui.ok(result.message or "session-manager-plugin installed")
-        return True
-    ui.fail("Could not install session-manager-plugin.")
-    ui.detail(result.message)
+    if not ssm.session_manager_plugin_can_install():
+        ui.detail("Kiro Crew has no built-in install for it on this system.")
+    else:
+        ui.detail("Kiro Crew can install AWS's official package. It needs admin rights.")
+        if ui.confirm("Install session-manager-plugin now?", default=True):
+            ui.info("Installing session-manager-plugin locally. Sudo may ask for your password.")
+            result = ssm.install_session_manager_plugin()
+            if result.ok:
+                ui.ok(result.message or "session-manager-plugin installed")
+                return True
+            ui.fail("Could not install session-manager-plugin.")
+            ui.detail(result.message)
+    ui.fail("Cannot connect: it needs session-manager-plugin.")
+    for line in ssm.session_manager_plugin_next_step("kirocrew cloud connect"):
+        ui.detail(line)
     return False
 
 
@@ -758,8 +812,7 @@ def handle_cloud(args: argparse.Namespace) -> int:
         ui.detail("launch      Provision + configure an instance (interactive)")
         ui.detail("list        List your KiroCrew cloud instances")
         ui.detail("status      Show one instance's state")
-        ui.detail("tunnel      Open the dashboard SSM tunnel (alias: connect)")
-        ui.detail("connect     Open the dashboard over an SSM tunnel")
+        ui.detail("connect     Open the dashboard over an SSM tunnel (alias: tunnel)")
         ui.detail("login       Sign Kiro in on the instance (fixes chat errors)")
         ui.detail("logout      Sign Kiro out on the instance (switch Kiro account)")
         ui.detail("stop|start  Pause / resume (save cost)")

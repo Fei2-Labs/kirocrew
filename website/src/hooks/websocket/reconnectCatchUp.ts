@@ -5,7 +5,7 @@
 import type { MutableRefObject } from 'react'
 import type { QueryClient } from '@tanstack/react-query'
 import { store, type AppDispatch } from '../../store'
-import { fetchSlots } from '../../store/dashboardSlice'
+import { fetchSlots, triggerRefresh } from '../../store/dashboardSlice'
 import { markGatewayConnected } from './gatewayConnectivity'
 import { fetchNotifications, markBootNotificationsFetched } from '../../store/notificationsSlice'
 import { refreshSlot, warmSlotCache, clearSubagentsForSnapshot, resyncWaitingSideConversations } from '../../store/chatSlice'
@@ -15,6 +15,7 @@ import { consumeUpdateRestartLatch } from './bundleReload'
 import { refreshServerStateAfterReconnect } from './serverState'
 import type { SocketConnection } from './connection'
 import type { StreamBuffers } from './streamBuffers'
+import { newestServerRowTs } from '../../lib/slotReadRelay'
 import { replaySlotFrames, subagentReplaySlots } from '../../lib/subagentReplayScope'
 
 export interface CatchUpContext {
@@ -27,6 +28,7 @@ export interface CatchUpContext {
   syncPendingQuestions: () => Promise<void>
   syncWorkflowRuns: () => Promise<void>
   focusedSlot: () => string | null
+  recordShown: (slot: string, ts: string | undefined) => void
   reconnectSnapshot: ReconnectSnapshotWait
 }
 
@@ -57,6 +59,7 @@ export interface ReconnectSnapshotWait {
 export function createReconnectSnapshotWait(
   dispatch: AppDispatch,
   reconnectingRef: MutableRefObject<boolean>,
+  queryClient?: QueryClient,
 ): ReconnectSnapshotWait {
   let count = 0
   let open = 0  // the window holding `reconnectingRef`, 0 when none
@@ -67,8 +70,17 @@ export function createReconnectSnapshotWait(
     open = 0
     reconnectingRef.current = false
   }
-  const readList = (gen: number): void => {
-    void dispatch(fetchSlots()).finally(() => close(gen))
+  const readList = (gen: number, warmPanes = false): void => {
+    void dispatch(fetchSlots()).finally(() => {
+      close(gen)
+      // No snapshot means no first list, which is what warms the mounted
+      // panes that are not the active slot (`useSlotListSync`): warm them here.
+      if (!warmPanes || !queryClient) return
+      const active = store.getState().chat.activeSlot
+      for (const slot of observedPaneSlots(queryClient)) {
+        if (slot !== active) dispatch(warmSlotCache(slot))
+      }
+    })
   }
   return {
     arm() {
@@ -80,7 +92,7 @@ export function createReconnectSnapshotWait(
       timer = setTimeout(() => {
         if (waiting !== gen) return
         waiting = 0
-        readList(gen)
+        readList(gen, true)
       }, RECONNECT_SNAPSHOT_WAIT_MS)
     },
     onSlots(rows) {
@@ -188,8 +200,14 @@ export function runReconnectCatchUp(ws: WebSocket, ctx: CatchUpContext): void {
   // still is, see `createReconnectSnapshotWait`).
   ctx.reconnectSnapshot.arm()
   buffers.dropForReconnect()
-  markGatewayConnected(dispatch)
+  // After a host-silent or Remote Control off close the open alone proves nothing: the first frame
+  // marks it connected (`SocketConnection.noteFrame`).
+  if (!socket.awaitsFirstFrame()) markGatewayConnected(dispatch)
   refreshServerStateAfterReconnect(queryClient)
+  // A `refresh` frame pushed while the socket was down reached nobody here, and the
+  // end of a turn does not re-read the agent catalog, so every reader that follows
+  // those frames, the catalog's included, reads again now.
+  dispatch(triggerRefresh())
   ctx.seedAutomations()
   dispatch(fetchNotifications()).then(() => ctx.syncPendingApprovals())
   ctx.syncPendingQuestions()
@@ -203,7 +221,11 @@ export function runReconnectCatchUp(ws: WebSocket, ctx: CatchUpContext): void {
   void dispatch(resyncWaitingSideConversations())
   // Re-fetch active slot messages to recover from missed chunks
   const active = store.getState().chat.activeSlot
-  if (active) dispatch(refreshSlot(active))
+  if (active) void dispatch(refreshSlot(active)).then(result => {
+    if (!result.payload || store.getState().chat.activeSlot !== active) return
+    const shownTs = newestServerRowTs(store.getState().chat.messages)
+    if (shownTs) ctx.recordShown(active, shownTs)
+  })
   // refreshSlot self-guards to the ACTIVE slot, but the queue event family
   // (queue_push/cancel/edit/reorder) is broadcast fire-and-forget with no
   // replay — a mutation that happened while the socket was down never
@@ -219,13 +241,14 @@ export function runReconnectCatchUp(ws: WebSocket, ctx: CatchUpContext): void {
   // split nothing is dispatched. The catch keeps a corrupt persisted
   // layout from aborting the rest of reconnect setup (resubscribes and
   // focus re-announce below).
-  const warmed = new Set<string>()
   if (active) {
     try {
       const liveKeys = new Set(store.getState().dashboard.slots.map(s => s.key))
+      // A member a mounted pane shows is warmed by the connection's first
+      // `slots` list instead (`useSlotListSync`), once, after registration.
+      const onScreen = new Set(observedPaneSlots(queryClient))
       for (const member of new Set(sessionSlots(loadLayout(anchorForSlot(active))))) {
-        if (member !== active && liveKeys.has(member)) {
-          warmed.add(member)
+        if (member !== active && liveKeys.has(member) && !onScreen.has(member)) {
           dispatch(warmSlotCache(member))
         }
       }
@@ -238,28 +261,10 @@ export function runReconnectCatchUp(ws: WebSocket, ctx: CatchUpContext): void {
       console.warn('reconnect split-pane warm skipped', err)
     }
   }
-  // A mounted ChatPane whose slot is NEITHER the active slot NOR one of
-  // its split members — the Crew Members DM thread is the standing case:
-  // its `member-<slug>` slot never becomes the Redux active slot and no
-  // persisted split names it — is covered by neither branch above. The
-  // same fire-and-forget frames it lives on (tool_result, a later
-  // tool_call, the final _done) are lost across the drop, and the pane's
-  // own hydrate query is one-shot (staleTime Infinity), so without this
-  // warm the pane keeps rendering the tool-call row it held when the
-  // socket died — for good, until a remount. The observed hydrate queries
-  // are the registry of on-screen panes (api/slotMessagesQuery.ts): warm
-  // each once through the same sanctioned path, which reconciles the rows
-  // to the server's canonical transcript, settles the run indicator to
-  // the server's answer (idle when the turn ended, streaming when one
-  // started during the outage) unless a live frame ordered after the
-  // warm already wrote it, and raises the chunk replay floor when the
-  // turn is still live. The active slot is skipped here and
-  // again inside the thunk.
-  for (const slot of observedPaneSlots(queryClient)) {
-    if (slot === active || warmed.has(slot)) continue
-    warmed.add(slot)
-    dispatch(warmSlotCache(slot))
-  }
+  // A mounted ChatPane that is neither the active slot nor a split member
+  // above (a Crew Members thread is the standing case) is warmed by the
+  // connection's first `slots` list (`useSlotListSync`), which arrives after
+  // the gateway registered this socket, so it is not warmed again here.
   // Eagerly subscribe to subagent events so chunks arrive even when
   // Activity Panel isn't open — final result still comes via done event.
   dispatch(clearSubagentsForSnapshot())

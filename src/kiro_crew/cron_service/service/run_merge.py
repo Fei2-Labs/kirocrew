@@ -120,6 +120,11 @@ def _apply_to_current_schedule(target: CronJob, record: CronJob) -> None:
     The fired one-shot's park is the old schedule's, so a ``target`` another writer
     made recurring takes the run's result and generation but not the park. The
     stored limit decides the pause a failed run causes (:func:`pause_at_current_limit`).
+
+    No notice is sent here, nor anywhere in the merge: the auto-pause notice
+    fires on the stored pause's rising edge, at the save itself
+    (``store_sync._save``), so a provisional apply, a reload swap, or the
+    flush/merge race cannot lose or double it.
     """
     enabled, user_paused = target.enabled, target.user_paused
     apply_run_record(target, record)
@@ -285,7 +290,7 @@ def _merge_job_result(self: CronService, job: CronJob) -> None:
             and (job.id not in by_id or by_id[job.id].schedule == job.schedule)
         )
         removed_one_shot = False
-        restore: list[tuple[CronJob, str]] = []
+        restore: list[tuple[CronJob, str, str]] = []
         consumed_row = False
         if delete_owed:
             # Presence check keeps the audit honest: a Done-script one-shot
@@ -335,8 +340,8 @@ def _merge_job_result(self: CronService, job: CronJob) -> None:
             # persist a release nothing asked for, from a consume that never
             # reached disk.
             if consumed_row:
-                for child, previous_owner in restore:
-                    child.session_key = previous_owner
+                for child, previous_owner, previous_origin in restore:
+                    child.session_key, child.released_app_origin = previous_owner, previous_origin
                 # The consumed row is still filtered out of self._jobs and
                 # only a reload can put it back, so drop the fingerprint to
                 # force one -- otherwise the next _save skips the reload and
@@ -584,6 +589,7 @@ def _merge_terminal_state_locked(
         target.run_generation = run_generation
         target.last_status = last_status
         target.last_error = last_error
+        target.last_error_kind = ""
         target.last_run_ts = last_run_ts
         if parking:
             target.enabled = False
@@ -604,7 +610,9 @@ def _merge_terminal_state_locked(
             # A manual reap counts its failure on the synced copy under the lock, so
             # the count and any auto-pause it triggers persist with this save. Not
             # when the store's pause changed since the run started: a resume issued
-            # during the run gave the job fresh attempts.
+            # during the run gave the job fresh attempts. The pause this can
+            # land is announced by the save below (its rising edge), so a
+            # failed save's rollback (``counted``) announces nothing.
             target.record_failure()
         if (target.command or target.script) and not result_produced:
             target.last_result = terminal_record.last_result if terminal_record is not None else ""

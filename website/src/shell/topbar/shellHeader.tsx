@@ -1,13 +1,14 @@
-import { useEffect, useState, lazy, Suspense, type ReactNode } from 'react'
+import { useEffect, useState, lazy, Suspense, isValidElement, type ReactNode } from 'react'
 import { TOPBAR_FOCUS_Z, TOPBAR_Z } from '../../lib/themeDecorLayer'
-import { kiroUsageSegment } from './kiroUsageReadout'
+import { kiroSignInSegment, kiroUsageSegment } from './kiroUsageReadout'
 import { metricsSegment, MetricsErrorNotice } from './metricsReadout'
 import { ResourcePostureChip } from './resourcePostureChip'
 import { Bell, Fullscreen, Loader2, Menu, Plug, Unplug } from 'lucide-react'
 import { motion } from 'framer-motion'
-import { isWinElectron } from '../../lib/electron'
+import { isWinElectron, isLinuxFramelessElectron, shellServesLinuxAppMenu } from '../../lib/electron'
 import { setNativeBadgeCount } from '../platform/electronBridge'
 import { SELECTION_INERT_ATTR } from '../../pages/chat/useSelectionInertOverlays'
+import { PackLoaderImage } from '../../pages/chat/PackLoaderImage'
 import ErrorBoundary from '../../components/ErrorBoundary'
 import ErrorNotice from '../../components/ErrorNotice'
 import { useNotificationSheet, NotificationSheet } from '../notifications/notificationSheet'
@@ -16,7 +17,11 @@ import { getTopBarWidgets } from '../../apps/topBarWidgets'
 import { getCapsuleSegments } from '../../apps/capsuleSegments'
 import { IS_MAC } from '../../hooks/useKeyboardShortcuts'
 import { useNavShortcutHint } from '../../hooks/useNavShortcutHint'
+import { usePaletteShortcutsEnabled } from '../../hooks/useCommandPalette'
+import { useQuickSearchShortcut } from '../../hooks/useQuickSearchShortcut'
+import { formatQuickSearchShortcut } from '../../lib/quickSearchShortcut'
 import FeedbackPill from '../../components/FeedbackPill'
+import HoverTip from '../../components/HoverTip'
 import { Glass } from '../../components/Glass'
 import WindowsTitlebarMenu from '../../components/WindowsTitlebarMenu'
 import { NavHistoryArrows } from '../../components/NavHistoryArrows'
@@ -30,15 +35,29 @@ import MilestonesIndicator, { MilestonesPill } from '../../components/milestones
 import MilestonesSheet from '../../components/milestones/MilestonesSheet'
 import { useExplorePreviewSwitch } from '../../components/milestones/useMilestones'
 import { useExplorePreview } from '../../hooks/usePreviewFlag'
+import { isEmbeddedPane } from '../../lib/embedded'
+import { useAppSelector } from '../../store'
+import { relayHeaderInFront } from '../../store/instancesSlice'
 
 // Lazy, like App.tsx's update-found popup: the pill renders nothing without an update,
 // so its code rides the on-demand chunk instead of the app core.
 const UpdatePill = lazy(() => import('../../components/UpdatePill'))
+// The crew switcher's Remote Crews window: lazy, since it is closed almost always.
+const RemoteCrewsWindow = lazy(() => import('../../components/remoteCrewsWindow'))
 // The switcher with its Team Crews group, lazy so the relay list's code stays
-// out of the app core. Only the desktop app has the bridge it needs.
+// out of the app core. The group renders nothing while the relay viewer is off.
 const TeamCrewsSwitcher = lazy(() => import('../../components/TeamCrewsGroup'))
-const hasRelayCrewBridge = () =>
-  typeof (window as { relayCrewAPI?: { open?: unknown } }).relayCrewAPI?.open === 'function'
+
+/** The Crew switcher with Team Crews (the plain one until its code loads); an SSH
+ *  pane's own bar lists the Remote Crews its window relays (lib/paneRelayCrews.ts).
+ *  `compact` makes its chips icon-only; an embedded pane's switcher keeps the full chip. */
+function CrewSwitcher({ compact = false }: { compact?: boolean }) {
+  return !isEmbeddedPane() ? (
+    <Suspense fallback={<InstanceTabBar variant="inline" compact={compact} />}>
+      <TeamCrewsSwitcher variant="inline" compact={compact} />
+    </Suspense>
+  ) : <InstanceTabBar variant="inline" />
+}
 
 // Corner radius, in px, of the top bar's Liquid Glass pills (the search
 // trigger, the readout capsule; components/FeedbackPill.tsx carries the same
@@ -65,10 +84,12 @@ const TOPBAR_PILL_RADIUS = 12
  *  hamburger therefore shows by default and the swap happens on the img's
  *  `load` event, never on an assumption: `loadedSrc` records WHICH src loaded,
  *  so a branding/theme change falls back to the hamburger until the new asset
- *  proves itself, and an `error` clears the record. The img stays mounted
- *  (display:none) while hidden so the browser still fetches it. The hamburger
- *  sits in a w-6 box matching the img, keeping the 40px tap target and the
- *  16px page-gutter alignment identical through the swap. */
+ *  proves itself, and an `error` clears the record. The logo stays mounted
+ *  (display:none) while hidden so the browser still fetches it, and renders
+ *  through PackLoaderImage so an animated pack logo holds its first frame
+ *  under reduced motion. The hamburger sits in a w-6 box matching the logo,
+ *  keeping the 40px tap target and the 16px page-gutter alignment identical
+ *  through the swap. */
 export function MobileNavGlyph({ avatar }: { avatar: string }) {
   const [loadedSrc, setLoadedSrc] = useState<string | null>(null)
   const showLogo = !!avatar && loadedSrc === avatar
@@ -80,7 +101,7 @@ export function MobileNavGlyph({ avatar }: { avatar: string }) {
         </span>
       )}
       {!!avatar && (
-        <img src={avatar} alt="" aria-hidden="true" onLoad={() => setLoadedSrc(avatar)} onError={() => setLoadedSrc(null)} className={`w-6 h-6 rounded-md shrink-0 object-contain transition-transform duration-300 group-hover:rotate-[-8deg] ${showLogo ? '' : 'hidden'}`} />
+        <PackLoaderImage src={avatar} onLoad={() => setLoadedSrc(avatar)} onError={() => setLoadedSrc(null)} className={`w-6 h-6 rounded-md shrink-0 object-contain transition-transform duration-300 group-hover:rotate-[-8deg] ${showLogo ? '' : 'hidden'}`} />
       )}
     </>
   )
@@ -92,8 +113,14 @@ export function MobileNavGlyph({ avatar }: { avatar: string }) {
  * (portaled to the body-level overlay root to escape the topbar's
  * backdrop-filter containing block); clicking an item slides out a detail panel. The full page is
  * preserved at /notifications via the popover's "Open inbox" link.
+ *
+ * `hidden` leaves the button out and keeps the rest: the sheet's hook (the
+ * notes, the banner the sheet portals, a banner tap's way into the sheet) and
+ * the dock badge. The local bar sets it above a relay Crew that draws its own
+ * bell, so the window shows one bell while local notes still raise a banner
+ * and count on the dock.
  */
-function NotificationsBellButton() {
+function NotificationsBellButton({ hidden = false }: { hidden?: boolean }) {
   // The Notifications surface is `hiddenFromNav`, so this bell — not a rail row —
   // is the control Alt+N operates. Resolved through the same route-keyed helper
   // the rail uses, so the chord has exactly one derivation in the dashboard.
@@ -111,21 +138,17 @@ function NotificationsBellButton() {
   }, [unacked.length])
 
   return (
-    <div ref={containerRef} className="relative">
+    <div ref={containerRef} className="relative" data-testid="notifications-bell-host">
+      {!hidden && (
+      <HoverTip label={unacked.length > 0 ? i18nT('app.notification_count', { count: unacked.length }) : i18nT('app.notifications')}>
       <button
         className={`flex items-center justify-center w-7 h-7 rounded-md hover:bg-bg-hover transition-colors bg-transparent border-none cursor-pointer shrink-0 relative ${open ? 'text-accent' : 'text-muted hover:text-text'}`}
         onClick={sheet.toggle}
-        // Chord declared to assistive tech ONLY, deliberately not in the tooltip.
-        // The render-time i18n gate scans `TEXT_ATTRS` (render-scan.mjs:293 --
-        // title, aria-label, placeholder, alt, aria-placeholder) for Latin runs
-        // under the en-XA pseudolocale, and its attribute branch (:499) has no
-        // opaque escape: the `[data-i18n-opaque]` / `kbd` exemption applies to
-        // ELEMENTS, so a keycap can be exempted in text but never inside an
-        // attribute value. A chord appended here read as 220 untranslated-attribute
-        // findings. `aria-keyshortcuts` is not in that list and is the standards
-        // declaration anyway, so the non-visual route survives; the VISIBLE hint
-        // stays a rail affordance, where it can be marked opaque.
-        title={unacked.length > 0 ? i18nT('app.notification_count', { count: unacked.length }) : i18nT('app.notifications')}
+        // Chord declared to assistive tech ONLY, deliberately not in the hover
+        // hint (navShortcutHint.test.tsx pins it): the hint is the base copy, and
+        // `aria-keyshortcuts` is the standards declaration, so the non-visual
+        // route survives. The VISIBLE chord stays a rail affordance, where the
+        // render-time i18n gate's `kbd` / `[data-i18n-opaque]` escape can mark it.
         aria-label={i18nT('app.notifications')}
         {...uiLocation('shell.notifications', bellRef)}
         aria-keyshortcuts={shortcut?.ariaKeyshortcuts}
@@ -139,6 +162,8 @@ function NotificationsBellButton() {
           </span>
         )}
       </button>
+      </HoverTip>
+      )}
       {/* The sheet's scope owner, outside the sheet's own open conditional. */}
       <GuideRevealScope id="menu:shell.notifications" open={open}>
         <NotificationSheet sheet={sheet} />
@@ -151,29 +176,62 @@ function NotificationsBellButton() {
  * The top bar: the left cluster (window menu, history arrows, the phone menu
  * button, the instance selector), the centre search and focus-mode toggle, the
  * readout capsule and the right cluster, and the phone chat page's single bar.
- * Markup only: it calls no hook, and every value it reads comes from
- * {@link useAppShell}.
+ * Markup only: apart from the Explore preview and the search gesture it names,
+ * every value it reads comes from {@link useAppShell}.
  */
 export function ShellHeader({ shell }: { shell: AppShell }) {
   const {
-    connected, gatewayConnecting, updateAvailable, authRequired, gatewayStatusMsg, focusModeChord, focusModeExitMsgVisible, focusChromeInert, dispatch, colorTheme, resolvedMode, branding, avatar, isMobile, focusMode,
-    toggleFocusMode, focusActive, topPeek, topPeekSurface, topChromeShown, slotOwners, commandPalette,
-    setKiroUsageOpen, kiroUsageState, usageSegmentHidden, harnessReadout, metrics, capsuleCollapsed, setCapsuleCollapsed,
+    connected, gatewayConnecting, updateAvailable, authRequired, gatewayStatusMsg, gatewayStatusAnnounce, relayRetrying, focusModeChord, focusModeExitMsgVisible, focusChromeInert, dispatch, colorTheme, resolvedMode, branding, avatar, isMobile, focusMode,
+    toggleFocusMode, focusModeOffered, focusActive, topPeek, topPeekSurface, topChromeShown, quickSearchLauncher, commandPalette,
+    setKiroUsageOpen, kiroUsageState, usageSegmentHidden, harnessReadout, kiroSignInPrompt, openKiroSignIn, metrics, capsuleCollapsed, setCapsuleCollapsed,
     capsuleLayoutPulse, pulseCapsuleLayout, sysMetrics, metricsProbeRef, metricsGroupRef, setReportProblemOpen,
     requestFeature, toggleNav, mobileSingle, membersRoute, membersBarPending, mobileNavOpen, topbarSearch,
+    relayPaneHeader,
   } = shell
+  // The two forms a relay Crew tab gives this bar (#42922). Each is decided
+  // here and read below, so what either row holds changes in one place.
+  //
+  // `paneForm`: this page IS the relay Crew, in a pane of the desktop app's
+  // window, which asked it to draw its header (`isRelayCrewPaneHeader`). It
+  // leaves out the Crew switcher, because the window's own tab strip sits one
+  // row above; it is never a window drag region (styles/shell-chrome.css).
+  const paneForm = relayPaneHeader
+  // `tabStripOnly`: this is the desktop app's own bar and the relay Crew in
+  // front drew a header of its own, as the shell confirmed for that pane. The
+  // bar keeps the tab strip, the window's own menu and controls clearance, and
+  // the update pill; every control that reads or opens the LOCAL Crew goes, so
+  // the window shows one bell and one set of readouts, the relay Crew's.
+  // Until the shell confirms it, and for any other tab, the bar is whole.
+  const tabStripOnly = useAppSelector(relayHeaderInFront)
   // Every Explore surface below mounts only while its Feature Preview is on.
   // Turning it off closes an open sheet; turning it on reads milestones once.
   const explore = useExplorePreview()
   useExplorePreviewSwitch(explore)
   // Desktop only: the phone form has no full-width search to hide (its centre
   // track is already `auto`), and its layout is not this setting's to change.
-  const searchHidden = !isMobile && !topbarSearch
+  const searchHidden = !isMobile && (!topbarSearch || tabStripOnly)
+  // The search trigger names the gesture that opens search on this computer:
+  // ⌘K on a Mac, Ctrl+K elsewhere, or whatever Settings → Shortcuts picked;
+  // '' when no gesture opens it (shortcuts off, an unreachable custom chord).
+  const searchConfig = useQuickSearchShortcut().config
+  const searchShortcut = usePaletteShortcutsEnabled() ? formatQuickSearchShortcut(searchConfig) : ''
+  // The search trigger's hint, gated on the same condition as the trigger's
+  // label and aria-label, so the hint never contradicts the words under the
+  // cursor or promises the corpus search the launcher deliberately omits. The
+  // owned branch drops "(K)" because the chord is already printed in the
+  // visible label.
+  const searchHint = quickSearchLauncher
+    ? i18nT('app.open_command_bar')
+    : searchShortcut
+      ? i18nT('app.search_everywhere_k', { shortcut: searchShortcut })
+      : i18nT('components.commandPalette.search_everywhere')
   return (
     <>
       {/* The one Milestones panel; the top-bar indicator, the phone menu row
           and the milestone notice all open it. */}
       {explore && <MilestonesSheet />}
+      {/* The crew switcher's Remote Crews window; a pane asks this window for it. */}
+      {!isEmbeddedPane() && <Suspense fallback={null}><RemoteCrewsWindow /></Suspense>}
       {/* Topbar */}
       {/* stable theming hook — see website/docs/theming-contract.md */}
       <header
@@ -201,6 +259,9 @@ export function ShellHeader({ shell }: { shell: AppShell }) {
         // transcript: inert while a transcript selection is held, so a dragged
         // handle cannot land on the title (useSelectionInertOverlays).
         {...{ [SELECTION_INERT_ATTR]: '' }}
+        // What the desktop shell reads to confirm this pane's page drew a header.
+        data-relay-pane-header={paneForm ? '' : undefined}
+        data-relay-tab-strip-only={tabStripOnly ? '' : undefined}
         // Both z-indexes come from lib/themeDecorLayer.ts, which derives the
         // theme-overlay ceiling from them — the header must outrank pack
         // decoration in both layouts (#7377), and a literal here could drift.
@@ -229,6 +290,13 @@ export function ShellHeader({ shell }: { shell: AppShell }) {
         {...hiddenChromeProps(focusActive && !topChromeShown && focusChromeInert)}
         {...(focusActive ? topPeek.surfaceProps : {})}
       >
+        {/* Tab strip only: the capsule's live region went with the capsule, and it
+            was the one place the LOCAL gateway's state is spoken while a relay
+            Crew is in front (the relay Crew's own header speaks its own). Kept
+            as words for a screen reader; nothing visible. */}
+        {tabStripOnly && (
+          <span role="status" className="sr-only" data-testid="tab-strip-gateway-status">{gatewayStatusAnnounce}</span>
+        )}
         {/* Left: mobile menu toggle + inline instance selector. The brand now
             lives in the sidebar (item 1.1). The selector reuses InstanceTabBar's
             visibility rule — it renders nothing unless >=1 remote instance
@@ -248,12 +316,32 @@ export function ShellHeader({ shell }: { shell: AppShell }) {
         {!mobileSingle && (
         <div className="tb-left relative h-full">
           <div className="tb-measure">
-          {/* Windows only: the application menu shares this cluster. It needs no
-              width reservation of its own: the identity group is sized by its own
-              grid track, and the menu growing from the hamburger to its six
-              labels therefore consumes the GROUP's width -- which its collapse
-              ladder responds to -- instead of eating the centred search's. */}
-          {!isMobile && isWinElectron && <WindowsTitlebarMenu />}
+          {/* The application menu shares this cluster. Its name reflects the
+              platform it is modelled on, and it serves every frameless surface:
+              Windows, and Linux under a CSD Wayland compositor, which draws no
+              menu bar of its own. A framed window is excluded because its
+              compositor draws that bar itself.
+              It needs no width reservation of its own: the identity group is
+              sized by its own grid track, and the menu growing from the
+              hamburger to its six labels therefore consumes the GROUP's width
+              -- which its collapse ladder responds to -- instead of eating the
+              centred search's.
+              `!isMobile` is deliberate, and this surface stays desktop-only:
+              below MOBILE_BREAKPOINT the trigger is hidden, and the native
+              accelerators Menu.setApplicationMenu installs host every action
+              that carries one. The accelerator-less items in
+              electron/app-menu.js have no host at that width -- the same gap a
+              Windows window has, which hides its native bar outright.
+              The Linux term also asks the SHELL, not just the window:
+              `shellServesLinuxAppMenu` is the installed shell saying its
+              `menuItems` guard admits this surface. The two halves install
+              separately, so an older shell reports `linuxFrameless` while
+              still answering [] -- mounting on the window alone would paint a
+              trigger whose popups open empty. Windows keeps its original
+              single term, having never needed the capability. */}
+          {!isMobile
+            && (isWinElectron || (isLinuxFramelessElectron && shellServesLinuxAppMenu))
+            && <WindowsTitlebarMenu />}
 
           {/* Route-history Back/Forward (#8258). Desktop layout only: on mobile
               the platform owns Back (left-edge swipe), and the drill-in surfaces
@@ -261,9 +349,9 @@ export function ShellHeader({ shell }: { shell: AppShell }) {
               would walk an unrelated stack. Order: after the Windows app menu,
               before the instance selector — the leftmost NAVIGATION control,
               matching where every browser puts it. */}
-          {!isMobile && <NavHistoryArrows />}
-          {isMobile && (
-            <button className="group p-2 rounded-md bg-transparent border-none cursor-pointer text-muted hover:text-text shrink-0" onClick={toggleNav} aria-label={i18nT('app.open_menu')} {...uiLocation('shell.mobile-menu')}>
+          {!isMobile && !tabStripOnly && <NavHistoryArrows />}
+          {isMobile && !tabStripOnly && (
+            <button className="group p-2 rounded-md bg-transparent border-none cursor-pointer text-muted hover:text-text shrink-0 focus-visible:outline-offset-[-2px]" onClick={toggleNav} aria-label={i18nT('app.open_menu')} {...uiLocation('shell.mobile-menu')}>
               {/* The product logo, not a generic menu glyph. A narrow layout has exactly
                   one nav affordance, and it opens the same rail whose header carries this
                   same `avatar` on a wide one -- so it is the same asset, the same
@@ -290,11 +378,7 @@ export function ShellHeader({ shell }: { shell: AppShell }) {
           )}
           {/* Desktop app only: the same switcher, plus Team Crews while the relay
               viewer is on. Until its code loads, the plain switcher stands in. */}
-          {hasRelayCrewBridge() ? (
-            <Suspense fallback={<InstanceTabBar variant="inline" />}>
-              <TeamCrewsSwitcher variant="inline" />
-            </Suspense>
-          ) : <InstanceTabBar variant="inline" />}
+          {!paneForm && <CrewSwitcher />}
           </div>
         </div>
         )}
@@ -311,8 +395,12 @@ export function ShellHeader({ shell }: { shell: AppShell }) {
             width and the sessions toggle stays on the gutter. */}
         {mobileSingle && (
           <div data-testid="topbar-lead" className="relative h-full flex items-center gap-1.5 min-w-0">
-            <InstanceTabBar variant="inline" />
-            {getTopBarWidgets().map(w => (
+            {/* The same switcher as the wide bar, so a note's Open on a Team Crew
+                (`?relay_crew=`) is read at every width. On the Bots page its chips
+                are icon-only: that bar also holds the Bot's centred identity stack,
+                and a named chip pushes the drawer toggle under it. */}
+            {!paneForm && <CrewSwitcher compact={membersRoute} />}
+            {!tabStripOnly && getTopBarWidgets().map(w => (
               <ErrorBoundary key={w.id} scope={`topbar-widget:${w.id}`} fallback={null}>
                 <w.component />
               </ErrorBoundary>
@@ -342,13 +430,15 @@ export function ShellHeader({ shell }: { shell: AppShell }) {
             the toggle, and gives the freed width to the side tracks. The
             command palette's keyboard trigger (useCommandPalette) still opens
             search, or the owning app's launcher. */}
-        {!isMobile && (
+        {!isMobile && !tabStripOnly && (
           <div data-topbar-overlay className="flex items-center gap-1.5 min-w-0">
           {/* The trigger IS a Liquid Glass pane (components/Glass.tsx, chip
               recipe) rendered as the button, the same material as the
               sidebar's search field and the composer dock: no border and no
               fill of its own, `glass-hover` for the hover step. */}
+          {/* Its HoverTip wrapper takes the trigger's `flex-1` track. */}
           {!searchHidden && (
+          <HoverTip label={searchHint} className="flex-1 min-w-0">
           <Glass
             as="button"
             type="button"
@@ -357,44 +447,40 @@ export function ShellHeader({ shell }: { shell: AppShell }) {
             onClick={commandPalette.openPalette}
             {...uiLocation('shell.search')}
             className="glass-shadow glass-hover h-7 flex-1 min-w-0 px-3 text-muted hover:text-text transition-colors flex items-center justify-center gap-2 cursor-pointer"
-            /* The trigger has to describe the surface it actually opens. While an app
-               owns the quick-search slot the gesture opens a launcher -- typing runs
+            /* The trigger has to describe the surface it actually opens. While the
+               Command Bar is on the gesture opens a launcher -- typing runs
                commands and does not search the corpora this label promises -- so
                naming "search for anything" there is the most visible mispromise in
                the product. */
             aria-label={
-              slotOwners['quick-search']
+              quickSearchLauncher
                 ? i18nT('app.open_command_bar')
                 : i18nT('app.search_sessions_files_and_commands')
             }
-            // Gated on the same condition as the label and aria-label above. Leaving
-            // this one unconditional made the hover contradict the words under the
-            // cursor and promise the corpus search the launcher deliberately omits --
-            // the diff's own fix applied to two of three attributes. The owned branch
-            // drops "(K)" because the chord is already printed in the visible label.
-            title={
-              slotOwners['quick-search']
-                ? i18nT('app.open_command_bar')
-                : i18nT('app.search_everywhere_k')
-            }
           >
             <span className="text-[13px] truncate min-w-0">
-              {slotOwners['quick-search']
+              {quickSearchLauncher
                 ? i18nT('app.k_run_a_command')
-                : i18nT('app.k_search_for_anything')}
+                : searchShortcut
+                  ? i18nT('app.k_search_for_anything', { shortcut: searchShortcut })
+                  : i18nT('app.search_sessions_files_and_commands')}
             </span>
           </Glass>
+          </HoverTip>
           )}
           {/* Focus mode. `aria-pressed` rather than a second label, so a screen
               reader gets the state from the control instead of from copy that
-              would have to be kept in step with the icon. */}
+              would have to be kept in step with the icon. Not drawn on a touch
+              screen (`focusModeOffered`): nothing there could bring it back. */}
+          {focusModeOffered && (
+          <HoverTip label={i18nT(IS_MAC ? 'app.focus_mode_title_mac' : 'app.focus_mode_title')}>
           <button
             type="button"
             data-testid="focus-mode-toggle"
             // A sighted keyboard user who activates this with Enter/Space is the
             // one person the inert chrome leaves stranded: the toggle they just
             // pressed vanishes, Tab cannot bring it back, and the chord that can
-            // lived only in the hover title. So on a keyboard activation that
+            // lived only in the hover hint. So on a keyboard activation that
             // turns focus mode ON, the shared shell notice (the agent-switch card)
             // shows the same sentence the live region speaks, in display
             // spelling. `detail === 0` is how a keyboard-synthesised click differs
@@ -409,15 +495,16 @@ export function ShellHeader({ shell }: { shell: AppShell }) {
             className={`flex items-center justify-center w-7 h-7 rounded-md hover:bg-bg-hover transition-colors bg-transparent border-none cursor-pointer shrink-0 ${focusMode ? 'text-accent' : 'text-muted hover:text-text'}`}
             aria-label={i18nT('app.focus_mode')}
             aria-pressed={focusMode}
-            // The chord as currently bound (focusModeChord): the `title` below
-            // names the default for sighted hover, this names the live one for
+            // The chord as currently bound (focusModeChord): the hint names the
+            // default for sighted hover, this names the live one for
             // assistive tech. Omitted when the user unbound it.
             aria-keyshortcuts={focusModeChord ?? undefined}
             {...uiLocation('shell.focus-mode')}
-            title={i18nT(IS_MAC ? 'app.focus_mode_title_mac' : 'app.focus_mode_title')}
           >
             <Fullscreen size={15} />
           </button>
+          </HoverTip>
+          )}
           </div>
         )}
         {/* Mobile centre cell. On the chat page it is the slot the chat page
@@ -433,9 +520,14 @@ export function ShellHeader({ shell }: { shell: AppShell }) {
             so the slot holds a nav-drawer toggle and the bar never sits empty.
             It wears the logo row's `Menu` glyph, not the roster drawer's panel
             glyph, so one icon never opens two different drawers. */}
-        {isMobile && (mobileSingle
+        {/* Tab strip only: the cell stays (the three tracks need their third
+            child) and the chat page's portal target stays mounted, but what the
+            local chat page put in it is not shown (hidden from view, not from
+            layout: the single bar's centre track needs its in-flow child too).
+            The class names stay literal: topbarSingleVariant.test.ts reads them. */}
+        {(isMobile || tabStripOnly) && (mobileSingle
           ? (
-            <div id="mobile-topbar-slot" data-testid="mobile-topbar-slot" className="flex items-center gap-1 min-w-0 h-full">
+            <div id="mobile-topbar-slot" data-testid="mobile-topbar-slot" className="flex items-center gap-1 min-w-0 h-full" style={tabStripOnly ? { visibility: 'hidden' } : undefined}>
               {membersBarPending && (
                 <button
                   type="button"
@@ -492,7 +584,7 @@ export function ShellHeader({ shell }: { shell: AppShell }) {
           <span ref={metricsProbeRef} className="tb-drop-metrics tb-metrics-probe" aria-hidden="true" />
 
           {/* Theme decoration: extra aside control (e.g. a stardate / clock). */}
-          {branding?.topBarAside && !(branding?.topBarHideOnMobile && isMobile) && (
+          {!tabStripOnly && branding?.topBarAside && !(branding?.topBarHideOnMobile && isMobile) && (
             <ErrorBoundary key={`${colorTheme}:${resolvedMode}`} scope="theme-aside" fallback={null}>
               <branding.topBarAside />
             </ErrorBoundary>
@@ -512,17 +604,17 @@ export function ShellHeader({ shell }: { shell: AppShell }) {
               (bell + the chat page's overflow menu) and a resource readout is
               not something a phone user acts on; the session-expired banner
               stays the offline signal there. */}
-          {!isMobile && (() => {
+          {!isMobile && !tabStripOnly && (() => {
             const offline = !connected && !gatewayConnecting
             // `gatewayStatusMsg` (useAppShell) is the announced cause; see its
             // comment for why auth wording wins over transport state. It mirrors
-            // the branch the button `title` already uses (minus the
+            // the branch the button's hint already uses (minus the
             // collapse-toggle suffix, which is interaction text, not a status
             // cause).
             // The connection dot doubles as the capsule collapse toggle, so its
             // accessible name must name that action -- not just the gateway
-            // state. title and aria-label share this composed value; the
-            // role="status" live region stays pure gatewayStatusMsg (a status
+            // state. The hint and aria-label share this composed value; the
+            // role="status" live region stays pure gatewayStatusAnnounce (a status
             // region announces the connection cause, not the button's toggle
             // affordance, which would speak "click to collapse" on every
             // reconnect).
@@ -541,11 +633,10 @@ export function ShellHeader({ shell }: { shell: AppShell }) {
             // Padding + negative margin keep a usable hit target without
             // growing the visual dot.
             segments.push(
+              <HoverTip key="conn" label={capsuleActionMsg} className="tb-capsule-keep">
               <button
-                key="conn"
-                className="flex items-center justify-center p-1.5 -m-1.5 rounded-full bg-transparent border-none cursor-pointer shrink-0"
+                className="flex items-center justify-center -mx-1 -my-0.5 px-1.5 py-0.5 rounded-md bg-transparent border-none cursor-pointer shrink-0"
                 onClick={() => { pulseCapsuleLayout(); setCapsuleCollapsed(c => !c) }}
-                title={capsuleActionMsg}
                 aria-label={capsuleActionMsg}
                 aria-expanded={!capsuleCollapsed}
               >
@@ -554,7 +645,11 @@ export function ShellHeader({ shell }: { shell: AppShell }) {
                     the first socket is still opening. Colour is only the
                     second cue, so a red/green colour-blind reader still sees
                     the state without hovering. */}
-                {offline
+                {/* A relay Crew window still retrying spins in the warn colour:
+                    it is reconnecting on its own, which is not an outage. */}
+                {relayRetrying
+                  ? <Loader2 aria-hidden="true" data-conn-state="reconnecting" size={12} strokeWidth={2.25} className="text-[var(--warn)] animate-spin motion-reduce:animate-none" />
+                  : offline
                   ? <Unplug aria-hidden="true" data-conn-state="offline" size={12} strokeWidth={2.25} className="text-danger transition-colors duration-300 animate-pulse [animation-iteration-count:3]! motion-reduce:animate-none" />
                   : gatewayConnecting
                     ? <Loader2 aria-hidden="true" data-conn-state="connecting" size={12} strokeWidth={2.25} className="text-muted animate-spin motion-reduce:animate-none" />
@@ -562,8 +657,9 @@ export function ShellHeader({ shell }: { shell: AppShell }) {
                 {/* Live-region announcement lives in its own hidden span:
                     role="status" on the button itself would override its
                     implicit button role for screen readers. */}
-                <span role="status" className="sr-only">{gatewayStatusMsg}</span>
+                <span role="status" className="sr-only">{gatewayStatusAnnounce}</span>
               </button>
+              </HoverTip>
             )
             // Resource pressure indicator — always visible when tight/critical
             if (sysMetrics?.posture && sysMetrics.posture !== 'ample' && sysMetrics.posture !== 'unknown') {
@@ -579,7 +675,9 @@ export function ShellHeader({ shell }: { shell: AppShell }) {
             }
             if (!capsuleCollapsed) {
             if (!isMobile) segments.push(metricsSegment(metrics, seg))
-            const usage = kiroUsageSegment({ kiroUsageState, usageSegmentHidden, setKiroUsageOpen }, seg, isMobile)
+            const usage = kiroSignInPrompt
+              ? kiroSignInSegment(openKiroSignIn, seg, isMobile)
+              : kiroUsageSegment({ kiroUsageState, usageSegmentHidden, setKiroUsageOpen }, seg, isMobile)
             if (usage) segments.push(usage)
             if (harnessReadout) segments.push(
               <span
@@ -619,8 +717,12 @@ export function ShellHeader({ shell }: { shell: AppShell }) {
                  a pulse: 0.25s right after an intentional collapse/expand
                  click, else 0s so header reflows (panel open/close, resize)
                  snap the capsule into place instead of sliding it. */
+              /* Measured only when the segment list changes, the one thing
+                 the pulse animates: measuring on every header render forced a
+                 layout of the page inside each task that re-rendered it. */
               <motion.div
                 layout
+                layoutDependency={segments.map(s => (isValidElement(s) ? s.key : '')).join(',')}
                 transition={{ layout: { duration: capsuleLayoutPulse ? 0.25 : 0, ease: 'easeOut' } }}
                 className="flex items-center shrink-0"
               >
@@ -632,7 +734,7 @@ export function ShellHeader({ shell }: { shell: AppShell }) {
                 <Glass
                   variant="chip"
                   radius={TOPBAR_PILL_RADIUS}
-                  className={`tb-capsule glass-shadow flex items-center gap-2 h-7 px-2.5 ${offline ? 'glass-danger' : ''}`}
+                  className={`tb-capsule glass-shadow flex items-center gap-2 h-7 px-2.5 ${offline && !relayRetrying ? 'glass-danger' : ''}`}
                 >
                   {segments.flatMap((s, i) => (i === 0 ? [s] : [<span key={`sep-${i}`} className="w-px h-3.5 bg-border shrink-0" aria-hidden="true" />, s]))}
                 </Glass>
@@ -647,32 +749,41 @@ export function ShellHeader({ shell }: { shell: AppShell }) {
               the collapse ladder makes room for it (shell-chrome.css). The
               same inline ErrorNotice as MetricsErrorNotice beside it, with
               `announce` off: the dot's `role="status"` span already announces
-              `gatewayStatusMsg`. Quiet while the session-expired banner speaks,
+              `gatewayStatusAnnounce`. Quiet while the session-expired banner speaks,
               and while the first socket is still opening. */}
-          {!isMobile && !connected && !gatewayConnecting && !authRequired && (
+          {/* A relay Crew window still retrying says so quietly: a warn dot and
+              one muted word, no error surface. The window's centre view
+              (RelayReconnectingView) explains it and is the live region. */}
+          {!isMobile && !tabStripOnly && relayRetrying && (
+            <span data-testid="topbar-reconnecting" className="tb-offline-notice shrink-0 flex items-center gap-1.5 text-xs text-muted min-w-0">
+              <span aria-hidden="true" className="w-1.5 h-1.5 rounded-full bg-[var(--warn)] shrink-0" />
+              <span className="tb-offline-notice-msg truncate">{i18nT('app.relay_crew_connecting')}</span>
+            </span>
+          )}
+          {!isMobile && !tabStripOnly && !connected && !gatewayConnecting && !authRequired && !relayRetrying && (
             <ErrorNotice
               variant="inline"
               announce={false}
               noHandoffReason="The gateway is offline, so a hand-off to the agent cannot be delivered."
-              message={gatewayStatusMsg}
+              message={gatewayStatusAnnounce}
               messageClassName="tb-offline-notice-msg"
               className="tb-offline-notice shrink-0"
               testId="topbar-offline-notice"
             />
           )}
-          {!isMobile && <MetricsErrorNotice metrics={metrics} />}
+          {!isMobile && !tabStripOnly && <MetricsErrorNotice metrics={metrics} />}
           {/* Explore (RFC "Milestones for New-User Feature Discovery" 4.6): its
               own pill next to the readout capsule (after the capsule's own
               metrics notice), not a capsule segment, so the capsule's row of
               buttons does not grow. Renders nothing until the milestones read
               says it is on. */}
-          {explore && !isMobile && <MilestonesPill />}
+          {explore && !isMobile && !tabStripOnly && <MilestonesPill />}
           {/* Extension slot: downstream-registered top-bar widgets (e.g. a
               credential-TTL capsule or spend pill). Empty in the stock build.
               Each widget is isolated in its own ErrorBoundary (fallback=null) so
               a throwing widget disables only itself, not the shell or its
               sibling widgets. */}
-          {getTopBarWidgets().map(w => (
+          {!tabStripOnly && getTopBarWidgets().map(w => (
             <ErrorBoundary key={w.id} scope={`topbar-widget:${w.id}`} fallback={null}>
               <w.component />
             </ErrorBoundary>
@@ -691,7 +802,7 @@ export function ShellHeader({ shell }: { shell: AppShell }) {
               channel chip that opens the same Report a Problem flow. Its own
               bordered pill (28px tall, 12px radius), separated from the readout
               capsule (item 2.3). */}
-          {!isMobile && (
+          {!isMobile && !tabStripOnly && (
             <span className="tb-drop-feedback flex items-center">
               <FeedbackPill
                 onRequestFeature={requestFeature}
@@ -706,8 +817,8 @@ export function ShellHeader({ shell }: { shell: AppShell }) {
               no readout capsule, the Explore ring sits just before it; with the
               update pill up the group would hold three controls, so it stands
               down (the chat page's ⋯ menu carries an Explore row). */}
-          {explore && isMobile && !updateAvailable && <MilestonesIndicator compact />}
-          <NotificationsBellButton />
+          {explore && isMobile && !updateAvailable && !tabStripOnly && <MilestonesIndicator compact />}
+          <NotificationsBellButton hidden={tabStripOnly} />
           </div>
         </div>
         )}
@@ -730,8 +841,8 @@ export function ShellHeader({ shell }: { shell: AppShell }) {
                 <UpdatePill showLabel />
               </Suspense>
             )}
-            <NotificationsBellButton />
-            <div id="mobile-topbar-trail-slot" data-testid="mobile-topbar-trail-slot" className="flex items-center empty:hidden" />
+            <NotificationsBellButton hidden={tabStripOnly} />
+            <div id="mobile-topbar-trail-slot" data-testid="mobile-topbar-trail-slot" className="flex items-center empty:hidden" style={tabStripOnly ? { display: 'none' } : undefined} />
           </div>
         )}
         {/* Phone: the generic offline signal. The readout capsule (whose dot
@@ -746,13 +857,17 @@ export function ShellHeader({ shell }: { shell: AppShell }) {
             `pointer-events-none`: the strip hangs over the top 24px of
             whatever <main> paints; a readout must not swallow the taps and
             scroll starts that land there while the socket is down. */}
-        {isMobile && !connected && !gatewayConnecting && !authRequired && (
+        {isMobile && !tabStripOnly && !connected && !gatewayConnecting && !authRequired && !relayRetrying && (
           <ErrorNotice
             variant="inline"
             noHandoffReason="The gateway is offline, so a hand-off to the agent cannot be delivered."
-            message={gatewayStatusMsg}
+            message={gatewayStatusAnnounce}
             messageClassName="text-danger-text"
-            className="absolute left-0 right-0 top-full z-[1] pointer-events-none justify-center h-6 font-medium bg-danger-subtle border-b border-danger/30"
+            // z-40: on the Crewmates page the identity stack hangs its name
+            // chip below the bar (fixed, z-30, in this header's stacking
+            // context: `.topbar-glass` has a transform). The offline message
+            // is the transient one and the phone's only one, so it wins.
+            className="absolute left-0 right-0 top-full z-40 pointer-events-none justify-center h-6 font-medium bg-danger-subtle border-b border-danger/30"
             testId="mobile-offline-strip"
           />
         )}
@@ -761,7 +876,7 @@ export function ShellHeader({ shell }: { shell: AppShell }) {
             carrier is not rendered below 768px -- so this is the one
             announcement a screen-reader user gets. Nothing visible: the banner
             already says it. */}
-        {isMobile && !connected && authRequired && (
+        {isMobile && !tabStripOnly && !connected && authRequired && (
           <span role="status" data-testid="mobile-offline-sr" className="sr-only">{i18nT('app.gateway_offline_session_expired_see_banner_above')}</span>
         )}
       </header>

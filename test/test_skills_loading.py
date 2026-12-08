@@ -584,7 +584,7 @@ class TestRelocatedSkillCleanup:
         assert not (provider / "SKILL.md.pre-relocation").exists()
 
     def test_repeated_migration_never_overwrites_prior_quarantine(self, tmp_path: Path) -> None:
-        # HIGH regression (GPT 5.6): a rollback/reinstall can recreate
+        # A rollback/reinstall can recreate
         # SKILL.md AFTER a prior migration quarantined a user-edited copy.
         # The second migration must NOT os.replace over the first quarantine
         # — both preserved copies must survive under distinct names.
@@ -860,6 +860,46 @@ def test_an_unresolvable_extra_path_is_skipped_on_reload(tmp_path):
     assert SkillsLoader._screen_extra_paths(cfg) == [good.resolve()]
 
 
+def test_a_missing_extra_path_is_skipped_with_a_warning_naming_its_position(tmp_path, caplog):
+    """A root whose share is down is dropped visibly, so its missing skills have a reason."""
+    good = tmp_path / "extra"
+    good.mkdir()
+    cfg = KiroCrewConfig(skills=SkillsConfig(extra_paths=[str(tmp_path / "offline"), str(good)]))
+
+    with caplog.at_level(logging.WARNING, logger="kiro_crew.skills"):
+        loader = SkillsLoader(skills_path=tmp_path / "skills", install_builtins=False, config=cfg)
+
+    assert loader._configured_extra_paths == [good.resolve()]
+    assert [r.getMessage() for r in caplog.records if "extra_paths" in r.getMessage()] == [
+        "skills.extra_paths[0] is not a reachable directory; skipped"
+    ]
+
+
+@pytest.mark.parametrize("error", [PermissionError(13, "denied"), OSError(116, "stale handle")])
+def test_an_extra_path_whose_stat_fails_is_skipped_not_fatal(tmp_path, monkeypatch, caplog, error):
+    """``is_dir()`` re-raises EACCES/ESTALE/EIO; that root is skipped like a missing one."""
+    good = tmp_path / "extra"
+    good.mkdir()
+    blocked = (tmp_path / "blocked").resolve()
+    real_is_dir = Path.is_dir
+
+    def is_dir(self, *args, **kwargs):
+        if self == blocked:
+            raise error
+        return real_is_dir(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "is_dir", is_dir)
+    cfg = KiroCrewConfig(skills=SkillsConfig(extra_paths=[str(blocked), str(good)]))
+
+    with caplog.at_level(logging.WARNING, logger="kiro_crew.skills"):
+        screened = SkillsLoader._screen_extra_paths(cfg)
+
+    assert screened == [good.resolve()]
+    assert [r.getMessage() for r in caplog.records if "extra_paths" in r.getMessage()] == [
+        "skills.extra_paths[0] is not a reachable directory; skipped"
+    ]
+
+
 def test_an_unresolvable_extra_path_keeps_the_other_canonical_roots(tmp_path, monkeypatch):
     """The dashboard's canonical roots skip one bad entry instead of dropping every root."""
     from kiro_crew.dashboard.handlers import _shared_skill_roots as roots_mod
@@ -870,3 +910,42 @@ def test_an_unresolvable_extra_path_keeps_the_other_canonical_roots(tmp_path, mo
     monkeypatch.setattr(roots_mod.KiroCrewConfig, "load", classmethod(lambda cls: cfg))
 
     assert good.resolve() in roots_mod._canonical_skill_roots()
+
+
+def _skills_with_one_latin1_file(tmp_path: Path) -> Path:
+    skills_dir = tmp_path / "skills"
+    (skills_dir / "good").mkdir(parents=True)
+    (skills_dir / "good" / "SKILL.md").write_text(
+        "---\nname: good\ndescription: deploy the payments service\nalways: true\n---\nbody\n",
+        encoding="utf-8",
+    )
+    (skills_dir / "bad").mkdir()
+    # Saved as Latin-1: the single byte 0xE9 is not valid UTF-8.
+    (skills_dir / "bad" / "SKILL.md").write_bytes(
+        b"---\nname: bad\ndescription: caf\xe9 deploy the payments service\nalways: true\n---\nx\n"
+    )
+    return skills_dir
+
+
+def test_one_undecodable_skill_costs_its_own_always_row(tmp_path):
+    loader = _settled(
+        SkillsLoader(skills_path=_skills_with_one_latin1_file(tmp_path), install_builtins=False)
+    )
+
+    try:
+        always = loader.get_always_skills()
+    except UnicodeDecodeError as exc:
+        pytest.fail(f"one undecodable SKILL.md cost every always-on skill: {exc}")
+    assert always == ["good"]
+
+
+def test_one_undecodable_skill_is_left_out_of_find_similar(tmp_path):
+    loader = _settled(
+        SkillsLoader(skills_path=_skills_with_one_latin1_file(tmp_path), install_builtins=False)
+    )
+
+    try:
+        similar = loader.find_similar("deploy the payments service")
+    except UnicodeDecodeError as exc:
+        pytest.fail(f"one undecodable SKILL.md cost the whole dedupe: {exc}")
+    assert similar == "good"

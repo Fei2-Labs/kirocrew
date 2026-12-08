@@ -9,7 +9,8 @@ tracked background tasks. The dashboard never waits on a transport.
 Routing comes from each source channel's settings
 (``notifications.settings.ChannelSettings``): ``deliver_to`` names the transports,
 ``deliver_min_priority`` the floor a note's EFFECTIVE priority (after the user's
-overrides and mutes) must clear. A silenced note never routes, whatever the floor.
+overrides and mutes) must clear. A silenced note never routes, whatever the floor, and
+neither does a quiet keyed replacement, which raises no alert anywhere else either.
 
 Transports plug in as :class:`BridgeSink` objects (``bridge_slack.py`` is the
 first); a routed transport with no registered sink is skipped. Each delivery is
@@ -30,6 +31,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from typing import Any, Protocol
 
+from kiro_crew import redaction_seams
 from kiro_crew.notifications.bridge_egress import audit_delivery, redact_note, vet_delivery
 from kiro_crew.notifications.rate_limit import AppRateLimiter
 
@@ -37,7 +39,7 @@ logger = logging.getLogger(__name__)
 
 #: Transport ids ``deliver_to`` may name. Validated against the KNOWN set, not the
 #: connected one, so a stored route survives a transport that is down for a while.
-BRIDGE_TRANSPORTS: tuple[str, ...] = ("slack", "discord", "telegram", "webex", "wecom")
+BRIDGE_TRANSPORTS: tuple[str, ...] = ("slack", "discord", "telegram", "webex", "wecom", "feishu")
 
 #: ``deliver_min_priority`` values, tightest first. ``all`` also routes passive notes.
 DELIVER_MIN_PRIORITIES: tuple[str, ...] = ("critical", "default", "all")
@@ -184,7 +186,9 @@ class BridgeDispatcher:
 
     def routes(self, note: Mapping[str, Any]) -> tuple[str, ...]:
         """The transports *note* routes to, after the local sink applied the user's settings."""
-        if note.get("silenced"):
+        # A quiet keyed replacement updates a note already shown: it plays no sound,
+        # shows no banner and skips Web Push, so it posts no new chat message either.
+        if note.get("silenced") or note.get("quiet"):
             return ()
         rule = self.rule_for(note.get("channel"))
         if not rule.transports or not rule.admits(note.get("priority")):
@@ -279,6 +283,9 @@ class BridgeDispatcher:
             self._tasks.add(task)
             task.add_done_callback(self._tasks.discard)
 
+    # A delivery is a channel post: its redaction and its sink run in full whatever
+    # seam the note was pushed from (a dashboard chat turn included).
+    @redaction_seams.in_seam(redaction_seams.CHANNELS)
     async def _deliver_one(
         self, sink: BridgeSink, note: dict[str, Any], subjects: tuple[str, ...]
     ) -> None:
@@ -311,5 +318,9 @@ class BridgeDispatcher:
 
     async def drain(self) -> None:
         """Wait for every delivery started so far (shutdown and tests)."""
-        while self._tasks:
-            await asyncio.gather(*list(self._tasks), return_exceptions=True)
+        # Only the tasks still running: a finished task leaves the set in a done
+        # callback that runs on a later loop pass, and gathering only finished tasks
+        # completes without yielding (Python 3.12+), so waiting for the set to empty
+        # would spin and never give the loop that pass.
+        while pending := [task for task in self._tasks if not task.done()]:
+            await asyncio.gather(*pending, return_exceptions=True)

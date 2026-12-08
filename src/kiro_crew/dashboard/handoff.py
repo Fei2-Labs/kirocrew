@@ -3,9 +3,9 @@
 An agent running OUTSIDE Kiro Crew (Claude Code, OpenClaw, …) hands a piece of
 work over and gets back a session that behaves like every other one: it shows in
 the sidebar, keeps its history, resumes, and is governed. Upstream asks for this
-in two halves — kirodotdev/KiroCrew#7697 (an entry point an external agent can
-call) and #7797 (finding non-dashboard sessions in the dashboard) — and neither
-has an implementation.
+in two halves — an entry point an external agent can call, and finding
+non-dashboard sessions in the dashboard — and neither half has an upstream
+implementation.
 
 This module is the single chokepoint. There is more than one caller (the HTTP
 endpoint and the ``session_handoff`` MCP tool) and they must share ONE decision,

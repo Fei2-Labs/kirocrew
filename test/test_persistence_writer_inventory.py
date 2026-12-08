@@ -24,9 +24,11 @@ is asserted in ``test_memory_context_toggles.py``.
 from __future__ import annotations
 
 import ast
+import functools
 from pathlib import Path
 
 import pytest
+import source_corpus
 
 SRC = Path(__file__).resolve().parents[1] / "src" / "kiro_crew"
 
@@ -86,6 +88,12 @@ EXEMPT = {
     # An explicit semantic-memory write from the dashboard editor, like the
     # preference/project edits above.
     "dashboard/handlers/memory.py::api_memory_semantic_write": "explicit user edit",
+    # Crew's own memory through the provider contract: reached only from the owner's
+    # item routes, the owner's copy and import, and the conformance kit.
+    "memory_provider/builtin.py::blocking_put": "explicit user edit",
+    # Reached only from ``blocking_put``: an owner's move, import or item edit into
+    # Crew's own memory, never an automatic writer.
+    "memory_provider/builtin.py::_merge_lesson": "explicit user edit",
     # Internal helpers: they hold no policy and are reached through the callers
     # above, which are classified.
     "memory.py::add_preference": "internal helper, caller decides",
@@ -105,6 +113,7 @@ EXEMPT = {
     # A one-shot, user-initiated import (merge-only, never tombstones).
     "onboarding_import.py::_write_instruction": "user-initiated one-shot import",
     "onboarding_import.py::_write_memory": "user-initiated one-shot import",
+    "memory_import_text.py::_save": "user-initiated import, confirmed fact by fact",
     # Harnesses that seed their own isolated workspace, never the live store.
     "eval/runner.py::_seed_profile": "eval harness, isolated workspace",
     "eval/bench/ingest.py::ingest_instance": "bench harness, isolated workspace",
@@ -135,7 +144,8 @@ EXEMPT = {
 }
 
 
-def _writer_sites() -> set[str]:
+@functools.lru_cache(maxsize=1)
+def _writer_sites() -> frozenset[str]:
     """Every ``<module>::<function>`` in the package that reaches a write primitive.
 
     Matches an attribute *reference*, not only a call: the offloading writers
@@ -145,13 +155,12 @@ def _writer_sites() -> set[str]:
     the paths most likely to skip a gate.
     """
     found: set[str] = set()
-    for path in SRC.rglob("*.py"):
-        rel = path.relative_to(SRC).as_posix()
+    root = source_corpus.src_root()
+    # A write primitive is matched by attribute name, so a file whose text never
+    # spells one cannot hold a site; only the result set is cached, never a tree.
+    for path, _text, tree in source_corpus.parsed_candidates(require_any=sorted(_WRITE_PRIMITIVES)):
+        rel = path.relative_to(root).as_posix()
         if rel.startswith("_vendor/"):
-            continue
-        try:
-            tree = ast.parse(path.read_text(encoding="utf-8"))
-        except (OSError, SyntaxError):  # pragma: no cover - unreadable source
             continue
         for node in ast.walk(tree):
             if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -159,7 +168,7 @@ def _writer_sites() -> set[str]:
             for inner in ast.walk(node):
                 if isinstance(inner, ast.Attribute) and inner.attr in _WRITE_PRIMITIVES:
                     found.add(f"{rel}::{node.name}")
-    return found
+    return frozenset(found)
 
 
 def test_every_persistent_writer_is_classified() -> None:

@@ -21,6 +21,7 @@ if TYPE_CHECKING:
         _STRUCTURED_CONTENT_MAX_CHARS,
         _STRUCTURED_CONTENT_PLACEHOLDER,
         MERGED_FROM_MAX_CREATED_AT_CHARS,
+        METADATA_LINE_CORRUPT,
         DashboardState,
         ResumeOutcome,
         ResumeRefusal,
@@ -32,32 +33,29 @@ if TYPE_CHECKING:
         _attach_variants,
         _await_takeover_ordering_settled,
         _ChatSlot,
-        _collapse_wire_rows,
         _has_validated_effort_marker,
         _history_key_for,
         _live_child_instance,
+        _live_slot_for_resume,
+        _live_slot_resume_payload,
         _load_restore_cfg,
         _normalize_slot_key,
         _pinned_live_outcome,
         _prepare_messages,
-        _reconcile_slot_window,
         _redact_meta_for_role,
         _restore_model_fields,
         _restored_agent_name,
+        _resume_session_identity,
         _slot_closed_before,
         _sync_dashboard_slots,
         _unhide_folder,
         app_owns_transcript_meta,
         audit_app_slot_denial,
         carry_provenance,
-        channel_slot_name,
         close_in_flight,
         close_metadata_under_lock,
-        deny_app_slot_session_access,
         durable_row_count,
         effective_session_key,
-        is_channel_session_key,
-        load_window_off_loop,
         logger,
         members_mod,
         note_crew_log_class,
@@ -66,115 +64,15 @@ if TYPE_CHECKING:
         record_deferred_dismissal,
         redact_credentials,
         redact_exfiltration_urls,
+        refused_durable_ids,
         remember_unknown_row_fields,
         retry_owed_unstamp,
         sel,
         slot_history_key,
         slot_transcript_key,
+        string_field_error,
         time,
-        transcripts_share_file,
     )
-
-
-def _resume_session_identity(state: DashboardState, history_key: str) -> str:
-    """The session a transcript runs under, spelled as a slot spells its own.
-
-    Counterpart to :func:`effective_session_key`, for the caller that holds a
-    history key and no slot. A channel-born transcript's session is the
-    channel's own, read from the session map because ``history._safe_key``
-    folds every ``:`` to ``_`` irreversibly — ``discord_a_b_c`` cannot be
-    unfolded by guessing, and a guess would name a session the channel never
-    reads. An unmapped channel key falls back to the dashboard spelling, the
-    same "leave it unbound" outcome the restore path takes.
-    """
-    if is_channel_session_key(history_key) and state.sessions:
-        real_key = state.sessions.channel_key_for_stem(channel_slot_name(history_key))
-        if isinstance(real_key, str) and is_channel_session_key(real_key):
-            return real_key
-    return _history_key_for(history_key)
-
-
-async def _live_slot_for_resume(
-    state, request_app: str, history_key: str, name: str, caller_label: str = ""
-) -> "ResumeOutcome | None":
-    """Answer a resume that a live slot already satisfies, else return None.
-
-    Returns the app-isolation 404 refusal when the caller's app does not own
-    the slot, the ``member_pin_mismatch`` 409 when a member thread's stored pin is
-    not dispatchable (``caller_label`` is what SEL records), otherwise the dedup
-    outcome carrying the EXISTING slot. Called on
-    BOTH sides of the threaded transcript read: that await lets a concurrent
-    resume publish the slot in between, and ``get_or_create_slot`` would then
-    hand it back having never applied this ownership gate for the second
-    caller's app.
-    """
-    canonical = _resume_session_identity(state, history_key)
-    existing = state._slots.get(name)
-    if not existing:
-        for slot in state._slots.values():
-            if effective_session_key(slot) == canonical or transcripts_share_file(
-                slot_history_key(slot), history_key
-            ):
-                existing = slot
-                break
-    if existing:
-        if (
-            deny_app_slot_session_access(request_app, existing, existing.key, "slot_resume")
-            is not None
-        ):
-            return ResumeOutcome(refusal=_RESUME_APP_NOT_FOUND)
-        if (
-            existing.mode == members_mod.DM_SLOT_MODE
-            and not members_mod.is_dispatchable_member_name(existing.agent)
-        ):
-            sel().log_api_access(
-                caller=caller_label,
-                operation="chat_resume",
-                outcome="denied",
-                source="member_pin",
-                resources=f"slot={existing.key}",
-                error="stored member pin is not dispatchable",
-            )
-            return ResumeOutcome(
-                refusal=ResumeRefusal(
-                    "this thread's crew name cannot be dispatched", "member_pin_mismatch", 409
-                )
-            )
-        return ResumeOutcome(slot=existing, already_live=True)
-    return None
-
-
-async def _live_slot_resume_payload(state, existing) -> dict:
-    """The resume endpoint's dedup body: the already-open slot's live window."""
-    # The live slot a resume resolves to can be a restored sidebar row, under a
-    # name the per-slot route's own lookup did not match (``dashboard:<key>``):
-    # its window loads here, with the read off the loop, before anything reads it.
-    await load_window_off_loop(existing)
-    await _reconcile_slot_window(state, existing)
-    window = _collapse_wire_rows(existing.messages)
-    total = len(window)
-    recent = window[-200:] if total > 200 else window
-    prepared = _prepare_messages(
-        recent,
-        existing.running,
-        live_child=_live_child_instance(state, existing),
-        workspace=existing.workspace,
-    )
-    next_before = (getattr(existing, "_disk_older_count", 0) or 0) + (total - len(recent))
-    return {
-        "ok": True,
-        "key": existing.key,
-        "history_key": slot_history_key(existing),
-        "messages": prepared,
-        "queue": queue_view(existing._queue),
-        "total": total,
-        "has_more": next_before > 0,
-        "next_before": next_before,
-        "memory_mode": existing.memory_mode,
-        "mode": existing.mode,
-        "surface": existing.mode,
-        "folder_id": existing.folder_id,
-    }
 
 
 def _normalise_structured_content(value: object) -> str:
@@ -284,6 +182,7 @@ def _materialise_slot_from_history(
     disk_meta_observed: bool = True,
     broadcast_rows: bool = True,
     mint_missing_mids: bool = False,
+    keeps_mode: bool = True,
 ) -> _ChatSlot:
     """Build and hydrate a slot from a persisted history snapshot, UNPUBLISHED.
 
@@ -375,6 +274,7 @@ def _materialise_slot_from_history(
     # consumes capacity for the process lifetime. ``slot`` may be unbound if
     # ``get_or_create_slot`` itself raised (e.g. the under-construction create
     # guard), so the rollback is conditional on it existing.
+    from kiro_crew.dashboard.relay_archive import mark_cron_run_read_only
     from kiro_crew.dashboard.slot_persistence import metadata_codec
 
     slot = None
@@ -429,7 +329,10 @@ def _materialise_slot_from_history(
             disk_meta_observed=disk_meta_observed,
             broadcast_rows=broadcast_rows,
             mint_missing_mids=mint_missing_mids,
+            keeps_mode=keeps_mode,
         )
+        read = disk_meta_observed and bool(meta or all_messages)
+        mark_cron_run_read_only(slot, history_key=history_key, app=app, transcript_read=read)
     except BaseException:
         # ``slot`` is None if ``get_or_create_slot`` itself raised (nothing was
         # reserved). Otherwise release the construction count, drop the slot from
@@ -443,6 +346,11 @@ def _materialise_slot_from_history(
             state._slots.pop(slot.key, None)
             state._restricted_keys.discard(f"dashboard:{slot.key}")
         raise
+    # A slot built here has no creator (RESUME leaves ``created_by`` to a revive that
+    # corroborates it), so it is not thread-born: a mark this process still holds
+    # from before the close is dropped, as a restart drops it, and a revive marks it
+    # again from the creator it verifies (``members.note_worker_lineage``).
+    members_mod.note_worker_lineage(slot.key, "")
     # DELIBERATELY does NOT end construction on success -- the caller ends it at
     # its own tail, after its finalization (import awaits Layer B write/join + a
     # durable save with the slot RETRACTED from ``_slots``). This asymmetry is
@@ -470,6 +378,7 @@ def _hydrate_slot_from_history(
     disk_meta_observed: bool = True,
     broadcast_rows: bool = True,
     mint_missing_mids: bool = False,
+    keeps_mode: bool = True,
 ) -> None:
     """Apply persisted metadata to *slot* and hydrate its message window.
 
@@ -502,6 +411,7 @@ def _hydrate_slot_from_history(
             folder_checked_id=folder_checked_id,
             disk_meta_observed=disk_meta_observed,
             history_key=slot_history_key(slot),
+            keeps_mode=keeps_mode,
         ),
     )
     disk_total = len(all_messages)
@@ -554,9 +464,9 @@ def _hydrate_slot_from_history(
                 _redact_meta_for_role(role, m["meta"]) if isinstance(m.get("meta"), dict) else None
             ),
             mint_mid=mint_missing_mids,
+            note_participant=False,  # replayed history is not new writing
         )
-        # See the equivalent call in _rehydrate_slot_from_history: resume loads
-        # the window that the next save re-serializes.
+        # Resume loads the window the next save re-serializes (see _rehydrate_slot_from_history).
         carry_provenance(slot.messages[-1], m)
         remember_unknown_row_fields(slot, m)
         _attach_variants(slot, m)
@@ -618,13 +528,22 @@ async def api_chat_slot_resume(request: web.Request) -> web.Response:
                 status=400,
             )
         expected_created_at = candidate
+    history_key = body.get("key", name)
+    if (
+        history_key is not None
+        and (key_error := string_field_error("key", history_key)) is not None
+    ):
+        return key_error
+    # A non-string title is ignored rather than refused: main took any value
+    # here, and only a string can be a slot's fallback title.
+    title = body.get("title", "")
     outcome = await resume_slot_from_history(
         state,
         name=name,
-        history_key=body.get("key", name),
+        history_key=history_key,
         request_app=request_app,
         caller_label=request.remote or "",
-        request_title=body.get("title", ""),
+        request_title=title if isinstance(title, str) else "",
         expected_created_at=expected_created_at,
     )
     if outcome.refusal is not None:
@@ -634,24 +553,35 @@ async def api_chat_slot_resume(request: web.Request) -> web.Response:
         return web.json_response(await _live_slot_resume_payload(state, outcome.slot))
     slot, total = outcome.slot, outcome.total
     recent = slot.messages[-200:] if len(slot.messages) > 200 else slot.messages
+    # `total` is the effective hydrated length (durable rows plus a recovered
+    # interruption row when one was appended), so this is the raw index the
+    # next older page starts from.
+    from kiro_crew.dashboard.display_floor import clip_page_off_loop
+
+    recent, next_before, floor_reached = await clip_page_off_loop(
+        state.conversation_log, slot_history_key(slot), recent, total - len(recent)
+    )
+    from kiro_crew.dashboard.responsive_chat import written_queue_ids
+
     return web.json_response(
         {
             "ok": True,
             "key": slot.key,
             "history_key": slot_history_key(slot),
-            # `total` is the effective hydrated length (durable rows plus a
-            # recovered interruption row when one was appended), so this is
-            # the raw index the next older page starts from.
-            "next_before": total - len(recent),
+            "next_before": next_before,
             "messages": _prepare_messages(
                 recent,
                 slot.running,
                 live_child=_live_child_instance(state, slot),
                 workspace=slot.workspace,
             ),
-            "queue": queue_view(slot._queue),
+            "queue": queue_view(
+                slot._queue,
+                refused_durable_ids(slot.durable_source()),
+                written_queue_ids(slot),
+            ),
             "total": total,
-            "has_more": total > len(recent),
+            "has_more": next_before > 0 and not floor_reached,
             "memory_mode": slot.memory_mode,
             "mode": slot.mode,
             "surface": slot.mode,
@@ -696,7 +626,7 @@ async def resume_slot_from_history(
     """
     if not request_app and state.conversation_log:
         # A cron transcript reopens as its job's own tab, which ``slot_args`` binds
-        # to the line's ``cron:`` link, so the cron paths that look that tab up by
+        # to the transcript's own ``cron:`` key, so the cron paths that look that tab up by
         # name reach it. Named here, before the bookkeeping below keys on it.
         from kiro_crew.dashboard.chat_utils import cron_tab_name
         from kiro_crew.dashboard.slot_ownership import app_holds_gateway_key
@@ -1193,11 +1123,18 @@ async def _resume_slot_from_history_noted(
         _restored_agent_name, _resume_session_identity(state, history_key), meta
     )
     # The model restore needs the provider (config.json) and the effort marker
-    # (a file under the config dir). Both are disk reads, so they are taken here,
-    # off the loop, before the synchronous construction below.
+    # (a file under the config dir), and whether the saved mode is kept reads the
+    # app's install record. All are disk reads, so they are taken here, off the
+    # loop, before the synchronous construction below.
     _prefetched_effort = meta.get("reasoning_effort")
-    restore_cfg, effort_marker = await asyncio.to_thread(
-        lambda: (_load_restore_cfg(), _has_validated_effort_marker(_prefetched_effort))
+    from kiro_crew.apps.hidden_sessions import resume_keeps_mode
+
+    restore_cfg, effort_marker, keeps_mode = await asyncio.to_thread(
+        lambda: (
+            _load_restore_cfg(),
+            _has_validated_effort_marker(_prefetched_effort),
+            resume_keeps_mode(meta.get("mode")),
+        )
     )
     # Re-check after the await: a concurrent resume can publish the slot while we
     # are suspended, and the publish below would skip the ownership gate above.
@@ -1388,7 +1325,7 @@ async def _resume_slot_from_history_noted(
                     "member thread agent is pinned", "member_thread_agent_pinned", 409
                 )
             )
-    post_read_meta = state.conversation_log.get_metadata(history_key)
+    post_read_meta, post_read_readable = state.conversation_log.get_metadata_status(history_key)
     if _member_binding is not None and post_read_meta != meta:
         # Identity barrier for the window the binding await opened: the
         # transcript was read at `meta`-time (with `all_messages`), and this
@@ -1408,6 +1345,21 @@ async def _resume_slot_from_history_noted(
         return ResumeOutcome(
             refusal=ResumeRefusal(
                 "this thread changed while resuming; open it again", "member_resume_conflict", 409
+            )
+        )
+    # On the loop the read's retries cannot pause, so a brief Windows hold on the
+    # file can fail them all; an empty line read that way would build the slot
+    # without its app, links and effort. A damaged line no retry will read
+    # resumes as empty, so the next save can rewrite it.
+    if (
+        not post_read_readable
+        and state.conversation_log.metadata_line_state(history_key) != METADATA_LINE_CORRUPT
+    ):
+        if request_app:
+            return ResumeOutcome(refusal=_RESUME_APP_NOT_FOUND)
+        return ResumeOutcome(
+            refusal=ResumeRefusal(
+                "this session changed while resuming; open it again", "resume_conflict", 409
             )
         )
 
@@ -1569,6 +1521,7 @@ async def _resume_slot_from_history_noted(
         # passed: a refused build is discarded, and frames already pushed for it
         # would describe a session that never appears.
         broadcast_rows=not reserved,
+        keeps_mode=keeps_mode,
     )
     if _member_binding is None:
         # Restore the protected choice read before construction, not the
@@ -1583,13 +1536,18 @@ async def _resume_slot_from_history_noted(
         # slot runs on the default model, and its next save writes ``model: ""``
         # over the user's pick. Resume only: import deliberately does not carry a
         # model (see session_transfer). The marker was read for the pre-await
-        # snapshot, so it only vouches for an unchanged effort value.
-        _restore_model_fields(
-            slot,
-            meta,
-            cfg=restore_cfg,
-            effort_marker=effort_marker and meta.get("reasoning_effort") == _prefetched_effort,
-        )
+        # snapshot, so it only vouches for an unchanged effort value. A tab that
+        # joined a live tab holding a chosen model unit when it was built keeps that
+        # unit; one linked below decides at its join.
+        from kiro_crew.dashboard.transcript_binding import live_model_outranks_disk
+
+        if not live_model_outranks_disk(state, slot):
+            _restore_model_fields(
+                slot,
+                meta,
+                cfg=restore_cfg,
+                effort_marker=effort_marker and meta.get("reasoning_effort") == _prefetched_effort,
+            )
         if containment is not None and not getattr(slot, "_app", "") and post_read_meta.get("app"):
             # The hook reads the slot's own fields; ``_app`` comes from the request
             # (none here), so the line's app scope is restored onto the built slot
@@ -1927,8 +1885,8 @@ async def _resume_slot_from_history_noted(
                     return ResumeOutcome(refusal=(await _discard()) or refusal)
             # The delete-and-recreate signature after the last await, SYNCHRONOUS
             # and lock-free, where nothing can run between it and the publish. A
-            # file read here would reopen the Windows transient this change moved
-            # off the loop (a just-rewritten file is briefly unopenable), so two
+            # file read here would reintroduce a Windows transient on the loop (a
+            # just-rewritten file is briefly unopenable), so two
             # in-memory witnesses stand in for it. A COMPLETED delete bumps the
             # invalidation generation under the file lock (``delete_session`` ->
             # ``_invalidate_cache`` after the unlink), while a transient file lock

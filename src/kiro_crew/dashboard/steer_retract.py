@@ -55,8 +55,10 @@ from kiro_crew.dashboard.chat_delivery import (
     banner_meta,
     find_written_steer_row,
     knowledge_meta,
+    queue_author_meta,
     queue_for_next_turn,
     quote_meta,
+    steer_origin_kwargs,
 )
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
@@ -409,6 +411,9 @@ def take_back(state: "DashboardState", slot: "_ChatSlot", record: SteerRetract) 
             quote=quote_meta(held).get("quote"),
             banner=banner_meta(held).get(CHAT_BANNER_META_KEY, ""),
             knowledge=knowledge_meta(held),
+            # The steer's own server-named author, so the queued entry, its frame
+            # and its drained row still name the person who sent it.
+            author=queue_author_meta(held).get("author"),
             admission=record.admission,
         )
         crew_steer_requeued(
@@ -507,7 +512,7 @@ async def _send_again(slot: "_ChatSlot", messages: list[str]) -> None:
         wire = responsive_chat.turn_state(slot).steers.get(message, message)
         slot._steer_rpc_in_flight.add(message)
         try:
-            sent = await client.steer(wire)
+            sent = await client.steer(wire, **steer_origin_kwargs(slot, message))
         except Exception as exc:
             sent = False
             if getattr(exc, "ambiguous_delivery", False) is True:

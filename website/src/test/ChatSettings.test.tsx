@@ -8,6 +8,14 @@ import { describe, it, expect, beforeEach } from 'vitest'
 import { loadChatConfig, DEFAULT_MESSAGE_FONT_SIZE, MIN_MESSAGE_FONT_SIZE, MAX_MESSAGE_FONT_SIZE } from '../pages/chat/ChatSettings'
 
 describe('loadChatConfig', () => {
+  it.each(['showTimestamps', 'collapseAllSteps', 'simplifiedToolNames'] as const)(
+    'reads a stored non-boolean %s as its default, so the live reader gets a primitive',
+    (key) => {
+      localStorage.setItem('mc-chat-config', JSON.stringify({ [key]: { nested: true } }))
+      expect(loadChatConfig()[key]).toBe(true)
+    },
+  )
+
   beforeEach(() => { localStorage.removeItem('mc-chat-config') })
 
   it('defaults sendOnEnter to true', () => {
@@ -67,6 +75,20 @@ describe('loadChatConfig', () => {
     expect(cfg.showTimestamps).toBe(false)
   })
 
+  it('keeps session cards detailed by default', () => {
+    expect(loadChatConfig().compactSessionCards).toBe(false)
+  })
+
+  it('respects a stored compactSessionCards opt-in', () => {
+    localStorage.setItem('mc-chat-config', JSON.stringify({ compactSessionCards: true }))
+    expect(loadChatConfig().compactSessionCards).toBe(true)
+  })
+
+  it('repairs a non-boolean compactSessionCards value to the detailed default', () => {
+    localStorage.setItem('mc-chat-config', JSON.stringify({ compactSessionCards: 'yes' }))
+    expect(loadChatConfig().compactSessionCards).toBe(false)
+  })
+
   it('respects stored pinLastPrompt=false', () => {
     localStorage.setItem('mc-chat-config', JSON.stringify({ pinLastPrompt: false }))
     expect(loadChatConfig().pinLastPrompt).toBe(false)
@@ -96,6 +118,14 @@ describe('loadChatConfig', () => {
     // directly, so an unrepaired value would opt a user in by accident.
     localStorage.setItem('mc-chat-config', JSON.stringify({ hideEmptyFolderBody: 'yes' }))
     expect(loadChatConfig().hideEmptyFolderBody).toBe(false)
+  })
+
+  it('keeps empty folders shown unless the user opts in with a real boolean', () => {
+    expect(loadChatConfig().hideEmptyFolders).toBe(false)
+    localStorage.setItem('mc-chat-config', JSON.stringify({ hideEmptyFolders: 'yes' }))
+    expect(loadChatConfig().hideEmptyFolders).toBe(false)
+    localStorage.setItem('mc-chat-config', JSON.stringify({ hideEmptyFolders: true }))
+    expect(loadChatConfig().hideEmptyFolders).toBe(true)
   })
 
   it('keeps collapsing long pastes until the user opts out', () => {

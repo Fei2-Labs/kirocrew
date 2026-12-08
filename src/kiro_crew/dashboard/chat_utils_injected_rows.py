@@ -11,6 +11,7 @@ patch; this module never imports it.
 
 from __future__ import annotations
 
+import hashlib
 import json
 from enum import Enum
 from typing import Any
@@ -52,6 +53,52 @@ def _remove_queued_by_id(messages: list[dict], queue_id: str) -> bool:
         except (json.JSONDecodeError, TypeError):
             pass
     return False
+
+
+def _queued_row_id(m: dict) -> str | None:
+    """The queue id of a 'queued' placeholder, or ``None`` when it has none.
+
+    Two spellings, matching the two twin shapes: the cron twin stores
+    ``queue_id`` in a JSON ``cls``, while the app twin wears a plain CSS
+    ``cls`` and carries ``queueId`` in ``meta`` (the hydration spelling).
+    The reorder matches through here, so it re-seats an app twin's row as
+    well as a cron twin's. Only a string is an id: a malformed restored value
+    (a list, say) reads as no id rather than raising mid-operation, and a row
+    whose ``meta`` names an id is never re-matched by its ``cls``.
+    """
+    if m.get("role") != "queued":
+        return None
+    meta = m.get("meta")
+    if isinstance(meta, dict) and meta.get("queueId"):
+        qid = meta["queueId"]
+        return qid if isinstance(qid, str) else None
+    try:
+        qid = json.loads(m.get("cls", "{}")).get("queue_id")
+    except (json.JSONDecodeError, TypeError, AttributeError):
+        return None
+    return qid if isinstance(qid, str) else None
+
+
+def _reorder_queued_rows(messages: list[dict], order: list[str]) -> None:
+    """Re-seat the 'queued' placeholders so they follow *order* (queue ids).
+
+    The rows named in *order* come first in that order, then any other queued
+    rows in their existing order; every non-queued row keeps its place ahead of
+    them. Matched through ``_queued_row_id``. Shared by the queue card's reorder
+    route and ``session_queue``'s move, so the two cannot disagree about where a
+    moved entry's row lands.
+    """
+    order = list(dict.fromkeys(order))  # one row per id, at its first place
+    queued_msgs = [m for m in messages if m.get("role") == "queued"]
+    other_msgs = [m for m in messages if m.get("role") != "queued"]
+    queued_by_id: dict[str, dict] = {}
+    for m in queued_msgs:
+        qid = _queued_row_id(m)
+        if qid is not None:
+            queued_by_id[qid] = m
+    reordered_msgs = [queued_by_id[qid] for qid in order if qid in queued_by_id]
+    remaining_msgs = [m for m in queued_msgs if m not in reordered_msgs]
+    messages[:] = other_msgs + reordered_msgs + remaining_msgs
 
 
 def _edit_queued_by_id(messages: list[dict], queue_id: str, content: str) -> bool:
@@ -218,12 +265,37 @@ SPEC_HOOKS_NOTICE_KIND = "spec_hooks"
 
 #: ``meta.spec_hooks_notice`` of the one :data:`SPEC_HOOKS_NOTICE_KIND` row that
 #: says nothing runs the agent spec's hooks on this backend. The dashboard offers
-#: a Dismiss link on this row alone and hides it by this value, so dismissing it
-#: hides no other notice of the kind (``website/src/pages/chat/SpecHooksNotice.tsx``).
+#: a Dismiss link on this row and hides it by this value, so its dismiss hides no
+#: other notice of the kind (``website/src/pages/chat/SpecHooksNotice.tsx``).
 #: A row that names a ``preToolUse`` hook does not carry it, because such a hook
 #: is there to refuse calls. It changes only what the dashboard draws: which
 #: hooks run is decided elsewhere.
 SPEC_HOOKS_RUN_NOWHERE_NOTICE = "run_nowhere"
+
+#: ``meta.spec_hooks_notice`` of the row that says a folder's own
+#: ``.kiro/hooks/*.json`` files do not run. It rides with
+#: ``meta.project_hook_files_mark``, a hash of the folder and the files' names,
+#: and the dashboard's Dismiss hides every row with that mark: the notice shows
+#: again in another folder or once a file is added, removed or renamed. Names
+#: only, so a file whose content changes stays hidden. It changes only what the
+#: dashboard draws (``website/src/pages/chat/SpecHooksNotice.tsx``).
+SPEC_HOOKS_PROJECT_HOOK_FILES_NOTICE = "project_hook_files"
+
+
+def project_hook_files_notice_meta(project_dir: str, names: list[str]) -> dict[str, str]:
+    """The meta of the hook-files notice row for *project_dir*'s hook file *names*.
+
+    ``project_hook_files_mark`` is also the chat's once-shown mark
+    (``turn_spec_hooks._project_hook_files_notice_is_new``), so one value says both
+    "this chat showed it" and "the user dismissed it here".
+    """
+    mark = hashlib.sha256(json.dumps([project_dir, names]).encode()).hexdigest()[:16]
+    return {
+        "kind": SPEC_HOOKS_NOTICE_KIND,
+        "spec_hooks_notice": SPEC_HOOKS_PROJECT_HOOK_FILES_NOTICE,
+        "project_hook_files_mark": mark,
+    }
+
 
 #: ``meta.kind`` of the session-start notice that says Crew's tools are off in
 #: this session because a settings file Crew does not govern holds its path.
@@ -260,10 +332,15 @@ MODEL_UNAVAILABLE_KIND = "model_unavailable"
 #: produces (the agent process reported it is not signed in). Like
 #: MODEL_UNENTITLED_KIND, no recovery is queued -- a retry hits the same wall --
 #: and the frontend uses the kind to offer the fix that does end it: a deep link
-#: to the dashboard's Kiro sign-in card (Settings > Agent Harness), where the
+#: to the dashboard's Kiro sign-in card (Settings > Kiro account), where the
 #: user signs in to Kiro Crew's own identity again. The prose stays as the
 #: backend formatted it.
 AUTH_REQUIRED_KIND = "auth_required"
+
+#: Row-level kind for the same signed-out turn on the Kiro CLI harness, which
+#: runs on kiro-cli's own sign-in: the frontend shows the setup gate's two kiro-cli
+#: sign-in commands, read from the prerequisite status, instead of Crew's card.
+KIRO_CLI_SIGN_IN_KIND = "kiro_cli_sign_in"
 
 #: Row-level kind for the terminal `error` row a SPENT PLAN ALLOWANCE produces
 #: ("The monthly usage limit has been reached"). Like the two above, no
@@ -348,8 +425,15 @@ CRON_NOTIFICATION_KIND = "cron_notification"
 #: into user-authored, persisted, channel-mirrored history).
 MCP_APP_MESSAGE_KIND = "mcp_app_message"
 
+#: A wake for an MCP resource subscription
+#: (``rfc-mcp-resource-subscriptions.md`` §4.9.2), queued behind a running turn by
+#: ``session_deliver``'s ``resource`` origin. System injection like the app
+#: message above: its URI is server-written, so it is never user speech and must
+#: never be mirrored to a linked channel as the person's words.
+RESOURCE_WAKE_KIND = "resource_wake"
+
 #: A runner notice re-routed into a crew member's own next turn — today the
-#: automation arm/revision/stop refusal (``session_directive_apply``). A member
+#: automation arm/revision/stop or person-only refusal (``session_directive_apply``). A member
 #: DM draws messages only and never replays a ``notice`` row to the model, so a
 #: refused directive there would reach neither the person nor the crewmate; this
 #: kind delivers it as an ``inject`` row the crewmate's turn carries. System
@@ -394,6 +478,7 @@ _SYSTEM_INJECTION_KINDS = SUBAGENT_DELIVERY_KINDS | frozenset(
     (
         CRON_NOTIFICATION_KIND,
         MCP_APP_MESSAGE_KIND,
+        RESOURCE_WAKE_KIND,
         AUTOMATION_NOTICE_KIND,
         FALSE_TOOL_BLOCKER_REPLAY_KIND,
         *GATEWAY_PROMPT_INJECT_KINDS,
@@ -406,13 +491,31 @@ def app_inject_row(label: str) -> tuple[str, str, dict]:
 
     Both delivery paths (direct dispatch in ``handlers/mcp_apps.py`` and the
     queue drain in ``chat_runner.py``) call this, so the row cannot diverge
-    between them. ``cls`` is a plain CSS class — NEVER a JSON payload: a JSON
-    ``cls`` makes ``_prepare_messages`` replace the stored meta with the
-    cls-derived dict on the HTTP rebuild path, silently dropping
-    ``injectKind`` and with it the row's collapse/fold exemptions. The label
-    travels in ``meta`` only, and is never re-derived from the banner text.
+    between them. ``cls`` is a plain CSS class and the identity (``injectKind``,
+    the label) lives in ``meta``, which the HTTP rebuild sends for an
+    ``inject`` row merged over any ``cls`` meta. The label travels in
+    ``meta`` only, and is never re-derived from the banner text.
     """
     return "inject", "msg msg-inject", {"injectKind": "mcp_app", "appLabel": label}
+
+
+def resource_inject_row(server: str, subscription_id: str) -> tuple[str, str, dict]:
+    """The ONE builder for a resource-wake transcript row (both delivery paths).
+
+    The same shape as :func:`app_inject_row`, for the same reason: a plain CSS
+    ``cls`` and the identity in ``meta``, so an HTTP rebuild keeps ``injectKind``.
+    The chip names the server; the subscription id lets a queued wake be found
+    again to fold a later update into it.
+    """
+    return (
+        "inject",
+        "msg msg-inject",
+        {
+            "injectKind": "resource",
+            "resourceServer": server,
+            "resourceSubscription": subscription_id,
+        },
+    )
 
 
 def is_synthetic_recovery_item(item: dict) -> bool:
@@ -478,7 +581,7 @@ def is_synthetic_payload_item(item: dict) -> bool:
     if payload:
         return payload == RecoveryPayload.CONTINUATION
     kind = item.get("kind")
-    if kind == MCP_APP_MESSAGE_KIND or kind in GATEWAY_PROMPT_INJECT_KINDS:
+    if kind in (MCP_APP_MESSAGE_KIND, RESOURCE_WAKE_KIND) or kind in GATEWAY_PROMPT_INJECT_KINDS:
         return True
     return is_synthetic_recovery_item(item)
 
@@ -530,12 +633,25 @@ STEER_POSSIBLY_DELIVERED_NOTE = (
 #: message behind them would leave the person unable to talk to their session.
 COMPOSER_SEND_META = "composer_send"
 
+#: Queue-entry and row meta key: the text is not the person's (a gateway prompt),
+#: so the drain runs it with ``_text_injected`` and a picture it names stays a
+#: path. A recovery requeue carries it on, and so does the record Resume resends a
+#: failed turn from (``turn_failures._unsent_resend``); the row the drain writes
+#: keeps it for a regenerate of that row, and an edit that changes the text drops
+#: it. Like ``EXPANSIONS_OFF_META_KEY`` it only takes something away, so the
+#: durable queue keeps it across a restart, where the entry loses its kind.
+TEXT_INJECTED_META_KEY = "textInjected"
+
 #: Queue-entry meta key: this entry is an AUTOMATION steer (a work-ledger wake)
 #: that the running turn ended before taking. Its value is the row's
 #: ``meta.nudge`` (``{"cycle", "loop_id"}``). The drain writes the entry as a
 #: ``nudge`` row instead of a ``user`` row, and the entry drains alone: merged,
 #: its text would be glued onto the human's own queued words in one row.
 AUTOMATION_STEER_META = "automation_steer"
+#: The wire mark (``queue_push`` meta and the slot-detail queue view) of a queue
+#: entry carrying :data:`AUTOMATION_STEER_META`, so the client never draws its
+#: card as the person's own words.
+AUTOMATION_STEER_WIRE_KEY = "automationSteer"
 
 
 def releases_past_subagent_hold(item: dict) -> bool:
@@ -620,13 +736,17 @@ def _dequeue_next_message(slot, merge_enabled: bool) -> tuple:
     changes, so an app's queued send never folds into the user's own words, and
     where the stamped source channels change, so a turn admission refuses for one
     channel never carries another message with it, and where the channel challenge
-    mark changes (``channel_prompt``), so a typed message keeps its echo; an
-    entry that starts no run
+    mark changes (``channel_prompt``), so a typed message keeps its echo, and
+    where the expansions-off mark changes, so a typed message keeps its
+    expansions; an entry that starts no run
     pops alone.
     """
     if merge_enabled and len(slot._queue) > 1:
         # Local: a module-level import would serve the name through the chat_utils facade.
         from kiro_crew.dashboard.channel_prompt import entry_prompt_on_channel
+
+        # circular import: chat_delivery imports chat_utils, which loads this module.
+        from kiro_crew.dashboard.chat_delivery import EXPANSIONS_OFF_META_KEY
 
         to_merge: list[dict] = []
         for item in list(slot._queue):
@@ -651,6 +771,11 @@ def _dequeue_next_message(slot, merge_enabled: bool) -> tuple:
                 break
             # Words already in the linked thread skip its echo; typed words keep it.
             if to_merge and entry_prompt_on_channel(item) != entry_prompt_on_channel(to_merge[0]):
+                break
+            # A tap's label keeps its mentions as text; typed words still expand.
+            if to_merge and ((item.get("meta") or {}).get(EXPANSIONS_OFF_META_KEY) is True) != (
+                (to_merge[0].get("meta") or {}).get(EXPANSIONS_OFF_META_KEY) is True
+            ):
                 break
             to_merge.append(item)
         if len(to_merge) > 1:

@@ -11,6 +11,9 @@
  * A label/description is read from EITHER form:
  *   - a string literal          `label="Zoom Level"`
  *   - a translation call        `label={t('settings.display.language.label')}`
+ *   - a conditional pair        `label={flag ? t('variant') : t('plain')}` (a label or
+ *     hint only), read as its plain (else) key: the row's own text, which the
+ *     variant only rewords
  *
  * The `t()` form is resolved against `src/i18n/locales/en.json`, so the
  * generated registry keeps holding real English text for command-palette
@@ -121,6 +124,16 @@ export const PANEL_TAB_MAP: Record<string, PanelTarget> = {
   'DisplayPanel.tsx': 'display',
   // The Theme page's per-part Experience toggles, mounted by DisplayPanel.
   'ThemeExperienceSettings.tsx': { tab: 'display', params: { sub: 'theme' } },
+  // Scheduled mode's method choice and location, mounted by DisplayPanel's Theme page.
+  'ThemeScheduleMethodSetting.tsx': { tab: 'display', params: { sub: 'theme' } },
+  // Task Runner's switch, mounted by DisplayPanel's View page.
+  'TaskRunnerSetting.tsx': { tab: 'display', params: { sub: 'view' } },
+  // Channels' switch, mounted by DisplayPanel's View page. Drawn only while Channels
+  // is on, so a search offers it only then (`settingEntryOffered`).
+  'ChannelsSetting.tsx': { tab: 'display', params: { sub: 'view' } },
+  // The Touch screen layout choice, mounted by DisplayPanel's View page. Drawn only on a
+  // touch-first device, so a search offers it only there (`settingEntryOffered`).
+  'TouchLayoutSetting.tsx': { tab: 'display', params: { sub: 'view' } },
   'BrowserPanel.tsx': 'browser',
   // The Browser tab's sections (RFC browser-live-harness section 8), each mounted
   // by BrowserPanel: the live-view and Advanced controls, and the Preview tab's
@@ -140,13 +153,18 @@ export const PANEL_TAB_MAP: Record<string, PanelTarget> = {
   'SecurityPanelTailnet.tsx': 'security',
   'SecurityPanelTrust.tsx': 'security',
   'SecurityPanelRedaction.tsx': 'security',
+  'SecurityPanelSafetySwitches.tsx': 'security',
+  'SecurityPanelSshAgent.tsx': 'security',
   'SecurityPanelLayers.tsx': 'security',
   'SecurityPanelGovernance.tsx': 'security',
+  'SecurityPanelBodyFields.tsx': 'security',
   // The review cards for settings files edited outside the dashboard, which
   // SecurityPanel.tsx mounts as its banner. No extractable primitive; mapped so
   // the hand-written `security.config-pending` entry stays anchored to its source.
   'SecurityPanelConfigPending.tsx': 'security',
-  'ConnectionsPanel.tsx': 'connections',
+  'OAuthAppPanel.tsx': 'connections',
+  // The MCP sign-ins switch SettingsPage mounts under the Connections page.
+  'McpSignInsSection.tsx': 'connections',
   'SecretsPanel.tsx': 'secrets',
   'NotificationsPanel.tsx': 'notifications',
   'ShortcutsPanel.tsx': 'shortcuts',
@@ -168,6 +186,8 @@ export const PANEL_TAB_MAP: Record<string, PanelTarget> = {
   'SlackCodePanel.tsx': { tab: 'channels', params: { channel: 'slack' }, labelSuffix: 'Slack' },
   // The code-channel defaults card SlackCodePanel lazy-loads behind its switch.
   'SlackCodeChannelDefaults.tsx': { tab: 'channels', params: { channel: 'slack' }, labelSuffix: 'Slack' },
+  // The Share Slack access section SlackPanel mounts (slack.shared_access).
+  'SlackSharedAccess.tsx': { tab: 'channels', params: { channel: 'slack' }, labelSuffix: 'Slack' },
   'WebexPanel.tsx': { tab: 'channels', params: { channel: 'webex' }, labelSuffix: 'Webex' },
   // Standalone per-channel panels, mounted by ChannelsPanel behind their
   // channel= key exactly like WebexPanel.
@@ -193,6 +213,9 @@ export const PANEL_TAB_MAP: Record<string, PanelTarget> = {
   'WeComPanel.tsx': { tab: 'channels', params: { channel: 'wecom' }, labelSuffix: 'WeCom' },
   'FeishuPanel.tsx': { tab: 'channels', params: { channel: 'feishu' }, labelSuffix: 'Feishu' },
   'DeveloperPanel.tsx': 'developer',
+  // Settings > Advanced: its rows are drawn from the gateway's config schema
+  // (components/allSettings), so only the page's manual entry is indexed.
+  'AdvancedPanel.tsx': 'advanced',
   // The Feature Previews cards DeveloperPanel mounts on its Feature Previews
   // page. Indexed on purpose: a control visible on a Settings pane that
   // search cannot find is the coverage gap settingsCoverage.test.ts exists to
@@ -204,9 +227,16 @@ export const PANEL_TAB_MAP: Record<string, PanelTarget> = {
   // group (`dashboard.crewmate_threads`). Same tab, so a SettingRef to that
   // key deep-links to the row.
   'ReplyThreadsRow.tsx': DEVELOPER_PREVIEWS,
+  // The per-harness switches under ACP runtime sharing, mounted inside that
+  // preview's row while it is on. Their labels come from a table, so the
+  // extractor skips them as dynamic; the parent preview row is the search hit.
+  'ChatRuntimeSharingHarnessRows.tsx': DEVELOPER_PREVIEWS,
   // The default agent's opt-in MCP sets, mounted below the preview groups.
   'DefaultMcpGrantsSection.tsx': DEVELOPER_PREVIEWS,
-  // The Decisions (Jev) card, which FeaturePreviewsSection mounts. Its own file
+  // The Session control row DeveloperPanel mounts after Agent MCP servers,
+  // so a SettingRef to `agent.session_control` deep-links to it.
+  'SessionControlSection.tsx': DEVELOPER_PREVIEWS,
+  // The Decision models card, which FeaturePreviewsSection mounts. Its own file
   // because it is a list and a detail rather than one row, and mapped here for the
   // reason the section above is: a control on a Settings pane that search cannot
   // find is the coverage gap this map exists to close.
@@ -223,6 +253,9 @@ export const PANEL_TAB_MAP: Record<string, PanelTarget> = {
   // control added to it belongs to the same deep link, and leaving it unmapped
   // would mean the extractor never looks at the file at all.
   'DecisionsPointPanel.tsx': DEVELOPER_PREVIEWS,
+  // The hosted provider's API key, drawn inside that provider's entry of the
+  // decision model picker. Governed like the card it belongs to.
+  'DecisionsHostedKeyField.tsx': DEVELOPER_PREVIEWS,
   'AboutPanel.tsx': 'about',
   // AboutPanel.tsx's owners (the in-app update step-up and request card; a gateway
   // install's Updates card body; the desktop app's Restart gateway row; the two
@@ -232,29 +265,43 @@ export const PANEL_TAB_MAP: Record<string, PanelTarget> = {
   'AboutPanelGatewayUpdate.tsx': 'about',
   'AboutPanelUpdateSwitches.tsx': 'about',
   'AboutPanelUpcomingUpdate.tsx': 'about',
+  // The release notes section at the foot of About: its anchor backs the
+  // manual about.release-notes entry.
+  'ReleasesPanel.tsx': 'about',
   'DesktopGatewayRestartRow.tsx': 'about',
   'SttSettings.tsx': 'voice',
+  'SttPointerHoldSettings.tsx': 'voice',
   // The `instances` tab mounts RemoteCrewPanel (SettingsPage.tsx), which also
   // renders InstancesPanel.tsx's AddInstanceForm — both files map to the same
   // tab so a primitive added to either lands on the right deep link.
   'RemoteCrewPanel.tsx': 'instances',
-  // RemoteCrewPanel.tsx's component owners (the setup tab's cards, one crew row,
-  // the not-active-yet banner).
+  // RemoteCrewPanel.tsx's component owners (one crew row, the Setting up row and
+  // launch cards, the setup form's two cards, the page sections and the Add
+  // Crew modal, the not-active-yet banner).
   'RemoteCrewPanelLaunch.tsx': 'instances',
   'RemoteCrewPanelCrewRow.tsx': 'instances',
+  'RemoteCrewPanelSetupCards.tsx': 'instances',
+  'RemoteCrewPanelCustomType.tsx': 'instances',
+  'RemoteCrewPanelSections.tsx': 'instances',
+  'RemoteCrewPanelResources.tsx': 'instances',
   'RemoteCrewPanelRestartBanner.tsx': 'instances',
+  // Mounted below RemoteCrewPanel (SettingsPage.tsx); its on/off state is the
+  // manual instances.remote-control entry.
+  'RemoteControlCard.tsx': 'instances',
   // Mounted from outside pages/settings, so each is also a root in panelRoots:
   // ImportPanel mounts PortabilityTab, FeaturePreviewsSection the gateway-wide
   // automatic-cards switch.
   'PortabilityTab.tsx': 'imports',
   'AutomaticCardSetting.tsx': DEVELOPER_PREVIEWS,
-  // The built-in KAS engine card, which FeaturePreviewsSection mounts from
-  // pages/developer: its `agent.kas_bundle` switch is a Developer-tab row.
-  'KasBundleCard.tsx': DEVELOPER_PREVIEWS,
-  // The Kiro sign-in card, which AgentBackendTab mounts from pages/developer.
+  // The KAS engine choice, which the Agent tab's KAS row mounts from
+  // pages/developer beside OrchestratorMemoryToggle: its `agent.kas_bundle`
+  // choice is an Agent-tab row.
+  'KasBundleCard.tsx': 'agent',
+  // The Kiro sign-in card, which the Kiro account tab mounts from pages/developer.
   // It has no extractable primitive; mapped so its hand-written search entry
-  // (`agent.kiro-sign-in` in settingsManual.ts) stays anchored to its source.
-  'KiroSignInCard.tsx': 'agent',
+  // (`kiro-account.kiro-sign-in` in settingsManual.ts) stays anchored to its source.
+  'KiroSignInCard.tsx': 'kiro-account',
+  'OrchestratorMemoryToggle.tsx': 'agent',
   // The conductor remote-dispatch card FeaturePreviewsSection mounts: its
   // `work_ledger.remote_dispatch` switch is a Developer-tab row.
   'RemoteDispatchCard.tsx': DEVELOPER_PREVIEWS,
@@ -274,6 +321,8 @@ export const PANEL_TAB_MAP: Record<string, PanelTarget> = {
   'DefaultSessionFolderSetting.tsx': { tab: 'chat', params: { sub: 'sessions' } },
   // The per-creator session limit ChatPanel's Sessions page mounts.
   'SessionsPerCreatorSetting.tsx': { tab: 'chat', params: { sub: 'sessions' } },
+  // The all-bots Sessions list switch ChatPanel's Sessions page mounts.
+  'ShowAllBotsSessionsRow.tsx': { tab: 'chat', params: { sub: 'sessions' } },
   // The per-app session mutes NotificationsPanel's Sources page mounts. Each row
   // is labelled with the app's own name, a dynamic label the extractor skips;
   // mapped so a static control added to it lands on the Sources deep link.
@@ -359,12 +408,7 @@ function extractStringProp(source: string, propName: string): string | undefined
     const m = re.exec(source)
     if (m) return m[1]
   }
-  // `i18nT('key')` / `t("key")` — either helper, optional inner whitespace.
-  const tCall = new RegExp(
-    `${propName}=\\{\\s*(?:i18nT|t)\\(\\s*['"]([^'"]+)['"]\\s*\\)\\s*\\}`,
-    'g',
-  )
-  const tMatch = tCall.exec(source)
+  const tMatch = translationKeyMatch(source, propName)
   // `{{productName}}` is resolved to its stock default here, mirroring what
   // i18next's `defaultVariables` renders at runtime. The registry is a SEARCH
   // corpus: leaving the raw placeholder in would make a user's query for the
@@ -372,19 +416,33 @@ function extractStringProp(source: string, propName: string): string | undefined
   // duplicates DEFAULT_PRODUCT_NAME in `src/i18n/index.ts`: importing that
   // module here would drag i18next and every catalog into a build-time
   // script for one constant.
-  if (tMatch) return getEnCatalog()[tMatch[1]]?.replaceAll('{{productName}}', 'Kiro Crew')
+  if (tMatch) return withStockProductName(getEnCatalog()[tMatch])
   return undefined
+}
+
+/** Props whose conditional pair is read as its plain key. Not `description`: on-row
+ *  copy that varies says something different per branch, so it stays skipped. */
+const CONDITIONAL_PAIR_PROPS = new Set(['label', 'hint'])
+
+/** A translation call's key, `p={i18nT('key')}` / `p={t("key")}` (either helper,
+ *  optional inner whitespace), or the plain key of `p={flag ? i18nT('a') : i18nT('key')}`. */
+function translationKeyMatch(source: string, propName: string): string | undefined {
+  const call = `(?:i18nT|t)\\(\\s*['"]([^'"]+)['"]\\s*\\)`
+  const plain = new RegExp(`${propName}=\\{\\s*${call}\\s*\\}`).exec(source)?.[1]
+  if (plain || !CONDITIONAL_PAIR_PROPS.has(propName)) return plain
+  return new RegExp(`${propName}=\\{\\s*[\\w.]+\\s*\\?\\s*${call}\\s*:\\s*${call}\\s*\\}`).exec(source)?.[2]
+}
+
+/** A catalog string with `{{productName}}` resolved to its stock default, for the reason above. */
+function withStockProductName(text: string | undefined): string | undefined {
+  return text?.replaceAll('{{productName}}', 'Kiro Crew')
 }
 
 /** Return the catalog key when a JSX prop is a supported translation call. */
 function extractTranslationKeyProp(source: string, propName: string): string | undefined {
-  const tCall = new RegExp(
-    `${propName}=\\{\\s*(?:i18nT|t)\\(\\s*['"]([^'"]+)['"]\\s*\\)\\s*\\}`,
-    'g',
-  )
-  const match = tCall.exec(source)
-  if (!match) return undefined
-  return getEnCatalog()[match[1]] === undefined ? undefined : match[1]
+  const key = translationKeyMatch(source, propName)
+  if (!key) return undefined
+  return getEnCatalog()[key] === undefined ? undefined : key
 }
 
 /**
@@ -533,7 +591,10 @@ export function panelRoots(srcDir: string): ExtractRoot[] {
     { dir: path.join(srcDir, 'pages', 'overview'), file: 'PortabilityTab.tsx' },
     { dir: path.join(srcDir, 'pages', 'developer'), file: 'KasBundleCard.tsx' },
     { dir: path.join(srcDir, 'pages', 'developer'), file: 'KiroSignInCard.tsx' },
+    { dir: path.join(srcDir, 'pages', 'developer'), file: 'OrchestratorMemoryToggle.tsx' },
     { dir: path.join(srcDir, 'pages', 'chat', 'command-center'), file: 'AutomaticCardSetting.tsx' },
+    // A Connections card's OAuth app part, opened in place on Settings → Connections.
+    { dir: path.join(srcDir, 'pages', 'connections'), file: 'OAuthAppPanel.tsx' },
   ]
 }
 
@@ -622,8 +683,8 @@ export function mergeManualEntries(generated: SettingEntry[], manual: ManualSett
     const { descriptionKey, ...rest } = m
     resolved.push({
       ...rest,
-      label: cat[m.labelKey],
-      ...(descriptionKey ? { description: cat[descriptionKey] } : {}),
+      label: withStockProductName(cat[m.labelKey]) as string,
+      ...(descriptionKey ? { description: withStockProductName(cat[descriptionKey]) } : {}),
     })
   }
   const byId = new Map(resolved.map(m => [m.id, m]))

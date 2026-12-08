@@ -25,6 +25,8 @@ const untrustApp = vi.fn()
 vi.mock('../api/client', () => ({
   api: {
     getApp: (...a: unknown[]) => getApp(...a),
+    // The browsing sites card reads its own list; an empty one draws nothing.
+    getAppBrowserSites: () => Promise.resolve({ sites: [], active: [] }),
     listRegistry: (...a: unknown[]) => listRegistry(...a),
     system: (...a: unknown[]) => system(...a),
     installFromRegistryStream: (...a: unknown[]) => installFromRegistryStream(...a),
@@ -81,7 +83,8 @@ describe('AppDetailPage — auto-action deep links', () => {
   it('starts the install when navigated in-app with autoAction state', async () => {
     renderDetail({ state: { autoAction: 'install' } })
     await waitFor(() => expect(installFromRegistryStream).toHaveBeenCalledWith(
-      'secretary', expect.any(Function), expect.anything(),
+      // No trust card preceded this install, so it names no agent tool to approve.
+      'secretary', expect.any(Function), expect.anything(), undefined,
     ))
   })
 
@@ -252,6 +255,9 @@ describe('AppDetailPage — auto-action deep links', () => {
       expect(screen.queryByText(/trusted for its local source only/)).not.toBeInTheDocument()
       // Refused before the clone: no empty install log beside the banner.
       expect(screen.queryByText('Install failed')).not.toBeInTheDocument()
+      // The plain Update would rerun the refused update, so it is not shown while
+      // the notice is up: the notice's button is the only Update on screen.
+      expect(screen.queryByRole('button', { name: 'Update' })).not.toBeInTheDocument()
       fireEvent.click(await screen.findByRole('button', { name: /Trust the repository and update/ }))
 
       // The dialog names the repository the refusal carried and says the folder

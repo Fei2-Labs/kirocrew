@@ -143,7 +143,8 @@ def _find_python_via_launcher(version: str) -> str | None:
 
 
 #: The interpreter floor, ``requires-python`` in ``pyproject.toml`` (pinned by
-#: ``test_pod``). A worktree venv on any newer minor is as valid as one on this.
+#: ``test_pod_provision.py::test_min_python_is_pyproject_requires_python``). A worktree
+#: venv on any newer minor is as valid as one on this.
 MIN_PYTHON = (3, 12)
 
 #: Minor versions asked for by name (``python3.N``), after the gateway's own.
@@ -616,6 +617,67 @@ def has_dist(checkout: Path) -> bool:
     return built[0] == want
 
 
+def _website_dirty(checkout: Path) -> bool:
+    """Whether ``website/`` has uncommitted or untracked changes in *checkout*.
+
+    False when git cannot answer (no trusted git, not a checkout): the caller
+    then has nothing to compare and keeps what is there. True, without running
+    git status, when the checkout names a ``filter.<name>.clean`` driver that
+    status would execute: the rebuild direction, as
+    ``frontend._write_build_source_fingerprint`` takes for the same probe."""
+    from kiro_crew.platform.update_governance import repo_exec_driver_reason
+
+    git = _git_exe()
+    if not git:
+        return False
+    if repo_exec_driver_reason(str(checkout), git=git):
+        return True
+    try:
+        out = subprocess.run(  # nosec B603 - trusted absolute git, argv list, no shell
+            [
+                git,
+                "-C",
+                str(checkout),
+                "status",
+                "--porcelain",
+                # A repo-local status.showUntrackedFiles=no would hide a new file.
+                "--untracked-files=normal",
+                "--",
+                "website",
+            ],
+            capture_output=True,
+            timeout=10,
+            env=hardened_git_env(),
+            **UTF8_TEXT,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return out.returncode == 0 and bool(out.stdout.strip())
+
+
+def _dist_serves_current_source(checkout: Path) -> bool:
+    """Whether provision may keep the staged dist instead of rebuilding it.
+
+    Stricter than :func:`has_dist`, which reports a dist it cannot verify as
+    built so the Fleet view never hides one. Provision is the explicit request
+    to bring the bundle up to date, so it also rebuilds when the dist cannot
+    carry the source a pod would run: ``website/`` has uncommitted edits (the
+    stamp names HEAD, not the working tree), or the dist's ``build-id.json``
+    carries no tree id because Vite built it from a dirty tree. With no
+    resolvable ``HEAD:website`` (no trusted git, not a checkout) there is
+    nothing to compare, so it keeps the dist, as ``has_dist`` does."""
+    from kiro_crew.dashboard.stale_bundle_guard import read_dist_tree
+
+    if not has_dist(checkout):
+        return False
+    if _resolve_oid(checkout, "website") is None:
+        return True
+    if _website_dirty(checkout):
+        return False
+    dist = dist_dir(checkout)
+    return not ((dist / "build-id.json").is_file() and read_dist_tree(dist) is None)
+
+
 def _pump(stream, tail: "collections.deque[str] | None") -> None:
     """Relay one of a step's streams to our stderr, optionally keeping its tail.
 
@@ -800,8 +862,8 @@ def _find_uv() -> str | None:
 
     Resolution is :func:`kiro_crew.env.resolve_uv` — ``uv`` is a declared
     dependency shipped as a wheel, located through ``uv.find_uv_bin()`` and then
-    ``PATH`` — the same ladder the pptx-maker engine uses. ``None`` is a
-    reportable condition (the pip path runs), never an exception.
+    ``PATH`` — the same ladder the backend SDK's ``uv_executable`` answers. ``None``
+    is a reportable condition (the pip path runs), never an exception.
     """
     if not env_flag_enabled(USE_UV_ENV):
         return None
@@ -1059,7 +1121,7 @@ def build_dist(checkout: Path) -> bool:
     """Build the worktree's SPA dist (the slow step): ``npm run build`` in
     ``website/`` (→ ``website/dist``), then stage it into the served
     ``src/kiro_crew/static/dist``. Returns True if the dist exists afterward."""
-    if has_dist(checkout):
+    if _dist_serves_current_source(checkout):
         return True
     website = checkout / "website"
     if not website.is_dir():
@@ -1088,7 +1150,7 @@ def build_dist(checkout: Path) -> bool:
     dst.parent.mkdir(parents=True, exist_ok=True)
     # A LINK is checked before is_dir()/is_file() so a DANGLING one is still
     # replaced -- and via is_link_or_junction because this very path is
-    # published as a link by `frontend._ensure_tree_dist`, through
+    # published as a link by `frontend.ensure_dev_dist_symlink`, through
     # `platform_compat.symlink_or_junction`, which falls back to a directory
     # JUNCTION on Windows (a directory symlink there needs
     # SeCreateSymbolicLinkPrivilege). A dangling junction answers False to

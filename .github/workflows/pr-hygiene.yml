@@ -43,8 +43,9 @@ jobs:
           fetch-depth: 2
           persist-credentials: false
 
-      # First, because the commit count reads history and the Proof line and
-      # Sibling sweep steps read the base tip's tree.
+      # First, because the commit count reads history, the reader-list and
+      # app-repo steps read the merge-base, and the Proof line and Sibling
+      # sweep steps read the base tip's tree.
       - name: Resolve diff base (merge-base)
         id: diffbase
         env:
@@ -84,6 +85,13 @@ jobs:
       # rebuild, a formatting sweep) can stay separable from the change it
       # accompanies instead of being squashed into it. Anything beyond that
       # is review-round noise and must be squashed before pushing.
+      #
+      # Narrow exemption: an upstream-sync pull request is merge-not-rebase by
+      # design. When the diff-base probe names an upstream sync point, this
+      # step does not count its commits at all; counting them would make the
+      # upstream history and the sync merge itself a permanent blocker. The
+      # exemption applies only while steps.diffbase.outputs.upstream_sha is
+      # nonempty; every ordinary pull request is still held to two commits.
       - name: Enforce commit count
         env:
           # base.sha (not the merge-base): rev-list is a commit-range query, so
@@ -96,8 +104,15 @@ jobs:
           # the contributor to rebase onto a branch they are not targeting.
           BASE_REF: ${{ github.event.pull_request.base.ref }}
           MAX_COMMITS: "2"
+          UPSTREAM_SYNC_SHA: ${{ steps.diffbase.outputs.upstream_sha }}
         run: |
           err() { printf '::%s::%s\n' error "$*"; }
+          # Documented narrow exemption: merge-not-rebase upstream syncs are
+          # exempt only when the base-owned probe emitted a sync point.
+          if [ -n "$UPSTREAM_SYNC_SHA" ]; then
+            echo "Upstream-sync pull request (sync base $UPSTREAM_SYNC_SHA); commit count not applicable."
+            exit 0
+          fi
           COMMIT_COUNT=$(git rev-list --count "$BASE".."$HEAD")
           if [ "$COMMIT_COUNT" -lt 1 ] || [ "$COMMIT_COUNT" -gt "$MAX_COMMITS" ]; then
             err "PR must contain 1 or $MAX_COMMITS commits (has $COMMIT_COUNT). Rebase, do not merge:"
@@ -242,22 +257,20 @@ jobs:
       # an `App repo:` line (format and exemptions: the script). Pins are
       # read at the merge base, the base tip and the head: the head so a PR
       # cannot drop its own pin to pass, the base tip so a branch cut before
-      # a pin landed is still held to it. The script is read from the base
-      # ref so a branch cannot weaken its own check; the checkout copy runs
-      # only while the base tip has no such file.
-      #
-      # A sync pull request is judged only on the fork's delta on top of
-      # upstream: when the diff-base step names an upstream sync point, the
-      # name-status diff is generated from it instead of the merge base, and
-      # UPSTREAM_SYNC_SHA tells the script so its pin-row and drift logic
-      # follows the same reference (the script's SYNC section). Ordinary
-      # pull requests leave the output empty and nothing here changes.
+      # a pin landed is still held to it. A PR that adds or changes a pin row
+      # also names the core commit its app-repo port started from as a
+      # `Wheel-copy base:` line, and the app's wheel copy at the base tip must
+      # equal it. That tip is the one at this PR event: a later main push does
+      # not re-run the step, so a pin PR's approver edits the body (or pushes)
+      # right before approving. The script is read from the base ref so a
+      # branch cannot weaken its own check; the checkout copy runs only while
+      # the base tip has no such file.
       - name: Require an app-repo commit for an adopted app's wheel copy
         env:
           MERGE_BASE: ${{ steps.diffbase.outputs.sha }}
-          UPSTREAM_SYNC_SHA: ${{ steps.diffbase.outputs.upstream_sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           BASE_TIP: ${{ github.event.pull_request.base.sha }}
+          UPSTREAM_SYNC_SHA: ${{ steps.diffbase.outputs.upstream_sha }}
           PR_BODY: ${{ github.event.pull_request.body }}
         run: |
           script="$(mktemp)"

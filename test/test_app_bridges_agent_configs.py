@@ -53,12 +53,8 @@ class TestBuiltinAgentNamesAreNamespaced:
                     f"collide with any other install claiming that global name"
                 )
                 checked += 1
-        if checked == 0:
-            # No shipped builtin declares an agent yet, so there is nothing to
-            # check — but a guard that passes on an empty sample is worthless, so
-            # say so out loud rather than pass silently. The first agent-declaring
-            # builtin turns this on.
-            pytest.skip("no builtin declares agents yet — guard is vacuous")
+        # A guard that passes on an empty sample is worthless.
+        assert checked, "no shipped builtin declares an agent -- the guard is vacuous"
 
 
 class TestUserAgentEditsSurviveRefresh:
@@ -184,10 +180,7 @@ class TestUserAgentEditsSurviveRefresh:
         }
         root = _REPO_ROOT / "src/kiro_crew/apps/builtins"
         templates = sorted(root.glob("*/agents/*.json"))
-        if not templates:
-            # Same reasoning as the namespacing guard above: nothing ships an
-            # agent template yet, and a silent pass would hide that.
-            pytest.skip("no builtin ships an agent template yet")
+        assert templates, "no builtin ships an agent template -- the guard is vacuous"
         for tpl in templates:
             keys = set(json.loads(tpl.read_text(encoding="utf-8")))
             undecided = keys - _FRAMEWORK_OWNED_AGENT_KEYS - preferences
@@ -223,6 +216,7 @@ class TestBuiltinDeclaredResourcesActuallyRegister:
         # into a valid builtin's persisted manifest.
         declared.discard("config_keys_error")
         declared.discard("credential_masks_errors")
+        declared.discard("agent_readonly_dirs_errors")
 
         manifest = AppManifest.from_dict(
             {
@@ -243,6 +237,7 @@ class TestBuiltinDeclaredResourcesActuallyRegister:
                 "mcpServers": {"m": {"command": "c"}},
                 "config_keys": ["probe-owned"],
                 "credentialMasks": ["secrets.json"],
+                "agentReadOnlyDirs": ["notes"],
                 "platform": {"requiresDesktopApp": True},
                 "permissions": {"storage": True},
                 "ui": {"entry": "ui/dist/index.js"},
@@ -297,8 +292,8 @@ class TestBuiltinDeclaredResourcesActuallyRegister:
         register_builtin_apps()
         packaged = _get_builtins_dir()
         # Driven from the packaged DIRS, keyed by each manifest's own name. The
-        # registry keys by app name (`auto-research`) while the package dir uses
-        # underscores (`auto_research`), so reading names off `iterdir()`
+        # registry keys by app name (`dev-fleet`) while the package dir uses
+        # underscores (`dev_fleet`), so reading names off `iterdir()`
         # conflated the two: the assertion only held for a builtin needing no
         # normalising, and which one came first was filesystem order.
         checked = []
@@ -401,6 +396,91 @@ class TestNeutralizeEntryShape:
         )
         missing = [k for k, v in out["mcpServers"].items() if not v.get("command")]
         assert missing == [], f"entries without command: {missing}"
+
+
+class TestAGrantResolvesWhatTheDefaultAgentMounts:
+    """A built-in app's grant takes its launch spec from the servers the default agent mounts.
+
+    The rebuild merges the MCP page's store, registry installs and edition servers
+    over the global ``mcp.json`` into the default agent's spec, the store winning a
+    tie. A copied server that is muted (turned off, or a ``secret://`` reference
+    nothing resolves) is withheld, and so is another app's own server.
+    """
+
+    def test_a_grant_takes_the_mounted_spec_and_withholds_a_muted_one(self, tmp_path, monkeypatch):
+        from kiro_crew import agent as agent_mod
+        from kiro_crew.apps import bridges
+        from kiro_crew.mcp_provenance import DERIVED_KEY, WITHHELD_KEY
+
+        spec = tmp_path / "kirocrew.json"
+        mounted = {
+            "store-srv": {"command": "store-cmd", DERIVED_KEY: {"from": "kirocrew"}},
+            "both-srv": {"command": "store-cmd"},
+            "off-srv": {"command": "off-cmd", "disabled": True},
+            "vault-srv": {"command": "vault-cmd", "disabled": True, WITHHELD_KEY: True},
+            "other-app:srv": {"command": "other-cmd"},
+        }
+        spec.write_text(json.dumps({"mcpServers": mounted}), encoding="utf-8")
+        monkeypatch.setattr(bridges, "_mcp_json_path", lambda: spec)
+        monkeypatch.setattr(agent_mod, "_app_owned_mcp_keys", lambda: {"other-app:srv": True})
+        monkeypatch.setattr(
+            bridges,
+            "_global_mcp_specs",
+            lambda: {
+                "both-srv": {"command": "global-cmd"},
+                "off-srv": {"command": "off-cmd"},
+                "global-srv": {"command": "global-cmd"},
+                "global-off-srv": {"command": "global-cmd", "disabled": True},
+            },
+        )
+        names = [*mounted, "global-srv", "global-off-srv"]
+        out = bridges._apply_agent_mcp_policy(
+            {"name": "a", "tools": [], "mcpServers": {}},
+            "a",
+            {"agents": {"a": {"servers": {name: {} for name in names}}}},
+            builtin=True,
+        )
+        assert out["mcpServers"] == {
+            "store-srv": {"command": "store-cmd"},
+            "both-srv": {"command": "store-cmd"},
+            "global-srv": {"command": "global-cmd"},
+        }
+        assert out["tools"] == ["@store-srv", "@both-srv", "@global-srv"]
+
+    def test_a_user_installed_app_grant_never_reaches_a_mounted_only_server(
+        self, app_env, tmp_path, monkeypatch
+    ):
+        """A user-installed app writes its own grant file, so its grant keeps main's
+        sources, even under a shipped built-in's name; once the built-in holds the
+        install, the same grant copies the server, which shows the grant was read."""
+        from kiro_crew import agent as agent_mod
+        from kiro_crew.apps import bridges, execution
+        from kiro_crew.apps.manager import InstalledApp, _write_installed, app_dir
+
+        mounted = {"mcpServers": {"store-srv": {"command": "store-cmd"}}}
+        (tmp_path / "mcp.json").write_text(json.dumps(mounted), encoding="utf-8")
+        monkeypatch.setattr(bridges, "_global_mcp_specs", lambda: {})
+        monkeypatch.setattr(agent_mod, "_app_owned_mcp_keys", lambda: {})
+        src = _make_app_source(tmp_path, name="grant-app")
+        monkeypatch.setattr(execution, "_builtin_manifest_sources", lambda: (src.parent.resolve(),))
+        manifest = AppManifest.from_dict(json.loads((src / APP_MANIFEST_FILENAME).read_text()))
+        grant = {"agents": {"my-agent": {"servers": {"store-srv": {}}}}}
+        policy = app_dir("grant-app") / "data" / bridges.AGENT_MCP_POLICY_FILE
+        policy.parent.mkdir(parents=True)
+        policy.write_text(json.dumps(grant), encoding="utf-8")
+        written = app_env["kiro_agents"] / "grant-app--my-agent.json"
+
+        _write_installed("grant-app", InstalledApp(name="grant-app", source=str(src)))
+        bridges._register_agents("grant-app", manifest, src)
+        user_installed = json.loads(written.read_text())
+        assert "store-srv" not in user_installed.get("mcpServers", {})
+        assert "@store-srv" not in user_installed.get("tools", [])
+
+        _write_installed("grant-app", InstalledApp(name="grant-app", source="builtin"))
+        bridges._register_agents("grant-app", manifest, src)
+        assert json.loads(written.read_text())["mcpServers"]["store-srv"] == {
+            "command": "store-cmd"
+        }
 
 
 class TestDeclaredMcpToolsAreEnforced:
@@ -671,6 +751,18 @@ class TestAppPromptPathIsContained:
         merged, _ = self._call(tmp_path, f"file://{prompt}")
         assert merged["prompt"] == f"file://{prompt.resolve()}"
 
+    def test_a_file_uri_spelled_path_inside_the_app_root_is_kept(self, tmp_path, monkeypatch):
+        """``file:///C:/...``, what ``Path.as_uri()`` writes on Windows, is an absolute path."""
+        from kiro_crew.apps import bridges, manager
+
+        monkeypatch.setattr(manager, "app_data_dir", lambda n: tmp_path / "data")
+        monkeypatch.setattr(bridges, "app_data_dir", lambda n: tmp_path / "data")
+        (tmp_path / "app").mkdir(exist_ok=True)
+        prompt = tmp_path / "app" / "persona.md"
+        prompt.write_text("you are")
+        merged, _ = self._call(tmp_path, "file:///" + prompt.as_posix().lstrip("/"))
+        assert merged["prompt"] == f"file://{prompt.resolve()}"
+
     def test_a_symlink_escaping_the_app_is_refused(self, tmp_path, monkeypatch):
         from kiro_crew.apps import bridges, manager
 
@@ -689,6 +781,45 @@ class TestAppPromptPathIsContained:
         merged, _ = self._call(tmp_path, f"file://{link}")
         # resolve() follows the link out of the app root, so containment fails.
         assert "prompt" not in merged
+
+
+class TestBootReconcileRefreshesTheToolExclusion:
+    """``managedToolPolicy.exclude`` is computed at materialization, so a managed
+    tool a later upgrade adds is covered only once materialization runs again.
+    Gateway boot is the path that guarantees it: pin that the boot reconcile
+    re-derives the exclusion."""
+
+    def test_a_tool_added_to_a_managed_server_is_excluded_after_boot(
+        self, tmp_path, app_env, monkeypatch
+    ) -> None:
+        import kiro_crew.mcp_discovery_managed as managed
+        from kiro_crew.apps import bridges as bridges_mod
+        from kiro_crew.apps.manager import enable_app
+
+        src = _make_app_source(
+            tmp_path, name="scoped-app", permissions={"cron": True, "mcpTools": ["cron_add"]}
+        )
+        install_app(src)
+        enable_app("scoped-app")
+        register_app("scoped-app")
+        agent_file = app_env["kiro_agents"] / "scoped-app--my-agent.json"
+        before = json.loads(agent_file.read_text())["managedToolPolicy"]["exclude"]
+        assert "brand_new_tool" not in before
+
+        real = managed.managed_tool_names_for_policy
+
+        def upgraded(name):
+            tools = real(name)
+            if name == "kirocrew-core" and tools is not None:
+                return [*tools, "brand_new_tool"]
+            return tools
+
+        monkeypatch.setattr(managed, "managed_tool_names_for_policy", upgraded)
+        bridges_mod.reconcile_enabled_app_resources("scoped-app")
+
+        after = json.loads(agent_file.read_text())["managedToolPolicy"]["exclude"]
+        assert "brand_new_tool" in after, "boot must re-derive the exclusion"
+        assert "cron_add" not in after
 
 
 class TestRegisterPrunesUpgradedAwayResources:
@@ -724,12 +855,12 @@ class TestRegisterPrunesUpgradedAwayResources:
         register_app("test-app")
         assert ghost_link.exists(), "register_app must not prune on the event loop"
 
-        # The off-loop boot reconcile is the one path that prunes. Ensure the app
-        # is enabled so reconcile processes it (it skips disabled apps).
+        # The off-loop boot reconcile is the one path that prunes. The gateway boot
+        # runs it per ENABLED, admitted app, so the app is enabled first.
         from kiro_crew.apps.manager import enable_app
 
         enable_app("test-app")
-        bridges_mod.reconcile_enabled_app_resources()
+        bridges_mod.reconcile_enabled_app_resources("test-app")
 
         assert not ghost_link.exists(), "a removed agent must be pruned by reconcile"
         after = _json.loads(bridges_mod._mcp_json_path().read_text(encoding="utf-8"))
@@ -877,25 +1008,6 @@ class TestShippedAgentTemplatesAreRenderedByTheGateway:
     so a provisioned copy could substitute its own binary for kiro-cli to run.
     """
 
-    def test_placeholders_resolve_to_gateway_computed_values(self, tmp_path, app_env):
-        from kiro_crew.apps.agent_template_values import HOST_PLACEHOLDERS
-        from kiro_crew.apps.bridges import _placeholder_values
-
-        values = _placeholder_values("pptx-maker")
-        # The host set every app gets, plus what the registering built-in adds.
-        assert set(values) == set(HOST_PLACEHOLDERS) | {
-            "{ENGINE_ROOT}",
-            "{ENGINE_MCP_DIR}",
-            "{APP_PROMPTS}",
-            "{TOOLS_PATH}",
-        }
-        # Under the data home this fixture set, i.e. derived here rather than read.
-        assert str(app_env["home"]) in values["{ENGINE_ROOT}"]
-        # `{TOOLS_PATH}` becomes the MCP server's PATH, and an empty element there
-        # means the CWD on POSIX — tool resolution would depend on where kiro-cli
-        # happened to start the server.
-        assert "" not in values["{TOOLS_PATH}"].split(os.pathsep)
-
     def test_an_unknown_app_resolves_only_the_host_set(self, tmp_path, app_env):
         """Fail-closed: a placeholder outside the host set is inert for an app no
         built-in module computes it for, rather than silently registering an
@@ -1003,10 +1115,40 @@ _HOST_TEMPLATE = {
     "resources": ["file://{APP_ROOT}/prompts/guide.md"],
 }
 
-#: The one built-in that ships an ``agent_placeholders`` module, and the names it adds.
+#: The former built-in whose package shipped an ``agent_placeholders`` module, and the
+#: names it added. Its package has left core; its pin row stays.
 _WHEEL_APP = "pptx-maker"
 _WHEEL_MODULE = "kiro_crew.apps.builtins.pptx_maker.agent_placeholders"
 _WHEEL_ONLY = {"{ENGINE_ROOT}", "{ENGINE_MCP_DIR}", "{APP_PROMPTS}", "{TOOLS_PATH}"}
+
+#: A built-in package of the fixture below, which ships an ``agent_placeholders`` module.
+_FIXTURE_APP = "fixture-builtin"
+_FIXTURE_PACKAGE = "fixture_builtin"
+
+
+@pytest.fixture
+def placeholder_builtin(tmp_path, monkeypatch):
+    """``fixture-builtin``: a ``BUILTIN_NAMES`` package that ships ``agent_placeholders.py``.
+
+    The builtins package is pointed at a scratch directory holding only that file, and
+    the module itself is served from ``sys.modules``, so nothing is written into the
+    source tree and no real built-in is imported. Its ``placeholder_values`` answers
+    one host name and one name of its own.
+    """
+    import sys
+    import types
+
+    from kiro_crew.apps import builtins
+
+    package_dir = tmp_path / "builtins" / _FIXTURE_PACKAGE
+    package_dir.mkdir(parents=True)
+    (package_dir / "agent_placeholders.py").write_text("", encoding="utf-8")
+    monkeypatch.setattr(builtins, "__file__", str(package_dir.parent / "__init__.py"))
+    monkeypatch.setattr(builtins, "BUILTIN_NAMES", [*builtins.BUILTIN_NAMES, _FIXTURE_PACKAGE])
+    module = types.ModuleType(f"{builtins.__name__}.{_FIXTURE_PACKAGE}.agent_placeholders")
+    module.placeholder_values = lambda: {"{UV_BIN}": "/wheel/uv", "{ENGINE_ROOT}": "/wheel/engine"}
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    return module
 
 
 def _installed_templated_app(tmp_path, home, template):
@@ -1065,8 +1207,8 @@ class TestAnInstalledAppsTemplateRendersFromTheHostSet:
 
 class TestAReleasedBuiltinsHostSetTemplateNeverImportsTheWheel:
     """The wheel copy of a released name must not execute (app-kit-platform.md § 33), so
-    an adopted tree whose agents name only the host set renders from it alone and keeps
-    registering once the built-in package leaves core."""
+    an adopted tree whose agents name only the host set renders from it alone. PPTX
+    Maker's package has left core, and its adopted tree keeps registering."""
 
     @pytest.fixture(autouse=True)
     def _released(self, _floor_monkeypatch):
@@ -1115,6 +1257,78 @@ class TestAReleasedBuiltinsHostSetTemplateNeverImportsTheWheel:
         )
 
 
+class TestABuiltinsOwnPlaceholderModule:
+    """A ``BUILTIN_NAMES`` package may ship ``agent_placeholders.py`` (app-kit-platform.md
+    § 34): every value while its wheel copy registers, and for a released name only the
+    names outside the host set, imported only when a template names one."""
+
+    def test_while_the_wheel_copy_registers_every_value_is_taken(
+        self, placeholder_builtin, tmp_path, app_env, monkeypatch
+    ):
+        from kiro_crew.apps import execution
+        from kiro_crew.apps.agent_template_values import HOST_PLACEHOLDERS
+        from kiro_crew.apps.bridges import _placeholder_values
+
+        root = tmp_path / "package"
+        monkeypatch.setattr(
+            execution,
+            "shipped_builtin_app_root",
+            lambda name: root if name == _FIXTURE_APP else None,
+        )
+
+        values = _placeholder_values(_FIXTURE_APP)
+
+        assert set(values) == set(HOST_PLACEHOLDERS) | {"{ENGINE_ROOT}"}
+        assert values["{ENGINE_ROOT}"] == "/wheel/engine"
+        assert values["{UV_BIN}"] == "/wheel/uv"
+
+    def test_for_a_released_name_only_the_names_outside_the_host_set_are_taken(
+        self, placeholder_builtin, tmp_path, app_env
+    ):
+        from kiro_crew.apps.bridges import _placeholder_values
+
+        values = _placeholder_values(_FIXTURE_APP, named=frozenset({"{UV_BIN}", "{ENGINE_ROOT}"}))
+
+        assert values["{ENGINE_ROOT}"] == "/wheel/engine"
+        assert values.get("{UV_BIN}") != "/wheel/uv"
+
+    def test_a_released_names_host_set_template_never_imports_the_module(
+        self, placeholder_builtin, tmp_path, app_env, monkeypatch
+    ):
+        import sys
+
+        from kiro_crew.apps.bridges import _placeholder_values
+
+        monkeypatch.setitem(sys.modules, placeholder_builtin.__name__, None)  # an import raises
+
+        values = _placeholder_values(_FIXTURE_APP, named=frozenset({"{UV_BIN}", "{APP_DATA}"}))
+
+        assert "{APP_ROOT}" in values and "{ENGINE_ROOT}" not in values
+
+    def test_a_malformed_answer_renders_nothing(self, placeholder_builtin, tmp_path, app_env):
+        from kiro_crew.apps.bridges import _placeholder_values
+
+        placeholder_builtin.placeholder_values = lambda: {"{ENGINE_ROOT}": 7}
+
+        assert _placeholder_values(_FIXTURE_APP, named=frozenset({"{ENGINE_ROOT}"})) == {}
+
+
+#: An agent of a tree adopted at an earlier PPTX Maker pin: it names the built-in's own
+#: placeholders, which only the deleted package computed.
+_EARLIER_PIN_AGENT = {
+    "name": "pptx-maker-spec",
+    "mcpServers": {
+        "sdpm": {
+            "command": "{UV_BIN}",
+            "args": ["run", "--frozen", "--directory", "{ENGINE_MCP_DIR}", "sdpm-mcp"],
+            "env": {"PATH": "{TOOLS_PATH}"},
+        }
+    },
+    "prompt": "file://{ENGINE_ROOT}/mcp-local/acp-agent-prompts/spec-agent.md",
+    "resources": ["file://{APP_PROMPTS}/spec-studio.md"],
+}
+
+
 def _pptx_tree(base: Path, agents: dict[str, str]) -> Path:
     """A ``pptx-maker`` app tree under *base* declaring *agents* (``{file name: text}``)."""
     src = base / _WHEEL_APP
@@ -1133,29 +1347,14 @@ def _pptx_tree(base: Path, agents: dict[str, str]) -> Path:
     return src
 
 
-def _earlier_pin_agents() -> dict[str, str]:
-    """The agents of a tree adopted at the earlier pin: the wheel's own, byte for byte."""
-    import kiro_crew.apps.builtins as builtins_pkg
+class TestATreeAdoptedAtAnEarlierPinOnceThePackageLeft:
+    """A tree adopted at an earlier pin names the built-in's own placeholders. With the
+    package gone, its pin row's frozen spellings render them through the host set, for a
+    record adopted under pin trust only (app-kit-platform.md § 33, "The row carries the
+    copy's own agent placeholders"); any other record still registers none of those
+    agents, never one with a literal placeholder in it."""
 
-    shipped = Path(builtins_pkg.__file__).parent / "pptx_maker" / "agents"
-    return {p.name: p.read_text(encoding="utf-8") for p in sorted(shipped.glob("*.json"))}
-
-
-#: How the current pin's templates spell, from the host set, what the earlier pin's
-#: templates name with the built-in's own placeholders.
-_HOST_SPELLING = {
-    "{ENGINE_MCP_DIR}": "{APP_DATA}/vendor/sdpm/mcp-local",
-    "{ENGINE_ROOT}": "{APP_DATA}/vendor/sdpm",
-    "{TOOLS_PATH}": "{HOST_PATH}{PATH_SEP}{APP_DATA}/vendor/preview-tools/bin",
-    "{APP_PROMPTS}": "{APP_ROOT}/prompts",
-}
-
-
-class TestATreeAdoptedAtAnEarlierPinKeepsItsAgents:
-    """A host that adopted the app at an earlier pin runs a tree whose agents name the
-    built-in's own placeholders. While the wheel ships the module, those names (and only
-    those) come from it, so all four agents stay registered across a restart, a disable
-    and enable, and the update to a tree that names the host set alone."""
+    _AGENTS = ("composer", "spec", "style", "vibe")
 
     @pytest.fixture(autouse=True)
     def _released(self, _floor_monkeypatch):
@@ -1165,78 +1364,85 @@ class TestATreeAdoptedAtAnEarlierPinKeepsItsAgents:
             builtin_adoption, "builtin_released", lambda name: name == _WHEEL_APP
         )
 
-    def _assert_all_four_render(self, result, kiro_agents: Path) -> None:
-        from kiro_crew.apps import bridges
-
-        assert not result.errors
-        assert sorted(result.agents) == sorted(
-            f"{_WHEEL_APP}/{Path(n).stem}" for n in _earlier_pin_agents()
-        )
-        for agent in result.agents:
-            written = (kiro_agents / f"{agent.replace('/', '--')}.json").read_text(encoding="utf-8")
-            assert not bridges._TEMPLATE_PLACEHOLDER_RE.search(written)
-
-    def test_restart_disable_enable_and_update_keep_all_four(self, tmp_path, app_env, monkeypatch):
+    def _install(self, tmp_path, monkeypatch) -> Path:
         import sys
 
         from kiro_crew.apps import bridges
-        from kiro_crew.apps.bridges import deregister_app
-        from kiro_crew.apps.manager import update_app
 
-        agents = _earlier_pin_agents()
-        assert len(agents) == 4
-        named = set().union(*(bridges._TEMPLATE_PLACEHOLDER_RE.findall(t) for t in agents.values()))
+        named = set(bridges._TEMPLATE_PLACEHOLDER_RE.findall(json.dumps(_EARLIER_PIN_AGENT)))
         assert _WHEEL_ONLY <= named
-        assert install_app(_pptx_tree(tmp_path / "earlier", agents)).ok
+        monkeypatch.setitem(sys.modules, _WHEEL_MODULE, None)  # an import now raises
+        agents = {
+            f"{agent}.json": json.dumps({**_EARLIER_PIN_AGENT, "name": f"{_WHEEL_APP}-{agent}"})
+            for agent in self._AGENTS
+        }
+        tree = _pptx_tree(tmp_path / "earlier", agents)
+        assert install_app(tree).ok
+        return tree
 
-        self._assert_all_four_render(register_app(_WHEEL_APP), app_env["kiro_agents"])
-        # A restart re-registers every enabled app over what is already on disk.
-        self._assert_all_four_render(register_app(_WHEEL_APP), app_env["kiro_agents"])
-        # Disable, then enable.
-        deregister_app(_WHEEL_APP)
-        assert not list(app_env["kiro_agents"].glob(f"{_WHEEL_APP}--*.json"))
-        self._assert_all_four_render(register_app(_WHEEL_APP), app_env["kiro_agents"])
-
-        current = {}
-        for name, text in agents.items():
-            for legacy, spelled in _HOST_SPELLING.items():
-                text = text.replace(legacy, spelled)
-            current[name] = text
-        assert update_app(_pptx_tree(tmp_path / "current", current), expected_name=_WHEEL_APP).ok
-        # The updated tree names the host set alone: it renders with the package gone.
-        monkeypatch.setitem(sys.modules, _WHEEL_MODULE, None)
-        deregister_app(_WHEEL_APP)
-        self._assert_all_four_render(register_app(_WHEEL_APP), app_env["kiro_agents"])
-
-    def test_only_the_names_outside_the_host_set_come_from_the_module(
+    def test_all_four_agents_register_for_a_record_adopted_under_pin_trust(
         self, tmp_path, app_env, monkeypatch
     ):
-        import importlib
+        import dataclasses
 
-        from kiro_crew.apps.bridges import _placeholder_values
+        from builtin_adoption_helpers import seed_agent
 
-        module = importlib.import_module(_WHEEL_MODULE)
-        monkeypatch.setattr(
-            module,
-            "placeholder_values",
-            lambda: {"{UV_BIN}": "/wheel/uv", "{ENGINE_ROOT}": "/wheel/engine"},
+        from kiro_crew.apps import manager
+        from kiro_crew.apps.builtin_adoption_pins import adoption_pin
+
+        self._install(tmp_path, monkeypatch)
+        pin = adoption_pin(_WHEEL_APP)
+        assert pin is not None
+        record = manager._read_installed(_WHEEL_APP)
+        manager._write_installed(
+            _WHEEL_APP,
+            dataclasses.replace(
+                record,
+                source=f"registry:{_WHEEL_APP}",
+                origin="registry",
+                lifecycle="gateway",
+                sourceUrl=pin.repository,
+                sourceCommit="8fa8a4218b4165f4f2a9ada9171a1b9c79830b9c",
+            ),
+        )
+        seed_agent(
+            app_env["home"],
+            {
+                "apps_trusted": [_WHEEL_APP],
+                "apps_trusted_repositories": {_WHEEL_APP: pin.repository},
+            },
         )
 
-        values = _placeholder_values(_WHEEL_APP, named=frozenset({"{UV_BIN}", "{ENGINE_ROOT}"}))
+        registered = register_app(_WHEEL_APP).agents
 
-        assert values["{ENGINE_ROOT}"] == "/wheel/engine"
-        assert values.get("{UV_BIN}") != "/wheel/uv"
+        assert sorted(registered) == [f"{_WHEEL_APP}/{_WHEEL_APP}-{a}" for a in self._AGENTS]
+        root = manager.app_dir(_WHEEL_APP)
+        engine = root / "data" / "vendor" / "sdpm"
+        written = json.loads(
+            (app_env["kiro_agents"] / f"{_WHEEL_APP}--{_WHEEL_APP}-spec.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        server = written["mcpServers"]["sdpm"]
+        assert Path(server["command"]).stem == "uv"
+        assert Path(server["args"][3]) == engine / "mcp-local"
+        assert server["env"]["PATH"].endswith(
+            os.pathsep + str(root / "data" / "vendor" / "preview-tools" / "bin")
+        )
+        assert Path(written["prompt"].removeprefix("file://")) == (
+            engine / "mcp-local" / "acp-agent-prompts" / "spec-agent.md"
+        )
+        assert Path(written["resources"][0].removeprefix("file://")) == (
+            root / "prompts" / "spec-studio.md"
+        )
 
-    def test_with_the_package_gone_the_earlier_pins_agents_register_nothing(
+    def test_a_record_not_adopted_under_pin_trust_registers_none_of_them(
         self, tmp_path, app_env, monkeypatch
     ):
-        """Fail closed: a built-in name nothing computes is never registered literally."""
-        import sys
-
-        monkeypatch.setitem(sys.modules, _WHEEL_MODULE, None)  # an import now raises
-        assert install_app(_pptx_tree(tmp_path / "earlier", _earlier_pin_agents())).ok
+        self._install(tmp_path, monkeypatch)
 
         assert register_app(_WHEEL_APP).agents == []
+        assert not list(app_env["kiro_agents"].glob(f"{_WHEEL_APP}--*.json"))
 
 
 class TestRegisterAgentsSnapshotUpkeep:
@@ -1464,3 +1670,61 @@ class TestRenderFailureIsClassifiedByCause:
         collected: list[str] = []
         assert brmod._render_shipped_agent("app", src, io_failures=collected) is None
         assert collected == []
+
+
+_UTF8_BOM = b"\xef\xbb\xbf"
+
+
+class TestAnAgentFileSavedWithAByteOrderMark:
+    """A Windows editor saves UTF-8 "with BOM"; the three agent-file readers accept it.
+
+    Each reader decoded strictly and handed ``json.loads`` text starting with U+FEFF,
+    which it refuses, so the marked file was skipped while the same file without the
+    mark registered. Invalid JSON after the mark is still refused.
+    """
+
+    def _mark_agent(self, root: Path, body: bytes) -> None:
+        (root / "agents" / "my-agent.json").write_bytes(_UTF8_BOM + body)
+
+    def test_a_marked_agent_registers_under_the_same_name(self, tmp_path, app_env):
+        root, manifest = _installed_templated_app(tmp_path, app_env["home"], {"prompt": "hi"})
+        self._mark_agent(root, json.dumps({"name": "my-agent", "prompt": "hi"}).encode())
+
+        assert _register_agents("test-app", manifest, root) == ["test-app/my-agent"]
+        written = app_env["kiro_agents"] / "test-app--my-agent.json"
+        # kiro-cli reads the re-serialized spec, which carries no mark.
+        assert not written.read_bytes().startswith(_UTF8_BOM)
+        assert json.loads(written.read_text(encoding="utf-8"))["name"] == "my-agent"
+
+    def test_a_marked_template_renders_and_the_copy_carries_no_mark(self, tmp_path, app_env):
+        from kiro_crew.apps.bridges import _render_shipped_agent
+
+        template = tmp_path / "a.json"
+        template.write_bytes(_UTF8_BOM + json.dumps({"name": "a", "command": "{UV_BIN}"}).encode())
+
+        out = _render_shipped_agent("pptx-maker", template)
+        assert out is not None
+        assert not out.read_bytes().startswith(_UTF8_BOM)
+        assert json.loads(out.read_text(encoding="utf-8"))["name"] == "a"
+
+    def test_a_marked_agent_does_not_abort_the_stale_agent_prune(self, tmp_path, app_env):
+        from kiro_crew.apps import bridges as bridges_mod
+
+        root, manifest = _installed_templated_app(tmp_path, app_env["home"], {"prompt": "hi"})
+        self._mark_agent(root, json.dumps({"name": "my-agent"}).encode())
+        stale = app_env["kiro_agents"] / "test-app--gone.json"
+        stale.write_text('{"name": "gone"}', encoding="utf-8")
+
+        bridges_mod._prune_stale_app_resources("test-app", manifest, root)
+        assert not stale.exists(), "a readable marked agent must not skip the prune"
+
+    def test_invalid_json_after_a_mark_is_still_refused(self, tmp_path, app_env):
+        from kiro_crew.apps.bridges import _render_shipped_agent
+
+        root, manifest = _installed_templated_app(tmp_path, app_env["home"], {"prompt": "hi"})
+        self._mark_agent(root, b"{ not json")
+        assert _register_agents("test-app", manifest, root) == []
+
+        template = tmp_path / "b.json"
+        template.write_bytes(_UTF8_BOM + b'{"name": "b", "command": "{UV_BIN}"')
+        assert _render_shipped_agent("pptx-maker", template) is None

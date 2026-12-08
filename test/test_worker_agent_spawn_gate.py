@@ -22,6 +22,7 @@ from worker_agent_helpers import _DEFAULT_SPEC_ON_DISK, _package_sources
 
 from kiro_crew import agent
 from kiro_crew.agent_files import AGENT_FILENAME, WORKER_AGENT_FILENAME
+from kiro_crew.testing.links import make_dir_link
 
 # One xdist worker for the whole module: the three enumeration gates below each stream
 # src/ (~1,700 files) through ``test/source_corpus.py``, which memoises only the file
@@ -563,8 +564,17 @@ def test_the_harness_spawn_seam_is_reached_only_through_the_gated_owner():
             invocations.append(f"{path.name}:{lineno}")
     assert sorted(name.split(":")[0] for name in invocations) == [
         "client_start.py",
+        "deepseek.py",
         "runtime_spawn_launch.py",
     ], f"the spawn seam is invoked from an unexpected place: {invocations}"
+    # The deepseek call is the harness handing its spawn to the per-process launch
+    # it wraps, so it sits inside ``DeepseekHarness.resolve_spawn`` and is reached
+    # only through the runtime's gated call above.
+    import inspect
+
+    from kiro_crew.acp.harness.deepseek import DeepseekHarness
+
+    assert "launch.resolve_spawn(" in inspect.getsource(DeepseekHarness.resolve_spawn)
     assert not any(issubclass(cls, HarnessAdapter) for cls in _PROCESS_ADAPTERS.values())
     for backend in ACP_BACKENDS_ACP_RUNTIME:
         assert process_adapter_for(backend) is None
@@ -605,6 +615,7 @@ def test_a_re_derive_during_the_hosts_own_pre_spawn_work_does_not_kill_the_sessi
     rt._model = None
     rt._sandbox_mode = "auto"
     rt._member_context = False
+    rt._extra_env = {}
     # ``_harness`` is a cached property over the backend, so the stub is installed
     # through the cache slot the runtime itself fills.
     rt._harness_resolved = _EditingHarness()
@@ -878,11 +889,11 @@ def test_a_default_spec_refused_at_the_read_gate_refuses_the_spawn(tmp_path, mon
 
 
 def test_the_gate_has_no_early_return_at_all(tmp_path):
-    """By construction rather than by audit. Every earlier version of this check grew an
-    early ``return`` for a case it could not evaluate — a missing default, an unreadable
-    one — and each was a fail-OPEN pass on the one path where the mirror is
-    unverifiable. The freshness body now has NO return statement, so falling off the end
-    is reachable only after a verified match or a successful re-derive."""
+    """By construction rather than by audit. An early ``return`` for a case the check
+    cannot evaluate — a missing default, an unreadable one — is a fail-OPEN pass on the
+    one path where the mirror is unverifiable, so the freshness body has NO return
+    statement and falling off the end is reachable only after a verified match or a
+    successful re-derive."""
     import ast
     import inspect
     import textwrap
@@ -1026,6 +1037,41 @@ def test_a_spec_one_directory_up_is_not_a_shadow(tmp_path, monkeypatch):
     nested = parent / "packages" / "thing"
     nested.mkdir(parents=True)
     agent.require_fresh_derived_spec("kirocrew-worker", str(nested))
+
+
+@pytest.mark.parametrize("spelling", ["home", "alias"])
+def test_the_installed_agents_dir_is_not_a_shadow_of_itself(tmp_path, monkeypatch, spelling):
+    """A session whose project is the home directory has `<project>/.kiro/agents` equal
+    to the installed agents directory, so the worker spec Kiro Crew itself derived read
+    as a checkout's shadow of itself and every dispatch was refused. The two spellings
+    of one directory (an aliased home, `/home/u` for `/local/home/u`) answer alike."""
+    home = tmp_path / "home"
+    (home / ".kiro" / "agents").mkdir(parents=True)
+    monkeypatch.setattr(agent, "kiro_agents_dir_path", lambda: home / ".kiro" / "agents")
+    (home / ".kiro" / "agents" / AGENT_FILENAME).write_text(
+        json.dumps(_DEFAULT_SPEC_ON_DISK), encoding="utf-8"
+    )
+    agent._install_worker_agent()
+    assert (home / ".kiro" / "agents" / WORKER_AGENT_FILENAME).is_file()
+
+    if spelling == "alias":
+        work = tmp_path / "alias"
+        make_dir_link(work, home)
+    else:
+        work = home
+
+    assert agent._project_shadow_of("kirocrew-worker", work) is None
+    agent.require_fresh_derived_spec("kirocrew-worker", str(work))
+
+    # A REAL checkout shadow stays refused: the exemption is for the one directory,
+    # not for the worker's name.
+    checkout = tmp_path / "checkout"
+    (checkout / ".kiro" / "agents").mkdir(parents=True)
+    (checkout / ".kiro" / "agents" / WORKER_AGENT_FILENAME).write_text(
+        json.dumps({"name": "kirocrew-worker"}), encoding="utf-8"
+    )
+    with pytest.raises(agent.DerivedSpecStale):
+        agent.require_fresh_derived_spec("kirocrew-worker", str(checkout))
 
 
 def test_the_shadow_check_runs_before_the_freshness_checks(tmp_path, monkeypatch):

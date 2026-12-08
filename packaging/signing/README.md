@@ -76,7 +76,11 @@ warnings).
 
   The mounted-volume phase races Spotlight and XProtect, which start reading
   the freshly-copied app and can hold the volume against ejection ("Resource
-  busy") — the same transient class electron-builder retries on. The script
+  busy"). electron-builder's own dmgbuild step hits the same race, so
+  `run_electron_builder_with_retry` in `packaging/desktop-electron-builder.sh` treats an
+  hdiutil "Resource busy" as transient: it detaches the device dmgbuild left
+  attached through `hdiutil-detach.sh`, then retries within its three-attempt
+  budget. The script
   layers its defenses: `-nobrowse` keeps the volume out of Finder, and the
   eject gets bounded retries with a synced force fallback (see
   `hdiutil-detach.sh`). hdiutil calls run without `-quiet`, because
@@ -155,6 +159,20 @@ and uses its canonical JSON, key-id derivation, runners and `kms_sign_digest`
 rather than carrying copies, so there is one signer to audit. The two schemas
 keep the two verifiers apart; the key grant is one grant, and a principal that
 may sign videos may sign a CLI manifest.
+
+The Linux desktop update manifest is the third document on that key
+(`desktop-linux-manifest.py`, schema `kirocrew-desktop-linux-update-v1`).
+`publish-linux.yml` signs one per (version, arch, format) with the same role
+and `CLI_MANIFEST_SIGNING_KEY_ARN`, over the exact payload bytes, and embeds
+payload and signature in the electron-updater feed as `kirocrewSignedManifest`.
+The app pins this PEM in `website/electron/runtime/update/linux-manifest.js`
+and installs a Linux update only when the downloaded file's sha512 and size
+match that manifest and its version, arch, format and edition (file name) are
+the ones the install expects. The channel is not signed, because the stable feed
+is copied to insider byte for byte. A feed without it is refused: the signer and the check
+ship in one release, so a build that checks never reads an unsigned feed, and
+builds from before the check ignore the field. Rotating the key means
+updating that pin as well.
 
 ### Trust-root configuration
 

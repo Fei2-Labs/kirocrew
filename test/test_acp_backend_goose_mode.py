@@ -45,4 +45,7 @@ class TestGooseRoutingVerification:
             self._client()._verify_goose_routing({})
 
     def test_other_harness_does_not_use_goose_check(self) -> None:
-        self._client(ACP_BACKEND_PI)._verify_goose_routing({})
+        # Under the per-backend client-class architecture the routing check is
+        # bound only on GooseAcpClient, so another harness cannot reach it at
+        # all -- structurally stronger than the no-op the shared binding gave.
+        assert not hasattr(self._client(ACP_BACKEND_PI), "_verify_goose_routing")

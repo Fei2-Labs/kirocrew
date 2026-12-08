@@ -47,6 +47,7 @@ async def reset(
     clear_conversation: bool = False,
     ends_conversation: bool = False,
     stop_shared_children: bool = False,
+    forget_unused_start: bool = False,
     scope: Any | None = None,
 ) -> bool:
     """Reset a live session while preserving its persistence entry.
@@ -71,6 +72,7 @@ async def reset(
             clear_conversation=clear_conversation,
             ends_conversation=ends_conversation,
             stop_shared_children=stop_shared_children,
+            forget_unused_start=forget_unused_start,
             scope=opened,
         )
 
@@ -112,6 +114,20 @@ def set_child_teardown_handler(self: SessionManager, handler: Any) -> None:
     inherits the behaviour without a call of its own.
     """
     self._lifecycle_boundary().set_child_teardown_handler(handler)
+
+
+def shared_session_keys_on_pid(self: SessionManager, pid: int) -> tuple[str, ...]:
+    """The live sub-agent sessions that share the process *pid* with a session here.
+
+    Such a session holds a handle on another session's runtime and is never
+    entered in this registry, so :meth:`runtime_pids` cannot list it. The
+    registered child-teardown handler, the ``SubagentManager``, owns those
+    handles and answers. Empty when no handler is registered.
+    """
+    handler: Any = self._lifecycle_boundary()._child_teardown
+    if handler is None:
+        return ()
+    return tuple(handler.shared_session_keys_on_pid(pid))
 
 
 def set_recycle_callback(self: SessionManager, cb: _RecycleCallback | None) -> None:
@@ -210,14 +226,19 @@ async def discard_conversation(
     refuse_only_on_active_turn: bool = False,
     refuse_if: Callable[[], bool] | None = None,
     teardown_reason: str = "",
+    confirm_teardown: bool = False,
+    unconfirmed_handle_out: list | None = None,
 ) -> bool:
     """Drop native conversation state while retaining channel linkage.
 
     Returns whether a session was actually torn down; False means
     ``skip_if_busy`` refused because a turn was in flight, or ``refuse_if``
-    answered true. See
-    :meth:`SessionLifecycleService.discard_conversation` for the guard's
-    atomicity contract and ``teardown_reason``.
+    answered true.  When ``confirm_teardown=True``, False is also returned
+    when the shared-KAS ``session/close`` was not confirmed by the host.
+    When ``unconfirmed_handle_out`` is a list and an unconfirmed KAS close
+    is detected, ``(runtime, session_id)`` is appended to it for retry.
+    See :meth:`SessionLifecycleService.discard_conversation` for the full
+    contract.
     """
     return await self._lifecycle_boundary().discard_conversation(
         key,
@@ -226,6 +247,8 @@ async def discard_conversation(
         refuse_only_on_active_turn=refuse_only_on_active_turn,
         refuse_if=refuse_if,
         teardown_reason=teardown_reason,
+        confirm_teardown=confirm_teardown,
+        unconfirmed_handle_out=unconfirmed_handle_out,
     )
 
 
@@ -365,6 +388,6 @@ async def _eager_respawn(self: SessionManager, key: str) -> None:
     await self._lifecycle_boundary()._eager_respawn(key)
 
 
-async def drain_all_providers(self: SessionManager) -> list:
-    """Pop all registered sessions and return their providers."""
-    return await self._lifecycle_boundary().drain_all_providers()
+async def drain_all_providers(self: SessionManager, *, keep_busy: bool = False) -> list:
+    """Pop registered sessions and return their providers (``keep_busy`` skips a held one)."""
+    return await self._lifecycle_boundary().drain_all_providers(keep_busy=keep_busy)

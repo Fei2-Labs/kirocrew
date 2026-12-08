@@ -108,7 +108,6 @@ import logging
 import os
 import re
 import threading
-import time
 import unicodedata
 import zlib
 from pathlib import Path
@@ -116,7 +115,8 @@ from typing import TYPE_CHECKING, Iterable, Iterator, NamedTuple, Sequence
 
 from kiro_crew._sqlite_compat import fts5_available, is_cjk_char, sqlite3
 from kiro_crew.owner_only_files import mkdirs_owner_only, prepare_owner_only_sqlite
-from kiro_crew.sqlite_wal import enable_wal
+from kiro_crew.search_fold import fold_text
+from kiro_crew.sqlite_wal import enable_wal, wal_truncated
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from kiro_crew.history_search import SearchNeedle
@@ -167,7 +167,9 @@ def fold_texts(texts: Sequence[str]) -> str:
 
     A NUL inside a message's own content would end the text for SQLite exactly
     as the old separator did, so it is replaced with ``FOLD_SEPARATOR`` first;
-    the length is unchanged, so ``doc_chars`` still counts original characters.
+    ``doc_chars`` counts the original characters, not the fold's. The fold is
+    :func:`~kiro_crew.search_fold.fold_text`, the one the query side uses,
+    so text stored decomposed matches a composed query and the reverse.
     Both producers call this so their blobs cannot drift apart.
 
     A lone UTF-16 surrogate (a JSON ``\\udXXX`` escape with no partner) cannot be
@@ -175,15 +177,21 @@ def fold_texts(texts: Sequence[str]) -> str:
     replaced with U+FFFD, again one character for one, so the fold is storable
     and both producers still fold identically.
     """
-    folded = FOLD_SEPARATOR.join(t.replace("\x00", FOLD_SEPARATOR) for t in texts).casefold()
-    if folded.isascii():
-        return folded
+    folded = fold_text(FOLD_SEPARATOR.join(t.replace("\x00", FOLD_SEPARATOR) for t in texts))
+    return storable_text(folded)
+
+
+def storable_text(text: str) -> str:
+    """*text* with each lone UTF-16 surrogate replaced by U+FFFD, one character
+    for one, so SQLite can bind it (it refuses a string UTF-8 cannot encode)."""
+    if text.isascii():
+        return text
     try:
         # Cheaper than a regex scan on the common path; only a failure pays for one.
-        folded.encode("utf-8")
+        text.encode("utf-8")
     except UnicodeEncodeError:
-        return _LONE_SURROGATE.sub("\ufffd", folded)
-    return folded
+        return _LONE_SURROGATE.sub("\ufffd", text)
+    return text
 
 
 def content_digest(texts: Sequence[str]) -> bytes:
@@ -219,7 +227,21 @@ class IndexRow(NamedTuple):
 #: 4: the raw texts live in ``session_text`` as compressed chunks of whole
 #: messages, so a snippet decompresses only as far as its match; the entry
 #: carries a digest of the folded document that keys the search memos.
-_INDEX_VERSION = 4
+#:
+#: 5: a row's text includes the chat's size-rotated archive head. Rows written
+#: under 4 hold the live file only, and the live file's stat still vouches for
+#: them, so they must be rebuilt.
+#:
+#: 6: a row's text is each message after ``redact``, the text the results show.
+#: Rows written under 5 hold the text before it, and the file's stat still
+#: vouches for them, so they must be rebuilt. The loaded rule digest is kept in
+#: ``index_meta`` beside it, and rows stored under other rules are rebuilt too.
+#:
+#: 7: the fold normalizes with NFKC before it case-folds, and the query fold does
+#: the same. Rows written under 6 hold a casefold-only blob that a normalized
+#: query can miss, and the file's stat still vouches for them, so they must be
+#: rebuilt.
+_INDEX_VERSION = 7
 
 #: Uncompressed characters a ``session_text`` chunk collects before it is closed.
 #: A message is never split, so one longer message forms its own chunk.
@@ -236,9 +258,6 @@ _CONNECT_TIMEOUT_SECS = 30
 #: reported success.
 _LOGGER = logging.getLogger(__name__)
 
-_WAL_TRUNCATE_ATTEMPTS = 3
-_WAL_TRUNCATE_RETRY_SECS = 0.05
-
 _SQLITE_INT_MIN = -(1 << 63)
 _SQLITE_INT_MAX = (1 << 63) - 1
 
@@ -250,6 +269,29 @@ _WIDE_STAT_ID_PREFIX = "i:"
 #: Name of the index file, kept beside the session directory it describes so a
 #: pod or a test home gets its own rather than sharing the live one.
 INDEX_FILENAME = "session_index.db"
+
+
+def loaded_rules_marker() -> str:
+    """The loaded redaction rule digest, as hex, or ``unknown`` when it was not read.
+
+    Rows hold the text results show, redacted under these rules, so a change of
+    rules invalidates them the way a version bump does. The owner's redaction
+    switch is left out: the index worker process never sees it, and search does
+    not read it, so keying on it would make the two processes drop each other's rows.
+    """
+    from kiro_crew.dashboard import display_battery
+
+    digest = display_battery.LOADED_DIGEST
+    return digest.hex() if digest is not None else "unknown"
+
+
+def _stored_rules(conn: sqlite3.Connection) -> str | None:
+    """The rule marker the rows were written under; ``None`` for an index without one."""
+    try:
+        row = conn.execute("SELECT value FROM index_meta WHERE name = 'redaction_rules'").fetchone()
+    except sqlite3.OperationalError:
+        return None
+    return row[0] if row else None
 
 
 def cjk_inventory(folded: str) -> str:
@@ -366,7 +408,8 @@ class SessionSearchIndex:
         any chance of mixing term representations inside one index.
         """
         version = conn.execute("PRAGMA user_version").fetchone()[0]
-        if version and version != _INDEX_VERSION:
+        rules = loaded_rules_marker()
+        if version and (version != _INDEX_VERSION or _stored_rules(conn) != rules):
             for table in ("session_fts", "session_cjk", "session_entry", "session_text"):
                 conn.execute(f"DROP TABLE IF EXISTS {table}")
             version = 0
@@ -397,6 +440,13 @@ class SessionSearchIndex:
             " first_msg INTEGER NOT NULL,"
             " texts     BLOB    NOT NULL,"
             " PRIMARY KEY (fts_rowid, first_msg)) WITHOUT ROWID"
+        )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS index_meta(name TEXT PRIMARY KEY, value TEXT NOT NULL)"
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO index_meta(name, value) VALUES ('redaction_rules', ?)",
+            (rules,),
         )
         if not version:
             conn.execute(f"PRAGMA user_version={_INDEX_VERSION}")
@@ -660,21 +710,8 @@ class SessionSearchIndex:
             return False
 
     def _truncate_wal(self, conn: sqlite3.Connection) -> bool:
-        """Truncate the WAL, reporting whether it actually happened.
-
-        ``PRAGMA wal_checkpoint(TRUNCATE)`` does NOT raise when it cannot proceed:
-        it returns ``(busy, log_pages, checkpointed_pages)`` with ``busy=1``, so a
-        caller that ignores the row reports an erasure it did not perform. A reader
-        outliving ``busy_timeout`` is what makes it busy, so a few short retries
-        clear the ordinary case without weakening the verdict.
-        """
-        for attempt in range(_WAL_TRUNCATE_ATTEMPTS):
-            row = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
-            if row is None or int(row[0]) == 0:
-                return True
-            if attempt + 1 < _WAL_TRUNCATE_ATTEMPTS:
-                time.sleep(_WAL_TRUNCATE_RETRY_SECS)
-        return False
+        """Truncate the WAL, reporting whether it actually happened (:func:`wal_truncated`)."""
+        return wal_truncated(conn)
 
     def store_exists(self) -> bool:
         """Whether an index file is on disk, regardless of :attr:`available`.
@@ -900,6 +937,7 @@ class SessionSearchIndex:
             conn.execute("VACUUM")
             self._truncate_wal(conn)
         except Exception:
+            # A failed pass runs again at the next maintenance interval.
             pass
 
     def close(self) -> None:

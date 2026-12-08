@@ -100,25 +100,19 @@ export const SURFACES = [
   // can see (dynamic keys, backend-supplied English, concatenation seams,
   // overflow) had no coverage at all.
   //
-  // `projects` above is the precedent: it is already a `/:builtinApp` route and
-  // has rendered here since Phase 5 shipped, which is what makes this safe to
+  // `projects` above was the precedent: it rendered here as a `/:builtinApp` route
+  // from Phase 5 until it became a core route, which is what made this safe to
   // extend rather than a new mechanism.
   //
-  // Ordered by measured static-finding density in the backing code, so the two
-  // that dominate sit at the front and a `--surface` probe reaches them first.
-  { id: 'design-critique', url: '/design-critique', settle: 400 },
+  // Ordered by measured static-finding density in the backing code, so the one
+  // that dominates sits at the front and a `--surface` probe reaches it first.
   { id: 'issue-radar', url: '/issue-radar', settle: 400 },
   { id: 'dev-fleet', url: '/dev-fleet' },
-  { id: 'auto-research', url: '/auto-research' },
   { id: 'channels', url: '/channels' },
   { id: 'file-explorer', url: '/file-explorer' },
   { id: 'workflows', url: '/workflows' },
   { id: 'code-review-sage', url: '/code-review-sage' },
-  { id: 'papyrus', url: '/papyrus' },
   { id: 'crew-companion', url: '/crew-companion' },
-  { id: 'meetings', url: '/meetings' },
-  { id: 'md-notebook', url: '/md-notebook' },
-  { id: 'worlds', url: '/worlds' },
 
   // THE REST OF THE QUERY-PARAM TABS. `settings`, `capabilities` and `developer`
   // each hold more tabs than were registered: 8 of 16 settings tabs, 3 of 7
@@ -160,7 +154,7 @@ export const SURFACES = [
   //     `/popout/artifact/:slug` — each needs a fixture that makes ONE id
   //     resolve, and an id that 404s renders a not-found panel instead of the
   //     surface, which would charge a number for the wrong screen.
-  //   - `/embed/*`, `/popout/*`, `/worlds-popout` — a different shell with its
+  //   - `/embed/*`, `/popout/*`: a different shell with its
   //     own chrome, so they need their own boot fixtures before the
   //     `innerText > 100` liveness predicate can be trusted.
   //   - Modals, portals and dropdowns — unchanged from the note above: they need

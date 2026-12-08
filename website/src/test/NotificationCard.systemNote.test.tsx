@@ -24,7 +24,7 @@ describe('a gateway-written note', () => {
   afterEach(async () => { await i18next.changeLanguage('en') })
 
   // The turn-limit, default-model and folder Default agent notes.
-  it.each(['turn_limit', 'default_model_applied', 'default_model_failed', 'folder_agent_label'] as const)('renders the %s copy in the dashboard language', async (id) => {
+  it.each(['turn_limit', 'default_model_applied', 'default_model_failed', 'folder_agent_label', 'folder_agent_key'] as const)('renders the %s copy in the dashboard language', async (id) => {
     await i18next.changeLanguage('zh-CN')
     renderWithProviders(<NotificationCard n={note({ i18n: { id, params: { surface: 'discord', folders: 'Jira Tickets (jira-ticket)' } } })} />)
     const copy = zh.components.notifications.systemNote
@@ -44,6 +44,55 @@ describe('a gateway-written note', () => {
     const copy = zh.components.notifications.systemNote
     expect(screen.getByText(copy.chat_stopped_title)).toBeInTheDocument()
     expect(screen.getByText(copy[`${id}_body`])).toBeInTheDocument()
+  })
+
+  // Tabs that left the sidebar for History: one shared title, a body per path, counted.
+  const history = { count: 3, days: 7, limit: 500 }
+  const fill = (text: string) => text.replace('{{count}}', '3').replace('{{days}}', '7').replace('{{limit}}', '500')
+
+  it.each(['moved_to_history_startup', 'moved_to_history_idle'] as const)('renders the %s copy in the dashboard language', async (id) => {
+    await i18next.changeLanguage('zh-CN')
+    renderWithProviders(<NotificationCard n={note({ title: 'Sessions moved to History', body: 'English body', i18n: { id, params: history } })} />)
+    const copy = zh.components.notifications.systemNote
+    expect(screen.getByText(copy.moved_to_history_title)).toBeInTheDocument()
+    expect(screen.getByText(fill(copy[`${id}_body_other`]).slice(0, 140))).toBeInTheDocument()
+  })
+
+  it('picks the form its count needs', () => {
+    renderWithProviders(<NotificationCard n={note({ title: 'Sessions moved to History', body: 'English body', i18n: { id: 'moved_to_history_idle', params: { ...history, count: 1 } } })} />)
+    expect(screen.getByText(/^Archived 1 session idle past the 7-day mark/)).toBeInTheDocument()
+  })
+
+  // The conductor mode migration notes: chats that did not move, and an unusable agent name.
+  it.each([
+    ['crew_mode_chats_not_moved', { target: 'better-conductor', names: 'r1 (agent_choice_unavailable)' }],
+    ['crew_mode_agent_unusable', { configured: 'typo-conductr', why: 'agent_not_found', fallback: 'kirocrew-conductor' }],
+  ] as const)('renders the %s copy in the dashboard language', async (id, params) => {
+    await i18next.changeLanguage('zh-CN')
+    renderWithProviders(<NotificationCard n={note({ title: 'English title', body: 'English body', i18n: { id, params } })} />)
+    const copy = zh.components.notifications.systemNote
+    const body = Object.entries(params).reduce((text, [k, v]) => text.replace(`{{${k}}}`, v), copy[`${id}_body`])
+      .replace('{{productName}}', 'Kiro Crew')
+    expect(screen.getByText(copy[`${id}_title`])).toBeInTheDocument()
+    expect(screen.getByText(body.slice(0, 140))).toBeInTheDocument()
+  })
+
+  // A heartbeat result: the title is the copy; the body, the task and its result, is shown as stored.
+  it('renders the heartbeat_result title in the dashboard language and keeps its body', async () => {
+    await i18next.changeLanguage('zh-CN')
+    renderWithProviders(<NotificationCard n={note({ kind: 'heartbeat', title: 'Heartbeat', body: 'check the deploy\n\nAll green', i18n: { id: 'heartbeat_result' } })} />)
+    expect(screen.getByText(zh.components.notifications.systemNote.heartbeat_result_title)).toBeInTheDocument()
+    expect(screen.getByText('check the deploy · All green')).toBeInTheDocument()
+  })
+
+  // A damaged knowledge library was moved aside: the body names the file it was kept as.
+  it('renders the knowledge_reset copy in the dashboard language', async () => {
+    await i18next.changeLanguage('zh-CN')
+    const file = 'knowledge.db.corrupt-20261202T040000.123456Z-4242'
+    renderWithProviders(<NotificationCard n={note({ title: 'Knowledge library was reset', body: 'English body', i18n: { id: 'knowledge_reset', params: { file } } })} />)
+    const copy = zh.components.notifications.systemNote
+    expect(screen.getByText(copy.knowledge_reset_title)).toBeInTheDocument()
+    expect(screen.getByText(copy.knowledge_reset_body.replace('{{file}}', file))).toBeInTheDocument()
   })
 
   it.each(['not_a_copy', 'constructor'])('keeps the stored English for the id %s', async (id) => {

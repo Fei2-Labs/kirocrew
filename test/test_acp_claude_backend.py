@@ -161,7 +161,7 @@ class TestRoutingRestsOnTheAdapterReadPath:
     ) -> None:
         """Governability is what selectability rests on, and it still binds.
 
-        Claude is in the baseline (adopted from upstream at the 2026-09-04 sync):
+        Claude is in the baseline:
         ``acp/client.py`` owns its whole spawn path and ``backend_install.py``
         probes for both of its components, so the switch has something to say when
         a session fails to start. What makes offering it safe is this file's own

@@ -28,7 +28,6 @@ from __future__ import annotations
 import json
 import queue
 import threading
-import time
 import unittest.mock
 from collections import Counter
 from dataclasses import replace
@@ -50,6 +49,7 @@ from kiro_crew.crew_log import CrewLog, bus
 from kiro_crew.crew_log import checkpoint as savepoints
 from kiro_crew.crew_log import eager, emit
 from kiro_crew.crew_log import projection as crew_log
+from kiro_crew.testing.wait import FALLBACK_TIMEOUT_SECS, wait_until
 
 SESSION = "s-eager"
 
@@ -123,13 +123,17 @@ def test_the_slot_wake_types_cover_every_eager_slot_folds_types():
     )
 
 
-def test_every_committed_type_wakes_because_session_folds_read_every_type():
+def test_every_committed_type_wakes_because_session_folds_read_every_type(monkeypatch):
     """MUTATION-SENSITIVE: a ``message/chunk`` wakes the worker, not just a slot type.
 
     ``status`` and ``class`` consume the whole vocabulary, so an append-path filter would
     pass everything; one that kept the old slot-only filter would leave both stale.
+
+    ``_run`` is stubbed, not just stopped: ``note_commit`` starts the worker itself, and a
+    live one can take the wake off the queue before this test reads it.
     """
     eager.stop_for_tests()
+    monkeypatch.setattr(eager, "_run", lambda: None)
     eager.note_commit("s-any", "message/chunk", 3)
     queued = eager._queue
     assert queued is not None and not queued.empty(), "a message chunk did not wake"
@@ -453,7 +457,7 @@ def test_the_real_append_path_wakes_the_eager_fold(monkeypatch):
     assert crew_log.read_slot_projection(slot, "work").value["items"]
 
 
-def test_drain_waits_for_a_wake_it_has_not_folded_yet():
+def test_drain_waits_for_a_wake_it_has_not_folded_yet(monkeypatch):
     """``drain`` answers about FOLDING, not about the queue being empty.
 
     The counters are taken when a wake is ENQUEUED rather than when the worker takes one,
@@ -462,6 +466,7 @@ def test_drain_waits_for_a_wake_it_has_not_folded_yet():
     nobody, so a ``drain`` that answered on emptiness alone would say True here.
     """
     eager.stop_for_tests()
+    monkeypatch.setattr(eager, "_run", lambda: None)
     slot = WORK_SLOT
     handle = _slot_log("s-pending", slot)
     seq = _work_entry(handle, "it-1")
@@ -821,7 +826,7 @@ def test_an_entry_after_the_closer_leaves_its_fold_warm(monkeypatch):
     queued = eager._queue
     assert queued is not None, "the wakes were never queued"
     batch, closers, _taken = eager._coalesce(queued.get_nowait())
-    eager._fold_batch(batch, closers)
+    eager._fold_coalesced(batch, closers)
     # The drop left the cell cold, so the advance handed its fold to one background
     # prime rather than folding every unit on the eager worker; wait for that prime.
     from kiro_crew.crew_log import slot_prime
@@ -866,7 +871,7 @@ def test_a_later_entry_of_another_type_does_not_hide_a_slot_folds_advance(monkey
     queued = eager._queue
     assert queued is not None, "the wakes were never queued"
     batch, closers, _taken = eager._coalesce(queued.get_nowait())
-    eager._fold_batch(batch, closers)
+    eager._fold_coalesced(batch, closers)
     # The cell was cold, so its fold went to one background prime.
     from kiro_crew.crew_log import slot_prime
 
@@ -901,7 +906,7 @@ def test_a_closer_in_the_same_batch_as_an_earlier_entry_still_drops_the_slot(mon
     queued = eager._queue
     assert queued is not None, "the wakes were never queued"
     batch, closers, _taken = eager._coalesce(queued.get_nowait())
-    eager._fold_batch(batch, closers)
+    eager._fold_coalesced(batch, closers)
     # A cold cell's fold goes to one background prime; wait for it.
     from kiro_crew.crew_log import slot_prime
 
@@ -966,7 +971,7 @@ def test_a_workers_last_report_still_reaches_the_conductors_board_when_the_worke
     queued = eager._queue
     assert queued is not None, "the wakes were never queued"
     batch, closers, _taken = eager._coalesce(queued.get_nowait())
-    eager._fold_batch(batch, closers)
+    eager._fold_coalesced(batch, closers)
     # The board's cell was cold, so its fold went to one background prime.
     from kiro_crew.crew_log import slot_prime
 
@@ -1124,28 +1129,55 @@ def test_a_stop_wakes_the_parked_worker_instead_of_waiting_out_its_poll(monkeypa
     """The stop wakes a parked worker instead of waiting out its poll.
 
     A ``threading.Event`` cannot interrupt ``queue.get(timeout=_POLL_SECONDS)``, so the stop
-    puts a sentinel on the queue. The poll interval is made long so a loaded runner cannot
-    turn the margin into a false pass.
+    puts a sentinel on the queue. The queue records what each of the worker's blocking gets
+    returned: the get the worker was parked in when the stop began must return the sentinel,
+    not lapse with ``queue.Empty``. The poll interval is long so the parked get cannot lapse
+    on its own while the stop runs.
     """
     parked = 30.0
     monkeypatch.setattr(eager, "_POLL_SECONDS", parked)
     eager.resume_for_tests()
 
+    class _RecordingQueue(queue.Queue):
+        def __init__(self, maxsize: int) -> None:
+            super().__init__(maxsize=maxsize)
+            self.entered = 0
+            self.returned: list[object] = []
+
+        def get(self, block: bool = True, timeout: float | None = None):
+            if not block or threading.current_thread().name != "crew-log-eager-fold":
+                return super().get(block, timeout)
+            self.entered += 1
+            try:
+                item = super().get(block, timeout)
+            except queue.Empty:
+                self.returned.append(queue.Empty)
+                raise
+            self.returned.append(item)
+            return item
+
+    recording = _RecordingQueue(maxsize=eager.QUEUE_LIMIT)
+    with eager._lock:
+        eager._queue = recording
+
     # Start the worker and let it settle into its parked get.
     eager.note_commit(SESSION, "work/recorded", 1, board=WORK_SLOT)
     assert eager.drain(timeout=10.0), "the worker never folded its first wake"
-    time.sleep(0.3)
+    wait_until(
+        lambda: recording.entered == len(recording.returned) + 1,
+        timeout=FALLBACK_TIMEOUT_SECS,
+    )
     worker = eager._worker
     assert worker is not None and worker.is_alive(), "no worker to park"
+    parked_get = recording.entered - 1
 
-    started = time.monotonic()
     eager.stop_for_tests()
-    elapsed = time.monotonic() - started
 
     assert eager._worker is None, "the stop did not complete"
-    assert elapsed < parked / 4, (
-        f"the stop took {elapsed:.1f}s against a {parked:.0f}s poll interval: it waited for "
-        "the parked get to lapse instead of waking it"
+    woke_with = recording.returned[parked_get]
+    assert woke_with is eager._STOP_SENTINEL, (
+        f"the parked get returned {woke_with!r} instead of the stop's sentinel: the stop "
+        f"waited for the {parked:.0f}s poll to lapse instead of waking it"
     )
 
 
@@ -1298,7 +1330,7 @@ def test_a_burst_pushes_once_per_board_rather_than_once_per_entry(pushed, monkey
     queued = eager._queue
     assert queued is not None, "the wakes were never queued"
     batch, closers, _taken = eager._coalesce(queued.get_nowait())
-    eager._fold_batch(batch, closers)
+    eager._fold_coalesced(batch, closers)
     # A cold cell's fold goes to one background prime; wait for it.
     from kiro_crew.crew_log import slot_prime
 

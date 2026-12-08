@@ -15,6 +15,12 @@ const resolveAskAfterSend = vi.hoisted(() => vi.fn(async () => true))
 vi.mock('../../lib/resolveAskAfterSend', () => ({ resolveAskAfterSend }))
 // No shared-Crew revision read in these tests: the press-time base is simply unknown.
 vi.mock('../../hooks/sharedCrew/sendRevisionSeed', () => ({ baseRevisionForPress: async () => undefined }))
+vi.mock('mermaid', () => ({ default: { initialize: vi.fn(), render: vi.fn() } }))
+const announceSentIn = vi.hoisted(() => vi.fn())
+vi.mock('../../hooks/useTranscriptAnnouncement', async importActual => ({
+  ...await importActual<typeof import('../../hooks/useTranscriptAnnouncement')>(),
+  announceSentIn,
+}))
 
 const api = vi.hoisted(() => ({
   approveChatSlot: vi.fn(),
@@ -28,12 +34,12 @@ vi.mock('../../api/client', async importActual => {
   return { ...actual, api }
 })
 
+import mermaid from 'mermaid'
 import NeedsMeHoverLayer, { CLOSE_GRACE_MS, FINE_POINTER_QUERY, OPEN_DELAY_MS } from './NeedsMeHoverCard'
 import { collectAsks, pickRecap } from './needsMeCard'
 import { store } from '../../store'
 import { sseSlots } from '../../store/dashboardSlice'
 import { clearQuestionCard, setQuestionCard } from '../../store/chatSlice'
-import { turnOnCrewModePreview } from '../../test/crewModePreview'
 import { sendRaceNoticeFor } from '../../api/sendRace'
 
 const LONG_COMMAND = "npx playwright test tests/auth --project=chromium --workers=2 --reporter=line --grep '@redirect' && git log --oneline -3"
@@ -52,6 +58,7 @@ const SLOTS: ChatSlot[] = [
   { key: 'ask', title: 'Release notes', messages: 5, running: true, needs_input: true },
   { key: 'worker', title: 'Crew worker', messages: 6, running: true, pending_approval: true, crew_root: 'conductor-1' },
   { key: 'choice', title: 'Pick a plan', messages: 4, running: false, has_options: true, options: ['Upgrade both', 'Pin until next week'], last_message: 'Upgrade both now, or pin until next week?' },
+  { key: 'deploy', title: 'Ship it', messages: 4, running: false, has_options: true, options: ['@deploy', 'Approve $40 spend'], last_message: 'Deploy now?' },
 ] as ChatSlot[]
 
 let fine = true
@@ -102,6 +109,8 @@ beforeEach(() => {
     key: slot, running: true, total: 2, has_more: false, next_before: 0,
     messages: slot === 'choice'
       ? [{ role: 'assistant', content: 'Two packages have major updates. Upgrade both now, or pin until next week?', cls: '' } as ChatMessage]
+      : slot === 'deploy'
+      ? [{ role: 'assistant', content: 'The build is green. Deploy now?', cls: '' } as ChatMessage]
       : slot === 'blocked'
       ? [permission({ approval_id: 'req-9', mid: 'mid-9', deny_override_rule: 'rm-rf' })]
       : [permission()],
@@ -144,6 +153,16 @@ describe('NeedsMeHoverCard', () => {
     expect(row.textContent).toContain('Upgrade both')
     expect(row.textContent).toContain('Pin until next week')
     expect(screen.getByTestId('needs-me-recap').textContent).toBe('No recap yet.')
+  })
+
+  it('still shows the reply when every option is command-shaped, listed as text', async () => {
+    mount()
+    hover('deploy')
+    const ask = await screen.findByText('The build is green. Deploy now?')
+    const row = ask.closest('[data-kind="reply"]')!
+    expect(row.textContent).toContain('@deploy')
+    expect(row.textContent).toContain('Approve $40 spend')
+    expect(row.querySelector('button')).toBeNull()
   })
 
   it('shows a notice when the approvals cannot be loaded', async () => {
@@ -329,7 +348,6 @@ describe('NeedsMeHoverCard', () => {
   })
 
   it('shows a Crew Mode worker approval without decision buttons', async () => {
-    turnOnCrewModePreview()
     mount()
     hover('worker')
     await screen.findByTestId('needs-me-command')
@@ -348,6 +366,41 @@ describe('NeedsMeHoverCard', () => {
     await act(async () => { await vi.advanceTimersByTimeAsync(1000) })
     expect(screen.getByTestId('needs-me-card')).toBeTruthy()
     expect((screen.getByTestId('needs-me-reply') as HTMLTextAreaElement).value).toBe('half typed')
+  })
+
+  it('a press outside closes the card even while a draft holds it, and reopening brings the draft back', async () => {
+    mount()
+    hover('gate')
+    const box = await screen.findByTestId('needs-me-reply')
+    fireEvent.change(box, { target: { value: 'half typed' } })
+    box.focus()
+    fireEvent.pointerDown(screen.getByTestId('needs-me-card'))
+    // Let any exit animation finish: a closed card would be gone after this.
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000) })
+    expect(screen.getByTestId('needs-me-card')).toBeTruthy()
+    fireEvent.pointerDown(document.body)
+    await waitFor(() => expect(screen.queryByTestId('needs-me-card')).toBeNull())
+    hover('gate')
+    expect((await screen.findByTestId('needs-me-reply') as HTMLTextAreaElement).value).toBe('half typed')
+  })
+
+  it('a press inside a viewer the card opened in a portal keeps the card and the viewer', async () => {
+    vi.mocked(mermaid.render).mockResolvedValue({ svg: '<svg></svg>' } as never)
+    store.dispatch(setQuestionCard({ slot: 'ask', ask_id: 'a1', questions: [{ question: '```mermaid\ngraph TD;A-->B\n```', options: [] }] }))
+    mount()
+    hover('ask')
+    const card = await screen.findByTestId('needs-me-card')
+    // Chain: MermaidBlock.draw() -> dynamic import('mermaid') -> render -> SVG install. The wait sits behind that
+    // lazy boundary, so it carries an explicit ceiling instead of the 1000 ms default.
+    const figure = await waitFor(() => { const f = card.querySelector('figure.cursor-zoom-in'); expect(f).toBeTruthy(); return f as HTMLElement }, { timeout: 5000 })
+    fireEvent.click(figure)
+    const viewer = await waitFor(() => { const v = document.querySelector('[role="dialog"][aria-modal="true"]'); expect(v).toBeTruthy(); return v as HTMLElement })
+    // The viewer is portalled out of the card's DOM: only the React tree joins them.
+    expect(card.contains(viewer)).toBe(false)
+    fireEvent.pointerDown(viewer)
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000) })
+    expect(screen.getByTestId('needs-me-card')).toBeTruthy()
+    expect(viewer.isConnected).toBe(true)
   })
 
   it('lists a question card in full with no action button', async () => {
@@ -372,6 +425,8 @@ describe('NeedsMeHoverCard', () => {
     await screen.findByText('Sent.')
     expect(sendTurn).toHaveBeenCalledWith(expect.objectContaining({ message: 'push after the tests pass', slot: 'gate' }))
     expect(typeof sendTurn.mock.calls[0][0].race.idempotencyKey).toBe('string')
+    // Spoken in that session's transcript, as a composer send is.
+    expect(announceSentIn).toHaveBeenCalledWith('gate', 'push after the tests pass')
   })
 
   it('keeps text typed while the send was in flight', async () => {

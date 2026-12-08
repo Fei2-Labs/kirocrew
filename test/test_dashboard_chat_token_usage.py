@@ -949,6 +949,19 @@ class TestPinnedModelWithheld:
         slot.record_served_model(None)
         assert slot.to_dict()["served_model"] == ""
 
+    def test_engine_promoted_model_is_carried_and_forgotten_with_the_session(self):
+        """Like `served_model`, it describes the session, so a teardown drops it."""
+        slot = _ChatSlot("s1")
+        assert slot.to_dict()["engine_promoted_model"] == ""
+        slot._engine_promoted_model = "model-x"
+        assert slot.to_dict()["engine_promoted_model"] == "model-x"
+        # An armed reset starts the next turn fresh, so the slot list hides the promotion.
+        slot._pending_reset_history_key = "s1"
+        assert slot.to_dict()["engine_promoted_model"] == ""
+        slot._pending_reset_history_key = None
+        slot.forget_session_model_state()
+        assert slot.to_dict()["engine_promoted_model"] == ""
+
     def test_verdict_is_reported_only_for_the_model_it_was_computed_for(self):
         """Re-pinning must invalidate the verdict without anyone remembering to.
 
@@ -1043,7 +1056,7 @@ class TestPinnedModelWithheld:
 
         state = MagicMock()
 
-        async def _reset(_key, *, skip_if_busy=False):
+        async def _reset(_key, *, skip_if_busy=False, forget_unused_start=False):
             return True
 
         state.sessions.reset = _reset
@@ -1069,7 +1082,7 @@ class TestPinnedModelWithheld:
 
         state = MagicMock()
 
-        async def _declined(_key, *, skip_if_busy=False):
+        async def _declined(_key, *, skip_if_busy=False, forget_unused_start=False):
             return False
 
         state.sessions.reset = _declined
@@ -1090,7 +1103,7 @@ class TestPinnedModelWithheld:
 
         state = MagicMock()
 
-        async def _boom(_key, *, skip_if_busy=False):
+        async def _boom(_key, *, skip_if_busy=False, forget_unused_start=False):
             raise RuntimeError("teardown exploded")
 
         state.sessions.reset = _boom

@@ -214,8 +214,8 @@ class RegistryAdapter:
     def offline_env(self) -> dict[str, str]:
         """Runner settings that make an installed-only launch fail closed.
 
-        Modern npm releases no longer expose npx's historical ``--no-install``
-        option. ``npm_config_offline`` is the supported npm-wide control and is
+        npm exposes no ``--no-install`` option for npx.
+        ``npm_config_offline`` is the supported npm-wide control and is
         pinned by the spawn after every operator/registry environment overlay.
         """
         if self.kind == "npx":

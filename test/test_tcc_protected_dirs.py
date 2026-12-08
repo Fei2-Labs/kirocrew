@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import os
 from unittest.mock import AsyncMock, MagicMock, patch
+from urllib.parse import urlencode
 
 import pytest
 from aiohttp import web
@@ -149,9 +150,17 @@ class TestLibraryPruning:
             (d / "target.txt").write_text("x")
         listed: list[str] = []
         real_scandir = os.scandir
+        home = os.path.normcase(os.path.abspath(str(tmp_path)))
 
         def spy(path="."):
-            listed.append(os.fspath(path))
+            # The patch is process-wide, and unrelated background scans observe
+            # paths outside the fake home; on a multi-drive Windows host those
+            # paths sit on another mount, where the relpath below cannot
+            # compute. Only scans of the fake home are evidence here.
+            raw = os.fspath(path)
+            full = os.path.normcase(os.path.abspath(raw))
+            if full == home or full.startswith(home + os.sep):
+                listed.append(raw)
             return real_scandir(path)
 
         with (
@@ -329,7 +338,7 @@ class TestFileSearchPruning:
                 patch.dict(os.environ, _home_env(tmp_path), clear=False),
             ):
                 async with TestClient(TestServer(app)) as client:
-                    url = f"/api/file-search?q=target&project={tmp_path}"
+                    url = "/api/file-search?" + urlencode({"q": "target", "project": str(tmp_path)})
                     first = await client.get(url)
                     assert first.status == 200
                     task = registry._indexes[home]._task
@@ -355,7 +364,9 @@ class TestFileSearchPruning:
             patch.dict(os.environ, _home_env(tmp_path), clear=False),
         ):
             async with TestClient(TestServer(_make_app())) as client:
-                resp = await client.get(f"/api/file-search?q=target&project={scoped}")
+                resp = await client.get(
+                    "/api/file-search", params={"q": "target", "project": str(scoped)}
+                )
                 names = {r["name"] for r in (await resp.json())["results"]}
         assert "target.txt" in names
 
@@ -373,6 +384,8 @@ class TestFileSearchPruning:
             patch.dict(os.environ, _home_env(tmp_path), clear=False),
         ):
             async with TestClient(TestServer(_make_app())) as client:
-                resp = await client.get(f"/api/file-search?q=target&project={tmp_path}")
+                resp = await client.get(
+                    "/api/file-search", params={"q": "target", "project": str(tmp_path)}
+                )
                 paths = [r["path"] for r in (await resp.json())["results"]]
         assert any(f"{os.sep}Downloads{os.sep}" in p for p in paths)

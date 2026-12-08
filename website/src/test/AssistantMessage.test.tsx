@@ -11,8 +11,8 @@ import { OPTION_MARKER_PATTERN_SOURCE } from '../app-sdk/protocol/optionMarker'
 
 // Mock MarkdownRenderer to avoid complex markdown parsing in tests
 vi.mock('../components/MarkdownRenderer', () => ({
-  default: ({ content, blockedLinks }: { content: string; blockedLinks?: unknown }) => (
-    <div data-testid="md" data-blocked-links={JSON.stringify(blockedLinks ?? null)}>{content}</div>
+  default: ({ content, redactions, blockedLinks }: { content: string; redactions?: unknown; blockedLinks?: unknown }) => (
+    <div data-testid="md" data-redactions={JSON.stringify(redactions ?? null)} data-blocked-links={JSON.stringify(blockedLinks ?? null)}>{content}</div>
   ),
 }))
 // Mock useSmoothStream to passthrough — its rAF loop conflicts with vi.useFakeTimers()
@@ -31,6 +31,24 @@ beforeEach(() => {
 afterEach(() => { act(() => { vi.runAllTimers() }); vi.useRealTimers() })
 
 describe('AssistantMessage', () => {
+  it('opens with an offscreen speaker heading so the reply is a transcript landmark', () => {
+    // The transcript's only structure for a screen reader: bubble alignment is
+    // announced as nothing, so without this the reader cannot tell who is
+    // speaking or step between turns with the H key.
+    render(<AssistantMessage content="Hello world" isStreaming={false} slotRunning={false} />)
+    const heading = screen.getByRole('heading', { name: 'Kiro Crew' })
+    expect(heading.tagName).toBe('H2')
+    expect(heading.className).toContain('sr-only')
+  })
+
+  it("names the host's speaker in the heading when one is given", () => {
+    // A crewmate's chat wraps the reply in a group named for the crewmate; the
+    // heading inside must not contradict it with the product name.
+    render(<AssistantMessage content="Hello world" isStreaming={false} slotRunning={false} speakerName="Radar" />)
+    expect(screen.getByRole('heading', { name: 'Radar' }).className).toContain('sr-only')
+    expect(screen.queryByRole('heading', { name: 'Kiro Crew' })).toBeNull()
+  })
+
   it('renders markdown content', () => {
     render(<AssistantMessage content="Hello world" isStreaming={false} slotRunning={false} />)
     expect(screen.getByTestId('md')).toHaveTextContent('Hello world')
@@ -266,13 +284,28 @@ describe('AssistantMessage', () => {
     expect(screen.getByTestId('md')).toHaveTextContent('version one text')
   })
 
+  it('local variant browsing takes each variant\'s credential records with its text', () => {
+    // A record describes one text: showing variant one beside the row's records
+    // would pair a lock tag with a value that text never held.
+    const rowRecords = [{ ordinal: 0, rule: 'jwt' }]
+    const v1Records = [{ ordinal: 0, rule: 'private_key' }]
+    const variants = [
+      { content: 'version one text', redactions: v1Records },
+      { content: 'version two text' },
+    ]
+    render(<AssistantMessage content="version two text" isStreaming={false} variants={variants} variantIdx={1} redactions={rowRecords} />)
+    expect(screen.getByTestId('md').dataset.redactions).toBe(JSON.stringify(rowRecords))
+    fireEvent.click(screen.getByTitle('Previous version'))
+    expect(screen.getByTestId('md').dataset.redactions).toBe(JSON.stringify(v1Records))
+  })
+
   it('local variant browsing takes each variant\'s blocked-link records with its text', () => {
     // A record describes one text: showing variant one beside the row's records
-    // would open a panel naming a link that text never held.
+    // would draw a link that text never held as blocked, and leave its own live.
     const rowRecords = [{ domain: 'row.example.com' }]
     const v1Records = [{ domain: 'one.example.com' }]
     const variants = [
-      { content: 'version one text', blocked_links: v1Records },
+      { content: 'version one text', link_blocks: v1Records },
       { content: 'version two text' },
     ]
     render(<AssistantMessage content="version two text" isStreaming={false} variants={variants} variantIdx={1} blockedLinks={rowRecords} />)
@@ -389,7 +422,7 @@ describe('AssistantMessage', () => {
 
   it('renders no fork affordance at all when the handler is absent (embedded co-author pane)', () => {
     // ChatPage passes onFork as undefined when `embedded` —
-    // an embedded pane (scribe/papyrus co-author, artifact chat) forking would
+    // an embedded pane (an app's chat panel, artifact chat) forking would
     // mint a top-level session in the Sessions tab and silently switch the
     // GLOBAL active slot. With no handler, neither the row button nor the
     // unavailable-state overflow menu may render.
@@ -617,7 +650,7 @@ describe('AssistantMessage', () => {
     // without a cue HERE the reader perceives nothing happening and clicks again.
     const idle = render(<AssistantMessage content={'x'.repeat(80)} isStreaming={false} slotRunning={false} onFork={vi.fn()} onLoadEarlier={vi.fn()} />)
     openOverflow()
-    expect(screen.getByTestId('fork-from-here').querySelector('svg.lucide-git-fork')).toBeInTheDocument()
+    expect(screen.getByTestId('fork-from-here').querySelector('svg.lucide-split')).toBeInTheDocument()
     expect(screen.getByTestId('fork-from-here').querySelector('svg.lucide-loader-circle')).not.toBeInTheDocument()
     idle.unmount()
     render(<AssistantMessage content={'x'.repeat(80)} isStreaming={false} slotRunning={false} onFork={vi.fn()} onLoadEarlier={vi.fn()} loadingOlder />)
@@ -672,7 +705,7 @@ describe('AssistantMessage', () => {
     const forkItem = screen.getByTitle('Fork conversation from here')
     expect(forkItem).toBeDisabled()
     expect(forkItem.querySelector('svg.lucide-loader-circle')).toBeInTheDocument()
-    expect(forkItem.querySelector('svg.lucide-git-fork')).not.toBeInTheDocument()
+    expect(forkItem.querySelector('svg.lucide-split')).not.toBeInTheDocument()
 
     await act(async () => { resolveFork(); await Promise.resolve() })
     expect(screen.getByTitle('Fork conversation from here')).not.toBeDisabled()
@@ -754,7 +787,7 @@ describe('AssistantMessage', () => {
       render(<AssistantMessage {...menuProps} {...stable} onFork={vi.fn()} forkDirectionChoice />)
       openOverflow()
       for (const id of ['fork-from-here', 'fork-with-history']) {
-        expect(screen.getByTestId(id).querySelector('svg.lucide-git-fork')).toBeInTheDocument()
+        expect(screen.getByTestId(id).querySelector('svg.lucide-split')).toBeInTheDocument()
       }
     })
 
@@ -828,7 +861,7 @@ describe('AssistantMessage', () => {
       openOverflow()
       // The plain entry forks with history here, so its label says no more than it did.
       expect(screen.getByTestId('fork-from-here')).toHaveTextContent('Fork conversation from here')
-      expect(screen.getByTestId('fork-from-here').querySelector('svg.lucide-git-fork')).toBeInTheDocument()
+      expect(screen.getByTestId('fork-from-here').querySelector('svg.lucide-split')).toBeInTheDocument()
       expect(screen.queryByTestId('fork-with-history')).toBeNull()
     })
 
@@ -865,7 +898,7 @@ describe('AssistantMessage', () => {
       openOverflow()
       expect(screen.getByTestId('fork-with-history').querySelector('svg.lucide-loader-circle')).toBeInTheDocument()
       // The spinner takes the icon's place, so the label keeps its column beside its neighbours.
-      expect(screen.getByTestId('fork-with-history').querySelector('svg.lucide-git-fork')).toBeNull()
+      expect(screen.getByTestId('fork-with-history').querySelector('svg.lucide-split')).toBeNull()
       expect(screen.getByTestId('fork-with-history-label').querySelectorAll('svg')).toHaveLength(1)
       expect(screen.getByTestId('fork-from-here').querySelector('svg.lucide-loader-circle')).not.toBeInTheDocument()
       expect(screen.getByTestId('fork-with-history')).toHaveAttribute('aria-disabled', 'true')
@@ -902,7 +935,7 @@ describe('AssistantMessage', () => {
       openOverflow()
       expect(screen.getByTestId('fork-from-here').querySelector('svg.lucide-loader-circle')).toBeInTheDocument()
       // The spinner takes the icon's place here too, so both entries' labels stay in one column.
-      expect(screen.getByTestId('fork-from-here').querySelector('svg.lucide-git-fork')).toBeNull()
+      expect(screen.getByTestId('fork-from-here').querySelector('svg.lucide-split')).toBeNull()
       expect(screen.getByTestId('fork-with-history').querySelector('svg.lucide-loader-circle')).not.toBeInTheDocument()
       expect(screen.getByTestId('fork-with-history')).toHaveAttribute('aria-disabled', 'true')
       expect(screen.getByTestId('fork-from-here')).toHaveTextContent('Forking…')
@@ -965,7 +998,7 @@ describe('AssistantMessage', () => {
       fireEvent.click(screen.getByTestId('fork-from-here'))
       openOverflow()
       expect(screen.getByTestId('fork-from-here').querySelector('svg.lucide-loader-circle')).toBeInTheDocument()
-      expect(screen.getByTestId('fork-from-here').querySelector('svg.lucide-git-fork')).toBeNull()
+      expect(screen.getByTestId('fork-from-here').querySelector('svg.lucide-split')).toBeNull()
       await act(async () => { resolveFork(); await Promise.resolve() })
     })
   })
@@ -1373,6 +1406,18 @@ describe('turn stats footer (elapsed time + credits)', () => {
     // The marker trails the elapsed time after the footer's own separator, and
     // leaves the billed amount where it was.
     expect(screen.getByTestId('turn-stats').textContent!.replace(/\s+/g, ' ').trim()).toMatch(/^2\.50 credits ·\s*1m 24s\s*·\s*Cache rebuilt$/)
+  })
+
+  it('words an inferred rebuild as likely and says it is an estimate', () => {
+    render(<AssistantMessage content="done" isStreaming={false} slotRunning={false} turnStats={{ elapsed_ms: 84_000, credits: 2.5, cache: 'likely' }} />)
+    const chip = screen.getByTestId('turn-cache-likely')
+    expect(chip).toHaveTextContent('Cache likely rebuilt')
+    expect(screen.queryByTestId('turn-cache-rewrite')).not.toBeInTheDocument()
+    const tip = within(chip).getByRole('button', { name: 'More information' })
+    expect(tip.getAttribute('title')).toMatch(/probably stored again/)
+    expect(tip.getAttribute('title')).toMatch(/estimate/)
+    expect(chip.className).not.toMatch(/\bborder\b|\brounded-full\b/)
+    expect(screen.getByTestId('turn-stats').textContent!.replace(/\s+/g, ' ').trim()).toMatch(/^2\.50 credits ·\s*1m 24s\s*·\s*Cache likely rebuilt$/)
   })
 
   it('draws no cache chip when the key is absent or holds another value', () => {

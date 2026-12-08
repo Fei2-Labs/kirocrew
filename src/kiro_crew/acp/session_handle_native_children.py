@@ -12,7 +12,7 @@ Instance fields written: ``_announced_subagent_roster``, ``_kas_subagent_roster`
 ``_legacy_subagent_tool_ids``, ``_native_child_overflow``, ``_native_child_redactors``,
 ``_native_child_sids``, ``_prompt_or_tool_seen``.
 
-Instance fields read: ``_session_id``.
+Instance fields read: ``_native_child_rows``, ``_native_child_turn``, ``_session_id``.
 """
 
 from __future__ import annotations
@@ -20,7 +20,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any, Protocol
 
 from kiro_crew.acp import kas_wire
-from kiro_crew.acp._dispatch import parse_text_chunk, redact_text
+from kiro_crew.acp._dispatch import liveness_key, parse_text_chunk, redact_text
 from kiro_crew.acp.codex_subagent_wire import UPDATE_SUBAGENT_SPAWNED, UPDATE_SUBAGENT_STATE
 from kiro_crew.acp.types import (
     EVENT_SUBAGENT_ACTIVITY,
@@ -57,6 +57,19 @@ NATIVE_CHILD_ROSTER_CAP = 4096
 #: Far above any real sub-agent name, so a clipped label means a hostile or
 #: broken payload rather than a long one.
 NATIVE_CHILD_LABEL_CAP = 512
+#: :attr:`AcpEvent.auto_reject_reason`: why the handle auto-rejected a child's request.
+AUTO_REJECT_STRANDED_BETWEEN_TURNS = "stranded_between_turns"
+AUTO_REJECT_MISSING_SECURITY_CONTEXT = "missing_security_context"
+#: The length a card shows of the task a KAS dispatch frame gave.
+NATIVE_CHILD_TASK_CAP = 2000
+#: How far past its display bound a KAS dispatch's shown string is kept on the row,
+#: and an asker's name on its request. The card cuts each for display
+#: (``dashboard.engine_subagent_cards.shown_cut``) and masks what that cut would
+#: split, which it can only tell by reading past the cut: this is how far it reads,
+#: the longest tail the stream redactor holds back for one credential. Kept as the
+#: engine sent it, so this module scans nothing and a session whose cards never show
+#: these strings pays for none of it.
+NATIVE_CHILD_SHOWN_LOOKAHEAD = 4096
 
 
 class NativeChildIds(Protocol):
@@ -145,6 +158,10 @@ def _handle_kas_subagent(self: AcpSessionHandle, update: dict) -> list[AcpEvent]
     is_parent = kiro.get(kas_wire.FIELD_KIND) == kas_wire.KIND_AGENT_SUBTASK
 
     if is_parent:
+        from kiro_crew.acp.kas_engine_child_grants import note_start_frame
+
+        # Which sub-agent this call starts, for the gate's reading of who is above it.
+        note_start_frame(self, update)
         subtask_id = str(agent_subtask_id)
         status = _bounded_label(update.get("status") or "in_progress")
         title = _bounded_label(update.get("title") or "")
@@ -162,6 +179,7 @@ def _handle_kas_subagent(self: AcpSessionHandle, update: dict) -> list[AcpEvent]
                 "agentName": name,
                 "initialQuery": title,
                 "status": {"type": status, "message": ""},
+                **_dispatch_details(update, status),
             }
         return [
             AcpEvent(
@@ -175,6 +193,66 @@ def _handle_kas_subagent(self: AcpSessionHandle, update: dict) -> list[AcpEvent]
     # through to parse_session_update (populates caches + renders tool
     # events). The caller prepends the activity prefix separately.
     return None
+
+
+def _dispatch_details(update: dict, status: str) -> dict[str, str]:
+    """What a KAS dispatch frame says beyond its title, for the roster row.
+
+    ``dispatch_call`` is the frame's ``toolCallId``; ``target`` and ``prompt`` are the
+    agent and the task the parent named
+    (``rawInput.name`` / ``rawInput.prompt``); ``failure`` is the engine's reason on
+    a ``failed`` frame (``rawOutput``, a string there). Each is kept only when the
+    frame holds it as a string, and bounded for storage like every other row field.
+    Nothing but a KAS engine turn's card reads them (``dashboard.engine_subagent_cards``).
+
+    ``target``, ``prompt`` and ``failure`` are shown, each cut to its display bound by
+    the card, never here: a cut made here would split a credential before anything
+    could tell it was one. So each is kept as the engine sent it, to its display bound
+    plus :data:`NATIVE_CHILD_SHOWN_LOOKAHEAD`, and nothing here scans it.
+    ``dispatch_call`` is an id a request is matched by and is never shown, so it is
+    kept as its liveness key: a cut would merge two long ids and miss the request.
+    """
+    details: dict[str, str] = {}
+    call = update.get("toolCallId")
+    if isinstance(call, str) and call:
+        # The id the dispatch's own approval request names, so its card can show the task.
+        details["dispatch_call"] = liveness_key(call)
+    raw = update.get("rawInput")
+    if isinstance(raw, dict):
+        if isinstance(raw.get("name"), str) and raw["name"]:
+            details["target"] = _kept_to_show(raw["name"], NATIVE_CHILD_LABEL_CAP)
+        if isinstance(raw.get("prompt"), str) and raw["prompt"]:
+            details["prompt"] = _kept_to_show(raw["prompt"], NATIVE_CHILD_TASK_CAP)
+    reason = update.get("rawOutput")
+    if status == "failed" and isinstance(reason, str) and reason:
+        details["failure"] = _kept_to_show(reason, NATIVE_CHILD_LABEL_CAP)
+    return details
+
+
+def _kept_to_show(text: str, shown: int) -> str:
+    """*text* as the engine sent it, kept for a card that shows *shown* characters of it."""
+    return text[: shown + NATIVE_CHILD_SHOWN_LOOKAHEAD]
+
+
+#: The longest asking sub-agent's name a permission card shows.
+REQUESTER_NAME_CAP = 80
+
+
+def kas_requesting_subagent(params: object) -> str:
+    """The sub-agent a KAS ``session/request_permission`` names as its asker, or ``""``.
+
+    ``_meta.kiro.requester.subagent.agentName``: a child's call carries it; the
+    parent's own call and the dispatch of a child name only the session. An engine
+    that does not report it gives ``""``, and the card stays as it was. Display only:
+    nothing decides on it. The card shows :data:`REQUESTER_NAME_CAP` characters of it
+    and makes that cut itself, so it is kept like the row's own display fields
+    (:func:`_dispatch_details`).
+    """
+    kiro = kas_wire.kiro_meta(params) if isinstance(params, dict) else None
+    requester = kiro.get("requester") if kiro is not None else None
+    child = requester.get("subagent") if isinstance(requester, dict) else None
+    name = child.get("agentName") if isinstance(child, dict) else None
+    return _kept_to_show(name, REQUESTER_NAME_CAP) if isinstance(name, str) else ""
 
 
 def _handle_kas_subagent_chunk(self: AcpSessionHandle, update: dict) -> list[AcpEvent] | None:
@@ -358,11 +436,12 @@ def _child_text_activity(self: AcpSessionHandle, child_sid: str, text: str) -> l
     An announced child's text goes through that child's own ``StreamRedactor``:
     a chunk redacted alone would let a credential split across two chunks reach
     the card, so the redactor holds back a tail that could still be the start of
-    one, and an empty list means it held the whole chunk. Only children in this
-    turn's announced roster get a redactor, so the store is bounded by
+    one, and an empty list means it held the whole chunk. Only a child in this
+    turn's announced roster, or a claude child with a row
+    (``session_handle_claude_children``), gets a redactor, so the store is bounded by
     ``NATIVE_CHILD_ROSTER_CAP``. Any other child's chunk passes as it came.
     """
-    if child_sid in self._announced_subagent_roster:
+    if child_sid in self._announced_subagent_roster or child_sid in self._native_child_rows:
         redactor = self._native_child_redactors.get(child_sid)
         if redactor is None:
             redactor = self._native_child_redactors[child_sid] = StreamRedactor()
@@ -381,18 +460,57 @@ def _flush_announced_child_text(self: AcpSessionHandle, child_sid: str) -> list[
     return [AcpEvent(kind=EVENT_SUBAGENT_ACTIVITY, sub_session_id=child_sid, text=tail)]
 
 
-def flush_native_child_text(self: AcpSessionHandle) -> list[AcpEvent]:
+def flush_native_child_text(
+    self: AcpSessionHandle, *, keep_working_claude: bool = False
+) -> list[AcpEvent]:
     """The text every announced child's redactor still holds, flushed as activity events.
 
     For a turn cut short (a Stop, a timeout, a provider error): the state frame
     that flushes a child's tail never arrives, and the cards close.
     ``native_cards._native_flush_cut_short`` calls this through the provider,
     as it calls ``AcpClient.flush_native_child_text`` for a Claude turn.
+
+    *keep_working_claude* keeps the redactor of a claude child still working: it
+    outlives a parent turn that ended normally, so a credential its text splits
+    across that boundary is still read whole. Its own end flushes it.
     """
     out: list[AcpEvent] = []
     for child_sid in list(self._native_child_redactors):
+        if keep_working_claude and _is_working_claude_child(self, child_sid):
+            continue
         out.extend(self._flush_announced_child_text(child_sid))
     return out
+
+
+def _is_working_claude_child(handle: AcpSessionHandle, child_sid: str) -> bool:
+    """Whether *child_sid* is a claude child of this session that is still working."""
+    row = handle._native_child_rows.get(child_sid)
+    return (
+        row is not None
+        and handle._claude_children_declared()
+        and row["status"].get("type") == "working"
+    )
+
+
+def _keep_working_claude_redactors(handle: AcpSessionHandle) -> None:
+    """The turn-start reset of the child redactors: a working claude child keeps its
+    own, every other one goes with the card the last turn closed."""
+    for child_sid in list(handle._native_child_redactors):
+        if not _is_working_claude_child(handle, child_sid):
+            del handle._native_child_redactors[child_sid]
+
+
+def _is_claude_subagent_update(handle: AcpSessionHandle, msg: Any) -> bool:
+    """Whether *msg* is a claude child's ``subagent_update`` on a session that reads them."""
+    from kiro_crew.acp.client_native_children import UPDATE_SUBAGENT_UPDATE
+
+    params = getattr(msg, "params", None)
+    update = params.get("update") if isinstance(params, dict) else None
+    return (
+        isinstance(update, dict)
+        and update.get("sessionUpdate") == UPDATE_SUBAGENT_UPDATE
+        and handle._claude_children_declared()
+    )
 
 
 #: ``rawInput.activityKind`` of codex-acp's legacy subagent activity rows.
@@ -516,11 +634,22 @@ def native_child_resume_refusal(self: NativeChildIds, conversation_id: str) -> s
     :data:`NATIVE_CHILD_NOT_RESUMABLE`) so a caller can act on it rather
     than on the generic ``conversation_gone`` a lookup miss would produce.
     """
-    if conversation_id not in self._native_child_sids:
+    # Imported here: ``raw_sdk_tasks`` imports this module's roster cap.
+    from kiro_crew.acp.raw_sdk_tasks import workflow_card_ids
+
+    if conversation_id not in self._native_child_sids and conversation_id.removeprefix(
+        "native:"
+    ) not in workflow_card_ids(self):
         return None
+    return native_child_refusal(conversation_id, self._session_id)
+
+
+def native_child_refusal(conversation_id: str, session_id: str | None) -> str:
+    """The ``native_child_not_resumable`` reason for *conversation_id*, a harness-native
+    child of the session *session_id*."""
     return (
         f"{NATIVE_CHILD_NOT_RESUMABLE}: {conversation_id} is a harness-native "
-        f"child of session {self._session_id}; it has no conversation of its "
+        f"child of session {session_id}; it has no conversation of its "
         "own and cannot be resumed, steered or cancelled independently -- "
         "continue or cancel the parent session instead"
     )
@@ -536,7 +665,15 @@ def report_native_children(self: AcpSessionHandle, budget: Any) -> int:
     typed on ``report_uncharged(kind, count)`` so the daemon's budget and
     a gateway-side health mirror take the same call.
     """
-    count = len(self._native_child_sids) + self._native_child_overflow
+    # Imported here, as in ``native_child_resume_refusal``.
+    from kiro_crew.acp.raw_sdk_tasks import live_card_ids
+
+    # Claude child ids outlive the turn (``_run_turn`` keeps them), so a claude
+    # session counts this turn's children, as the per-chat client does.
+    children = (
+        self._native_child_turn if self._claude_children_declared() else self._native_child_sids
+    )
+    count = len(children) + self._native_child_overflow + len(live_card_ids(self))
     report = getattr(budget, "report_uncharged", None)
     if callable(report):
         report(NATIVE_CHILDREN_UNCHARGED_KIND, count, label=self._session_id)

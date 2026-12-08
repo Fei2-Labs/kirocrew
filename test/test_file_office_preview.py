@@ -25,16 +25,21 @@ import threading
 import zipfile
 from typing import Any
 from unittest.mock import MagicMock, patch
+from urllib.parse import urlencode
 
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer, make_mocked_request
 from dashboard_owner_helpers import as_owner
 from ooxml_fixtures import docx_para, docx_table, write_docx
+from redaction_structured_cases import github_classic
 
 from kiro_crew.dashboard.handlers import api_file_office_preview
 from kiro_crew.dashboard.handlers import files as files_mod
 from kiro_crew.dashboard.handlers.files import _MAX_UPLOAD_BYTES, _OFFICE_PREVIEW_CAP
+
+#: A synthetic GitHub classic token (40 chars, valid checksum) the plan redacts.
+_SECRET = github_classic(seed=7)
 
 
 def _make_app() -> web.Application:
@@ -89,7 +94,7 @@ async def test_docx_preview_returns_text_and_truncated_only(tmp_path, mock_sel):
     _write_docx(str(f), ["Introduction", "First paragraph of the document."])
     with patch("kiro_crew.dashboard.handlers._validate_dashboard_path", return_value=str(f)):
         async with TestClient(TestServer(_make_app())) as client:
-            resp = await client.get(f"/api/file-office-preview?path={f}")
+            resp = await client.get("/api/file-office-preview", params={"path": str(f)})
             assert resp.status == 200
             body = await resp.json()
     assert "Introduction" in body["text"]
@@ -108,7 +113,7 @@ async def test_docx_preview_carries_no_slides(tmp_path, mock_sel):
     _write_docx(str(f), ["Introduction"])
     with patch("kiro_crew.dashboard.handlers._validate_dashboard_path", return_value=str(f)):
         async with TestClient(TestServer(_make_app())) as client:
-            resp = await client.get(f"/api/file-office-preview?path={f}")
+            resp = await client.get("/api/file-office-preview", params={"path": str(f)})
             assert resp.status == 200
             body = await resp.json()
     assert "slides" not in body
@@ -126,7 +131,7 @@ async def test_pptx_preview_returns_slides_beside_the_flat_text(tmp_path, mock_s
     _write_pptx(str(f), [["Roadmap", "Q3 goals"], [], ["Risks"]])
     with patch("kiro_crew.dashboard.handlers._validate_dashboard_path", return_value=str(f)):
         async with TestClient(TestServer(_make_app())) as client:
-            resp = await client.get(f"/api/file-office-preview?path={f}")
+            resp = await client.get("/api/file-office-preview", params={"path": str(f)})
             assert resp.status == 200
             body = await resp.json()
     # Deck numbering, not a renumbering: slide 2 carried no text.
@@ -152,7 +157,7 @@ async def test_pptx_slides_share_the_preview_cap(tmp_path, mock_sel):
     _write_pptx(str(f), [["a" * half], ["b" * half], ["c" * 10], ["d" * 10]])
     with patch("kiro_crew.dashboard.handlers._validate_dashboard_path", return_value=str(f)):
         async with TestClient(TestServer(_make_app())) as client:
-            resp = await client.get(f"/api/file-office-preview?path={f}")
+            resp = await client.get("/api/file-office-preview", params={"path": str(f)})
             assert resp.status == 200
             body = await resp.json()
     assert body["truncated"] is True
@@ -166,11 +171,12 @@ async def test_pptx_slides_are_redacted_before_the_cap(tmp_path, mock_sel):
     # Same rule as the flat text (test_redaction_runs_before_truncation): a
     # credential straddling the per-slide cut must not leak as a prefix.
     f = tmp_path / "creds.pptx"
-    secret = "AKIAIOSFODNN7EXAMPLE"
-    _write_pptx(str(f), [["x" * (_OFFICE_PREVIEW_CAP - 10) + secret], ["next"]])
+    secret = _SECRET
+    # A blank before the token: a token glued to a letter is no token by its format.
+    _write_pptx(str(f), [["x" * (_OFFICE_PREVIEW_CAP - 11) + " " + secret], ["next"]])
     with patch("kiro_crew.dashboard.handlers._validate_dashboard_path", return_value=str(f)):
         async with TestClient(TestServer(_make_app())) as client:
-            resp = await client.get(f"/api/file-office-preview?path={f}")
+            resp = await client.get("/api/file-office-preview", params={"path": str(f)})
             assert resp.status == 200
             body = await resp.json()
     joined = "".join(s["text"] for s in body["slides"])
@@ -187,7 +193,7 @@ async def test_truncation_flag_set_and_text_capped(tmp_path, mock_sel):
     _write_docx(str(f), ["x" * (_OFFICE_PREVIEW_CAP + 100)])
     with patch("kiro_crew.dashboard.handlers._validate_dashboard_path", return_value=str(f)):
         async with TestClient(TestServer(_make_app())) as client:
-            resp = await client.get(f"/api/file-office-preview?path={f}")
+            resp = await client.get("/api/file-office-preview", params={"path": str(f)})
             assert resp.status == 200
             body = await resp.json()
     assert body["truncated"] is True
@@ -203,7 +209,7 @@ async def test_unsupported_extension_415_with_sel_audit(tmp_path, mock_sel):
     f.write_bytes(b"\xd0\xcf\x11\xe0old-ole-junk")
     with patch("kiro_crew.dashboard.handlers._validate_dashboard_path", return_value=str(f)):
         async with TestClient(TestServer(_make_app())) as client:
-            resp = await client.get(f"/api/file-office-preview?path={f}")
+            resp = await client.get("/api/file-office-preview", params={"path": str(f)})
             assert resp.status == 415
             body = await resp.json()
     assert body["code"] == "unsupported_preview_format"
@@ -229,7 +235,7 @@ async def test_sensitive_path_403(tmp_path, mock_sel):
         ),
     ):
         async with TestClient(TestServer(_make_app())) as client:
-            resp = await client.get(f"/api/file-office-preview?path={f}")
+            resp = await client.get("/api/file-office-preview", params={"path": str(f)})
             assert resp.status == 403
             body = await resp.json()
     assert body["code"] == "sensitive_path"
@@ -293,7 +299,7 @@ async def test_oversized_file_413_before_any_parsing(tmp_path, mock_sel):
     os.truncate(str(f), 51 * 1024 * 1024)  # sparse: st_size > cap, no disk cost
     with patch("kiro_crew.dashboard.handlers._validate_dashboard_path", return_value=str(f)):
         async with TestClient(TestServer(_make_app())) as client:
-            resp = await client.get(f"/api/file-office-preview?path={f}")
+            resp = await client.get("/api/file-office-preview", params={"path": str(f)})
             assert resp.status == 413
             body = await resp.json()
     assert body["code"] == "file_too_large"
@@ -329,7 +335,7 @@ async def test_extraction_reads_through_the_prefix_fd_and_closes_it(tmp_path, mo
         patch("kiro_crew.dashboard.handlers.files.extract_text", side_effect=_spy),
     ):
         async with TestClient(TestServer(_make_app())) as client:
-            resp = await client.get(f"/api/file-office-preview?path={f}")
+            resp = await client.get("/api/file-office-preview", params={"path": str(f)})
             assert resp.status == 200
             body = await resp.json()
     assert body["text"] == "content"
@@ -365,7 +371,7 @@ async def test_open_envelope_is_the_shared_prefix_and_runs_off_the_loop(tmp_path
         patch("kiro_crew.dashboard.handlers.files._open_checked_file", side_effect=_spy),
     ):
         async with TestClient(TestServer(_make_app())) as client:
-            resp = await client.get(f"/api/file-office-preview?path={f}")
+            resp = await client.get("/api/file-office-preview", params={"path": str(f)})
             assert resp.status == 200
     assert (
         seen.get("thread") is not None
@@ -384,7 +390,9 @@ async def test_cancellation_is_sel_audited_and_reraised(tmp_path, mock_sel):
     f = tmp_path / "doc.docx"
     _write_docx(str(f), ["content"])
     request = make_mocked_request(
-        "GET", f"/api/file-office-preview?path={f}", app=as_owner(web.Application())
+        "GET",
+        "/api/file-office-preview?" + urlencode({"path": str(f)}),
+        app=as_owner(web.Application()),
     )
     request["user"] = "local-app"
     request["app"] = ""
@@ -416,13 +424,14 @@ async def test_redaction_runs_before_truncation(tmp_path, mock_sel):
     """
     f = tmp_path / "creds.docx"
     # One paragraph: filler that ends 10 chars before the cap, then a fake
-    # AKIA credential ID that straddles the boundary.
-    secret = "AKIAIOSFODNN7EXAMPLE"
-    filler = "x" * (_OFFICE_PREVIEW_CAP - 10)
+    # GitHub token that straddles the boundary. A blank before it: a token glued
+    # to a letter is no token by its format.
+    secret = _SECRET
+    filler = "x" * (_OFFICE_PREVIEW_CAP - 11) + " "
     _write_docx(str(f), [filler + secret])
     with patch("kiro_crew.dashboard.handlers._validate_dashboard_path", return_value=str(f)):
         async with TestClient(TestServer(_make_app())) as client:
-            resp = await client.get(f"/api/file-office-preview?path={f}")
+            resp = await client.get("/api/file-office-preview", params={"path": str(f)})
             assert resp.status == 200
             body = await resp.json()
     assert body["truncated"] is True
@@ -457,13 +466,15 @@ def _b64url(raw: str) -> str:
 
 
 def _jwt(payload_chars: int) -> str:
-    return _b64url(_JWT_HEADER) + "." + _b64url("x" * payload_chars) + "." + "s" * 43
+    """A signed JWT: its payload is a JSON object."""
+    payload = _b64url('{"sub":"' + "x" * payload_chars + '"}')
+    return _b64url(_JWT_HEADER) + "." + payload + "." + "s" * 43
 
 
 async def _preview(path) -> dict[str, Any]:
     with patch("kiro_crew.dashboard.handlers._validate_dashboard_path", return_value=str(path)):
         async with TestClient(TestServer(_make_app())) as client:
-            resp = await client.get(f"/api/file-office-preview?path={path}")
+            resp = await client.get("/api/file-office-preview", params={"path": str(path)})
             assert resp.status == 200
             return await resp.json()
 
@@ -473,35 +484,37 @@ def _slides_text(body: dict[str, Any]) -> str:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("before_cap", [4, 16])
+@pytest.mark.parametrize("before_cap", [4, 36])
 async def test_docx_credential_straddling_the_cap_near_either_edge_is_masked(
     tmp_path, mock_sel, before_cap
 ):
     """The token is never cut at the cap, however little or much of it sits before it.
 
     test_redaction_runs_before_truncation covers the middle. A character-granular
-    budget would serve the ``AKIA`` prefix at both of these offsets; 4 is the
-    shortest prefix that still names the key family, 16 leaves only the last
+    budget would serve the ``ghp_`` prefix at both of these offsets; 4 is the
+    shortest prefix that still names the token family, 36 leaves only the last
     four characters past the cap.
     """
-    secret = "AKIAIOSFODNN7EXAMPLE"
+    secret = _SECRET
     f = tmp_path / "edge.docx"
-    _write_docx(str(f), ["x" * (_OFFICE_PREVIEW_CAP - before_cap) + secret + " tail", "next"])
+    _write_docx(
+        str(f), ["x" * (_OFFICE_PREVIEW_CAP - before_cap - 1) + " " + secret + " tail", "next"]
+    )
     body = await _preview(f)
     assert body["truncated"] is True
-    assert "AKIA" not in body["text"]
+    assert "ghp_" not in body["text"]
     assert len(body["text"]) <= _OFFICE_PREVIEW_CAP
 
 
 @pytest.mark.asyncio
 async def test_docx_credential_in_the_paragraph_that_meets_the_budget_is_masked(tmp_path, mock_sel):
     """The paragraph the budget stops at is extracted whole, so its secret is seen whole."""
-    secret = "AKIAIOSFODNN7EXAMPLE"
+    secret = _SECRET
     f = tmp_path / "own-paragraph.docx"
     _write_docx(str(f), ["x" * (_OFFICE_PREVIEW_CAP - 10), secret, "next"])
     body = await _preview(f)
     assert body["truncated"] is True
-    assert "AKIA" not in body["text"]
+    assert "ghp_" not in body["text"]
     assert len(body["text"]) <= _OFFICE_PREVIEW_CAP
 
 
@@ -515,17 +528,19 @@ async def test_docx_redaction_shrink_above_the_cap_pulls_no_unmasked_text_under_
     reaches was redacted whole, and the secret that sits one redactor window past
     the cap is masked or never extracted, never served as a prefix.
     """
-    jwt = _jwt(3000)
+    # Each segment within the 2000-character bound the rule table reads a JWT to.
+    jwt = _jwt(1400)
     head = [jwt] * 4
     used = sum(len(p) + 1 for p in head)
     margin = files_mod._STREAM_HOLDBACK_JWT_MAX
-    secret = "AKIAIOSFODNN7EXAMPLE"
+    secret = _SECRET
     f = tmp_path / "shrink.docx"
-    _write_docx(str(f), [*head, "a" * (_OFFICE_PREVIEW_CAP + margin - 6 - used) + secret, "keep"])
+    filler = "a" * (_OFFICE_PREVIEW_CAP + margin - 7 - used) + " "
+    _write_docx(str(f), [*head, filler + secret, "keep"])
     body = await _preview(f)
     assert body["truncated"] is True
     assert jwt not in body["text"]
-    assert "AKIA" not in body["text"]
+    assert "ghp_" not in body["text"]
     assert len(body["text"]) <= _OFFICE_PREVIEW_CAP
 
 
@@ -572,7 +587,7 @@ async def test_docx_private_key_one_line_per_paragraph_across_the_cap_is_masked(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("before_cap", [4, 16])
+@pytest.mark.parametrize("before_cap", [4, 36])
 async def test_pptx_credential_straddling_the_cap_is_masked_in_slides_and_text(
     tmp_path, mock_sel, before_cap
 ):
@@ -581,13 +596,15 @@ async def test_pptx_credential_straddling_the_cap_is_masked_in_slides_and_text(
     test_pptx_slides_are_redacted_before_the_cap covers the middle; these offsets
     are the ones a character-granular budget would leak (see the .docx twin).
     """
-    secret = "AKIAIOSFODNN7EXAMPLE"
+    secret = _SECRET
     f = tmp_path / "edge.pptx"
-    _write_pptx(str(f), [["x" * (_OFFICE_PREVIEW_CAP - before_cap) + secret + " tail"], ["next"]])
+    _write_pptx(
+        str(f), [["x" * (_OFFICE_PREVIEW_CAP - before_cap - 1) + " " + secret + " tail"], ["next"]]
+    )
     body = await _preview(f)
     assert body["truncated"] is True
-    assert "AKIA" not in _slides_text(body)
-    assert "AKIA" not in body["text"]
+    assert "ghp_" not in _slides_text(body)
+    assert "ghp_" not in body["text"]
     assert sum(len(s["text"]) for s in body["slides"]) <= _OFFICE_PREVIEW_CAP
     assert len(body["text"]) <= _OFFICE_PREVIEW_CAP
 
@@ -602,16 +619,17 @@ async def test_pptx_redaction_shrink_in_one_slide_frees_no_unmasked_text_in_the_
     those is itself redacted whole before its cut, so the freed budget never
     carries a raw secret.
     """
-    jwt = _jwt(3000)
-    secret = "AKIAIOSFODNN7EXAMPLE"
+    # Each segment within the 2000-character bound the rule table reads a JWT to.
+    jwt = _jwt(1400)
+    secret = _SECRET
     filler = "a" * (_OFFICE_PREVIEW_CAP - 6 - 4 * (len(jwt) + 1))
     f = tmp_path / "shrink.pptx"
     _write_pptx(str(f), [[jwt] * 4, [filler], [secret + " more"], ["keep"]])
     body = await _preview(f)
     assert body["truncated"] is True
     assert jwt not in _slides_text(body)
-    assert "AKIA" not in _slides_text(body)
-    assert "AKIA" not in body["text"]
+    assert "ghp_" not in _slides_text(body)
+    assert "ghp_" not in body["text"]
 
 
 @pytest.mark.asyncio
@@ -638,9 +656,13 @@ async def test_default_and_explicit_text_are_the_same_response(tmp_path, mock_se
     _write_docx(str(f), ["Introduction", "Body."])
     with patch("kiro_crew.dashboard.handlers._validate_dashboard_path", return_value=str(f)):
         async with TestClient(TestServer(_make_app())) as client:
-            implicit = await (await client.get(f"/api/file-office-preview?path={f}")).read()
+            implicit = await (
+                await client.get("/api/file-office-preview", params={"path": str(f)})
+            ).read()
             explicit = await (
-                await client.get(f"/api/file-office-preview?path={f}&format=text")
+                await client.get(
+                    "/api/file-office-preview", params={"path": str(f), "format": "text"}
+                )
             ).read()
     assert implicit == explicit
     assert set(json.loads(implicit)) == {"text", "truncated"}
@@ -654,7 +676,9 @@ async def test_unknown_format_is_refused_rather_than_answered_with_text(tmp_path
     _write_docx(str(f), ["Body."])
     with patch("kiro_crew.dashboard.handlers._validate_dashboard_path", return_value=str(f)):
         async with TestClient(TestServer(_make_app())) as client:
-            resp = await client.get(f"/api/file-office-preview?path={f}&format=html")
+            resp = await client.get(
+                "/api/file-office-preview", params={"path": str(f), "format": "html"}
+            )
             assert resp.status == 400
             assert (await resp.json())["code"] == "invalid_format"
     assert mock_sel.log_tool_invocation.call_args.kwargs["error"] == "invalid_format"
@@ -671,7 +695,9 @@ async def test_blocks_returns_structure_and_no_text_field(tmp_path, mock_sel):
     )
     with patch("kiro_crew.dashboard.handlers._validate_dashboard_path", return_value=str(f)):
         async with TestClient(TestServer(_make_app())) as client:
-            resp = await client.get(f"/api/file-office-preview?path={f}&format=blocks")
+            resp = await client.get(
+                "/api/file-office-preview", params={"path": str(f), "format": "blocks"}
+            )
             assert resp.status == 200
             body = await resp.json()
     assert set(body) == {"blocks", "truncated"}
@@ -684,7 +710,7 @@ async def test_blocks_text_is_credential_redacted(tmp_path, mock_sel):
     """The blocks payload carries the same document text the text mode does, so
     it goes through the same redaction — per string, so structure survives."""
     f = tmp_path / "leaky.docx"
-    secret = "AKIAIOSFODNN7EXAMPLE"
+    secret = _SECRET
     write_docx(
         str(f),
         docx_para(f"key {secret} here", style="Heading1") + docx_table([[f"cell {secret}"]]),
@@ -692,7 +718,9 @@ async def test_blocks_text_is_credential_redacted(tmp_path, mock_sel):
     with patch("kiro_crew.dashboard.handlers._validate_dashboard_path", return_value=str(f)):
         async with TestClient(TestServer(_make_app())) as client:
             body = await (
-                await client.get(f"/api/file-office-preview?path={f}&format=blocks")
+                await client.get(
+                    "/api/file-office-preview", params={"path": str(f), "format": "blocks"}
+                )
             ).json()
     assert secret not in json.dumps(body)
     # Redaction did not flatten the structure it walked through.
@@ -706,7 +734,7 @@ async def test_a_credential_split_across_two_runs_is_still_redacted(tmp_path, mo
     place while the text mode -- which redacts the whole joined extraction --
     masks it, so the blocks payload would be the weaker of the two surfaces."""
     f = tmp_path / "split.docx"
-    secret = "AKIAIOSFODNN7EXAMPLE"
+    secret = _SECRET
     head, tail = secret[:8], secret[8:]
     write_docx(
         str(f),
@@ -716,7 +744,9 @@ async def test_a_credential_split_across_two_runs_is_still_redacted(tmp_path, mo
     with patch("kiro_crew.dashboard.handlers._validate_dashboard_path", return_value=str(f)):
         async with TestClient(TestServer(_make_app())) as client:
             body = await (
-                await client.get(f"/api/file-office-preview?path={f}&format=blocks")
+                await client.get(
+                    "/api/file-office-preview", params={"path": str(f), "format": "blocks"}
+                )
             ).json()
     assert secret not in json.dumps(body)
     # Redacting the joined text has no run boundaries to map back onto, so the
@@ -736,7 +766,9 @@ async def test_redaction_leaves_formatting_alone_when_nothing_matched(tmp_path, 
     with patch("kiro_crew.dashboard.handlers._validate_dashboard_path", return_value=str(f)):
         async with TestClient(TestServer(_make_app())) as client:
             body = await (
-                await client.get(f"/api/file-office-preview?path={f}&format=blocks")
+                await client.get(
+                    "/api/file-office-preview", params={"path": str(f), "format": "blocks"}
+                )
             ).json()
     assert body["blocks"][0]["runs"] == [
         {"text": "plain ", "bold": False, "italic": False},
@@ -748,7 +780,7 @@ def test_an_unknown_string_field_is_redacted_by_default():
     """The point of the inversion. Enumerating the keys that hold text means a
     block shape added later carries its text out unredacted until someone extends
     the list, and nothing fails while they have not."""
-    secret = "AKIAIOSFODNN7EXAMPLE"
+    secret = _SECRET
     out = files_mod._redact_block({"type": "caption", "some_future_field": secret})
     assert isinstance(out, dict)
     assert secret not in str(out["some_future_field"])
@@ -770,7 +802,9 @@ async def test_blocks_keeps_the_unsupported_format_refusal(tmp_path, mock_sel):
     f.write_bytes(b"\xd0\xcf\x11\xe0")
     with patch("kiro_crew.dashboard.handlers._validate_dashboard_path", return_value=str(f)):
         async with TestClient(TestServer(_make_app())) as client:
-            resp = await client.get(f"/api/file-office-preview?path={f}&format=blocks")
+            resp = await client.get(
+                "/api/file-office-preview", params={"path": str(f), "format": "blocks"}
+            )
             assert resp.status == 415
             assert (await resp.json())["code"] == "unsupported_preview_format"
 
@@ -784,7 +818,9 @@ async def test_blocks_keeps_the_sensitive_path_refusal(tmp_path, mock_sel):
         patch("kiro_crew.dashboard.handlers.files.is_sensitive_path", return_value=True),
     ):
         async with TestClient(TestServer(_make_app())) as client:
-            resp = await client.get(f"/api/file-office-preview?path={f}&format=blocks")
+            resp = await client.get(
+                "/api/file-office-preview", params={"path": str(f), "format": "blocks"}
+            )
             assert resp.status == 403
             assert (await resp.json())["code"] == "sensitive_path"
 
@@ -807,7 +843,9 @@ async def test_blocks_reads_through_the_prefix_fd(tmp_path, mock_sel):
         patch.object(files_mod, "extract_blocks", spy),
     ):
         async with TestClient(TestServer(_make_app())) as client:
-            resp = await client.get(f"/api/file-office-preview?path={f}&format=blocks")
+            resp = await client.get(
+                "/api/file-office-preview", params={"path": str(f), "format": "blocks"}
+            )
             assert resp.status == 200
     assert len(seen) == 1 and seen[0] is not None
     # Closed by the worker callback's `with`, never handed back to the loop.
@@ -822,7 +860,9 @@ async def test_empty_blocks_still_answers_200_for_the_frontend_to_fall_back(tmp_
     f.write_bytes(b"PK\x03\x04 truncated garbage")
     with patch("kiro_crew.dashboard.handlers._validate_dashboard_path", return_value=str(f)):
         async with TestClient(TestServer(_make_app())) as client:
-            resp = await client.get(f"/api/file-office-preview?path={f}&format=blocks")
+            resp = await client.get(
+                "/api/file-office-preview", params={"path": str(f), "format": "blocks"}
+            )
             assert resp.status == 200
             assert await resp.json() == {"blocks": [], "truncated": False}
 

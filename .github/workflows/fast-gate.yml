@@ -11,11 +11,11 @@ name: Fast Gate
 #      (CI's median wall clock) when the gates it actually needs are green
 #      after one or two.
 #
-# Three jobs, not one per gate. The fourteen stdlib-only gates share one
+# Three jobs, not one per gate. The fifteen stdlib-only gates share one
 # `source-gates` job and run as consecutive steps: each costs seconds of real
 # work, and as separate jobs ~70% of their job-seconds went to runner
 # acquisition and checkout while every one of them held a runner slot of its
-# own. Fourteen slots per push on a repository that pushes ~1,400 times a day
+# own. Fifteen slots per push on a repository that pushes ~1,400 times a day
 # is most of this workflow's concurrency footprint, and the two pytest-backed
 # ratchet jobs below (uv install plus pytest) are the long pole of the run, so
 # running the stdlib gates in sequence adds no wall clock to the verdict the
@@ -23,11 +23,11 @@ name: Fast Gate
 # red gate does not hide the gates after it: the job fails, and every failing
 # gate is named in the same run.
 #
-# The pull_request filter matches ci.yml's, including `branches: [main]`: the
-# fork reviewers key on this workflow, so a wider filter here would newly review
-# fork PRs opened against a non-main base -- which today get no review at all,
-# because they wait on a CI run that ci.yml's own branch filter never starts.
-# Widening that is a separate decision from moving the gates.
+# The pull_request filter matches ci.yml's, `branches: [main, "release/**"]`:
+# a backport PR into a release branch needs the same gates and the same
+# barrier. The fork reviewers key on this workflow, so a fork PR into a release
+# branch now starts them too; pr-readiness.yml still holds such a PR for a
+# maintainer, because those lanes were only ever vetted on PRs to main.
 #
 # The gates run on every push to main as well, and do the work on every push
 # that is not queue-landed (MERGE_QUEUE_ENABLED 'true' and github.actor
@@ -42,9 +42,9 @@ name: Fast Gate
 
 on:
   push:
-    branches: [main]
+    branches: [main, "release/**"]
   pull_request:
-    branches: [main]
+    branches: [main, "release/**"]
   # ci.yml's `await-fast-gate` waits on this workflow's run for the merge
   # group's commit, so the gates must run there.
   merge_group:
@@ -84,10 +84,12 @@ jobs:
     # a gate. The AWS webhook independently enforces actor admission; this
     # expression controls availability, not the security boundary.
     runs-on: ${{ github.repository == 'kirodotdev/KiroCrew' && contains(fromJSON(vars.CODEBUILD_ACTOR_IDS || '[]'), github.actor_id) && (github.event_name == 'push' || github.event_name == 'merge_group' || (github.event_name == 'pull_request' && (github.event.action == 'opened' || github.event.action == 'synchronize') && github.event.pull_request.head.repo.full_name == github.repository)) && format('codebuild-kirocrew-gha-linux-{0}-{1}', github.run_id, github.run_attempt) || github.repository == 'kirodotdev/KiroCrew' && 'kirocrew-linux-4-core' || 'ubuntu-latest' }}
-    # Fourteen gates of a few seconds each, plus one checkout and one Python
-    # setup. A green run is well under five minutes; the cap is a hang
-    # backstop, not a budget.
-    timeout-minutes: 15
+    # Fifteen gates of a few seconds each on an ordinary pull request, plus one
+    # checkout and one Python setup. An upstream-sync pull request hands the
+    # diff-scoped gates the aggregate sync diff, and the whole-tree documentation
+    # lint then takes minutes of its own. The cap leaves room for that scan; it
+    # is still a hang backstop, not a budget.
+    timeout-minutes: 25
     steps:
       # persist-credentials retained: the diff-scoped gate steps run `git fetch
       # origin` against the same remote, through the shared diff-base resolver
@@ -126,6 +128,29 @@ jobs:
         env:
           BRAND_BASE_REF: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event_name == 'merge_group' && github.event.merge_group.base_sha || github.event.before }}
         run: |
+          # The brand gate is the first diff-scoped consumer in this job, so the
+          # upstream sync probe runs here once and exports its answer for every
+          # gate after it through GITHUB_ENV. Same machinery as the
+          # flake-pattern-ratchet job's diffbase step; the ordinary
+          # (non-probe-only) mode deepens this shallow checkout's input
+          # histories blobless, which the probe's merge-base arithmetic needs.
+          # Without it a sync PR hands every gate here the aggregate sync diff,
+          # and the brand gate alone outlived the job's 25-minute cap scanning
+          # it — a cap hit reads as a cancelled run and cascades into
+          # await-fast-gate. A failed probe leaves the standard base, which is
+          # correct for every ordinary pull request.
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            PROBE_OUT="$RUNNER_TEMP/source-gates-diffbase.out"
+            rm -f "$PROBE_OUT"
+            if BASE_TIP="${{ github.event.pull_request.base.sha }}" \
+                HEAD_SHA="${{ github.event.pull_request.head.sha }}" \
+                GITHUB_OUTPUT="$PROBE_OUT" bash "$GITHUB_WORKSPACE/.github/scripts/code-review-history.sh"; then
+              upstream_sha="$(grep '^upstream_sha=' "$PROBE_OUT" 2>/dev/null | cut -d= -f2 || true)"
+              echo "I18N_UPSTREAM_SYNC_BASE=$upstream_sha" >> "$GITHUB_ENV"
+            else
+              echo "::warning::upstream sync probe failed; the diff-scoped gates measure the standard base."
+            fi
+          fi
           BRAND_BASE_REF="$(bash "$GITHUB_WORKSPACE/.github/scripts/resolve-i18n-base.sh" \
             "$BRAND_BASE_REF" 'the brand-name gate')" || exit 1
           export BRAND_BASE_REF
@@ -174,6 +199,21 @@ jobs:
           # fails here instead of shipping a gate that passes everything.
           python3 scripts/check_focus_cue.py --test
           python3 scripts/check_focus_cue.py
+
+      - name: Check that no emoji is added as a dashboard icon
+        if: ${{ !cancelled() }}
+        # Diff-scoped for the same reason as the focus-cue gate: the tree keeps
+        # code that matches gateway text such as a leading tool glyph, so a
+        # whole-tree gate would charge it to whoever pushed next. The whole-tree
+        # count is still printed as a non-failing report.
+        env:
+          EMOJI_ICON_BASE_REF: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event_name == 'merge_group' && github.event.merge_group.base_sha || github.event.before }}
+        run: |
+          EMOJI_ICON_BASE_REF="$(bash "$GITHUB_WORKSPACE/.github/scripts/resolve-i18n-base.sh" \
+            "$EMOJI_ICON_BASE_REF" 'the emoji-icon gate')" || exit 1
+          export EMOJI_ICON_BASE_REF
+          python3 scripts/check_emoji_icons.py --test
+          python3 scripts/check_emoji_icons.py
 
       - name: Check the feature map covers the features this change adds
         if: ${{ !cancelled() }}
@@ -469,6 +509,16 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
+      - name: Resolve diff base (merge-base)
+        id: diffbase
+        # pull_request only: on push and merge_group runs BASE_TIP is empty and
+        # the probe's own base resolution does not apply; the ratchet's first-
+        # parent resolution is already correct there.
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_TIP: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: bash .github/scripts/code-review-history.sh
       - uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
         with:
           enable-cache: true
@@ -486,12 +536,20 @@ jobs:
           PYTHONPATH: ${{ github.workspace }}
         run: |
           echo "::remove-matcher owner=python::"
-          # No FLAKE_RATCHET_BASE: scripts/ratchet_scope.py's resolver reads the
-          # checked-out merge commit's first parent on a pull_request, push or
-          # merge_group run, and depth 2 above is what makes it readable.
+          # FLAKE_RATCHET_BASE is set only when the probe above proves this PR
+          # moves the upstream sync point forward: on a sync the merge commit's
+          # first parent is the fork's own main, so every flake shape upstream
+          # carries would count as newly added. Ordinary pull requests leave it
+          # unset and scripts/ratchet_scope.py's resolver reads the checked-out
+          # merge commit's first parent, which depth 2 above makes readable.
+          if [ -n "${{ steps.diffbase.outputs.upstream_sha }}" ]; then
+            export FLAKE_RATCHET_BASE="${{ steps.diffbase.outputs.upstream_sha }}"
+          fi
           # Self-test first, as every gate here does: the detectors' positive,
-          # negative and mutation cases, and the base resolver's own cases.
-          python -m pytest -q -n0 --no-cov test/test_flake_pattern_ratchet.py \
+          # negative and mutation cases, and the base resolver's own cases, which
+          # the line-cap split moved into the sibling module.
+          python -m pytest -q -n0 --no-cov \
+            test/test_flake_pattern_ratchet.py test/test_flake_pattern_ratchet_selftest.py \
             --deselect test/test_flake_pattern_ratchet.py::test_no_changed_file_gains_a_flaky_shape
           # Then the ratchet itself. `-rA` surfaces its one stdout line, which
           # names the base it compared with; without a base it warns `compared

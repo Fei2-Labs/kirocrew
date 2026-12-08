@@ -13,7 +13,7 @@ see :mod:`kiro_crew.slack.gateway_runtime`.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     import asyncio
@@ -44,6 +44,7 @@ if TYPE_CHECKING:
         redact_credentials,
         redact_exfiltration_urls,
         redact_for_display,
+        redact_log_via_context,
         safety_override,
         sel,
     )
@@ -95,6 +96,7 @@ def _interactive_approval(
     raise_when_unreachable: bool = False,
     requester: str = "",
     on_host_decision: Callable[[str, str], None] | None = None,
+    follows_approval_mode: bool = False,
 ) -> ToolApprovalCallback:
     """Return an approval callback that races dashboard vs Slack DM.
 
@@ -123,9 +125,25 @@ def _interactive_approval(
     on the dashboard alone. *cause* is a ``DENY_CAUSE_*`` code when one names the
     host's reason (an expired window), ``""`` otherwise. A dashboard-only wait that
     is cancelled raises to such a caller instead of answering ``False``.
+
+    ``follows_approval_mode`` makes the source answer as a channel turn does under
+    the gateway's approval mode (the CLI ``--approval`` flag, else config
+    ``agent.approval_mode``): under ``auto`` a call reaching this callback, which the
+    tool gate did not deny, is approved like an ``auto_approve_sources`` one. A call
+    under a held Bot limit, a low-fidelity child request and a host whose policy
+    denies ``trust`` still go to the prompt. The gateway sets it only for an app
+    turn whose session runs one of that app's own agents. Resolved when the
+    callback is made; the mode takes effect at restart, as it does for every channel.
     """
 
     is_background = source in _BACKGROUND_APPROVAL_SOURCES
+    if follows_approval_mode:
+        # The channel dispatchers' own resolver, so the two cannot drift.
+        from kiro_crew.slack.events_queue import _configured_approval_mode
+
+        mode_auto = _configured_approval_mode(self) == "auto"
+    else:
+        mode_auto = False
     # A job name is user-authored. Folded to one visible line first, so a line
     # break or control character cannot draw a forged line (a fake "Approved")
     # on the card; then redacted and escaped once, because Slack parses entity
@@ -140,6 +158,15 @@ def _interactive_approval(
         )[0]
     )
     requester_md = f"From {requester_safe}" if requester_safe else ""
+
+    def _mode_auto_permitted() -> bool:
+        # Asked per call, as a cron job's ``auto`` is: a policy that denies
+        # ``trust`` sends the call to the prompt instead.
+        if not mode_auto:
+            return False
+        from kiro_crew.approval_mode_policy import session_mode_permitted
+
+        return session_mode_permitted("trust")
 
     async def _approve(event: LLMEvent, parent_session_key: str = "") -> bool:
         request_id = str(event.request_id)
@@ -176,6 +203,27 @@ def _interactive_approval(
         _child_grant_eligible = (not _child_lf) or (
             getattr(event, "child_unconditional_grant_eligible", False) is True
         )
+        # A call under a moved Bot's limit its worker could not carry exactly
+        # (``mate_held_rules``): marked by the unattended gate, or found here for
+        # the parent session (a sub-agent of the Bot's worker). No shortcut below
+        # approves it; only the person's prompt at the end can.
+        from kiro_crew import mate_held_rules
+
+        _held_call = mate_held_rules.call_is_held() or bool(
+            await asyncio.to_thread(mate_held_rules.held_for, event, session_key=parent_session_key)
+        )
+        # A call only a person may approve (``person_ask``): only
+        # the person's prompt may answer it, as for a held Bot limit.
+        from kiro_crew import person_ask
+
+        _web_ask = await person_ask.needs_person(event)
+        # Passed only when set, so every other request is made exactly as before.
+        _person_only: dict[str, Any] = (
+            {"person_only": True, **person_ask.aws_card_mark(_web_ask)} if _web_ask else {}
+        )
+        _held_call = _held_call or bool(_web_ask)
+        if _held_call:
+            _child_grant_eligible = False
         # A tool request's id is the backend's JSON-RPC id, counted per connection,
         # so two runtimes ask with the same one (each sub-agent's first is ``1``).
         # Every background source shares the dashboard's approval registry, so the
@@ -222,9 +270,21 @@ def _interactive_approval(
                 approval_slot = ""
         else:
             approval_slot = ""
+        # A nested run's prompt is shown in the tab of the chat its spawn tree
+        # started from, while Trust below is still read from ``approval_slot``.
+        prompt_slot = approval_slot
+        if parent_session_key.startswith("subagent:") and self.dashboard_state is not None:
+            from kiro_crew.dashboard.handlers.files import _subagent_parent_session_key
+
+            prompt_slot = (
+                dashboard_slot_key(
+                    _subagent_parent_session_key(self.dashboard_state, parent_session_key)
+                )
+                or approval_slot
+            )
 
         # Per-source auto-approve (e.g. cron, taskrunner, subagent)
-        if source in self._cfg.hooks.get("auto_approve_sources", []):
+        if source in self._cfg.hooks.get("auto_approve_sources", []) and not _held_call:
             if not _child_grant_eligible:
                 # The operator explicitly configured this source to run
                 # UNATTENDED — nobody is watching the interactive window,
@@ -240,6 +300,22 @@ def _interactive_approval(
                 )
                 return _by_host(False)
             logger.info("Auto-approving tool %s from source %s", event.title, source)
+            return _by_host(True)
+
+        # A source that follows the gateway's ``auto`` approval mode (an app
+        # turn on its own agent), as a channel turn does. A held call (it set
+        # ``_child_grant_eligible`` False above) or a low-fidelity child request
+        # falls through to the prompt below.
+        if _child_grant_eligible and _mode_auto_permitted():
+            try:
+                sel().log_api_access(
+                    caller="config:approval_mode=auto",
+                    operation=f"{source}.approval_mode_auto_approve",
+                    outcome="ok",
+                    resources=redact_log_via_context(event.title or ""),
+                )
+            except Exception:
+                logger.warning("SEL audit failed for approval-mode auto-approve", exc_info=True)
             return _by_host(True)
 
         # CLI --approval flag override (composable test mode).
@@ -350,7 +426,16 @@ def _interactive_approval(
                 # A Crew Mode card trust ("Trust this worker") is a slot trust
                 # here like any other (``_slot_is_trusted``): it covers the
                 # worker's spawn_run and its subagents' tools.
-                if _ps_trusted and not _child_grant_eligible:
+                if _ps_trusted and _held_call:
+                    # Slot IS trusted; a limit the Bot's move could not apply
+                    # is what blocks the auto-approve, so the audit names it.
+                    _sel_log(
+                        caller=f"slot:{_parent_slot_key}",
+                        operation=f"{source}.{person_ask.held_audit_reason(_web_ask)}",
+                        outcome="not_auto_approved",
+                        resources=_safe_title,
+                    )
+                elif _ps_trusted and not _child_grant_eligible:
                     # Slot IS trusted; the fidelity gate is what blocks
                     # the auto-approve. A distinct audit reason — an
                     # auditor reading "not_trusted" for a trusted slot
@@ -515,8 +600,9 @@ def _interactive_approval(
                             event.title,
                             tool_input=event.tool_input,
                             tool_purpose=event.tool_purpose,
-                            slot=approval_slot,
+                            slot=prompt_slot,
                             is_background=is_background,
+                            **_person_only,
                         )
                     )
 
@@ -584,6 +670,9 @@ def _interactive_approval(
                     pass
 
                 if outcome == "expired":
+                    from kiro_crew.llm_helpers import note_approval_expired
+
+                    note_approval_expired()
                     return _by_host(False, DENY_CAUSE_APPROVAL_TIMEOUT)
                 return outcome == "approved"
             except Exception:
@@ -605,18 +694,19 @@ def _interactive_approval(
                 event.title,
                 tool_input=event.tool_input,
                 tool_purpose=event.tool_purpose,
-                slot=approval_slot,
+                slot=prompt_slot,
                 is_background=is_background,
+                **_person_only,
                 on_host_decision=(
                     None
                     if on_host_decision is None
                     else lambda cause: on_host_decision(request_id, cause)
                 ),
             )
-        if _child_lf:
+        if _child_lf or _held_call:
             # No human surface answered and none of the (skipped)
-            # shortcuts may speak for an agent-authored request:
-            # fail closed.
+            # shortcuts may speak for an agent-authored request, or for a
+            # call a held Bot limit covers: fail closed.
             return _by_host(False)
         return _by_host(True)  # no UI → auto-approve
 
@@ -687,6 +777,21 @@ async def _heartbeat_approval(
             metadata=metadata or None,
             critical=critical,
         )
+
+    from kiro_crew import person_ask
+
+    _person_term = await person_ask.needs_person(event)
+    if _person_term:
+        # A call only a person may approve (``person_ask``): the heartbeat has
+        # nobody to ask, so it refuses the call, never approves it.
+        try:
+            _audit("denied", reason=person_ask.audit_reason(_person_term))
+        except Exception:
+            logger.warning(
+                "SEL audit failed on heartbeat web-ask deny path — tool was still rejected",
+                exc_info=True,
+            )
+        return False
 
     if _is_heartbeat_safe_tool(event):
         # A shell command passed on its text; the program names in it still

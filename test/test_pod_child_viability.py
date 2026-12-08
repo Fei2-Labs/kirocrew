@@ -48,6 +48,7 @@ def _pod_env(tmp_path: Path) -> dict[str, str]:
     return {
         "PATH": "/usr/bin:/bin",
         "HOME": str(tmp_path / "real-home"),
+        "KIROCREW_HOME": str(tmp_path / "pod-crew-home"),
         "KIROCREW_POD": "1",
         "KIROCREW_OS_HOME": str(tmp_path / "os-home"),
     }

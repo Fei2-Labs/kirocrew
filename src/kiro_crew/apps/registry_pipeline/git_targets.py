@@ -17,6 +17,16 @@ import re
 from ipaddress import IPv6Address
 from typing import Any
 
+# ssh's ``Permission denied (<methods>)`` has one matcher, shared with the remote
+# crew token mint. Its helpers stay bound here: ``manifests.py`` reads ssh's whole
+# sign-in line with them, and the facade re-exports every name this owner holds.
+from kiro_crew.ssh_auth_refusal import (  # noqa: F401
+    _SSH_METHOD_CHARS,
+    _SSH_REFUSAL_PREFIX,
+    _ssh_method_list_closes,
+)
+from kiro_crew.ssh_auth_refusal import is_ssh_auth_refusal as _is_ssh_auth_refusal
+
 
 def _entry_git_url(entry: dict[str, Any]) -> str:
     """Resolve the clone URL for a registry entry.
@@ -397,6 +407,43 @@ _GIT_EXEC_NEUTRALIZER_PAIRS: tuple[tuple[str, str], ...] = (
 )
 
 
+def _lfs_endpoint_pin_argv(git_url: str) -> tuple[str, ...]:
+    """``-c lfs.url=<endpoint>`` that pins Git LFS to *git_url*'s own host.
+
+    Git LFS reads ``lfs.url`` and ``remote.<name>.lfsurl`` from a repository's
+    committed ``.lfsconfig``, and the checkout's smudge step then sends requests to
+    that URL. The clone-host gate (``is_clone_host_trusted``) only vets *git_url*,
+    so without this pin a repository on a trusted forge could aim the smudge step at
+    a loopback or internal address. Command-line config beats ``.lfsconfig`` and
+    Git LFS checks ``lfs.url`` before any ``remote.<name>.lfsurl``, so one pin
+    covers both keys.
+
+    The value is the endpoint Git LFS derives from the clone URL when nothing
+    overrides it: ``<url>.git/info/lfs`` over HTTP(S), the same over HTTPS for
+    ``git://``, and the SSH remote itself for an ssh or scp-like URL (Git LFS then
+    authenticates over SSH as it does by default). A hostless target (a local
+    path, ``file://``) gets no pin; the clone-host gate refuses it before any
+    network clone.
+    """
+    target = (git_url or "").strip()
+    if not _git_url_host(target):
+        return ()
+    scheme, sep, rest = target.partition("://")
+    scheme = scheme.lower() if sep else ""
+    if scheme in {"http", "https", "git"}:
+        base = target.rstrip("/")
+        if scheme == "git":
+            base = "https://" + rest.rstrip("/")
+        if not base.endswith(".git"):
+            base += ".git"
+        endpoint = f"{base}/info/lfs"
+    elif _is_ssh_git_url(target):
+        endpoint = target
+    else:
+        return ()
+    return ("-c", f"lfs.url={endpoint}")
+
+
 def _git_transport_env(
     credential_target: str, safe_target: str, env: dict[str, str]
 ) -> dict[str, str]:
@@ -538,6 +585,20 @@ def _same_git_target(a: str, b: str) -> bool:
     return bool(a) and _normalize_git_target(a) == _normalize_git_target(b)
 
 
+def _same_git_url_text(a: str, b: str) -> bool:
+    """Whether two clone URLs are the same text apart from credentials.
+
+    Stricter than :func:`_same_git_target`, for the URL git fetches an INSTALLED
+    app's code from: a server may serve different repositories at ``/repo.git`` and
+    ``/repo``, so that fetch must use exactly the URL the app was installed from.
+    Credentials select who fetches, not what, so rotating them is not a change.
+    """
+
+    if _git_target_is_unsupported(a) or _git_target_is_unsupported(b):
+        return False
+    return bool(a) and _strip_git_target_userinfo(a) == _strip_git_target_userinfo(b)
+
+
 # Auth/permission failure classes on the clone-failure surface. The clone
 # subprocess merges stderr into stdout (``stderr=STDOUT``), so this classifier
 # sees git's auth-failure text. Kept as a STRICT allowlist of known
@@ -559,70 +620,16 @@ _GIT_AUTH_FAILURE_MARKERS = (
     "invalid username or password",
 )
 
-# SSH credential refusal ONLY. The bare token "permission denied" also appears
-# in a LOCAL filesystem error — an unwritable clone destination emits
-# `fatal: could not create work tree dir '…': Permission denied` — so matching
-# it would mislabel a disk-permission failure as withheld remote credentials
-# and show the "move the repo inside the registry" hint on an error that has
-# nothing to do with credentials. SSH's auth-refusal wording always carries a
-# parenthesized, comma-separated list of the server's auth methods, in the
-# server's own order: `git@host: Permission denied (publickey).`,
-# `(publickey,password)`, `(publickey,keyboard-interactive)` and
-# `(keyboard-interactive,publickey)` all occur. A local errno `Permission
-# denied` never has that list, so the check requires one: method names that
-# start with a letter and contain no spaces, comma-separated, closed by `)`.
-# Matched against lowercased text.
-_SSH_REFUSAL_PREFIX = "permission denied ("
-_SSH_METHOD_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789@._+-")
-
-
-def _ssh_method_list_closes(low: str, pos: int) -> bool:
-    """Whether a method list starting at *pos* in *low* is closed by ``)``.
-
-    Reads one character at a time and stops at the first one that cannot
-    continue the list: each name starts with ``a``-``z`` and uses only
-    :data:`_SSH_METHOD_CHARS`, names are separated by single commas, and the
-    list ends at ``)``.
-    """
-    name_start = True
-    for i in range(pos, len(low)):
-        ch = low[i]
-        if name_start:
-            if not ("a" <= ch <= "z"):
-                return False
-            name_start = False
-        elif ch == ")":
-            return True
-        elif ch == ",":
-            name_start = True
-        elif ch not in _SSH_METHOD_CHARS:
-            return False
-    return False
-
-
-def _is_ssh_auth_refusal(low: str) -> bool:
-    """Whether lowercased *low* holds an SSH ``Permission denied (<methods>)``.
-
-    Each ``permission denied (`` occurrence is checked in turn. The next
-    search starts right after the current prefix, so an occurrence inside a
-    rejected list is still checked. A list stops at its first space or
-    ``(``, and the prefix holds both, so text is read a bounded number of
-    times and the check stays linear in the length of *low*.
-    """
-    start = low.find(_SSH_REFUSAL_PREFIX)
-    while start >= 0:
-        body_start = start + len(_SSH_REFUSAL_PREFIX)
-        if _ssh_method_list_closes(low, body_start):
-            return True
-        start = low.find(_SSH_REFUSAL_PREFIX, body_start)
-    return False
-
 
 # Known NON-auth failure classes, mapped to a fixed derived label. This is an
 # allowlist emitting a CONSTANT string per class — never a slice of raw git
 # output — so no credential-bearing or path-bearing stderr can reach the
 # banner (PR-1418 lesson: free-text stderr passthrough cannot be closed by
 # shape enumeration). Matched case-insensitively; first match wins.
+#: The fixed label a redacted fetch keeps for GitHub's "Repository not found", so
+#: the private-repository check in ``gh_credential`` can still read it.
+_GIT_REPOSITORY_NOT_FOUND_LABEL = "the repository was not found"
+
 _GIT_FAILURE_CLASS_LABELS: tuple[tuple[str, str], ...] = (
     # libcurl's proxy phrasings ("Could not resolve proxy: …", "Received HTTP code
     # 407 from proxy after CONNECT", "CONNECT tunnel failed, response 407", "Proxy
@@ -665,6 +672,10 @@ _GIT_FAILURE_CLASS_LABELS: tuple[tuple[str, str], ...] = (
     ("ssl backend", "a TLS/SSL error occurred"),
     ("gnutls_handshake", "a TLS/SSL error occurred"),
     ("tls handshake", "a TLS/SSL error occurred"),
+    # GitHub's "remote: Repository not found." phrase contains spaces that no
+    # repo URL path can match. Last so it cannot shadow a more specific failure;
+    # deliberately not bare "not found" or git's URL-bearing fatal line.
+    ("repository not found", _GIT_REPOSITORY_NOT_FOUND_LABEL),
 )
 
 
@@ -761,6 +772,23 @@ _FETCH_CAUSE_AUTH = "auth"
 _FETCH_CAUSE_NETWORK = "network"
 _FETCH_CAUSE_TIMEOUT = "timeout"
 _FETCH_CAUSE_OTHER = "other"
+# A private ``https://github.com`` source that failed the first attempt and could
+# not be read through the host's ``gh`` either (see ``gh_credential.py``):
+# ``gh_missing`` no trusted ``gh`` on this computer, ``gh_signed_out`` ``gh`` is not
+# signed in to github.com, ``gh_no_access`` the signed-in account cannot read the
+# repository, ``gh_strict_mode`` the provider-binary policy refuses the retry.
+_FETCH_CAUSE_GH_MISSING = "gh_missing"
+_FETCH_CAUSE_GH_SIGNED_OUT = "gh_signed_out"
+_FETCH_CAUSE_GH_NO_ACCESS = "gh_no_access"
+_FETCH_CAUSE_GH_STRICT = "gh_strict_mode"
+_GH_FETCH_CAUSES = frozenset(
+    {
+        _FETCH_CAUSE_GH_MISSING,
+        _FETCH_CAUSE_GH_SIGNED_OUT,
+        _FETCH_CAUSE_GH_NO_ACCESS,
+        _FETCH_CAUSE_GH_STRICT,
+    }
+)
 _REGISTRY_FETCH_CAUSES = frozenset(
     {
         _FETCH_CAUSE_DNS,
@@ -769,6 +797,7 @@ _REGISTRY_FETCH_CAUSES = frozenset(
         _FETCH_CAUSE_NETWORK,
         _FETCH_CAUSE_TIMEOUT,
         _FETCH_CAUSE_OTHER,
+        *_GH_FETCH_CAUSES,
     }
 )
 

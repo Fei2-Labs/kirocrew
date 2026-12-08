@@ -200,6 +200,7 @@ _BASE_STATE_MEMBERS: dict[str, tuple[str, bool, bool, str]] = {
     ),
     "_reload_cron_folders_if_unknown": ("function", False, False, "(self) -> 'None'"),
     "_reload_folders_if_unknown": ("function", False, False, "(self) -> 'None'"),
+    "_reload_tag_boards_if_load_failed": ("function", False, False, "(self) -> 'None'"),
     "_remove_ws": ("function", False, False, "(self, ws: 'web.WebSocketResponse') -> 'None'"),
     "_reproject_slots": (
         "function",
@@ -212,7 +213,7 @@ _BASE_STATE_MEMBERS: dict[str, tuple[str, bool, bool, str]] = {
     "_running_loop": ("staticmethod", False, False, "() -> 'asyncio.AbstractEventLoop | None'"),
     "_schedule_trailing_flush": ("function", False, False, "(self, delay: 'float') -> 'None'"),
     "_send_slot_patch": ("function", False, False, "(self, data: 'dict[str, Any]') -> 'None'"),
-    "_send_web_push_all": ("function", True, False, "(self, note: 'dict[str, Any]') -> 'None'"),
+    "_send_web_push_all": ("function", True, False, "(self) -> 'None'"),
     "_send_ws_all": (
         "function",
         False,
@@ -285,6 +286,18 @@ _BASE_STATE_MEMBERS: dict[str, tuple[str, bool, bool, str]] = {
     ),
     "_yolo": ("property", False, False, "(self) -> 'bool'"),
     "ack_notification": ("function", True, False, "(self, ts: 'str') -> 'bool'"),
+    "acknowledge_notifications_where": (
+        "function",
+        True,
+        False,
+        "(self, matches: 'Callable[[dict[str, Any]], bool]') -> 'int'",
+    ),
+    "acknowledge_visible_notifications": (
+        "function",
+        True,
+        False,
+        "(self, hidden: 'Callable[[dict[str, Any]], bool]') -> 'bool'",
+    ),
     "add_fold_watch_listener": (
         "function",
         False,
@@ -343,6 +356,12 @@ _BASE_STATE_MEMBERS: dict[str, tuple[str, bool, bool, str]] = {
     "cancel_questions_for_slot": ("function", False, False, "(self, slot_key: 'str') -> 'int'"),
     "channel_status": ("function", False, False, "(self) -> 'dict[str, dict[str, Any]]'"),
     "clear_notifications": ("function", True, False, "(self) -> 'None'"),
+    "clear_visible_notifications": (
+        "function",
+        True,
+        False,
+        "(self, hidden: 'Callable[[dict[str, Any]], bool]') -> 'tuple[bool, list[Any]]'",
+    ),
     "clear_question_pending": (
         "function",
         False,
@@ -351,7 +370,12 @@ _BASE_STATE_MEMBERS: dict[str, tuple[str, bool, bool, str]] = {
         "card_id: 'str | None' = None, reason: 'str | None' = None) -> "
         "'bool'",
     ),
-    "clear_update_progress": ("function", False, False, "(self) -> 'None'"),
+    "clear_update_progress": (
+        "function",
+        False,
+        False,
+        "(self, *, announce: 'bool' = False) -> 'None'",
+    ),
     "close_all_ws": ("function", True, False, "(self) -> 'None'"),
     "context_snapshot_for": ("function", False, False, "(self, slot_key: 'str') -> 'dict | None'"),
     "create_cron_folder": (
@@ -377,6 +401,7 @@ _BASE_STATE_MEMBERS: dict[str, tuple[str, bool, bool, str]] = {
         "(self, payload: 'bytes') -> 'int'",
     ),
     "disable_yolo": ("function", False, False, "(self) -> 'None'"),
+    "dismiss_native_subagent": ("function", False, False, "(self, card_id: 'str') -> 'bool'"),
     "dismiss_notification": (
         "function",
         True,
@@ -636,7 +661,8 @@ _BASE_STATE_MEMBERS: dict[str, tuple[str, bool, bool, str]] = {
         "(self, approval_id: 'str', source: 'str', tool: 'str', *, tool_input: "
         "'str' = '', tool_purpose: 'str' = '', slot: 'str' = '', is_background: "
         "'bool' = False, run_task_id: 'str' = '', task_index: 'int | None' = None, "
-        "on_host_decision: 'Callable[[str], object] | None' = None) -> 'bool'",
+        "on_host_decision: 'Callable[[str], object] | None' = None, person_only: "
+        "'bool' = False, aws_first_use: 'str' = '') -> 'bool'",
     ),
     "request_question": (
         "function",
@@ -728,6 +754,13 @@ _BASE_STATE_MEMBERS: dict[str, tuple[str, bool, bool, str]] = {
         "(self, *, include_check_status: 'bool' = False, dashboard_user: 'bool' = "
         "False) -> 'list'",
     ),
+    "serialize_slots_yielding": (
+        "function",
+        True,
+        False,
+        "(self, *, include_check_status: 'bool' = False, dashboard_user: 'bool' = "
+        "False) -> 'list'",
+    ),
     "served_bundle_id": ("staticmethod", False, False, "(index: 'Path | None' = None) -> 'str'"),
     "serving_loop": ("property", False, False, "(self) -> \"'asyncio.AbstractEventLoop | None'\""),
     "set_chunk_scope_capable": (
@@ -762,6 +795,7 @@ _BASE_STATE_MEMBERS: dict[str, tuple[str, bool, bool, str]] = {
         "(self, ws: 'web.WebSocketResponse', slots: 'object') -> 'frozenset[str]'",
     ),
     "slot_exists": ("function", False, False, "(self, name: 'str') -> 'bool'"),
+    "session_still_loading": ("function", True, False, "(self, name: 'str') -> 'bool'"),
     "slot_list_held_keys": ("function", False, False, "(self) -> 'list[str]'"),
     "slot_list_hold_channels": ("function", False, False, "(self) -> 'bool'"),
     "source_link_urls": ("function", False, False, "(self) -> 'list[str]'"),
@@ -788,6 +822,7 @@ _BASE_STATE_MEMBERS: dict[str, tuple[str, bool, bool, str]] = {
         "update_bundled_by_app: 'bool' = False, upstream_base_version: 'str' = '', fork_revision: 'str' = '', fork_dirty: 'bool' = False, update_fork_suppressed: 'bool' = False, upstream_version: 'str' = '', fork_ahead_of_upstream: 'int' = 0, fork_behind_upstream: 'int' = 0, fork_sync_available: 'bool' = False, update_restart_ready: 'bool' = False, "
         "update_restart_ready_version: 'str' = '', update_restart_ready_reason: 'str' = '', "
         "update_armed_version: 'str | None' = None, "
+        "update_armed_at: 'float | None' = None, "
         "pending_apply_error: 'str | None' = None, "
         "version_display: 'str' = '', bundle_id: 'str' = '', "
         "background_turns: 'dict[str, int] | None' = None) -> 'dict[str, Any]'",

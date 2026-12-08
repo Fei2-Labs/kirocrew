@@ -26,6 +26,7 @@ from typing import Any
 from unittest.mock import patch
 
 import pytest
+from redaction_structured_cases import github_classic
 
 from kiro_crew import mcp_core
 from kiro_crew.mcp_core import (
@@ -44,6 +45,8 @@ from kiro_crew.mcp_core import (
 from kiro_crew.mcp_shared import DeferredTool, drive_deferred
 
 _GOV = "kiro_crew.platform.governance_profiles"
+# A synthetic GitHub token the redaction plan always removes.
+_KEY = github_classic(seed=1)
 
 
 def _learn_add_properties() -> dict[str, Any]:
@@ -526,7 +529,7 @@ class TestWaitTool:
         out, clock, rec, _ = self._run(
             {"seconds": 120, "reason": "waiting on CI"}, strict_key="", post=post
         )
-        assert out == "Waited 120s. Resuming: waiting on CI"
+        assert out == "Waited 120.0s of the requested 120s. Resuming: waiting on CI"
         # No wait_id is published without an authoritative identity, and no
         # retirement POST is sent because nothing was ever published.
         assert [body for _, body in posts] == [{}, {}]
@@ -549,7 +552,7 @@ class TestWaitTool:
         out, clock, _rec, _ = self._run(
             {"seconds": 60, "reason": "deploy"}, strict_key="dashboard:chat-1-9", post=post
         )
-        assert out == "Waited 60s. Resuming: deploy"
+        assert out == "Waited 60.0s of the requested 60s. Resuming: deploy"
         first = posts[0][1]
         assert first["seconds"] == 60
         assert first["remaining"] == 60
@@ -573,11 +576,33 @@ class TestWaitTool:
         out, clock, _rec, _ = self._run(
             {"seconds": 300, "reason": "review"}, strict_key="dashboard:chat-1-9", post=post
         )
-        assert out.startswith("Wait ended early by the user after 5s of 300s.")
+        assert out.startswith("Wait ended early by the user after 5.0s of the requested 300s.")
         assert out.endswith("Resuming: review")
         # One sleep happened between the ignored reply and the matching one.
         assert clock.slept == [5.0]
         assert seen[-1] == {"wait_id": seen[0]["wait_id"], "wait_done": True}
+
+    def _step_at(self, now: float, *, end_wait: bool) -> str | None:
+        """Step a 300s sleep once at ``now`` on the clock its deadline uses."""
+        from kiro_crew.mcp_tools.control import _WaitStep
+
+        clock = _FakeClock()
+        with patch.object(mcp_core, "time", clock):
+            step = _WaitStep(seconds=300, reason_safe="review", identified=True)
+            reply = {"end_wait": step.wait_id} if end_wait else {}
+            with patch.object(mcp_core, "_post", lambda *a, **k: reply):
+                clock.now = now
+                return step.step()
+
+    def test_an_early_end_reports_the_measured_time(self) -> None:
+        assert self._step_at(42.37, end_wait=True) == (
+            "Wait ended early by the user after 42.4s of the requested 300s. Resuming: review"
+        )
+
+    def test_a_late_step_reports_the_time_that_really_passed(self) -> None:
+        assert self._step_at(307.3, end_wait=False) == (
+            "Waited 307.3s of the requested 300s. Resuming: review"
+        )
 
     def test_an_unidentified_sleep_ignores_an_end_wait_reply(self) -> None:
         def post(path, body=None, **_kw):
@@ -585,7 +610,7 @@ class TestWaitTool:
             return {"end_wait": "whatever"}
 
         out, clock, _rec, _ = self._run({"seconds": 60, "reason": "x"}, strict_key="", post=post)
-        assert out == "Waited 60s. Resuming: x"
+        assert out == "Waited 60.0s of the requested 60s. Resuming: x"
         assert clock.slept == [60.0]
 
     def test_a_failing_keepalive_is_best_effort(self) -> None:
@@ -595,7 +620,7 @@ class TestWaitTool:
         out, clock, _rec, _ = self._run(
             {"seconds": 60, "reason": "x"}, strict_key="dashboard:chat-1-9", post=post
         )
-        assert out == "Waited 60s. Resuming: x"
+        assert out == "Waited 60.0s of the requested 60s. Resuming: x"
         assert clock.slept == [5.0] * 12
 
     def test_a_failing_retirement_post_does_not_break_the_result(self) -> None:
@@ -611,7 +636,7 @@ class TestWaitTool:
         out, _clock, _rec, _ = self._run(
             {"seconds": 60, "reason": "x"}, strict_key="dashboard:chat-1-9", post=post
         )
-        assert out == "Waited 60s. Resuming: x"
+        assert out == "Waited 60.0s of the requested 60s. Resuming: x"
         assert calls[-1]["wait_done"] is True
 
     def test_cancellation_retires_the_card_and_never_reports_success(self) -> None:
@@ -640,12 +665,12 @@ class TestWaitTool:
 
     def test_the_reason_is_redacted_before_it_reaches_the_transcript(self) -> None:
         out, _clock, _rec, _ = self._run(
-            {"seconds": 60, "reason": "creds AKIAIOSFODNN7EXAMPLE in the log"},
+            {"seconds": 60, "reason": "creds " + _KEY + " in the log"},
             strict_key="",
             post=lambda *a, **k: {},
         )
-        assert "AKIAIOSFODNN7EXAMPLE" not in out
-        assert out.startswith("Waited 60s. Resuming: ")
+        assert _KEY not in out
+        assert out.startswith("Waited 60.0s of the requested 60s. Resuming: ")
 
 
 # ── spawn_status / learn_* / task_run ───────────────────────────────────
@@ -789,10 +814,10 @@ class TestSpawnStatusTool:
         assert body == "line-a\nline-b"
 
     def test_the_transcript_is_redacted(self) -> None:
-        payload = {"result": "token AKIAIOSFODNN7EXAMPLE leaked"}
+        payload = {"result": "token " + _KEY + " leaked"}
         with patch.object(mcp_core, "_get", return_value=payload):
             out = _call_tool_inner("spawn_status", {"agent_id": "a1"})
-        assert "AKIAIOSFODNN7EXAMPLE" not in out
+        assert _KEY not in out
 
     def test_a_run_that_ended_with_an_error_keeps_its_transcript(self) -> None:
         # A finished run reports why it ended badly in ``error``, next to the
@@ -843,11 +868,11 @@ class TestSpawnStatusTool:
         assert out == "[ENDED WITH ERROR · Orphaned (unknown cause)]\n_No result._"
 
     def test_the_ending_reason_is_redacted(self) -> None:
-        payload = {"done": True, "result": "x", "error": "provider said AKIAIOSFODNN7EXAMPLE"}
+        payload = {"done": True, "result": "x", "error": "provider said " + _KEY}
         with patch.object(mcp_core, "_get", return_value=payload):
             out = _call_tool_inner("spawn_status", {"agent_id": "a1"})
         assert out.startswith("[ENDED WITH ERROR · ")
-        assert "AKIAIOSFODNN7EXAMPLE" not in out
+        assert _KEY not in out
 
 
 class TestLearnAddTool:
@@ -1205,7 +1230,7 @@ class TestResourceStatusTool:
         out = self._run("ample", spawn_avail=1.8)
         assert "Subagent spawn floor: 2 GB must stay free after a start" in out
         assert "BLOCKED: new top-level subagents wait in the queue" in out
-        assert "Guidance: new top-level subagents cannot start now — the gate reads 1.8 GB" in out
+        assert "Guidance: new top-level subagents cannot start now — the gate reads 1.80 GB" in out
         assert "at least 2.15 GB" in out
         assert "ample headroom" not in out
         # Said once, as the guidance, not again as a trailing line.
@@ -1233,7 +1258,7 @@ class TestResourceStatusTool:
 
     def test_a_met_floor_keeps_the_ample_guidance(self) -> None:
         out = self._run("ample", spawn_avail=16.0)
-        assert "the gate reads 16.0 GB, a top-level start needs at least 2.15 GB" in out
+        assert "the gate reads 16.00 GB, a top-level start needs at least 2.15 GB" in out
         assert "BLOCKED" not in out
         assert "ample headroom right now" in out
 

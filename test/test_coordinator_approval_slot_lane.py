@@ -20,6 +20,7 @@ from kiro_crew.dashboard.chat_utils import _MAX_TOOL_PURPOSE, _redact_tool_field
 from kiro_crew.dashboard.interaction_coordinator import ApprovalCoordinator
 from kiro_crew.dashboard.state import DashboardState, _ChatSlot, row_mid
 from kiro_crew.history import ConversationLog
+from kiro_crew.testing.synthetic_credentials import github_classic
 from kiro_crew.testing.wait import async_wait_until
 
 _WAIT_SECS = 30.0
@@ -89,6 +90,28 @@ def test_projection_reads_coordinator_record_for_this_slot() -> None:
     assert payload["waiting_for_input"] is False
 
 
+def test_projection_carries_the_first_use_aws_mark_from_either_registry() -> None:
+    # A form that relays the card reads the mark here: it shows the card's text
+    # beside its approving choice, or offers none.
+    slot = _ChatSlot("parent")
+    slot._coordinator_approvals = lambda key: [
+        {**_record("req-8", key), "instance": "inst-8", "aws_first_use": "1"}
+    ]
+    assert slot.to_dict()["pending_approval_info"]["aws_first_use"] == "1"
+
+    own = _ChatSlot("own")
+    meta = json.dumps({"tool_input": "card text", "request_id": "r1", "aws_first_use": "1"})
+    row = own.append("permission", "Ask for AWS access", meta)
+    loop = asyncio.new_event_loop()
+    try:
+        own.register_approval("r1", loop.create_future(), row)
+        info = own.to_dict()["pending_approval_info"]
+    finally:
+        loop.close()
+    assert info["origin"] == "native"
+    assert info["aws_first_use"] == "1"
+
+
 def test_projection_names_the_coordinator_request_instance() -> None:
     # The id is the caller's and recurs; a client decides through the slot and
     # this instance, so a stale card cannot decide a later request under the id.
@@ -151,8 +174,8 @@ def test_projection_bounds_coordinator_purpose_without_splitting_text(character,
 def test_projection_redacts_full_coordinator_purpose_before_the_display_cut(monkeypatch):
     from kiro_crew.dashboard import state as state_module
 
-    secret = "ghp_" + "A" * 36
-    purpose = "x" * (_MAX_TOOL_PURPOSE - 12) + secret + " tail" * 10
+    secret = github_classic(seed=128)  # a ghp_ without a valid checksum is no token
+    purpose = "x" * (_MAX_TOOL_PURPOSE - 13) + " " + secret + " tail" * 10
     original_redact = state_module._redact
     seen = []
 
@@ -171,7 +194,7 @@ def test_projection_redacts_full_coordinator_purpose_before_the_display_cut(monk
 
 
 def test_projection_preserves_native_upstream_cap_and_one_intact_notice():
-    raw = "x" * (_MAX_TOOL_PURPOSE - 50) + "ghp_" + "A" * 36 + " tail" * 100
+    raw = "x" * (_MAX_TOOL_PURPOSE - 51) + " " + github_classic(seed=129) + " tail" * 100
     purpose = _redact_tool_field(raw, limit=_MAX_TOOL_PURPOSE)
     slot = _ChatSlot("parent")
     loop = asyncio.new_event_loop()

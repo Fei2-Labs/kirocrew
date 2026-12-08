@@ -339,6 +339,22 @@ class TestCliListFolder:
         line = next(line for line in _job_lines(out) if "  tricky  " in line)
         assert "[folder: Bad\\x0aX]" in line
 
+    def test_name_and_message_stay_on_the_job_line(self, home, no_create, capsys):
+        svc = CronService(base_dir=config_dir())
+        job = svc.add_job("ok", "hi\r\n  ✅ fake2", every_secs=300)
+        # Every write door refuses a name carrying a line break, so a store
+        # holds one only when it was written before that rule existed: write
+        # it straight into the store this test already owns. What is pinned
+        # here is what `cron list` does with a name already on disk.
+        job.name = "ok\r\n  ✅ fake  forged"
+        svc._save()
+        cli_commands._cron_dispatch(_list())
+        out = capsys.readouterr().out
+        assert "\r" not in out
+        assert not any(line.startswith("  ✅ fake") for line in out.splitlines())
+        line = next(line for line in _job_lines(out) if "  ok" in line)
+        assert "ok\\x0a  ✅ fake  forged" in line and line.endswith("hi\\x0a  ✅ fake2")
+
     def test_filter_by_name_lists_only_that_folder(self, home, no_create, capsys):
         _seed_job("in-veille", "aaaa1111")
         _seed_job("in-apps", "bbbb2222")

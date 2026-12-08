@@ -30,6 +30,15 @@ LIMIT, stated plainly: this checks that a well-formed line names the right
 repository, not that the commit exists or carries the same change. Judging
 that is the reviewers' job.
 
+On an upstream-sync pull request (UPSTREAM_SYNC_SHA set), the first pin table
+— the merge-base reference changed rows are judged against — is read at the
+upstream sync point instead: upstream's table is the correct reference for the
+fork delta, and the fork merge base may predate the sync by months. The
+BASE_TIP drift-comparison revision moves with it. The base-tip table itself
+still participates in the union that prevents a pull request from dropping a
+pin to evade the check. An ordinary pull request sets no UPSTREAM_SYNC_SHA and
+is byte-for-byte the pre-existing check.
+
 A PR that adds or changes a pin row also names, per changed row, the core
 commit whose wheel copy the pinned app-repo commit was ported from:
 
@@ -53,27 +62,6 @@ changed row whose app has no non-test wheel-copy file at the base tip (the
 copy was deleted and the row kept) needs no line: there is no wheel copy left
 for the pinned commit to fall behind.
 
-SYNC PULL REQUESTS (fork divergence from upstream). When the UPSTREAM_SYNC_SHA
-environment variable names a commit — the diff-base step's ``upstream_sha``
-output, set only when the pull request moves the fork's upstream sync point
-forward — the merge base plays no role at all, because everything it reaches
-is upstream-gated history: upstream's own lanes held every one of those
-commits to this same check when upstream merged them, and the fork's ancient
-pre-sync base tip is no honest reference for a drift comparison. In that mode
-the upstream sync sha takes the merge base's place everywhere: the workflow
-generates NAME_STATUS_FILE as ``git diff <upstream-sha> <head>`` (so only the
-fork's own wheel-copy delta on top of upstream can be flagged), the first
-PINS_FILE is replaced by the pin table read at the upstream sync sha (so a
-row upstream added or changed is held to nothing — only a row the fork itself
-changes on top of the sync point needs its ``Wheel-copy base:`` line), and the
-drift comparison and the ships-probe read the upstream sync sha as the
-reference revision instead of BASE_TIP. Upstream-gated history is exempt by
-construction; only fork-authored wheel-copy and pin deltas on top of the
-upstream sync point are held to the ``App repo:`` / ``Wheel-copy base:``
-lines. The variable stays empty on every ordinary pull request — and on
-upstream itself, where the two sync points never differ — so the behavior
-above is unchanged there.
-
 Exit 0 = pass; 1 = fail.
 """
 
@@ -88,8 +76,8 @@ from typing import Callable
 
 BUILTINS_DIR = "src/kiro_crew/apps/builtins/"
 WEBSITE_APPS_DIR = "website/src/apps/"
-PINS_PATH = "src/kiro_crew/apps/adoption-pins.json"
 BASE_PREFIX = "Wheel-copy base:"
+PINS_PATH = "src/kiro_crew/apps/adoption-pins.json"
 _HEX = frozenset("0123456789abcdef")
 
 _REPOSITORY_RE = re.compile(r"https://github\.com/([A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100})")
@@ -268,43 +256,6 @@ def git_wheel_copy_ships(revision: str) -> Callable[[str], bool]:
     return ships
 
 
-def pin_table_at(revision: str) -> str:
-    """The ``adoption-pins.json`` text at ``revision``; empty when the revision has no table.
-
-    The read fails closed: a revision the checkout cannot read raises
-    CannotCompare, because a gate that cannot see the sync point's pins must
-    not pass. The diff-base step fetches the sync point's whole tree, so in
-    the workflow the table is always local.
-    """
-    proc = subprocess.run(
-        ["git", "ls-tree", "--name-only", f"{revision}^{{commit}}", "--", PINS_PATH],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        check=False,
-    )
-    if proc.returncode != 0:
-        raise CannotCompare(
-            f"cannot read the upstream sync point {revision} ({proc.stderr.strip()});"
-            " its objects must be in the checkout"
-        )
-    if not proc.stdout.strip():
-        return ""
-    show = subprocess.run(
-        ["git", "show", f"{revision}^{{commit}}:{PINS_PATH}"],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        check=False,
-    )
-    if show.returncode != 0:
-        raise CannotCompare(
-            f"cannot read the pin table at the upstream sync point {revision}"
-            f" ({show.stderr.strip()})"
-        )
-    return show.stdout
-
-
 def check_bases(
     pin_texts: list[str],
     body: str,
@@ -344,6 +295,35 @@ def check_bases(
     return errors
 
 
+def pin_table_at(revision: str) -> str:
+    """The adoption-pins table at ``revision``, or empty when absent there.
+
+    Reads the git object store, not the checkout, so a missing or unreadable
+    object fails closed rather than silently comparing the wrong table.
+    """
+    listed = subprocess.run(
+        ["git", "ls-tree", "--name-only", revision, "--", PINS_PATH],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    if listed.returncode != 0:
+        raise ValueError(f"cannot read {PINS_PATH} at {revision}: {listed.stderr.strip()}")
+    if not listed.stdout.strip():
+        return ""
+    proc = subprocess.run(
+        ["git", "show", f"{revision}:{PINS_PATH}"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise ValueError(f"cannot read {PINS_PATH} at {revision}: {proc.stderr.strip()}")
+    return proc.stdout
+
+
 def main(argv: list[str]) -> int:
     if len(argv) < 3:
         print(__doc__, file=sys.stderr)
@@ -355,20 +335,19 @@ def main(argv: list[str]) -> int:
         with open(path, encoding="utf-8") as fh:
             pin_texts.append(fh.read())
     body = os.environ.get("PR_BODY", "")
-    sync_sha = os.environ.get("UPSTREAM_SYNC_SHA", "")
     try:
-        reference = os.environ.get("BASE_TIP", "")
-        if sync_sha:
-            # A sync pull request: the upstream sync sha takes the merge base's
-            # place everywhere (the docstring's SYNC section). The first table
-            # becomes the one at the sync point, so only a row the fork itself
-            # changes on top of upstream counts as changed, and the drift
-            # reference is the sync point rather than the ancient base tip.
-            pin_texts = [pin_table_at(sync_sha), *pin_texts[1:]]
-            reference = sync_sha
+        upstream_sync_sha = os.environ.get("UPSTREAM_SYNC_SHA", "")
+        if upstream_sync_sha:
+            # The sync point's table replaces the merge-base table: the fork
+            # merge base predates the upstream content this pull request
+            # merges, so it would scan upstream's own pin history as though
+            # the fork had written it. The base-tip table stays in the union
+            # that keeps a pin the head drops visible.
+            pin_texts = [pin_table_at(upstream_sync_sha), *pin_texts[1:]]
         errors = check(name_status, pin_texts, body)
+        tip = upstream_sync_sha or os.environ.get("BASE_TIP", "")
         base_errors = check_bases(
-            pin_texts, body, git_wheel_copy_drift(reference), git_wheel_copy_ships(reference)
+            pin_texts, body, git_wheel_copy_drift(tip), git_wheel_copy_ships(tip)
         )
     except ValueError as exc:
         print(

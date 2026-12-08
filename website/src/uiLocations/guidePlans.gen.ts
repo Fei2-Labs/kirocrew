@@ -3,7 +3,7 @@
 import type { UiGuidePlan } from './types'
 
 /** The `build_digest` of the packaged index this bundle was built with (see `guideBuildDigest`). */
-export const GUIDE_BUILD_DIGEST = "sha256:667e9c20184933fec08c55a712ebe25b68d1d0021bdf34e4eb91ecb072117c9e"
+export const GUIDE_BUILD_DIGEST = "sha256:f465169d9cdcb86dc0718efc2fe6511c5817c1a6d37ed94f6f78045244542716"
 
 /** Curated location ids: the only ids a live observation may name. */
 export const GUIDE_OBSERVABLE_IDS: readonly string[] = [
@@ -16,6 +16,9 @@ export const GUIDE_OBSERVABLE_IDS: readonly string[] = [
   "agents.section-danger",
   "agents.section-model",
   "apps.detail.disable",
+  "apps.detail.enable",
+  "apps.detail.enable-builtin",
+  "apps.detail.enable-self-managed",
   "apps.detail.install",
   "apps.detail.sync",
   "apps.detail.uninstall",
@@ -37,6 +40,7 @@ export const GUIDE_OBSERVABLE_IDS: readonly string[] = [
   "artifacts.list",
   "artifacts.new",
   "artifacts.new-folder",
+  "artifacts.new-mobile",
   "artifacts.starred",
   "backup.export",
   "backup.import-file",
@@ -65,19 +69,24 @@ export const GUIDE_OBSERVABLE_IDS: readonly string[] = [
   "composer.automation.stop-monitor",
   "composer.context-usage",
   "composer.expand",
+  "composer.project-aws-profile",
   "composer.send",
   "composer.stop",
   "composer.voice",
-  "connections.mcp-servers-tab",
   "knowledge.add-source",
   "knowledge.sources-tab",
   "mcp.add-custom",
   "mcp.add-server",
   "mcp.probe",
+  "mcp.review-approve",
+  "mcp.servers-view",
+  "mcp.share-switch",
+  "mcp.sharing-view",
   "members.add-menu",
   "members.add-menu.import",
   "members.add-menu.new",
   "members.back",
+  "members.bot-sessions-switch",
   "members.dashboard-tab",
   "members.details",
   "members.edit",
@@ -89,6 +98,7 @@ export const GUIDE_OBSERVABLE_IDS: readonly string[] = [
   "members.profile-tab",
   "members.roster-list",
   "members.schedule-tab",
+  "members.sessions-tab",
   "members.settings",
   "members.switcher",
   "members.switcher.import",
@@ -96,13 +106,15 @@ export const GUIDE_OBSERVABLE_IDS: readonly string[] = [
   "members.switcher.show-roster",
   "members.switcher.unread",
   "members.switcher.unread-more",
+  "memory.audit-tab",
+  "memory.more-actions",
+  "memory.test-recall",
   "notifications.clear-all",
   "notifications.detail.mark-unread",
   "notifications.mark-all-read",
   "notifications.mute-channel",
   "notifications.page-clear-all",
   "notifications.page-mark-all-read",
-  "overview.memory-details",
   "schedule.add-job",
   "schedule.batch-actions",
   "schedule.cancel-run",
@@ -139,7 +151,6 @@ export const GUIDE_OBSERVABLE_IDS: readonly string[] = [
   "sessions.show-all-older",
   "shell.connect-phone",
   "shell.focus-mode",
-  "shell.kiro-account",
   "shell.menu-search",
   "shell.mobile-menu",
   "shell.nav-toggle",
@@ -202,6 +213,11 @@ export const GUIDE_REVEAL_SCOPES = {
     "revealer": "members.back",
     "state": "crewmate_chat_open_phone"
   },
+  "members.sessions-tab": {
+    "kind": "state",
+    "revealer": "members.sessions-tab",
+    "state": "crewmate_profile_sessions_tab_closed"
+  },
   "members.settings": {
     "kind": "state",
     "revealer": "members.settings",
@@ -234,6 +250,10 @@ export const GUIDE_REVEAL_SCOPES = {
   "menu:members.switcher": {
     "kind": "menu",
     "revealer": "members.switcher"
+  },
+  "menu:memory.more-actions": {
+    "kind": "menu",
+    "revealer": "memory.more-actions"
   },
   "menu:schedule.batch-actions": {
     "kind": "menu",
@@ -275,13 +295,13 @@ export const GUIDE_REVEAL_SCOPES = {
     "kind": "open",
     "revealer": "composer.automation"
   },
-  "open:connections.mcp-servers-tab": {
-    "kind": "open",
-    "revealer": "connections.mcp-servers-tab"
-  },
   "open:knowledge.sources-tab": {
     "kind": "open",
     "revealer": "knowledge.sources-tab"
+  },
+  "open:mcp.servers-view": {
+    "kind": "open",
+    "revealer": "mcp.servers-view"
   },
   "shell.nav-rail": {
     "kind": "state",
@@ -598,7 +618,7 @@ export const GUIDE_PLANS: Readonly<Record<string, UiGuidePlan>> = {
     "placements": [
       {
         "id": "any",
-        "route": "/artifacts",
+        "route": "/artifacts?scope=all",
         "steps": [
           {
             "id": "any:select:artifact_open",
@@ -629,7 +649,7 @@ export const GUIDE_PLANS: Readonly<Record<string, UiGuidePlan>> = {
     "placements": [
       {
         "id": "any",
-        "route": "/artifacts",
+        "route": "/artifacts?scope=all",
         "steps": [
           {
             "id": "any:select:artifact_open",
@@ -654,7 +674,7 @@ export const GUIDE_PLANS: Readonly<Record<string, UiGuidePlan>> = {
     "placements": [
       {
         "id": "any",
-        "route": "/artifacts",
+        "route": "/artifacts?scope=all",
         "steps": [
           {
             "id": "any:select:artifact_open",
@@ -679,7 +699,7 @@ export const GUIDE_PLANS: Readonly<Record<string, UiGuidePlan>> = {
     "placements": [
       {
         "id": "any",
-        "route": "/artifacts",
+        "route": "/artifacts?scope=all",
         "steps": [
           {
             "id": "any:select:artifact_open",
@@ -724,16 +744,17 @@ export const GUIDE_PLANS: Readonly<Record<string, UiGuidePlan>> = {
   },
   "artifacts.new": {
     "version": 2,
-    "label_key": "pages.artifactsPage.new_artifact",
+    "label_key": "pages.artifactsPage.quick_doc",
     "placements": [
       {
-        "id": "any",
+        "id": "desktop",
         "route": "/artifacts",
+        "viewport": "desktop",
         "steps": [
           {
-            "id": "any:artifacts.new",
+            "id": "desktop:artifacts.new",
             "location": "artifacts.new",
-            "label_key": "pages.artifactsPage.new_artifact"
+            "label_key": "pages.artifactsPage.quick_doc"
           }
         ]
       }
@@ -749,9 +770,33 @@ export const GUIDE_PLANS: Readonly<Record<string, UiGuidePlan>> = {
         "viewport": "desktop",
         "steps": [
           {
+            "id": "desktop:artifacts.add-menu",
+            "location": "artifacts.add-menu",
+            "label_key": "pages.artifactsPage.more_ways_to_add_an_artifact",
+            "scope": "menu:artifacts.add-menu"
+          },
+          {
             "id": "desktop:artifacts.new-folder",
             "location": "artifacts.new-folder",
             "label_key": "pages.artifactsPage.new_folder"
+          }
+        ]
+      }
+    ]
+  },
+  "artifacts.new-mobile": {
+    "version": 2,
+    "label_key": "pages.artifactsPage.new_artifact",
+    "placements": [
+      {
+        "id": "mobile",
+        "route": "/artifacts",
+        "viewport": "mobile",
+        "steps": [
+          {
+            "id": "mobile:artifacts.new-mobile",
+            "location": "artifacts.new-mobile",
+            "label_key": "pages.artifactsPage.new_artifact"
           }
         ]
       }
@@ -763,7 +808,7 @@ export const GUIDE_PLANS: Readonly<Record<string, UiGuidePlan>> = {
     "placements": [
       {
         "id": "any",
-        "route": "/artifacts",
+        "route": "/artifacts?scope=all",
         "steps": [
           {
             "id": "any:artifacts.starred",
@@ -1700,23 +1745,6 @@ export const GUIDE_PLANS: Readonly<Record<string, UiGuidePlan>> = {
       }
     ]
   },
-  "connections.mcp-servers-tab": {
-    "version": 2,
-    "label_key": "pages.connectionsPage.mcp_servers",
-    "placements": [
-      {
-        "id": "any",
-        "route": "/capabilities?tab=mcp",
-        "steps": [
-          {
-            "id": "any:connections.mcp-servers-tab",
-            "location": "connections.mcp-servers-tab",
-            "label_key": "pages.connectionsPage.mcp_servers"
-          }
-        ]
-      }
-    ]
-  },
   "knowledge.add-source": {
     "version": 2,
     "label_key": "pages.knowledge.sourcesList.add_source",
@@ -1763,13 +1791,13 @@ export const GUIDE_PLANS: Readonly<Record<string, UiGuidePlan>> = {
     "placements": [
       {
         "id": "any",
-        "route": "/capabilities?tab=mcp",
+        "route": "/capabilities?tab=mcp-servers",
         "steps": [
           {
-            "id": "any:connections.mcp-servers-tab",
-            "location": "connections.mcp-servers-tab",
-            "label_key": "pages.connectionsPage.mcp_servers",
-            "scope": "open:connections.mcp-servers-tab"
+            "id": "any:mcp.servers-view",
+            "location": "mcp.servers-view",
+            "label_key": "pages.mcpPage.view_servers",
+            "scope": "open:mcp.servers-view"
           },
           {
             "id": "any:mcp.add-server",
@@ -1786,18 +1814,69 @@ export const GUIDE_PLANS: Readonly<Record<string, UiGuidePlan>> = {
     "placements": [
       {
         "id": "any",
-        "route": "/capabilities?tab=mcp",
+        "route": "/capabilities?tab=mcp-servers",
         "steps": [
           {
-            "id": "any:connections.mcp-servers-tab",
-            "location": "connections.mcp-servers-tab",
-            "label_key": "pages.connectionsPage.mcp_servers",
-            "scope": "open:connections.mcp-servers-tab"
+            "id": "any:mcp.servers-view",
+            "location": "mcp.servers-view",
+            "label_key": "pages.mcpPage.view_servers",
+            "scope": "open:mcp.servers-view"
           },
           {
             "id": "any:mcp.probe",
             "location": "mcp.probe",
             "label_key": "pages.overview.mcpTab.probe_mcp_servers"
+          }
+        ]
+      }
+    ]
+  },
+  "mcp.servers-view": {
+    "version": 2,
+    "label_key": "pages.mcpPage.view_servers",
+    "placements": [
+      {
+        "id": "any",
+        "route": "/capabilities?tab=mcp-servers",
+        "steps": [
+          {
+            "id": "any:mcp.servers-view",
+            "location": "mcp.servers-view",
+            "label_key": "pages.mcpPage.view_servers"
+          }
+        ]
+      }
+    ]
+  },
+  "mcp.share-switch": {
+    "version": 2,
+    "label_key": "pages.mcpManagement.share_switch_label",
+    "placements": [
+      {
+        "id": "any",
+        "route": "/capabilities?tab=mcp-servers",
+        "steps": [
+          {
+            "id": "any:mcp.share-switch",
+            "location": "mcp.share-switch",
+            "label_key": "pages.mcpManagement.share_switch_label"
+          }
+        ]
+      }
+    ]
+  },
+  "mcp.sharing-view": {
+    "version": 2,
+    "label_key": "pages.mcpPage.view_sharing",
+    "placements": [
+      {
+        "id": "any",
+        "route": "/capabilities?tab=mcp-servers",
+        "steps": [
+          {
+            "id": "any:mcp.sharing-view",
+            "location": "mcp.sharing-view",
+            "label_key": "pages.mcpPage.view_sharing"
           }
         ]
       }
@@ -2205,6 +2284,38 @@ export const GUIDE_PLANS: Readonly<Record<string, UiGuidePlan>> = {
       }
     ]
   },
+  "members.sessions-tab": {
+    "version": 2,
+    "label_key": "pages.membersPage.profile_sessions_tab",
+    "placements": [
+      {
+        "id": "any",
+        "route": "/members",
+        "steps": [
+          {
+            "id": "any:select:crewmate_selected",
+            "kind": "select",
+            "location": "members.roster-list",
+            "label_key": "pages.membersPage.title",
+            "selection": "crewmate_selected",
+            "entity": "crewmate"
+          },
+          {
+            "id": "any:members.edit",
+            "location": "members.edit",
+            "label_key": "pages.membersPage.profile_card",
+            "when": "crewmate_profile_closed",
+            "scope": "members.profile"
+          },
+          {
+            "id": "any:members.sessions-tab",
+            "location": "members.sessions-tab",
+            "label_key": "pages.membersPage.profile_sessions_tab"
+          }
+        ]
+      }
+    ]
+  },
   "members.settings": {
     "version": 2,
     "label_key": "pages.membersPage.profile_settings",
@@ -2418,18 +2529,60 @@ export const GUIDE_PLANS: Readonly<Record<string, UiGuidePlan>> = {
       }
     ]
   },
-  "overview.memory-details": {
+  "memory.audit-tab": {
     "version": 2,
-    "label_key": "pages.overviewPage.view_details",
+    "label_key": "memoryPage.tab_audit",
     "placements": [
       {
         "id": "any",
-        "route": "/settings/overview",
+        "route": "/settings/memory",
         "steps": [
           {
-            "id": "any:overview.memory-details",
-            "location": "overview.memory-details",
-            "label_key": "pages.overviewPage.view_details"
+            "id": "any:memory.audit-tab",
+            "location": "memory.audit-tab",
+            "label_key": "memoryPage.tab_audit"
+          }
+        ]
+      }
+    ]
+  },
+  "memory.more-actions": {
+    "version": 2,
+    "label_key": "memoryPage.more_actions",
+    "placements": [
+      {
+        "id": "desktop",
+        "route": "/settings/memory",
+        "viewport": "desktop",
+        "steps": [
+          {
+            "id": "desktop:memory.more-actions",
+            "location": "memory.more-actions",
+            "label_key": "memoryPage.more_actions"
+          }
+        ]
+      }
+    ]
+  },
+  "memory.test-recall": {
+    "version": 2,
+    "label_key": "memoryPage.test_recall",
+    "placements": [
+      {
+        "id": "desktop",
+        "route": "/settings/memory",
+        "viewport": "desktop",
+        "steps": [
+          {
+            "id": "desktop:memory.more-actions",
+            "location": "memory.more-actions",
+            "label_key": "memoryPage.more_actions",
+            "scope": "menu:memory.more-actions"
+          },
+          {
+            "id": "desktop:memory.test-recall",
+            "location": "memory.test-recall",
+            "label_key": "memoryPage.test_recall"
           }
         ]
       }

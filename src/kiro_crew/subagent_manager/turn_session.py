@@ -1,12 +1,16 @@
 """What a sub-agent's turn does on its session before the stream starts.
 
 ``run_turn._run_inner_impl`` calls these in order: the tool-approval policy the run
-inherits (``resolve_parent_policy``), the session it runs on, shared or dedicated
-(``acquire_session``), the cleanup identity of that session (``capture_cleanup_identity``),
+inherits (``resolve_parent_policy``), the backend and model kwargs of its provider
+factory (``spawn_backend_kwargs``), the session it runs on, shared or dedicated
+(``acquire_session``, which holds a new session until its agent spec's MCP servers report,
+at most ``UNATTENDED_MCP_WAIT_SECS``), the cleanup identity of that session (``capture_cleanup_identity``),
 the child's memory, crew activity and folder steering (``prepare_child_context``), the
 records and the spawn event a restart and the panel read (``persist_spawn_records``), and
 the ``AgentSpawn`` and ``UserPromptSubmit`` hooks with their clock bookkeeping
-(``fire_prompt_hooks``). Each takes the run's ``RunEventCoordinator`` as ``self``.
+(``fire_prompt_hooks``). Each takes the run's ``RunEventCoordinator`` as ``self``, except
+``spec_builtin_tools_notice``, the line naming a named agent's ``model`` pin a claude
+session does not apply, which needs only the session.
 
 The turn body runs on ``kiro_crew.subagent``'s globals (``bind_component_globals``), and
 tests patch names there (``sel``, ``time``, ``_redact``, the session re-projection
@@ -29,6 +33,8 @@ import sys
 from collections.abc import Callable
 from types import ModuleType
 from typing import TYPE_CHECKING, Any
+
+from kiro_crew.agent_sdk.mcp_problems import UNATTENDED_MCP_WAIT_SECS, wait_for_declared_mcp
 
 if TYPE_CHECKING:
     from ..subagent import SubagentInfo
@@ -65,6 +71,21 @@ def _run_on(manager: Any, key: str) -> SubagentInfo | None:
         if (run.conversation_key or f"subagent:{run.id}") == key
     ]
     return max(runs, key=lambda run: (not run.done, run.started)) if runs else None
+
+
+def _parent_provider(manager: Any, parent_key: str) -> Any:
+    """The live provider of the session at *parent_key*, or ``None``.
+
+    A sub-agent parent on a shared runtime keeps its session on its run
+    (``_shared_provider``), outside the session registry; any other parent is
+    in the registry.
+    """
+    if not parent_key:
+        return None
+    run = _run_on(manager, parent_key) if parent_key.startswith("subagent:") else None
+    if run is not None and not run.done and run._session_sharing and run._shared_provider:
+        return run._shared_provider
+    return manager._sessions.get_provider(parent_key)
 
 
 def _approval_lineage(
@@ -229,6 +250,42 @@ async def resolve_parent_policy(self: RunEventCoordinator, info: SubagentInfo) -
     return parent_policy, ask_key
 
 
+def spawn_backend_kwargs(
+    self: RunEventCoordinator, info: SubagentInfo, eff_model: str
+) -> dict[str, Any]:
+    """The backend/model factory kwargs of one spawn, for the provider factory.
+
+    The per-spawn backend (spawn_run ``backend``). ``is not None``: ``""``
+    is a Kiro request and must reach the factory under a non-Kiro default.
+    """
+    extra_kwargs: dict[str, Any] = {}
+    if info.backend is not None:
+        extra_kwargs["backend_override"] = info.backend
+        if eff_model:
+            extra_kwargs["model"] = eff_model
+    else:
+        # A dedicated child stays on its LIVE parent's harness: shared-runtime
+        # multiplexing is the kiro-family arm, so a spec-adapter parent's child
+        # would otherwise cold-start on the factory snapshot -- and a Settings
+        # switch mid-run would redirect it onto a harness its parent never ran,
+        # carrying a model pin that harness cannot serve. The kwargs are inert
+        # on the shared arm, where no provider is constructed.
+        parent_backend, advertised = _facade().parent_live_harness(
+            self._manager._sessions, info.parent_session_key
+        )
+        if parent_backend is not None:
+            extra_kwargs.update(
+                _facade().dedicated_child_factory_kwargs(
+                    parent_backend=parent_backend,
+                    advertised=advertised,
+                    preferred_model=eff_model,
+                )
+            )
+        elif eff_model:
+            extra_kwargs["model"] = eff_model
+    return extra_kwargs
+
+
 async def acquire_session(
     self: RunEventCoordinator,
     info: SubagentInfo,
@@ -247,6 +304,9 @@ async def acquire_session(
     _sa = _facade()
     if use_session_sharing:
         from kiro_crew.agent_sdk.drivers.acp_vocab import AcpRequestTimeout as _StartTimeout
+        from kiro_crew.agent_sdk.drivers.acp_vocab import (
+            AcpScopeAdmissionTimeout as _ScopeAdmissionTimeout,
+        )
 
         try:
             client = await self._manager._create_shared_session(info, session_key, agent)
@@ -261,6 +321,14 @@ async def acquire_session(
             is_new = True
             _resumed = False
             is_cc = False
+        except _ScopeAdmissionTimeout as exc:
+            # The companion runtime's spawn waited past its bound for the user
+            # systemd manager to admit its scope. That is congestion too: a
+            # dedicated process would ask the same manager for one more scope. The
+            # attempt ends the way ``_await_late_start`` ends an ``initialize``
+            # timeout that has no collector. No L3 failure is counted: the runtime
+            # never started, and an L4 escalation cannot make the manager faster.
+            raise RuntimeError(f"start_timeout: {exc}") from exc
         except Exception as exc:
             # The shared runtime itself is unavailable (dead, spawn failed):
             # not congestion. The failure is counted on the ladder's L3
@@ -285,6 +353,7 @@ async def acquire_session(
                 exc,
             )
             info._session_sharing = False
+            info._shared_slot_reserved = False
             info._shared_provider = None
             use_session_sharing = False
             # Admitted at the shared price; the process this launches was
@@ -342,6 +411,7 @@ async def acquire_session(
         # teardown to the shared arm. The old attempt's teardown, which read
         # it, has finished before this one runs.
         info._session_sharing = False
+        info._shared_slot_reserved = False
         info._shared_provider = None
 
         def _claim():
@@ -360,6 +430,14 @@ async def acquire_session(
             self._manager._sessions, session_key, agent, await _claim(), _claim
         )
         is_cc = self._manager._is_cc_provider(client)
+    if is_new:
+        # A spawn prompts the moment its session opens, and nobody reconnects a
+        # slow server mid-run: hold the first prompt (bounded) for the agent
+        # spec's servers, as every other unattended run does. Not for one the
+        # parent's session on this host has given up on (failed, or hung): a
+        # dead server would cost every spawn the whole bound.
+        parent = _parent_provider(self._manager, info.parent_session_key)
+        await wait_for_declared_mcp(client, UNATTENDED_MCP_WAIT_SECS, seen_by=parent)
     return client, is_new, _resumed, is_cc, use_session_sharing
 
 
@@ -697,3 +775,47 @@ async def fire_prompt_hooks(
         info._last_activity_mono = _sa.time.monotonic()
         info._prompt_hooks_running = False
     return _hook_prefix
+
+
+#: How long a sub-agent's first prompt waits for the spec read behind its notice.
+_SPEC_NOTICE_TIMEOUT_SECS = 10.0
+
+
+async def spec_builtin_tools_notice(
+    client: Any, info: SubagentInfo, session_key: str, *, fresh: bool
+) -> str:
+    """The block a spawn's new session's first prompt carries when its claude session
+    leaves the named agent's ``model`` pin unapplied
+    (``agent_sdk.spec_builtin_tools``).
+
+    Only on a *fresh* session, so a continuation or a respawn does not repeat it.
+    Logged for the operator too. ``""`` for any other run, so the caller prepends it
+    as it is; a spec that cannot be read in time adds nothing.
+    """
+    from kiro_crew.agent_sdk.capabilities import capabilities_of
+    from kiro_crew.agent_sdk.spec_builtin_tools import spec_builtin_tools_notice as _notice
+    from kiro_crew.agent_sdk.spec_hooks import spec_project_dir
+
+    if not fresh or not info.agent:
+        return ""
+    try:
+        text = await asyncio.wait_for(
+            asyncio.to_thread(
+                _notice,
+                info.agent,
+                spec_project_dir(client),
+                backend=capabilities_of(client).backend,
+                namespace=capabilities_of(client).model_id_namespace,
+                session_key=session_key,
+            ),
+            _SPEC_NOTICE_TIMEOUT_SECS,
+        )
+    except Exception:  # noqa: BLE001 - an informational line must never fail a run
+        _facade().logger.debug(
+            "agent spec tools for %r could not be read", info.agent, exc_info=True
+        )
+        return ""
+    if not text:
+        return ""
+    _facade().logger.warning("Subagent %s (agent %s): %s", info.id, info.agent, text)
+    return f"[Session notice] {text}\n\n"

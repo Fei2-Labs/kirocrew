@@ -208,6 +208,9 @@ def _covered_by_own_mask(launch, target):
     aimed at a stand-in reads as not covered and the caller refuses as it would for any
     vanished object.
 
+    A recorded ancestor that is itself absent does not end the walk: a later mask over a
+    directory above it hid it, and that higher record still has to reach its stand-in.
+
     A private window met on the way up ends the walk with ``False``: below a window the
     name resolves into the real tree the window mounted back, so no stand-in above it
     covers the leaf, and its absence is the leaf having moved.
@@ -228,6 +231,16 @@ def _covered_by_own_mask(launch, target):
             continue
         try:
             entry = os.lstat(name)
+        except FileNotFoundError:
+            # A masked directory that is itself ABSENT now is covered only if a mask
+            # placed later over one of ITS ancestors hid it: ``scratch`` is masked
+            # before the whole data home a probe hides. So keep walking; the
+            # higher record must still reach its own stand-in, and with none above, the
+            # walk ends ``False`` and the leaf refuses as vanished.
+            continue
+        except OSError:
+            return False
+        try:
             if _mode_is_link(entry.st_mode):
                 pinned = launch.pinned_occupants.get(name)
                 if (
@@ -723,6 +736,29 @@ def _mask_required(launch, name):
     return name in launch.required_mask_targets
 
 
+def _pin_stand_in(stand_in):
+    """``(fd, stat)`` of a no-follow ``O_PATH`` pin on a stand-in just created, or refuse.
+
+    The descriptor holds the stand-in's own entry, wherever another process renames it.
+    Its identity is read inside the same handler as the open, so a failed ``fstat``
+    refuses with the same line as a failed open and closes the descriptor once.
+    """
+    try:
+        fd = os.open(stand_in, os.O_RDONLY | _O_PATH | os.O_NOFOLLOW)
+        try:
+            return fd, os.fstat(fd)
+        except OSError:
+            os.close(fd)
+            raise
+    except OSError as exc:
+        sys.exit(
+            "sandbox: BLOCKED -- cannot pin the stand-in %s this launcher just "
+            "created (%s), so the mask it is about to place could not be verified. "
+            "Lower agent.sandbox to run without this control deliberately."
+            % (os.fsdecode(stand_in), exc)
+        )
+
+
 def _stand_in_identity(stand_in):
     """The ``(dev, ino)`` of a stand-in this launcher just created, pinned no-follow.
 
@@ -735,19 +771,8 @@ def _stand_in_identity(stand_in):
     no-follow descriptor cannot be re-aimed. A bind mount presents its source's device
     and inode, so the name, once masked, reads back as exactly this pair.
     """
-    try:
-        fd = os.open(stand_in, os.O_RDONLY | _O_PATH | os.O_NOFOLLOW)
-        try:
-            st = os.fstat(fd)
-        finally:
-            os.close(fd)
-    except OSError as exc:
-        sys.exit(
-            "sandbox: BLOCKED -- cannot pin the stand-in %s this launcher just "
-            "created (%s), so the mask it is about to place could not be verified. "
-            "Lower agent.sandbox to run without this control deliberately."
-            % (os.fsdecode(stand_in), exc)
-        )
+    fd, st = _pin_stand_in(stand_in)
+    os.close(fd)
     return (st.st_dev, st.st_ino)
 
 

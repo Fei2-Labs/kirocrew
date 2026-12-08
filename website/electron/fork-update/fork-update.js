@@ -41,7 +41,7 @@ const compareUrl = (local, remote) =>
 // captured sha is the remote revision the compare endpoint and the staged
 // bundle's FORK_REVISION are checked against.
 const TAG_RE = /^v[^+]+\+fork\.g([0-9a-f]+)$/;
-const ASSET_ZIP = "KiroCrew-fork-mac-arm64.zip";
+const ASSET_ZIP = "KiroCrew-fork-mac-arm64.zip"; // brand-ok: release asset file name cannot carry a space
 const ASSET_SHA512 = `${ASSET_ZIP}.sha512`;
 const APP_NAME = "KiroCrew.app";
 const USER_AGENT = "kirocrew-fork-desktop-updater";

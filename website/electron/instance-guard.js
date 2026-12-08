@@ -30,9 +30,9 @@
 const { channelForVersion, isNewerVersion } = require("./auto-update");
 
 // The endpoint that carries the gateway's identity fields ({app, version}).
-// MUST be /api/health -- the shell's liveness probe uses /api/status, whose
-// payload has NO `app` field; probing it would classify every gateway as
-// "unidentified" and silently disable the takeover path (caught in review).
+// MUST be /api/health -- /api/status's payload has NO `app` field, so probing
+// it would classify every gateway as "unidentified" and silently disable the
+// takeover path (caught in review).
 const HEALTH_IDENTITY_PATH = "/api/health";
 
 // The endpoint that distinguishes a SERVING gateway from one that is merely
@@ -112,7 +112,7 @@ function identityFamily(version, edition = "oss") {
  * @param {{ok?:boolean, app?:string, version?:string}|null} remoteHealth
  *        parsed /api/health JSON, or null when unreachable/unparseable
  * @param {object} [opts]
- * @param {"kirocrew"|"service"|"foreign"|"none"|"unknown"} [opts.localOwner="unknown"]
+ * @param {"kirocrew"|"service"|"foreign"|"none"|"unknown"|"unidentified"} [opts.localOwner="unknown"]
  *        who LOCALLY owns the port's LISTEN socket (classifyPortOwner in
  *        gateway-stop.js). Defaults to "unknown" so a caller that forgets to
  *        pass it fails SAFE (reuse) rather than inheriting the old

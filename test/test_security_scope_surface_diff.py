@@ -1,9 +1,10 @@
 """The security-scope review diff covers the surface the lane measures.
 
-Both lanes resolve ``in_scope`` before they apply the patch-size and empty-patch
-refusals. These tests run the real diff-construction shell with a stubbed ``git``
-so the extraction, pathspecs and fail-closed ordering are pinned by behavior,
-not only by workflow text.
+The same-repo lane builds that diff in its credential-free ``diff`` job and
+``generate`` only downloads it; the fork lane builds it in ``generate`` after
+resolving scope. These tests run the real diff-construction shell with stubbed
+``git``/builder edges so the extraction, pathspecs and fail-closed ordering are
+pinned by behavior, not only by workflow text.
 """
 
 from __future__ import annotations
@@ -32,12 +33,10 @@ from kiro_crew.testing.wait import FALLBACK_TIMEOUT_SECS
 
 SAME_REPO = "security-scope-review.yml"
 FORK = "fork-security-scope-review.yml"
-SAME_DIFF_STEP = "Prefetch the diff as a data file (never applied, never executed)"
+SAME_DIFF_STEP = "Build the review diff (base-owned builder, data only)"
+SAME_CHECK_STEP = "Refuse an oversized or empty diff"
 FORK_DIFF_STEP = "Fetch authentic diff (data only — never applied to the tree)"
-DIFF_STEPS = (
-    (SAME_REPO, SAME_DIFF_STEP),
-    (FORK, FORK_DIFF_STEP),
-)
+FORCED_EXPR = "${{ contains(github.event.pull_request.labels.*.name, 'security-scope-review') }}"
 
 # Same platform boundary as the sibling shallow-fetch tests in
 # test_ai_review_shallow_fetch.py: the lanes themselves run bash on Linux
@@ -50,7 +49,15 @@ pytestmark = pytest.mark.skipif(
 
 BASE_SHA = "a" * 40
 HEAD_SHA = "b" * 40
-SURFACE_ENTRIES = ("src/kiro_crew/security/", "scripts/deny_diff.py")
+UPSTREAM_SHA = "c" * 40
+SURFACE_ENTRIES = ("src/kiro_crew/security/", "scripts/deny_diff.py", "docs/two words/")
+# (workflow, diff step, whether the same-repo base builder is present). The
+# fork lane has no builder mode; its raw git construction is its production path.
+DIFF_CASES = (
+    (SAME_REPO, SAME_DIFF_STEP, True),
+    (SAME_REPO, SAME_DIFF_STEP, False),
+    (FORK, FORK_DIFF_STEP, False),
+)
 
 
 def _lane_text(entries: tuple[str, ...] = SURFACE_ENTRIES) -> str:
@@ -65,6 +72,28 @@ def _lane_text(entries: tuple[str, ...] = SURFACE_ENTRIES) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _write_python3_stub(stub_dir: Path) -> None:
+    """A deterministic ``python3`` that reaches this interpreter, never a shim."""
+    _write_stub(stub_dir / "python3", f'exec "{sys.executable}" "$@"\n')
+
+
+def _write_fake_builder(path: Path) -> None:
+    path.write_text(
+        """import os
+import sys
+
+with open(os.environ["BUILDER_ARGV"], "w", encoding="utf-8") as handle:
+    handle.write("\\n".join(sys.argv[1:]))
+rc = int(os.environ.get("GIT_DIFF_RC", "0"))
+if rc:
+    raise SystemExit(rc)
+with open(os.environ["PATCH"], "w", encoding="utf-8") as handle:
+    handle.write(os.environ.get("GIT_DIFF_STDOUT", ""))
+""",
+        encoding="utf-8",
+    )
+
+
 def _write_git_stub(stub_dir: Path) -> None:
     _write_stub(
         stub_dir / "git",
@@ -75,9 +104,32 @@ def _write_git_stub(stub_dir: Path) -> None:
   done
   printf '\\n'
 } >> "$GIT_LOG"
-case "${1-}" in
+sub="${1-}"
+if [[ "${1-}" == --attr-source=* ]]; then
+  sub="${2-}"
+fi
+case "$sub" in
   cat-file|fetch)
     exit 0
+    ;;
+  rev-parse)
+    # The base-branch probe falls back to BASE_SHA here. The attribute probe
+    # succeeds, selecting the attr-source bootstrap spelling.
+    if [[ "${1-}" == --attr-source=* ]]; then exit 0; fi
+    exit 1
+    ;;
+  ls-tree)
+    if [ "${BUILDER_PRESENT:-false}" = "true" ]; then
+      printf '%s\\n' '.github/scripts/review_diff.py'
+    fi
+    exit 0
+    ;;
+  show)
+    if [ "${BUILDER_PRESENT:-false}" = "true" ]; then
+      cat "$FAKE_BUILDER"
+      exit 0
+    fi
+    exit 1
     ;;
   diff)
     printf '%s' "${GIT_DIFF_STDOUT:-}"
@@ -94,36 +146,49 @@ def _run_diff_step(
     workflow: str,
     step_name: str,
     *,
+    builder_present: bool = False,
     lane_text: str | None = None,
+    write_lane: bool = True,
     diff_stdout: str = "patch-body\n",
     diff_rc: str = "0",
     whole_range: str = "false",
-) -> tuple[subprocess.CompletedProcess[str], Path, Path]:
+    upstream_sha: str = "",
+) -> tuple[subprocess.CompletedProcess[str], Path, Path, Path]:
     bash = _bash()
     if bash is None:
         pytest.skip("the workflow diff steps are Bash")
     stub_dir = tmp_path / "stub-bin"
     stub_dir.mkdir()
     _write_git_stub(stub_dir)
+    _write_python3_stub(stub_dir)
+    fake_builder = tmp_path / "fake_review_diff.py"
+    _write_fake_builder(fake_builder)
     lane = tmp_path / "security-scope-review.yml"
-    lane.write_text(lane_text if lane_text is not None else _lane_text(), encoding="utf-8")
+    if write_lane:
+        lane.write_text(lane_text if lane_text is not None else _lane_text(), encoding="utf-8")
     script = _script_file(tmp_path, _step_script(_workflow(workflow), step_name))
     patch = tmp_path / "authentic.patch"
     git_log = tmp_path / "git-calls.log"
+    builder_argv = tmp_path / "builder-argv.txt"
     env = {
         "PATH": os.pathsep.join([str(stub_dir), "/usr/local/bin", "/usr/bin", "/bin"]),
         "HOME": str(tmp_path),
         "TMPDIR": str(tmp_path),
+        "RUNNER_TEMP": str(tmp_path),
         "LC_ALL": "C",
         "BASE_SHA": BASE_SHA,
+        "BASE_REF": "main",
         "HEAD_SHA": HEAD_SHA,
-        "UPSTREAM_SYNC_SHA": "",
+        "UPSTREAM_SYNC_SHA": upstream_sha,
         "PATCH": str(patch),
         "LANE": str(lane),
         "WHOLE_RANGE": whole_range,
         "GIT_LOG": str(git_log),
         "GIT_DIFF_STDOUT": diff_stdout,
         "GIT_DIFF_RC": diff_rc,
+        "BUILDER_PRESENT": "true" if builder_present else "false",
+        "FAKE_BUILDER": str(fake_builder),
+        "BUILDER_ARGV": str(builder_argv),
     }
     result = subprocess.run(
         [bash, "-e", script],
@@ -135,7 +200,35 @@ def _run_diff_step(
         env=_child_env(env),
         timeout=FALLBACK_TIMEOUT_SECS,
     )
-    return result, git_log, patch
+    return result, git_log, patch, builder_argv
+
+
+def _run_same_repo_check(tmp_path: Path, patch_body: str) -> subprocess.CompletedProcess[str]:
+    bash = _bash()
+    if bash is None:
+        pytest.skip("the workflow diff check is Bash")
+    script = _script_file(tmp_path, _step_script(_workflow(SAME_REPO), SAME_CHECK_STEP), "check.sh")
+    patch = tmp_path / "authentic.patch"
+    patch.write_text(patch_body, encoding="utf-8")
+    return subprocess.run(
+        [bash, "-e", script],
+        check=False,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        cwd=tmp_path,
+        env=_child_env(
+            {
+                "PATH": os.pathsep.join(["/usr/local/bin", "/usr/bin", "/bin"]),
+                "HOME": str(tmp_path),
+                "TMPDIR": str(tmp_path),
+                "LC_ALL": "C",
+                "HEAD_SHA": HEAD_SHA,
+                "PATCH": str(patch),
+            }
+        ),
+        timeout=FALLBACK_TIMEOUT_SECS,
+    )
 
 
 def _diff_calls(git_log: Path) -> list[list[str]]:
@@ -143,56 +236,120 @@ def _diff_calls(git_log: Path) -> list[list[str]]:
         return []
     calls: list[list[str]] = []
     for line in git_log.read_text(encoding="utf-8").splitlines():
-        if line.startswith("call <diff>"):
-            calls.append(re.findall(r"<([^>]*)>", line))
+        argv = re.findall(r"<([^>]*)>", line)
+        if "diff" in argv:
+            calls.append(argv[argv.index("diff") :])
     return calls
 
 
-@pytest.mark.parametrize(("workflow", "step_name"), DIFF_STEPS)
-def test_the_review_diff_is_built_from_extracted_surface_pathspecs(
-    workflow: str, step_name: str, tmp_path: Path
-) -> None:
-    result, git_log, patch = _run_diff_step(tmp_path, workflow, step_name)
+def _builder_args(builder_argv: Path) -> list[str]:
+    if not builder_argv.exists():
+        return []
+    return builder_argv.read_text(encoding="utf-8").splitlines()
 
-    assert result.returncode == 0, _proc_log(result)
+
+def _assert_surface_argv(
+    workflow: str,
+    builder_present: bool,
+    git_log: Path,
+    builder_argv: Path,
+    *,
+    expected_range: str,
+) -> None:
+    if workflow == SAME_REPO and builder_present:
+        argv = _builder_args(builder_argv)
+        assert argv[:3] == ["--base-commit", BASE_SHA, expected_range]
+        separator = argv.index("--")
+        assert argv[separator + 1 :] == list(SURFACE_ENTRIES)
+        return
     calls = _diff_calls(git_log)
     assert len(calls) == 1, git_log.read_text(encoding="utf-8")
     argv = calls[0]
-    assert argv[:3] == ["diff", "--no-color", f"{BASE_SHA}...{HEAD_SHA}"]
+    assert argv[:3] == ["diff", "--no-color", expected_range]
     separator = argv.index("--")
     assert argv[separator + 1 :] == list(SURFACE_ENTRIES)
-    assert patch.read_text(encoding="utf-8") == "patch-body\n"
 
 
-@pytest.mark.parametrize(("workflow", "step_name"), DIFF_STEPS)
-def test_a_label_forced_review_keeps_the_whole_range(
-    workflow: str, step_name: str, tmp_path: Path
+@pytest.mark.parametrize(("workflow", "step_name", "builder_present"), DIFF_CASES)
+def test_the_review_diff_is_built_from_extracted_surface_pathspecs(
+    workflow: str, step_name: str, builder_present: bool, tmp_path: Path
 ) -> None:
-    result, git_log, patch = _run_diff_step(
+    result, git_log, patch, builder_argv = _run_diff_step(
         tmp_path,
         workflow,
         step_name,
+        builder_present=builder_present,
+    )
+
+    assert result.returncode == 0, _proc_log(result)
+    _assert_surface_argv(
+        workflow,
+        builder_present,
+        git_log,
+        builder_argv,
+        expected_range=f"{BASE_SHA}...{HEAD_SHA}",
+    )
+    assert patch.read_text(encoding="utf-8") == "patch-body\n"
+
+
+@pytest.mark.parametrize("builder_present", (True, False))
+def test_the_same_repo_upstream_sync_base_compose_with_the_surface(
+    builder_present: bool, tmp_path: Path
+) -> None:
+    result, git_log, patch, builder_argv = _run_diff_step(
+        tmp_path,
+        SAME_REPO,
+        SAME_DIFF_STEP,
+        builder_present=builder_present,
+        upstream_sha=UPSTREAM_SHA,
+    )
+
+    assert result.returncode == 0, _proc_log(result)
+    _assert_surface_argv(
+        SAME_REPO,
+        builder_present,
+        git_log,
+        builder_argv,
+        expected_range=f"{UPSTREAM_SHA}...{HEAD_SHA}",
+    )
+    assert patch.read_text(encoding="utf-8") == "patch-body\n"
+
+
+@pytest.mark.parametrize(("workflow", "step_name", "builder_present"), DIFF_CASES)
+def test_a_label_forced_review_keeps_the_whole_range(
+    workflow: str, step_name: str, builder_present: bool, tmp_path: Path
+) -> None:
+    result, git_log, patch, builder_argv = _run_diff_step(
+        tmp_path,
+        workflow,
+        step_name,
+        builder_present=builder_present,
         lane_text="",
         whole_range="true",
     )
 
     assert result.returncode == 0, _proc_log(result)
-    calls = _diff_calls(git_log)
-    assert len(calls) == 1, git_log.read_text(encoding="utf-8")
-    argv = calls[0]
-    assert argv[-1] == "--"
-    assert not any(entry in argv for entry in SURFACE_ENTRIES)
+    if workflow == SAME_REPO and builder_present:
+        argv = _builder_args(builder_argv)
+        assert argv[-1] == "--"
+    else:
+        calls = _diff_calls(git_log)
+        assert len(calls) == 1, git_log.read_text(encoding="utf-8")
+        argv = calls[0]
+        assert argv[-1] == "--"
+        assert not any(entry in argv for entry in SURFACE_ENTRIES)
     assert patch.read_text(encoding="utf-8") == "patch-body\n"
 
 
-@pytest.mark.parametrize(("workflow", "step_name"), DIFF_STEPS)
+@pytest.mark.parametrize(("workflow", "step_name", "builder_present"), DIFF_CASES)
 def test_an_empty_surface_extraction_fails_closed(
-    workflow: str, step_name: str, tmp_path: Path
+    workflow: str, step_name: str, builder_present: bool, tmp_path: Path
 ) -> None:
-    result, _, patch = _run_diff_step(
+    result, _, patch, _ = _run_diff_step(
         tmp_path,
         workflow,
         step_name,
+        builder_present=builder_present,
         lane_text=_lane_text(()),
     )
 
@@ -201,28 +358,92 @@ def test_an_empty_surface_extraction_fails_closed(
     assert not patch.exists() or patch.read_text(encoding="utf-8") == ""
 
 
-@pytest.mark.parametrize(("workflow", "step_name"), DIFF_STEPS)
-def test_an_in_scope_empty_surface_diff_fails_closed(
-    workflow: str, step_name: str, tmp_path: Path
+@pytest.mark.parametrize(("workflow", "step_name", "builder_present"), DIFF_CASES)
+def test_a_missing_or_empty_lane_file_fails_closed(
+    workflow: str, step_name: str, builder_present: bool, tmp_path: Path
 ) -> None:
-    result, _, _ = _run_diff_step(tmp_path, workflow, step_name, diff_stdout="")
+    # Both unreadable shapes are one refusal: an empty file first, then no file.
+    result, _, _, _ = _run_diff_step(
+        tmp_path,
+        workflow,
+        step_name,
+        builder_present=builder_present,
+        lane_text="",
+    )
+    assert result.returncode != 0, _proc_log(result)
+    assert "missing or empty" in result.stdout
+
+    missing_tmp = tmp_path / "missing-lane"
+    missing_tmp.mkdir()
+    result, _, _, _ = _run_diff_step(
+        missing_tmp,
+        workflow,
+        step_name,
+        builder_present=builder_present,
+        write_lane=False,
+    )
+    assert result.returncode != 0, _proc_log(result)
+    assert "missing or empty" in result.stdout
+
+
+@pytest.mark.parametrize(("workflow", "step_name", "builder_present"), DIFF_CASES)
+def test_a_git_diff_failure_fails_closed(
+    workflow: str, step_name: str, builder_present: bool, tmp_path: Path
+) -> None:
+    result, _, _, _ = _run_diff_step(
+        tmp_path,
+        workflow,
+        step_name,
+        builder_present=builder_present,
+        diff_rc="23",
+    )
+
+    assert result.returncode != 0, _proc_log(result)
+
+
+@pytest.mark.parametrize("builder_present", (True, False))
+def test_an_in_scope_empty_surface_diff_fails_where_the_same_repo_lane_reads_it(
+    builder_present: bool, tmp_path: Path
+) -> None:
+    result, _, patch, _ = _run_diff_step(
+        tmp_path,
+        SAME_REPO,
+        SAME_DIFF_STEP,
+        builder_present=builder_present,
+        diff_stdout="",
+    )
+
+    # Stage 0 cannot know whether an unlabelled empty surface patch is simply an
+    # out-of-scope pull request. It may therefore upload the empty file; the
+    # in-scope-only consumer is the fail-closed boundary.
+    assert result.returncode == 0, _proc_log(result)
+    assert patch.exists() and patch.read_text(encoding="utf-8") == ""
+    check = _run_same_repo_check(tmp_path, "")
+    assert check.returncode != 0, _proc_log(check)
+    assert "empty diff" in check.stdout
+
+
+def test_an_in_scope_empty_surface_diff_fails_the_fork_lane_at_construction(
+    tmp_path: Path,
+) -> None:
+    result, _, _, _ = _run_diff_step(tmp_path, FORK, FORK_DIFF_STEP, diff_stdout="")
 
     assert result.returncode != 0, _proc_log(result)
     assert "empty diff" in result.stdout
 
 
-@pytest.mark.parametrize(("workflow", "step_name"), DIFF_STEPS)
-def test_a_git_diff_failure_fails_closed(workflow: str, step_name: str, tmp_path: Path) -> None:
-    result, _, _ = _run_diff_step(tmp_path, workflow, step_name, diff_rc="23")
+def test_the_same_repo_consumer_still_refuses_an_oversized_patch(tmp_path: Path) -> None:
+    result = _run_same_repo_check(tmp_path, "x" * 1_000_001)
 
     assert result.returncode != 0, _proc_log(result)
-    assert "could not diff" in result.stdout
+    assert "diff exceeds 1 MB" in result.stdout
 
 
 def test_every_extraction_uses_the_sentinel_contract() -> None:
     scripts = [
         _step_script(_workflow(FORK), "Resolve review scope"),
-        *(_step_script(_workflow(workflow), step) for workflow, step in DIFF_STEPS),
+        _step_script(_workflow(FORK), FORK_DIFF_STEP),
+        _step_script(_workflow(SAME_REPO), SAME_DIFF_STEP),
     ]
     for script in scripts:
         assert "surface=()" in script
@@ -240,10 +461,12 @@ def test_every_extraction_uses_the_sentinel_contract() -> None:
 
 
 def test_the_one_megabyte_cap_is_not_weakened() -> None:
-    for workflow, step_name in DIFF_STEPS:
-        script = _step_script(_workflow(workflow), step_name)
-        assert "-gt 1000000" in script, workflow
-        assert "empty diff" in script, workflow
+    same_check = _step_script(_workflow(SAME_REPO), SAME_CHECK_STEP)
+    fork_diff = _step_script(_workflow(FORK), FORK_DIFF_STEP)
+    assert "-gt 1000000" in same_check
+    assert "empty diff" in same_check
+    assert "-gt 1000000" in fork_diff
+    assert "empty diff" in fork_diff
 
 
 def test_an_out_of_scope_empty_patch_cannot_fail_the_fork_lane() -> None:
@@ -267,20 +490,35 @@ def test_an_out_of_scope_empty_patch_cannot_fail_the_fork_lane() -> None:
 
 
 def test_the_scope_resolvers_wire_the_whole_range_escape() -> None:
-    same_scope = _step_script(_workflow(SAME_REPO), "Resolve review scope")
+    same_workflow = yaml.safe_load(_workflow(SAME_REPO))
+    same_scope = _step_by_name(SAME_REPO, "generate", "Resolve review scope")
+    same_build = _step_by_name(SAME_REPO, "diff", "Build the review diff")
     fork_scope = _step_script(_workflow(FORK), "Resolve review scope")
-    assert 'echo "whole_range=true" >> "$GITHUB_OUTPUT"' in same_scope
+    fork_diff = _step_by_name(FORK, "generate", "Fetch authentic diff")
+
+    # Same-repo jobs share one pull_request event payload, so the first job can
+    # read the label without waiting for generate's scope output. Keeping the two
+    # expressions byte-identical is what makes the parallel reads one contract.
+    assert (same_scope.get("env") or {}).get("FORCED") == FORCED_EXPR
+    assert (same_build.get("env") or {}).get("WHOLE_RANGE") == FORCED_EXPR
+    assert 'echo "whole_range=true" >> "$GITHUB_OUTPUT"' in str(same_scope.get("run") or "")
     assert fork_scope.count('echo "whole_range=true" >> "$GITHUB_OUTPUT"') == 2
-    for workflow, step_name in DIFF_STEPS:
-        step = _step_by_name(workflow, "generate", step_name)
-        assert (step.get("env") or {}).get("WHOLE_RANGE") == (
-            "${{ steps.scope.outputs.whole_range }}"
-        )
+    assert (fork_diff.get("env") or {}).get("WHOLE_RANGE") == (
+        "${{ steps.scope.outputs.whole_range }}"
+    )
+    # The evolved same-repo generate job never constructs the patch: it consumes
+    # only the Stage-0 artifact, so it has no WHOLE_RANGE input to consume.
+    generate_text = yaml.safe_dump(same_workflow["jobs"]["generate"])
+    assert "git diff --no-color" not in generate_text
+    assert "WHOLE_RANGE" not in generate_text
 
 
 def test_the_same_repo_patch_checks_remain_behind_the_scope_gate() -> None:
-    step = _step_by_name(SAME_REPO, "generate", "Prefetch the diff as a data file")
-    assert "steps.scope.outputs.in_scope == 'true'" in str(step.get("if") or "")
-    script = str(step.get("run") or "")
-    assert script.index('"${#surface[@]}" -lt 2') < script.index("-gt 1000000")
-    assert script.index('"${#surface[@]}" -lt 2') < script.index('[ ! -s "$PATCH" ]')
+    download = _step_by_name(SAME_REPO, "generate", "Prefetch the diff the diff job built")
+    check = _step_by_name(SAME_REPO, "generate", SAME_CHECK_STEP)
+    for step in (download, check):
+        condition = str(step.get("if") or "")
+        assert "steps.scope.outputs.in_scope == 'true'" in condition
+        assert "steps.human_override.outputs.active != 'true'" in condition
+    script = str(check.get("run") or "")
+    assert script.index("-gt 1000000") < script.index('[ ! -s "$PATCH" ]')

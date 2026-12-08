@@ -19,13 +19,19 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from acp_runtime_helpers import _fast_no_report_ceiling  # noqa: F401
+from acp_runtime_helpers import _pinned_kiro_cli_version  # noqa: F401
+from acp_runtime_helpers import _stub_sel_for_permission_tests  # noqa: F401
+from acp_runtime_helpers import _make_runtime
 
 from kiro_crew.acp.client import AcpError
+from kiro_crew.acp.mcp_session_report import McpSessionReport
 from kiro_crew.acp.session_provider import AcpSessionProvider
 from kiro_crew.acp.types import (
     ACP_BACKEND_KAS,
     ACP_BACKEND_KIRO,
     METHOD_SESSION_CLOSE,
+    METHOD_SESSION_LOAD,
 )
 from kiro_crew.testing.wait import await_until, until_parked
 
@@ -45,6 +51,8 @@ def _handle(**overrides: object) -> SimpleNamespace:
         delete_delay_secs=0.0,
         keepalive_routed=False,
         set_model=AsyncMock(),
+        # Each handle has its own report, as each session/load does.
+        mcp_session_report=MagicMock(return_value=McpSessionReport()),
     )
     base.update(overrides)
     return SimpleNamespace(**base)
@@ -87,7 +95,9 @@ def _provider(
     return provider
 
 
-async def _passthrough(message, send, _incarnation, *, requests_model=True):
+async def _passthrough(
+    message, send, _incarnation, *, requests_model=True, cancel_keeps_history=False
+):
     """An essential delivery that hands the message straight to the send."""
     async for event in send(message):
         yield event
@@ -178,6 +188,126 @@ class TestTheApply:
         assert provider._handle is runtime.new_handle
         assert provider._mcp_reinject_pending is False
         provider.reclaim.assert_called_once_with()  # type: ignore[attr-defined]
+
+    @pytest.mark.asyncio
+    async def test_the_chats_consent_hook_follows_the_reloaded_handle(self) -> None:
+        """The evict drops the session's consent hook with its registration, so the
+        load installs the chat's hook again, testing the new handle for a turn."""
+        runtime = _runtime()
+        installed: list[tuple[str, Any]] = []
+        runtime.set_mcp_consent_hook = lambda sid, hook: installed.append((sid, hook))
+        provider = _provider(runtime, _handle(is_turn_active=True))
+        shown: list[dict[str, str]] = []
+        provider.set_mcp_consent_hook(lambda request: shown.append(request) or True)
+        provider.mark_mcp_config_changed()
+
+        await provider.apply_pending_mcp_reinjection()
+
+        assert [sid for sid, _hook in installed] == [_SID, _SID]
+        request = {"serverName": "remote", "oauthUrl": "https://auth.example.com/a"}
+        runtime.new_handle.is_turn_active = False
+        runtime.new_handle._accept_oauth_request = lambda frame: request
+        assert installed[0][1](object()) is False
+        assert installed[-1][1](object()) is True
+        assert shown == [request]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("mode", "expected_tools"),
+        [("read_only", ["fs_read", "memory"]), ("disabled", ["fs_read"])],
+    )
+    async def test_the_reloaded_frame_keeps_the_sessions_memory_mount(
+        self, monkeypatch, mode, expected_tools
+    ) -> None:
+        from kiro_crew.acp.harness import SessionExtras
+
+        runtime, _, _ = _make_runtime()
+        runtime._can_load_session = True
+        runtime._acp_backend = ACP_BACKEND_KAS
+        sent: list[tuple[str, dict]] = []
+
+        async def send(method, params, timeout=None):
+            sent.append((method, params))
+            if method == METHOD_SESSION_LOAD:
+                return {
+                    "modes": {"currentModeId": "kirocrew"},
+                    "models": [],
+                    "_meta": {"memoryConfig": {"mode": mode, "reflection": False}},
+                    "configOptions": [
+                        {
+                            "id": "memoryReflection",
+                            "type": "select",
+                            "currentValue": "off",
+                            "options": [{"value": "off", "name": "Off"}],
+                        }
+                    ],
+                }
+            return {}
+
+        async def agents(agent, **_kwargs):
+            return SessionExtras(custom_agents=[{"id": agent, "prompt": "p", "tools": ["fs_read"]}])
+
+        monkeypatch.setattr(runtime, "_send_and_await", send)
+        monkeypatch.setattr(runtime, "_kas_custom_agents", agents)
+        provider = AcpSessionProvider(
+            _handle(),
+            runtime,
+            session_key="dashboard:abc",
+            kas_memory_mode=mode,
+        )
+        provider.reclaim = MagicMock()  # type: ignore[method-assign]
+        provider.mark_mcp_config_changed()
+
+        await provider.apply_pending_mcp_reinjection()
+
+        load = next(params for method, params in sent if method == METHOD_SESSION_LOAD)
+        (definition,) = load["_meta"]["kiro"]["customAgents"]
+        assert definition["tools"] == expected_tools
+        assert load["_meta"]["kiro"]["settings"]["memory"] == {"mode": mode, "reflection": False}
+
+    @pytest.mark.asyncio
+    async def test_a_session_that_stated_no_policy_reloads_without_one_after_the_setting_turns_on(
+        self, monkeypatch
+    ) -> None:
+        """A live SID keeps its own policy: turning orchestrator memory on does
+        not make its reload ask for ``disabled`` against the engine's stored record."""
+        from kiro_crew.acp import kas_memory
+        from kiro_crew.acp.harness import SessionExtras
+
+        runtime, _, _ = _make_runtime()
+        runtime._can_load_session = True
+        runtime._acp_backend = ACP_BACKEND_KAS
+        sent: list[tuple[str, dict]] = []
+
+        async def send(method, params, timeout=None):
+            sent.append((method, params))
+            if method == METHOD_SESSION_LOAD:
+                # The engine's own default for a session created with no policy.
+                return {
+                    "modes": {"currentModeId": "kirocrew"},
+                    "models": [],
+                    "_meta": {"memoryConfig": {"mode": "read_write", "reflection": True}},
+                }
+            return {}
+
+        async def agents(agent, **_kwargs):
+            return SessionExtras(custom_agents=[{"id": agent, "prompt": "p", "tools": ["fs_read"]}])
+
+        monkeypatch.setattr(runtime, "_send_and_await", send)
+        monkeypatch.setattr(runtime, "_kas_custom_agents", agents)
+        monkeypatch.setattr(kas_memory, "orchestrator_memory_enabled", lambda: True)
+        old = _handle()
+        provider = AcpSessionProvider(old, runtime, session_key="dashboard:abc", kas_memory_mode="")
+        provider.reclaim = MagicMock()  # type: ignore[method-assign]
+        provider.mark_mcp_config_changed()
+
+        await provider.apply_pending_mcp_reinjection()
+
+        load = next(params for method, params in sent if method == METHOD_SESSION_LOAD)
+        assert "settings" not in load["_meta"]["kiro"]
+        assert provider._handle is not old
+        assert provider._handle.kas_memory_mode == ""
+        assert provider._mcp_reinject_pending is False
 
     @pytest.mark.asyncio
     async def test_the_load_runs_inside_the_record_keeping_scope(self) -> None:
@@ -281,12 +411,46 @@ class TestTheApply:
         assert runtime.new_handle.keepalive_routed is True
 
     @pytest.mark.asyncio
+    async def test_an_inherited_model_the_load_re_applied_stands(self) -> None:
+        """The load's own re-apply of the inherited model (``ensure_served_default``)
+        is not cleared by an old handle that had none to carry."""
+        runtime = _runtime()
+        runtime.new_handle.inherited_model = "opus"
+        provider = _provider(runtime, _handle(inherited_model=""))
+        provider.mark_mcp_config_changed()
+        await provider.apply_pending_mcp_reinjection()
+        assert runtime.new_handle.inherited_model == "opus"
+        assert runtime.new_handle.model == ""
+
+    @pytest.mark.asyncio
     async def test_a_handle_no_keepalive_reaches_stays_unrouted_across_the_swap(self) -> None:
         runtime = _runtime()
         provider = _provider(runtime, _handle(keepalive_routed=False))
         provider.mark_mcp_config_changed()
         await provider.apply_pending_mcp_reinjection()
         assert runtime.new_handle.keepalive_routed is False
+
+    @pytest.mark.asyncio
+    async def test_whoever_follows_the_mcp_report_follows_the_reloaded_one(self) -> None:
+        # The load opens a new report for the same session. A reader that set
+        # its hook on the old one is moved to the new one and told at once: the
+        # server set the report describes has changed.
+        runtime = _runtime()
+        provider = _provider(runtime)
+        old_report = provider.mcp_session_report()
+        calls: list[int] = []
+        provider.set_mcp_report_changed_hook(lambda: calls.append(1))
+        provider.mark_mcp_config_changed()
+
+        await provider.apply_pending_mcp_reinjection()
+
+        new_report = provider.mcp_session_report()
+        assert new_report is runtime.new_handle.mcp_session_report()
+        assert new_report is not old_report
+        assert calls == [1]
+        assert old_report.on_change is None
+        new_report.on_change()
+        assert calls == [1, 1]
 
     @pytest.mark.asyncio
     async def test_a_pinned_model_is_re_applied(self) -> None:
@@ -469,6 +633,7 @@ class TestKeepRecordOnTeardown:
         # The harness resolves from the backend id; KAS's teardown verb is the
         # record-deleting one this scope exists to avoid.
         runtime._acp_backend = ACP_BACKEND_KAS
+        runtime._session_harness_states = {}
         runtime.unregister_session = MagicMock()  # type: ignore[method-assign]
         return runtime
 
@@ -540,6 +705,7 @@ class TestEvict:
             return {}
 
         runtime._send_and_await = _send  # type: ignore[method-assign]
+        runtime._session_harness_states = {}
         runtime.unregister_session = MagicMock()  # type: ignore[method-assign]
         await AcpRuntime.evict_session(runtime, _SID)
         assert sent == [(METHOD_SESSION_CLOSE, {"sessionId": _SID})]
@@ -566,8 +732,8 @@ class TestEvict:
 
         runtime = AcpRuntime(work_dir=tmp_path, sandbox_mode="off", acp_backend=ACP_BACKEND_KAS)
         runtime._session_queues[_SID] = asyncio.Queue()
-        # A process is set, so being dead is the only reason to skip the close.
-        runtime._process = object()  # type: ignore[assignment]
+        # A live process is set, so being dead is the only reason to skip the close.
+        runtime._process = SimpleNamespace(returncode=None)  # type: ignore[assignment]
         runtime._dead = True
         runtime._send_and_await = AsyncMock()  # type: ignore[method-assign]
         await runtime.evict_session(_SID)

@@ -20,10 +20,6 @@ vi.mock('../api/client', () => ({
   },
 }))
 
-vi.mock('../hooks/useProvider', () => ({
-  useProvider: () => ({ labels: { agentTemplateField: 'Agent' } }),
-}))
-
 let KiroCrewCfgTab: React.ComponentType
 
 beforeEach(async () => {

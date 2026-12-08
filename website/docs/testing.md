@@ -62,10 +62,12 @@ bug, not proof of anything. A story file is development-only — it is excluded 
 coverage, jscpd, and the hardcoded-string gate the same way a test file is, and
 the production bundle never imports it.
 
-Stories live in `src/stories/` (one file per component, `title:
-'Primitives/<Name>'`) rather than beside `ui.tsx`, because that file is a barrel of
-two dozen primitives and one story file per barrel would collide on title. Seven
-primitives have a story; the rest do not, and nothing requires one yet. Whether
+Stories live in `src/stories/`, one file per component, rather than beside
+`ui.tsx`, because that file is a barrel of two dozen primitives and one story file
+per barrel would collide on title. A shared primitive's story is titled
+`'Primitives/<Name>'`; the other stories group by surface (`Chat/`, `App Store/`,
+`AppSdk/`, `Evidence/`). Seven primitives have a story; the rest do not, and
+nothing requires one yet. Whether
 every shared primitive must carry a story is decided by the change that makes CI
 render them — a requirement the tree does not meet has no gate behind it, so it is
 not stated here until it can be enforced.
@@ -200,7 +202,8 @@ follow the frames sent, so they mean the same on any host; commits and renders
 are printed as report only. A counter listed in a scenario's
 `report` array varies between runs on the runner by more than the tolerance; it
 is printed but never fails the job. Today that is `s1x5` selector calls, which
-follow how the five streams' frames batch into dispatches.
+follow how the five streams' frames batch into dispatches, and `s2` dispatches and
+selector calls.
 
 ## CI gates
 
@@ -218,8 +221,7 @@ follow how the five streams' frames batch into dispatches.
 - **A test file a dead fork never started is run once, on its own, and must
   pass.** With `pool: 'forks'` and `isolate: true` every test file gets a fresh
   Node process. Rarely, on Linux CI, one exits after the pool handed it a file
-  but before the file was queued, with no output of its own
-  ([#23640](https://github.com/kirodotdev/KiroCrew/issues/23640)). The shard
+  but before the file was queued, with no output of its own. The shard
   then shows one unhandled error, `[vitest-pool]: Worker forks emitted error.`
   caused by `Worker exited unexpectedly`, every reported test passes, and the
   lost file is in no count (`1005 passed (1005)` for a 1006-file shard).
@@ -435,9 +437,36 @@ says why): run `python -m pytest -n0 test/test_flake_pattern_ratchet.py` before 
   a test that turns such inherited fake timers OFF leaves them off for the tests after
   it, so restore them yourself.
   `unstubEnvs` resets every `vi.stubEnv` before each test, a `beforeAll` one included,
-  so stub env in `beforeEach` or the test. Globals are not restored, so undo your own
-  `vi.stubGlobal`. A test that reads storage an earlier test wrote fails here; the one
+  so stub env in `beforeEach` or the test. `restoreMocks` does the same for every
+  `vi.spyOn` spy, so a spy never carries its calls into the next test: create spies
+  in `beforeEach` or the test, never in `beforeAll` or at module level. Globals are
+  not restored, so undo your own `vi.stubGlobal`. A test that reads storage an earlier test wrote fails here; the one
   file that still does is listed in `STORAGE_CARRYOVER_FILES` until it is fixed.
+- **A test waits for the focus moves it scheduled.** A Radix menu, select or dialog
+  hands focus back on a zero-delay timer after it closes, and a menu mock or a
+  composer hand-back does it on an animation frame. A test that ends first lets that
+  move land in the next test. `integration/setup.ts` runs every pending frame and
+  zero-delay timer after each test and fails the test when one it scheduled calls
+  `focus()` or `blur()`; a restore that RTL's cleanup caused by unmounting an open
+  menu just runs there. After a close, wait for the restored focus with `waitFor`, or
+  `await waitForMenuFocusRestore()` from `src/test/focusRestore.ts` when focus goes
+  back to the page body.
+- **Every mouse press ends.** A `mousedown` with no `mouseup` after it leaves React
+  DOM's onSelect plugin believing the mouse is still down, so every later `onSelect`
+  in the file is dropped. `integration/setup.ts` fails a test that ends with a press
+  open and names the line that fired it. Use `pressMouse(el)` from
+  `src/test/mousePress.ts` for a press-and-release, or fire `mouseUp` yourself after
+  the gesture, for example at the end of a drag. A release on the window or the
+  document, or on an element the press removed, counts: a browser sends it to the
+  pressed element.
+- **A production check that acts on a measured box is off under test.** happy-dom
+  lays nothing out, so every `getBoundingClientRect()` reads 0 x 0, and a check
+  that closes what it measures as empty acts in every test, after a delay a loaded
+  shard can outlast. The side panel's on-screen check (`useSidePanelHealth`) closed
+  the open panel about half a second in, before a lazy tab chunk had mounted.
+  `integration/setup.ts` mocks that hook to a no-op for every file; its own spec
+  `vi.unmock`s it and sizes each box by hand. A new check of that kind gets the
+  same treatment in setup, not a mock per file.
 - **No absolute time budget under `--coverage`.** Instrumentation multiplies every
   executed line, so `expect(elapsed).toBeLessThan(N)` measures the instrumentation and
   the host. Assert the work (calls, items, frames) instead.
@@ -450,6 +479,17 @@ says why): run `python -m pytest -n0 test/test_flake_pattern_ratchet.py` before 
   - Keep the count of flaky specs at zero. CI's `retries` let a flaky spec pass its
     retry, and the gate's `MAX_FLAKY_SPECS` ceiling then fails the run naming it: it
     gets fixed, never given more retries ([e2e-gate](../../docs/ci/e2e-gate.md)).
+  - Before fixing a spec that passed only on a retry, read its `Received` value and
+    name who wrote it. It is usually the page, after the action: a replace navigation
+    from a stale render, a read applied after the spec's API write, or a real layout
+    miss. A longer wait or a looser assertion hides those. Worked cases are in
+    `docs/system-specs/common/testing-conventions.md` § A Playwright spec that passed
+    only on a retry.
+  - A spec that changes a slot after `goto('/chat')` and then asserts the page shows
+    the change waits for the page's first `GET /api/chat/slots` to finish before the
+    change. A row on screen is not that barrier: the socket snapshot renders it
+    first. When you add this wait to one test, add it to every test with the same shape,
+    in the file and its sibling specs (same section of the testing spec).
   - A spec cleans up only the ids it created. A global reset races every other spec
     sharing the gateway.
 
@@ -516,10 +556,10 @@ one is a rule:
   (15 of 22 red from one edit). Install fake timers after the last real-timer wait,
   and restore them in an `afterEach` that runs whether or not the test threw.
 - **A synchronous simulation is CPU time, and a file-wide ceiling does not know
-  that.** `MissionControlSceneCoverage`'s errand tests step the scene frame by frame
-  through its own 1800+-frame idle timer with a full canvas draw per frame — ~8s of
-  pure CPU on an idle laptop and past 15s the moment the host is shared. Nothing in
-  them waits on a timer or a promise, so no `waitFor` change helps: give exactly
+  that.** A test that steps a canvas scene frame by frame through an 1800+-frame
+  idle timer, with a full draw per frame, spends ~8s of pure CPU on an idle laptop
+  and past 15s the moment the host is shared. Nothing in such tests waits on a timer
+  or a promise, so no `waitFor` change helps: give exactly
   those tests an explicit `it(name, { timeout }, fn)` ceiling, say in a comment why
   the work is real and how it is bounded (the frame budgets), and leave the file-wide
   `testTimeout` alone for everything else.
@@ -539,12 +579,14 @@ floor (`engines.node >=22.12.0`), while CI runs 24 — and added two rules:
 - **`require("electron")` in a Node test process downloads the binary.** Outside
   Electron, `node_modules/electron/index.js` returns the executable path and, when
   `dist/` is absent, runs `install.js` — a network download and an extract into
-  `node_modules`. Electron 43 has no postinstall, so a fresh `npm ci` leaves `dist/`
+  `node_modules`. The `electron` package declares no postinstall, so a fresh `npm ci` leaves `dist/`
   absent and four test files raced the download concurrently ("File exists (os error
   17)"). The `test` script preloads `website/electron/test/_preload.cjs` via
   `node --require`, which sets `ELECTRON_OVERRIDE_DIST_PATH` before any source loads;
   with that variable set `index.js` returns a path without touching the network. A test
   never needs the real binary — if yours seems to, it is testing Electron, not our code.
+  The same preload exits 2 before any spec loads when a package `electron/package.json`
+  declares is not installed, and names the `npm ci` to run in `website/electron`.
 
 ### What a second set of full runs found
 
@@ -567,8 +609,9 @@ argument configures matching and does not change the wait timeout.
   a row existed, not that it was the row the assertion was about. Wait for the debounced
   key's fetch to have been ISSUED (`toHaveBeenCalledWith`), then for its row.
 - **A one-shot rejection armed after the edit races the autosave debounce.** The
-  notebook test edited, then armed `saveNote.mockRejectedValueOnce`; under load the
-  `SAVE_DEBOUNCE_MS` autosave fired first against the default resolved mock, the buffer
+  notebook test (since moved to the Notes app's repository) edited, then armed the save
+  mock's one-shot rejection; under load the debounced
+  autosave fired first against the default resolved mock, the buffer
   read clean, and the vault was legitimately forgotten. Arm the outcome BEFORE the action
   that starts the timer, and make it persistent when either of two paths may consume it.
 
@@ -577,7 +620,7 @@ The remaining case was pure CPU (201 real sidebar rows in one synchronous render
 
 ### What eight dashboard suites found
 
-Six more CI reds (#17237) added two shapes to the ones above:
+Six more CI reds added two shapes to the ones above:
 
 - **A key sent before the listener exists.** A dialog's Escape handler, a focus
   trap's window `keydown`, or a tab's re-armed listener is installed in a PASSIVE
@@ -597,7 +640,7 @@ Six more CI reds (#17237) added two shapes to the ones above:
   the mock to have been CALLED, or for its promise plus a `setTimeout(0)`, is a timing
   barrier, not a state one. The listbox is `aria-busy` exactly while the fetch is in
   flight; wait for the re-rooted call AND for `aria-busy` to clear
-  (`pickerSettledFor` in `ChatPage.dirStaging.test.tsx`).
+  (`ChatPage.dirStaging.test.tsx`).
 - **A one-shot init effect is a latch that lags its source.** `SttSettings` seeded
   its editable rows and the custom-model intent from the served config in an effect,
   so the commit that first showed the model select was one frame short of the

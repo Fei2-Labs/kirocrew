@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Iterable
 from typing import TYPE_CHECKING, Callable
 
 from kiro_crew import cron_script
@@ -31,6 +32,40 @@ if TYPE_CHECKING:
 
 #: The cron service's logger: operators filter, and tests ``caplog``, on ``kiro_crew.cron``.
 logger = logging.getLogger("kiro_crew.cron")
+
+
+def _remember_deleted_app_jobs(removed: Iterable[CronJob], *, actor: str) -> None:
+    """Record each removed manifest app job, so app registration does not bring it back.
+
+    *removed* is the rows the removal took out of the store, read under its lock
+    after the reload, so a job another process created since this one last read
+    the store is recorded too. Only a job with a manifest stamp counts: a job the
+    app made at runtime is the app's to remake. A removal the app asked for itself
+    (``actor`` ``app:<name>``) records nothing. A record that cannot be written is
+    logged, never raised: the job is already gone, and the delete must not read as
+    failed.
+    """
+    from kiro_crew.apps.cron_sdk import app_owner_name
+
+    if app_owner_name(actor):
+        return
+    for job in removed:
+        if not job.app_manifest_digest:
+            continue
+        app = app_owner_name(job.created_by)
+        if not app:
+            continue
+        try:
+            from kiro_crew.apps import protected_app_state
+
+            protected_app_state.remember_deleted_app_cron(app, job.name)
+        except (OSError, ValueError):
+            logger.warning(
+                "could not record the deletion of app %s's cron %r; it returns on the next start",
+                app,
+                job.name,
+                exc_info=True,
+            )
 
 
 def remove_job(
@@ -55,8 +90,10 @@ def remove_job(
     surface asked for it. An automated one-shot removal keeps it: the run
     path appends that run's record after the removal.
     """
-    ok = self._remove_job_locked(job_id)
-    if ok and one_shot_path is None:
+    row = self._remove_job_locked(job_id)
+    ok = row is not None
+    if row is not None and one_shot_path is None:
+        _remember_deleted_app_jobs([row], actor=actor)
         self._delete_history_of([job_id])
     self._audit_requested_removal(
         job_id,
@@ -82,8 +119,10 @@ async def remove_job_async(
 
     Raises :class:`CronStoreBusy` (retryable) on sustained contention.
     """
-    ok = await asyncio.to_thread(self._remove_job_locked, job_id)
-    if ok and one_shot_path is None:
+    row = await asyncio.to_thread(self._remove_job_locked, job_id)
+    ok = row is not None
+    if row is not None and one_shot_path is None:
+        await asyncio.to_thread(_remember_deleted_app_jobs, [row], actor=actor)
         await asyncio.to_thread(self._delete_history_of, [job_id])
     self._audit_requested_removal(
         job_id,
@@ -114,10 +153,11 @@ async def remove_job_if_async(
     A removal here is caller-requested, so it deletes the job's run history
     like :meth:`remove_job_async` does.
     """
-    outcome = await asyncio.to_thread(
+    outcome, row = await asyncio.to_thread(
         self._remove_job_if_locked, job_id, expected_revision, revision_of
     )
-    if outcome == "removed":
+    if row is not None:
+        await asyncio.to_thread(_remember_deleted_app_jobs, [row], actor=actor)
         await asyncio.to_thread(self._delete_history_of, [job_id])
     if outcome == "changed":
         self._audit_refused_removal(job_id, actor=actor, source=source)
@@ -270,8 +310,8 @@ def _drain_pending_removals_locked(self: CronService) -> list[str]:
         # truth back. The next successful save then persisted the cleared
         # owners -- a silent release nothing asked for, from a removal that
         # never happened.
-        for child, previous_owner in restore:
-            child.session_key = previous_owner
+        for child, previous_owner, previous_origin in restore:
+            child.session_key, child.released_app_origin = previous_owner, previous_origin
         # REQUEUE, or the intent is lost outright. The claim above already
         # emptied the queue, so the comment's promise that the delete "stays
         # pending until the store is readable again" only holds if it is put
@@ -334,7 +374,24 @@ def _bump_grant_epochs_for(self: CronService, removed_ids: set[str]) -> None:
             cron_script.bump_grant_epoch(j.id)
 
 
-def _remove_job_rows(self: CronService, removed_ids: set[str]) -> list[tuple[CronJob, str]]:
+def _stamp_released_app_origin(job: CronJob, maker_jobs: list[CronJob]) -> None:
+    """Record in ``released_app_origin`` the app whose job made *job*, before release.
+
+    Call it while ``job.session_key`` still names the maker. A job with its own
+    ``app:`` stamp keeps that, and a maker chain that ends at a person records
+    nothing. ``created_by`` is never written here, so app cleanup, pause and the
+    app's own listing still select only the jobs the app created.
+    """
+    from kiro_crew.apps.cron_sdk import app_owner_name
+    from kiro_crew.dashboard.token_auth_callers import _cron_job_owner
+
+    if not app_owner_name(job.created_by):
+        app = _cron_job_owner(maker_jobs, job.id)
+        if app:
+            job.released_app_origin = app
+
+
+def _remove_job_rows(self: CronService, removed_ids: set[str]) -> list[tuple[CronJob, str, str]]:
     """Filter ``removed_ids`` out of ``self._jobs`` and cascade the release.
 
     The ONLY sanctioned spelling of a structural remove. Every site that
@@ -347,17 +404,18 @@ def _remove_job_rows(self: CronService, removed_ids: set[str]) -> list[tuple[Cro
 
     Same contract as :meth:`_release_children_of_removed`: IN-LOCK ONLY,
     after ``_sync_for_write()``; the caller must ``_save()`` afterwards and
-    on save failure restore the returned ``(job, previous_owner)`` pairs
+    on save failure restore the returned ``(job, previous_owner, previous_origin)`` triples
     (and reset the fingerprint where its path requires it). Grant-epoch
     bumps read the live rows, so callers bump BEFORE calling this.
     """
-    self._jobs = [j for j in self._jobs if j.id not in removed_ids]
-    return self._release_children_of_removed(removed_ids)
+    maker_jobs = self._jobs
+    self._jobs = [j for j in maker_jobs if j.id not in removed_ids]
+    return self._release_children_of_removed(removed_ids, maker_jobs=maker_jobs)
 
 
 def _release_children_of_removed(
-    self: CronService, removed_ids: set[str]
-) -> list[tuple[CronJob, str]]:
+    self: CronService, removed_ids: set[str], *, maker_jobs: list[CronJob]
+) -> list[tuple[CronJob, str, str]]:
     """Clear ownership on jobs whose cron principal is among ``removed_ids``.
 
     IN-LOCK ONLY: callers must already hold :meth:`_file_lock`, must have
@@ -384,32 +442,35 @@ def _release_children_of_removed(
     Matches through :func:`cron_owner_matches`, the one matcher every release
     path shares, so a child stamped under a longer spelling
     (``cron:<parent>:<run id>``, ``cron:<parent>:<agent>``) is caught too.
-    Returns ``(job, previous_owner)`` pairs so the caller can roll the cache
-    back if its ``_save()`` fails.
+    A released child whose maker chain is an app's keeps that app in
+    ``released_app_origin``; ``maker_jobs`` includes the removed rows so their
+    maker chains can still be resolved. Returns ``(job, previous_owner,
+    previous_origin)`` triples so a failed ``_save()`` can restore both fields.
     """
     from kiro_crew import cron as seams  # the facade holds the patched names; it imports us
 
     if not removed_ids:
         return []
     targets = {f"cron:{job_id}" for job_id in removed_ids if job_id}
-    restore: list[tuple[CronJob, str]] = []
+    restore: list[tuple[CronJob, str, str]] = []
     for job in self._jobs:
         if not job.session_key:
             continue
         if not any(seams.cron_owner_matches(job.session_key, target) for target in targets):
             continue
-        restore.append((job, job.session_key))
+        restore.append((job, job.session_key, job.released_app_origin))
+        _stamp_released_app_origin(job, maker_jobs)
         job.session_key = ""
     if restore:
         logger.info(
             "Released %d cron job(s) whose owning cron was removed: %s",
             len(restore),
-            ", ".join(sorted(job.id for job, _ in restore)),
+            ", ".join(sorted(job.id for job, _, _ in restore)),
         )
     return restore
 
 
-def _remove_jobs_locked(self: CronService, job_ids: list[str]) -> tuple[list[str], list[str]]:
+def _remove_jobs_locked(self: CronService, job_ids: list[str]) -> tuple[list[CronJob], list[str]]:
     """Sync core of :meth:`remove_jobs` — lock/reload/mutate/save only.
 
     Deliberately does NO timer work so it is safe to run in an executor
@@ -417,16 +478,19 @@ def _remove_jobs_locked(self: CronService, job_ids: list[str]) -> tuple[list[str
     every other store mutation also takes ``_file_lock`` — flock on
     separate fds mutually excludes within the process too — so a
     concurrent loop-side mutation blocks until this completes.
+
+    Returns ``(removed_rows, missing_ids)`` in input order; each removed row
+    is the job as the reloaded store held it.
     """
-    removed: list[str] = []
+    removed: list[CronJob] = []
     missing: list[str] = []
     with self._file_lock():
         self._sync_for_write()
-        present = {j.id for j in self._jobs}
+        present = {j.id: j for j in self._jobs}
         targets = set()
         for jid in job_ids:
             if jid in present:
-                removed.append(jid)
+                removed.append(present[jid])
                 targets.add(jid)
             else:
                 missing.append(jid)
@@ -436,8 +500,8 @@ def _remove_jobs_locked(self: CronService, job_ids: list[str]) -> tuple[list[str
             try:
                 self._save()
             except BaseException:
-                for child, previous_owner in restore:
-                    child.session_key = previous_owner
+                for child, previous_owner, previous_origin in restore:
+                    child.session_key, child.released_app_origin = previous_owner, previous_origin
                 # The removed rows are still filtered out of self._jobs and only
                 # a reload can put them back, so drop the fingerprint to force
                 # one. Without it the cache is missing rows that are still on
@@ -468,8 +532,10 @@ async def remove_jobs(
     runs back on the loop, and only when something was actually removed.
     """
     requested = list(job_ids)
-    removed, missing = await asyncio.to_thread(self._remove_jobs_locked, requested)
+    rows, missing = await asyncio.to_thread(self._remove_jobs_locked, requested)
+    removed = [j.id for j in rows]
     if removed:
+        await asyncio.to_thread(_remember_deleted_app_jobs, rows, actor=actor)
         await asyncio.to_thread(self._delete_history_of, removed)
     self._audit_requested_batch_removal(requested, removed, missing, actor=actor, source=source)
     if removed:
@@ -518,8 +584,10 @@ def remove_jobs_sync(
     deletes the removed jobs' run history.
     """
     requested = list(job_ids)
-    removed, missing = self._remove_jobs_locked(requested)
+    rows, missing = self._remove_jobs_locked(requested)
+    removed = [j.id for j in rows]
     if removed:
+        _remember_deleted_app_jobs(rows, actor=actor)
         self._delete_history_of(removed)
     self._audit_requested_batch_removal(requested, removed, missing, actor=actor, source=source)
     if removed:
@@ -580,8 +648,8 @@ def _remove_jobs_by_owner_locked(
             try:
                 self._save()
             except BaseException:
-                for child, previous_owner in restore:
-                    child.session_key = previous_owner
+                for child, previous_owner, previous_origin in restore:
+                    child.session_key, child.released_app_origin = previous_owner, previous_origin
                 # The removed rows are still filtered out of self._jobs and only
                 # a reload can put them back, so drop the fingerprint to force
                 # one. Without it the cache is missing rows that are still on

@@ -183,22 +183,39 @@ function ImportingLabel() {
   )
 }
 
+export type AgentImportExit = 'done' | 'skip' | 'empty'
+
+/** The one rule for how the chapter ended: an import that ran wins over how it closed. */
+function importExit(imported: boolean, byItself: boolean): AgentImportExit {
+  return imported ? 'done' : byItself ? 'empty' : 'skip'
+}
+
 export default function AgentImportFlow({
   initialOpen,
   keepOpenWhenEmpty = false,
   onComplete,
   onSkipAll,
+  onDismiss,
 }: {
   initialOpen: boolean
   // First run finishes this chapter by itself when the scan finds nothing to
   // import. A replay the user asked for keeps the empty result on screen, or the
   // click is answered by a dialog that closes before it shows anything.
   keepOpenWhenEmpty?: boolean
-  onComplete: () => void
+  // How the chapter ended: `done` once the person ran an import (whatever it
+  // brought in), `skip` when they left without running one, `empty` when it
+  // finished by itself with nothing to import. No value when the person left
+  // without the completed flag being saved.
+  onComplete: (exit?: AgentImportExit) => void
   // "Skip all" abandons the whole first-run flow (import + onboarding tour) and
   // drops the user straight into the product. Falls back to onComplete when the
-  // host does not provide a distinct skip-all path.
-  onSkipAll?: () => void
+  // host does not provide a distinct skip-all path. The value is how this
+  // chapter itself ended, as `onComplete` gives it.
+  onSkipAll?: (exit?: AgentImportExit) => void
+  // The flow closed itself without finishing: an "Ask the agent" hand-off took the
+  // user to chat. The host drops its open signal so the flow can open again, and
+  // does NOT mark the chapter done, because nothing was imported or skipped.
+  onDismiss?: () => void
 }) {
   const [open, setOpen] = useState(initialOpen)
   const [stage, setStage] = useState<Stage>(1)
@@ -207,6 +224,11 @@ export default function AgentImportFlow({
   // none after a failure; the results screen reads this so its counts and its
   // resolution buttons stay put across a re-apply, whatever that one does.
   const [lastApplied, setLastApplied] = useState<AgentImportApplyResponse | null>(null)
+  // Whether the person ran an import while this flow was open. Every exit reads
+  // it through `exitOf`, so a later "Skip import" or an empty rescan (after
+  // "Import another") still ends the chapter as done.
+  const importedOnce = useRef(false)
+  const exitOf = (byItself: boolean) => importExit(importedOnce.current, byItself)
   const [scanGeneration, setScanGeneration] = useState(0)
   const [selectedSources, setSelectedSources] = useState<Set<string>>(new Set())
   const [strategy, setStrategy] = useState<AgentImportConflictStrategy>('skip')
@@ -291,15 +313,16 @@ export default function AgentImportFlow({
         override ? { ...applyPayload, conflict_strategy: override } : applyPayload,
       ),
     onSuccess: (data) => {
+      importedOnce.current = true
       setLastApplied(data)
       setStage(4)
     },
   })
   const completionMutation = useMutation({
-    mutationFn: () => api.onboardingImportState({ completed: true }),
-    onSuccess: () => {
+    mutationFn: (_exit: AgentImportExit) => api.onboardingImportState({ completed: true }),
+    onSuccess: (_saved, exit) => {
       setOpen(false)
-      onComplete()
+      onComplete(exit)
     },
     onError: () => setFailedExit('complete'),
   })
@@ -307,8 +330,9 @@ export default function AgentImportFlow({
     mutationFn: () => api.onboardingImportState({ completed: true }),
     onSuccess: () => {
       setOpen(false)
-      if (onSkipAll) onSkipAll()
-      else onComplete()
+      const exit = exitOf(false)
+      if (onSkipAll) onSkipAll(exit)
+      else onComplete(exit)
     },
     onError: () => setFailedExit('skipAll'),
   })
@@ -325,7 +349,7 @@ export default function AgentImportFlow({
       || completionMutation.isSuccess
       || completionMutation.isError
     ) return
-    completionMutation.mutate()
+    completionMutation.mutate(importExit(importedOnce.current, true))
   }, [
     completionMutation,
     keepOpenWhenEmpty,
@@ -339,6 +363,8 @@ export default function AgentImportFlow({
   useEffect(() => {
     if (initialOpen && !previousInitialOpenRef.current) {
       resetFlow(true)
+      // A new opening starts with no import run; "Import another" keeps it.
+      importedOnce.current = false
       setOpen(true)
     } else if (!initialOpen && previousInitialOpenRef.current) {
       setOpen(false)
@@ -383,7 +409,7 @@ export default function AgentImportFlow({
 
   const skip = () => {
     if (!completionMutation.isPending && !applyMutation.isPending && !skipAllMutation.isPending) {
-      completionMutation.mutate()
+      completionMutation.mutate(exitOf(false))
     }
   }
   const skipAll = () => {
@@ -484,6 +510,14 @@ export default function AgentImportFlow({
     if (failedExit === 'skipAll' && onSkipAll) onSkipAll()
     else onComplete()
   }
+
+  // Every "Ask the agent" in this flow opens chat, so every one closes the dialog
+  // (or the chat sits under its focus trap) and tells the host it is closed (or a
+  // later "Import setup" opens nothing, because the host's signal never changed).
+  const handOffToChat = () => {
+    setOpen(false)
+    onDismiss?.()
+  }
   const isBusy = completionMutation.isPending || applyMutation.isPending || skipAllMutation.isPending
   // Disabled while ANY request is in flight, like every sibling control: leaving
   // mid-import would unmount the flow before its results (and any conflict to
@@ -552,7 +586,7 @@ export default function AgentImportFlow({
         <SendBtn
           type="button"
           disabled={isBusy}
-          onClick={() => completionMutation.mutate()}
+          onClick={() => completionMutation.mutate(exitOf(false))}
         >
           {completionMutation.isPending && <Loader2 className="lucide-inline animate-spin" />}
           {/* After a failed write this button re-sends the same write, so it says
@@ -637,7 +671,7 @@ export default function AgentImportFlow({
               or the chat it opens would sit underneath it. */}
           <ErrorNotice
             askAgent
-            onHandoff={() => setOpen(false)}
+            onHandoff={handOffToChat}
             testId="agent-import-scan-error"
             className="mt-2 max-w-lg text-left"
             message={errorMessage(scanQuery.error, i18nT('components.agentImportFlow.the_gateway_returned_an_unexpected_error'))}
@@ -674,6 +708,7 @@ export default function AgentImportFlow({
               agent can diagnose. No selections exist in this full-panel state. */}
           <ErrorNotice
             askAgent
+            onHandoff={handOffToChat}
             testId="agent-import-unreadable-error"
             className="mt-2 max-w-lg text-left"
             message={i18nT('components.agentImportFlow.found_setup_but_could_not_read_it', {
@@ -703,6 +738,7 @@ export default function AgentImportFlow({
           {/* Full-panel state: nothing selected yet, so the hand-off loses nothing. */}
           <ErrorNotice
             askAgent
+            onHandoff={handOffToChat}
             testId="agent-import-completion-error"
             className="mt-4 max-w-lg text-left"
             message={completionMessage}
@@ -733,6 +769,7 @@ export default function AgentImportFlow({
           {/* Full-panel state: nothing selected yet, so the hand-off loses nothing. */}
           <ErrorNotice
             askAgent
+            onHandoff={handOffToChat}
             testId="agent-import-completion-error"
             className="mt-4 max-w-lg text-left"
             message={completionMessage}
@@ -995,9 +1032,11 @@ export default function AgentImportFlow({
             </p>
             {/* The pressed one spins while it runs: every button on this step
                 waits for it, so the spinner is the only sign it is working. */}
+            {/* The stock Btn is transparent, so on the warn tint it has no edge until hovered. */}
             <div className="mt-3 flex flex-wrap gap-2">
               <Btn
                 type="button"
+                className="border-border-strong bg-bg-elevated"
                 disabled={isBusy}
                 aria-busy={resolving === 'rename'}
                 onClick={() => { setStrategy('rename'); applyMutation.mutate('rename') }}
@@ -1007,6 +1046,7 @@ export default function AgentImportFlow({
               </Btn>
               <Btn
                 type="button"
+                className="border-border-strong bg-bg-elevated"
                 disabled={isBusy}
                 aria-busy={resolving === 'overwrite'}
                 onClick={() => { setStrategy('overwrite'); applyMutation.mutate('overwrite') }}
@@ -1021,6 +1061,7 @@ export default function AgentImportFlow({
             the hand-off loses nothing. */}
         <ErrorNotice
           askAgent
+          onHandoff={handOffToChat}
           testId="agent-import-completion-error"
           className="mt-5"
           message={completionMessage}

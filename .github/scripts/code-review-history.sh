@@ -10,18 +10,20 @@
 #
 # This script adds the two things the jobs read beyond those three commits:
 #
-#   1. The commit history of BASE_TIP and HEAD_SHA, with their trees but no
-#      blobs (`--filter=blob:none`). `git merge-base` and `git rev-list` read
-#      commits only, so they see the same graph a full clone has. The filter
-#      is not `tree:0`: on git 2.56, deepening a shallow clone with `tree:0`
-#      aborts in index-pack ("BUG: builtin/pack-objects.c: should_include_obj
-#      should only be called on existing objects").
+#   1. The commit history of BASE_TIP, HEAD_SHA and the merge commit's first
+#      parent, with their trees but no blobs (`--filter=blob:none`).
+#      `git merge-base` and `git rev-list` read commits only, so they see the
+#      same graph a full clone has. The filter is not `tree:0`: on git 2.56,
+#      deepening a shallow clone with `tree:0` aborts in index-pack ("BUG:
+#      builtin/pack-objects.c: should_include_obj should only be called on
+#      existing objects").
 #   2. The tree and blobs of the merge-base. The diffs below read them, and
 #      git fetches each missing object on demand while they run.
 #
-# In the ordinary mode every network read happens in this script, which fails
-# the step when a fetch fails or any object of the four commits is still missing
-# at the end. The later steps read the commit graph and those four commits'
+# In ordinary mode every network read happens in this script, which fails the
+# step when a fetch fails or any object of the four commits is still missing at
+# the end. The later steps read the commit graph, the trees of that history
+# (the wheel-copy drift guard compares two of them) and those four commits'
 # files only, so they never fetch. A fetch there that failed would read as an
 # empty diff, and a rule grep would pass.
 #
@@ -31,8 +33,9 @@
 # object preload and emits only `upstream_sha`. Security Scope Review already
 # checks out the base with full history, and preloading the ordinary merge-base
 # diff there would download the very upstream-sized diff the probe exists to
-# avoid; that lane's own diff step materializes the objects it reads before any
-# credential exists.
+# avoid. UPSTREAM_PROBE_MATERIALIZE=1 modifies that probe-only mode for the
+# lane's Stage-0 diff job: once a sync point is proven, its tree is fetched and
+# the shallow boundary is unwound so the same job can diff against it.
 set -euo pipefail
 
 : "${BASE_TIP:?BASE_TIP is required}" "${HEAD_SHA:?HEAD_SHA is required}"
@@ -72,7 +75,7 @@ fetch_history() {
     set --
   fi
   git fetch --no-tags --no-recurse-submodules --quiet --filter=blob:none "$@" \
-    origin "$BASE_TIP" "$HEAD_SHA"
+    origin "$BASE_TIP" "$HEAD_SHA" "$base_now"
 }
 
 # ── Upstream-aware scan base (fork sync pull requests) ─────────────────────
@@ -94,6 +97,59 @@ fetch_history() {
 # Best-effort: a failed upstream fetch leaves the output empty and the scan
 # falls back to the standard, pre-existing behavior rather than failing a lane
 # that would have run before this block existed.
+
+# Fetch the one sync-point tree, then remove the shallow boundary that the
+# depth-1 fetch writes. --refetch is essential: the sync commit itself is often
+# already local through the head history, and ordinary negotiation would then
+# send no objects at all, wrongly treating the promisor checkout's missing
+# blobs as present. --no-filter is just as deliberate: the earlier blobless
+# upstream probe records its filter for this URL, and without the override the
+# depth fetch would inherit that filter and omit the very blobs it exists to
+# materialize. The pre-depth shallow state is restored before any failure
+# leaves this function: the state before the probe was complete (or, in
+# probe-only mode, the full-history base checkout plus the head history needed
+# for the merge-base), so restoring it cannot paper over a truncation the probe
+# introduced. A failed unshallow is still fatal to the caller, since the sync
+# tree must never be consumed across a truncated graph; Security Scope's stage
+# catches that failure and falls back to the wide base.
+fetch_sync_point_tree() {
+  local sync_point="$1" shallow_path backup had_shallow
+  shallow_path="$(git rev-parse --git-path shallow)"
+  backup="$(mktemp)"
+  had_shallow=0
+  if [ -f "$shallow_path" ]; then
+    had_shallow=1
+    cp "$shallow_path" "$backup"
+  fi
+  restore_shallow_state() {
+    if [ "$had_shallow" = 1 ]; then
+      cp "$backup" "$shallow_path"
+    else
+      rm -f "$shallow_path"
+    fi
+    rm -f "$backup"
+  }
+  if ! git fetch --no-tags --no-recurse-submodules --quiet --depth 1 --refetch --no-filter \
+      "$upstream_url" "$sync_point"; then
+    restore_shallow_state
+    return 1
+  fi
+  if [ "$(git rev-parse --is-shallow-repository)" = true ] && \
+      ! git fetch --no-tags --no-recurse-submodules --quiet --unshallow --filter=blob:none \
+        origin "$BASE_TIP" "$HEAD_SHA"; then
+    restore_shallow_state
+    echo "::error::The upstream sync point fetch left the checkout shallow; refusing to continue with a truncated graph."
+    exit 1
+  fi
+  if [ "$(git rev-parse --is-shallow-repository)" = true ]; then
+    restore_shallow_state
+    echo "::error::The upstream sync point fetch left the checkout shallow; refusing to continue with a truncated graph."
+    exit 1
+  fi
+  rm -f "$backup"
+  return 0
+}
+
 probe_upstream_sync_point() {
   upstream_sha=""
   # Merge-base answers in a shallow checkout can be truncated before the probe
@@ -112,38 +168,24 @@ probe_upstream_sync_point() {
   if git fetch --no-tags --no-recurse-submodules --quiet --filter=blob:none \
       "$upstream_url" refs/heads/main; then
     upstream_tip="$(git rev-parse FETCH_HEAD)"
-    base_sync_point="$(git merge-base "$upstream_tip" "$BASE_TIP" 2>/dev/null || true)"
+    base_sync_point="$(git merge-base "$upstream_tip" "$base_now" 2>/dev/null || true)"
     head_sync_point="$(git merge-base "$upstream_tip" "$HEAD_SHA" 2>/dev/null || true)"
     # Difference alone is not forward movement: a pull request whose head was
     # branched before the base's latest sync has the OLDER upstream merge-base,
     # and using it would change an ordinary behind-main pull request. Only a
     # head sync point that descends from the base's sync point moved the fork's
     # upstream reference forward.
-    if [ -n "$head_sync_point" ] && [ "$head_sync_point" != "$base_sync_point" ] && \
+    if [ -n "$base_sync_point" ] && [ -n "$head_sync_point" ] && \
+        [ "$head_sync_point" != "$base_sync_point" ] && \
         git merge-base --is-ancestor "$base_sync_point" "$head_sync_point"; then
-      if [ "${UPSTREAM_PROBE_ONLY:-}" = "1" ]; then
-        # Probe-only mode's consumer is another job in Security Scope Review,
-        # so blobs fetched into this disposable checkout would be discarded.
-        # The blobless upstream fetch above already proved the sync-point
-        # commit and the input histories are locally readable; that job's own
-        # pre-credential diff step materializes whatever bytes it reads.
+      if [ "${UPSTREAM_PROBE_ONLY:-}" = "1" ] && \
+          [ "${UPSTREAM_PROBE_MATERIALIZE:-}" != "1" ]; then
+        # Probe-only mode's consumer may be another job, so blobs fetched into
+        # this disposable checkout would be discarded. The blobless upstream
+        # fetch already proved the sync-point commit and the input histories
+        # are locally readable.
         upstream_sha="$head_sync_point"
-      # The blobless fetch above is enough for merge-base. In ordinary mode the
-      # consumer is THIS checkout, so complete the one sync-point tree without
-      # pulling the rest of upstream's blobs. A depth-1 fetch writes a shallow
-      # boundary; immediately unshallow against the fork's origin. The sync
-      # point is by construction an ancestor of HEAD, so that restores the
-      # caller's complete commit graph while keeping the tree blobs the
-      # depth-1 fetch just brought in. A failed restore is not a probe miss:
-      # continuing would let rev-list reads see a truncated graph, so fail.
-      elif git fetch --no-tags --no-recurse-submodules --quiet --depth 1 \
-          "$upstream_url" "$head_sync_point"; then
-        if [ "$(git rev-parse --is-shallow-repository)" = true ] && \
-            ! git fetch --no-tags --no-recurse-submodules --quiet --unshallow --filter=blob:none \
-              origin "$BASE_TIP" "$HEAD_SHA"; then
-          echo "::error::The upstream sync point fetch left the checkout shallow; refusing to continue with a truncated graph."
-          exit 1
-        fi
+      elif fetch_sync_point_tree "$head_sync_point"; then
         upstream_sha="$head_sync_point"
       else
         echo "::notice::Upstream sync point moved but its tree could not be fetched; scanning against the standard base."
@@ -168,6 +210,7 @@ if [ "${UPSTREAM_PROBE_ONLY:-}" = "1" ]; then
   # The head can still be absent from that checkout. Fetch just the two input
   # tips, blobless; a failure leaves the probe unable to name a sync point and
   # therefore produces the standard-base answer rather than failing the review.
+  base_now="$BASE_TIP"
   for sha in "$BASE_TIP" "$HEAD_SHA"; do
     if ! git cat-file -e "$sha^{commit}" 2>/dev/null; then
       git fetch --no-tags --no-recurse-submodules --quiet --filter=blob:none \
@@ -178,21 +221,44 @@ if [ "${UPSTREAM_PROBE_ONLY:-}" = "1" ]; then
   exit 0
 fi
 
+# base.sha is the base branch tip when the pull request was opened or last
+# retargeted, not when this event fired: GitHub does not refresh it on
+# `synchronize`. Once the branch is rebased past it, the merge-base with it IS
+# that stale tip, and the diff from there charges every base commit in between
+# to the pull request. The checkout is GitHub's merge commit, whose first parent
+# is the base tip it was built on, so the merge-base is taken against that
+# parent, as resolve-i18n-base.sh does for the diff-scoped gates. Only when the
+# second parent is this PR's head: a checkout of the head itself, or a merge ref
+# GitHub has since re-minted for a newer head (a re-run of a superseded event),
+# keeps base.sha. `cat-file` reads the commit object, so it sees both parents
+# even where the shallow checkout grafted them away.
+base_now="$BASE_TIP"
+read -r -a parents <<<"$(git cat-file -p HEAD | sed -n 's/^parent //p' | tr '\n' ' ')"
+if [ "${#parents[@]}" -eq 2 ] && [ "${parents[1]}" = "$HEAD_SHA" ] \
+  && [ "${parents[0]}" != "$BASE_TIP" ]; then
+  echo "::notice::Resolving the diff base from the merge commit's first parent ${parents[0]}, not base.sha $BASE_TIP"
+  base_now="${parents[0]}"
+fi
+history="$BASE_TIP and $HEAD_SHA"
+if [ "$base_now" != "$BASE_TIP" ]; then
+  history="$BASE_TIP, $HEAD_SHA and $base_now"
+fi
+
 if ! retry fetch_history; then
-  echo "::error::Could not fetch the history of $BASE_TIP and $HEAD_SHA. The history is" \
+  echo "::error::Could not fetch the history of $history. The history is" \
     "fetched without credentials, so the repository must be public or readable without them."
   exit 1
 fi
 # A history still shallow here would give a wrong merge-base and commit count.
 if [ "$(git rev-parse --is-shallow-repository)" != false ]; then
-  echo "::error::The history of $BASE_TIP and $HEAD_SHA is still shallow after the fetch"
+  echo "::error::The history of $history is still shallow after the fetch"
   exit 1
 fi
 
-# base.sha is the base branch tip when the PR event fired, not the branch-off
-# point, so diffing it directly pulls in sibling commits.
-if ! merge_base="$(git merge-base "$BASE_TIP" "$HEAD_SHA")"; then
-  echo "::error::Could not resolve the merge-base of $BASE_TIP and $HEAD_SHA"
+# The base tip is not the branch-off point, so diffing it directly pulls in
+# sibling commits.
+if ! merge_base="$(git merge-base "$base_now" "$HEAD_SHA")"; then
+  echo "::error::Could not resolve the merge-base of $base_now and $HEAD_SHA"
   exit 1
 fi
 

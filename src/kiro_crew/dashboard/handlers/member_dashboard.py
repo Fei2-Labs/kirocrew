@@ -10,9 +10,11 @@ A dashboard instance is ONE directory per slug, so for a colliding slug the inst
 belongs to neither crewmate. The exact name must derive this
 slug, exist in config, and be the only name that derives it.
 
-**The read is owner-gated.** The fields this body carries are work-ledger and crew-log
-data, and ``work_ledger_board`` answers a non-owner ``owner_only`` for the same values,
-so arriving as rendered html does not make them a wider audience's.
+**The read is owner-gated, with one exception.** The fields this body carries are
+work-ledger and crew-log data, and ``work_ledger_board`` answers a non-owner
+``owner_only`` for the same values, so arriving as rendered html does not make them a
+wider audience's. The exception is a relay teammate on a team Crew reading a Bot in
+their roster, who already runs that Bot's turns (:func:`_teammate_reader`).
 
 **App tokens are denied outright.** An app token scoped to ``/api/members`` reaches
 this by PREFIX, and a crewmate's dashboard is inside exactly what that isolation
@@ -29,7 +31,7 @@ from typing import Any, Callable, Final, Mapping
 
 from aiohttp import web
 
-from kiro_crew import dashboard_agentic, dashboard_frame
+from kiro_crew import dashboard_agentic
 from kiro_crew import members as members_mod
 from kiro_crew.config.loader import KiroCrewConfig
 from kiro_crew.dashboard import conditional_get
@@ -40,10 +42,12 @@ from kiro_crew.dashboard.handlers.members import (
     _deny_app_caller,
     _member_names_for_slug,
     _member_thread_slot,
+    _teammate_admitted,
 )
 from kiro_crew.dashboard_templates import catalog, instance
 from kiro_crew.members import MemberSlugError
-from kiro_crew.platform.context import redact_code_via_context, redact_via_context
+from kiro_crew.platform.context import redact_via_context
+from kiro_crew.security import refuses
 
 logger = logging.getLogger(__name__)
 
@@ -75,7 +79,7 @@ def _name_unsafe(name: str) -> bool:
     egress shim, so a host with a loaded companion applies that companion's patterns
     too, and the question here is exactly "would this leave the machine rewritten".
     """
-    return bool(name) and redact_via_context(name) != name
+    return bool(name) and refuses(name, redact_via_context)
 
 
 async def _resolve(request: web.Request) -> tuple[str, str] | web.Response:
@@ -301,8 +305,21 @@ def _person_last_spoke(state: Any, slug: str, member: str, slot: str | None) -> 
         return ""
 
 
-async def _owner_only(request: web.Request, operation: str) -> web.Response | None:
-    return await require_owner_dashboard_request(request, operation)
+async def _teammate_reader(request: web.Request, slug: str, operation: str) -> bool:
+    """Whether *request* is a relay teammate reading a roster Bot's applied page.
+
+    On a team Crew a teammate the relay verified already runs this Bot's turns and can
+    ask it for any value the page shows, so reading the page it composed widens nothing
+    (the principle the Bot's chat routes already apply). ``_teammate_admitted`` answers
+    ``False`` for the owner with no config read, so the owner's path is the owner gate
+    as before, and for any other caller, who meets that gate's refusal.
+
+    A STAGED page (``?preview=1``) stays the owner's: it exists so the owner can Keep or
+    Discard it, and both of those are owner-only.
+    """
+    if request.query.get("preview") == "1":
+        return False
+    return await _teammate_admitted(request, operation, slug=slug)
 
 
 def _bound_package_slug(member: str) -> str:
@@ -340,6 +357,41 @@ def _package_in_force(slug: str) -> tuple[instance.PinnedPackage | None, bool]:
     """
     record = instance.read(slug)
     return instance.pinned_package(record), instance.keeps_older_package_rule(record)
+
+
+async def package_for_reader(
+    slug: str, member: str, *, named: str = ""
+) -> tuple[str, instance.PinnedPackage | None]:
+    """``(package slug or "", pinned page)`` in force for *slug*'s applied page.
+
+    ONE selection for every reader, so the page route and the others cannot drift.
+    *named* is a slug the caller asked for (``?dashboard=``); only an older record
+    serves it. A staged page is never a package: staging pins nothing. The caller
+    applies :func:`_name_unsafe` and answers a raised store error (:func:`_refusal`).
+    """
+    # WHICH PAGE IS IN FORCE is the instance record's to say. A record that pins a
+    # package is served from the gateway's own snapshot of the bytes the owner saved,
+    # so no later artifact write, delete-and-save or version pruning moves the page.
+    # A record that released packages serves its template copy. Only an older record
+    # keeps the rule of looking a package up by the crewmate's binding.
+    package_slug = named
+    pinned, older_rule = await _run(lambda: _package_in_force(slug))
+    if pinned is not None:
+        package_slug = pinned.slug
+    elif not older_rule:
+        package_slug = ""
+    if older_rule and not package_slug:
+        # Named by the crewmate's own binding, off the loop: it lists the artifact
+        # library. THE PACKAGE LINE'S OWN LOOKUP, one for every caller that asks.
+        package_slug = await _run(lambda: _bound_package_slug(member))
+        # ONLY A PAGE A PERSON CUT. A bound package with no such version is the
+        # crewmate's saved draft between `dashboard_save` and `dashboard_apply`, and
+        # the tab keeps the page it had -- the same answer the write check and the
+        # turn block give (`dashboard_agentic.has_person_cut_version`).
+        bound = package_slug
+        if bound and not await _run(lambda: dashboard_agentic.has_person_cut_version(bound)):
+            package_slug = ""
+    return package_slug, pinned
 
 
 async def _run(fn: Callable[[], Any]) -> Any:
@@ -389,27 +441,32 @@ async def api_member_dashboard(request: web.Request) -> web.Response:
     names the default rather than staying blank, so a reader of this body can tell which
     page the html belongs to.
 
-    OWNER-ONLY. The fields this body carries are work-ledger and crew-log data, and
-    ``work_ledger_board`` answers a non-owner ``owner_only`` for the same values, so
-    arriving as rendered html does not make them a wider audience's.
+    OWNER OR RELAY TEAMMATE. The fields this body carries are work-ledger and crew-log
+    data, and ``work_ledger_board`` answers any other non-owner ``owner_only`` for the
+    same values, so arriving as rendered html does not make them a wider audience's.
+    A relay teammate on a Bot in their roster reads the applied page
+    (:func:`_teammate_reader`): they already run that Bot's turns.
     """
     resolved = await _resolve(request)
     if isinstance(resolved, web.Response):
         return resolved
-    # OWNER-ONLY, like every other route that serves this crewmate's fold values.
-    # The page's fields ARE work-ledger and crew-log data -- task titles, summaries,
-    # PR links -- and `work_ledger_board` answers the same caller `owner_only` for
-    # exactly those. Serving them here because they arrive as rendered html rather
-    # than as JSON would make the gate a property of the response format.
+    # OWNER-ONLY for everyone but a relay teammate, like every other route that serves
+    # this crewmate's fold values. The page's fields ARE work-ledger and crew-log data
+    # -- task titles, summaries, PR links -- and `work_ledger_board` answers the same
+    # caller `owner_only` for exactly those. Serving them here because they arrive as
+    # rendered html rather than as JSON would make the gate a property of the response
+    # format.
     #
     # Refused rather than rendered with an empty read: an empty read has no resolved
     # fold, which IS the stale condition, so the page would tell a non-owner its
     # numbers are older than the record when the truth is that they were withheld.
-    owner_denied = await _owner_only(request, "members.dashboard")
-    if owner_denied is not None:
-        return owner_denied
     slug, member = resolved
-    return await _serve(request, slug, member, None)
+    teammate = await _teammate_reader(request, slug, "members.dashboard")
+    if not teammate:
+        owner_denied = await require_owner_dashboard_request(request, "members.dashboard")
+        if owner_denied is not None:
+            return owner_denied
+    return await _serve(request, slug, member, None, teammate=teammate)
 
 
 async def api_session_dashboard(request: web.Request) -> web.Response:
@@ -431,7 +488,7 @@ async def api_session_dashboard(request: web.Request) -> web.Response:
     denied = await _deny_app_caller(request, "sessions.dashboard")
     if denied is not None:
         return denied
-    owner_denied = await _owner_only(request, "sessions.dashboard")
+    owner_denied = await require_owner_dashboard_request(request, "sessions.dashboard")
     if owner_denied is not None:
         return owner_denied
     from kiro_crew.dashboard.card_lifecycle import is_root_session
@@ -450,11 +507,15 @@ async def api_session_dashboard(request: web.Request) -> web.Response:
     return await _serve(request, instance.session_instance_key(slot_key), "", slot_key)
 
 
-async def _serve(request: web.Request, slug: str, member: str, slot: str | None) -> web.Response:
+async def _serve(
+    request: web.Request, slug: str, member: str, slot: str | None, *, teammate: bool = False
+) -> web.Response:
     """The dashboard read for one store key, after the caller's gates have passed.
 
     *slug* is the store key, *member* the crewmate's name (``""`` for a session) and
     *slot* the slot every fold is read from, or ``None`` for the crewmate's DM slot.
+    *teammate* marks a relay teammate's read, which gets the page and never arms the
+    owner's live page (:func:`_serve_package`).
     """
     _member = member
     # The reader's UI language, as the browser resolved it. Checked against the
@@ -475,34 +536,12 @@ async def _serve(request: web.Request, slug: str, member: str, slot: str | None)
     #: caller that NAMES a package asked for that package and still gets it; the tab
     #: never sends both.
     staged_only = request.query.get("preview") == "1" and not package_slug
-    # WHICH PAGE IS IN FORCE is the instance record's to say. A record that pins a
-    # package is served from the gateway's own snapshot of the bytes the owner saved,
-    # so no later artifact write, delete-and-save or version pruning moves the page.
-    # A record that released packages serves its template copy. Only an older record
-    # keeps the rule of looking a package up by the crewmate's binding.
     pinned: instance.PinnedPackage | None = None
-    older_rule = False
     if not staged_only:
         try:
-            pinned, older_rule = await _run(lambda: _package_in_force(slug))
+            package_slug, pinned = await package_for_reader(slug, _member, named=package_slug)
         except Exception as exc:
             return _refusal(exc)
-        if pinned is not None:
-            package_slug = pinned.slug
-        elif not older_rule:
-            package_slug = ""
-    if older_rule and not package_slug:
-        # Named by the crewmate's own binding, off the event loop because it lists the
-        # artifact library. THE PACKAGE LINE'S OWN LOOKUP answers this -- one
-        # implementation of "which package is bound here" for every caller that asks.
-        package_slug = await _run(lambda: _bound_package_slug(_member))
-        # ONLY A PAGE A PERSON CUT. A bound package with no such version is the
-        # crewmate's saved draft between `dashboard_save` and `dashboard_apply`, and
-        # the tab keeps the page it had -- the same answer the write check and the
-        # turn block give (`dashboard_agentic.has_person_cut_version`).
-        bound = package_slug
-        if bound and not await _run(lambda: dashboard_agentic.has_person_cut_version(bound)):
-            package_slug = ""
     if _name_unsafe(package_slug):
         # A SLUG IS A NAME TOO, and it travels further than the others: the body carries
         # it twice, every pushed frame carries it, and the refetch answers with it. An
@@ -555,6 +594,7 @@ async def _serve(request: web.Request, slug: str, member: str, slot: str | None)
             # split this route already makes for a slug it refuses above.
             asked_for=bool(request.query.get("dashboard", "")),
             pinned=pinned,
+            teammate=teammate,
         )
     if request.query.get("preview") == "1":
         # The STAGED page, which no version records. Served from the same route and
@@ -656,17 +696,18 @@ async def _serve(request: web.Request, slug: str, member: str, slot: str | None)
     # media routes share it), so there is no second copy of the compare to drift.
     #
     # THE VALIDATOR IS SCOPED TO THE AUTHENTICATED READER AND THE STORE KEY, not to the
-    # body alone. This page is a per-reader, owner-only document (every field is this
-    # crewmate's work-ledger and crew-log data), so the tag folds in the caller
-    # `request["user"]` -- the subject the owner gate above already checked -- and the
+    # body alone. This page is a per-reader document (every field is this crewmate's
+    # work-ledger and crew-log data), so the tag folds in the caller
+    # `request["user"]` -- the subject the reader gate above already checked; a relay
+    # teammate's is their own (`admit_relay_caller`) -- and the
     # store key `slug` ahead of the payload. Two different identities, or two different
     # crewmate pages, therefore MINT DIFFERENT TAGS even in the impossible case that
     # their composed bytes coincide, so one reader's `If-None-Match` can never score a
-    # 304 against another's page. The owner gate is the real boundary (a non-owner is
+    # 304 against another's page. The reader gate is the real boundary (anyone else is
     # 403'd before reaching here); this makes a cross-reader short-circuit impossible by
     # construction as well, which is the belt-and-braces a shared validator warrants.
     #
-    # `private, no-cache`: the body is owner-only, so a client may revalidate but a
+    # `private, no-cache`: the body is per-reader, so a client may revalidate but a
     # shared cache must not store it. Offered only when a page was actually composed --
     # the empty/error/no-html answers are small and carry no ETag, so they are never
     # short-circuited.
@@ -804,10 +845,10 @@ def package_declared_name_spots(package: Mapping[str, Any]) -> list[str]:
     tokens: Mapping[str, Any] = raw_tokens if isinstance(raw_tokens, Mapping) else {}
     spots: list[str] = []
     for index, name in enumerate(sorted(types), start=1):
-        if isinstance(name, str) and redact_via_context(name) != name:
+        if isinstance(name, str) and refuses(name, redact_via_context):
             spots.append(f"declared field #{index} of {len(types)}")
     for index, token in enumerate(sorted(tokens), start=1):
-        if isinstance(token, str) and redact_via_context(token) != token:
+        if isinstance(token, str) and refuses(token, redact_via_context):
             spots.append(f"theme token #{index} of {len(tokens)}")
     return spots
 
@@ -842,15 +883,10 @@ def _template_text_safe(text: str) -> str:
     This is the one step that produces both the raw body and the composed document,
     so it is the only place the page and the values in it can be covered by one pass.
     ``_page_safe`` covers the resolved values and never the page around them.
-
-    The text of a ``<script>`` or ``<style>`` element is the exception, by one pass: it
-    is code the page runs, and the bare-secret guess rewrites an alphabet or a data URI
-    in it without any error. Its tags, the attributes and the prose get every pass, and
-    a page whose script text the rules would leave as prose gets every pass whole.
     """
     if not text:
         return text
-    return dashboard_frame.map_page_text(text, redact_via_context, redact_code_via_context)
+    return redact_via_context(text)
 
 
 def _manifest_text_safe(manifest: Any) -> Any:
@@ -1101,7 +1137,7 @@ async def api_member_dashboard_preview_apply(request: web.Request) -> web.Respon
     resolved = await _resolve(request)
     if isinstance(resolved, web.Response):
         return resolved
-    owner_denied = await _owner_only(request, "members.dashboard_preview_apply")
+    owner_denied = await require_owner_dashboard_request(request, "members.dashboard_preview_apply")
     if owner_denied is not None:
         return owner_denied
     slug, member = resolved
@@ -1147,7 +1183,9 @@ async def api_member_dashboard_preview_discard(request: web.Request) -> web.Resp
     resolved = await _resolve(request)
     if isinstance(resolved, web.Response):
         return resolved
-    owner_denied = await _owner_only(request, "members.dashboard_preview_discard")
+    owner_denied = await require_owner_dashboard_request(
+        request, "members.dashboard_preview_discard"
+    )
     if owner_denied is not None:
         return owner_denied
     slug, _member = resolved
@@ -1631,6 +1669,7 @@ async def _serve_package(
     *,
     asked_for: bool = True,
     pinned: instance.PinnedPackage | None = None,
+    teammate: bool = False,
 ) -> web.Response:
     """Serve the ``kind="dashboard"`` artifact *package_slug* as this crewmate's page.
 
@@ -1777,7 +1816,12 @@ async def _serve_package(
     # KEYED BY (crewmate, package), because one crewmate can have two packages open and
     # each needs its own subscriptions and its own version counter.
     key = (slug, package_slug)
-    previous = pages.pop(key, None)
+    # A RELAY TEAMMATE'S READ LEAVES THE OWNER'S PAGE ARMED. The armed page is shared by
+    # every owner tab and pushes in its reader's language, so re-arming it for a
+    # teammate would restart the owner's version counter and hand the owner frames in
+    # the teammate's language. A teammate's tab gets no pushes anyway (they go to owner
+    # sockets), so their read is a one-shot page of its own, disarmed once it is read.
+    previous = None if teammate else pages.pop(key, None)
     if previous is not None:
         # DISARMED FIRST. A reload or a layout change would otherwise leave the old
         # page's subscriptions on the bus, pushing frames computed under a layout
@@ -1796,7 +1840,11 @@ async def _serve_package(
         slug,
         slot,
         package,
-        lambda frame: _push_frame(state, slug, package_slug, frame),
+        (
+            (lambda _frame: None)
+            if teammate
+            else (lambda frame: _push_frame(state, slug, package_slug, frame))
+        ),
         session_unit=session_unit,
         layout_version=version,
         # The reader's own UI language, so a patch describes the same read the first
@@ -1808,26 +1856,38 @@ async def _serve_package(
         # produced, so a value that did not cross it cannot reach a browser.
         redact=page_safe_for(state, slot),
     )
-    read = await _run(page.arm)
-    # RE-CHECKED AFTER ARMING, because arming awaits: two GETs for one crewmate (two
-    # tabs, or both tabs refetching after a reconnect) each pop before either assigns,
-    # so without this the first armed page is replaced without ever being disarmed --
-    # and it stays subscribed to the bus for the life of the gateway, pushing frames
-    # from its own version counter that the open page can only read as gaps.
-    raced = pages.get(key)
-    if raced is not None and raced is not page:
-        await _run(raced.disarm)
-    pages[key] = page
-    # THE CAP, applied after the assignment so the page this request serves is never
-    # the one evicted. A dict iterates in insertion order and every serve pops its key
-    # before re-inserting it, so the first key is the least recently ARMED one -- the
-    # order the eviction wants, with no second structure to keep in step with it.
-    while len(pages) > _MAX_LIVE_PAGES:
-        oldest = next(iter(pages))
-        if oldest == key:
-            break
-        stale = pages.pop(oldest)
-        await _run(stale.disarm)
+    if teammate:
+        # Disarmed in the same worker call that armed it, so neither a raise inside
+        # `arm` nor a client that cancels the handler mid-read can leave this page
+        # subscribed on the bus.
+        def _arm_once() -> dict[str, Any]:
+            try:
+                return page.arm()
+            finally:
+                page.disarm()
+
+        read = await _run(_arm_once)
+    else:
+        read = await _run(page.arm)
+        # RE-CHECKED AFTER ARMING, because arming awaits: two GETs for one crewmate (two
+        # tabs, or both tabs refetching after a reconnect) each pop before either assigns,
+        # so without this the first armed page is replaced without ever being disarmed --
+        # and it stays subscribed to the bus for the life of the gateway, pushing frames
+        # from its own version counter that the open page can only read as gaps.
+        raced = pages.get(key)
+        if raced is not None and raced is not page:
+            await _run(raced.disarm)
+        pages[key] = page
+        # THE CAP, applied after the assignment so the page this request serves is never
+        # the one evicted. A dict iterates in insertion order and every serve pops its key
+        # before re-inserting it, so the first key is the least recently ARMED one -- the
+        # order the eviction wants, with no second structure to keep in step with it.
+        while len(pages) > _MAX_LIVE_PAGES:
+            oldest = next(iter(pages))
+            if oldest == key:
+                break
+            stale = pages.pop(oldest)
+            await _run(stale.disarm)
     # SCRUBBED BEFORE COMPOSING, with the same pass the `html` field below gets. The
     # composed document is the half that RUNS, so scrubbing only the raw field left a
     # credential pasted into the page's own markup in the response one key away.
@@ -1867,7 +1927,8 @@ async def _serve_package(
         )
     except Exception as exc:
         await _run(page.disarm)
-        pages.pop(key, None)
+        if not teammate:
+            pages.pop(key, None)
         # REDACTED for the reason the parse refusal above gives: the frame's own
         # validator quotes the markup or the binding name it refused, and a stored
         # package's values are not re-validated by whoever wrote them.
@@ -1914,13 +1975,14 @@ async def api_member_dashboard_refetch(request: web.Request) -> web.Response:
     refetch exists -- nothing can push a tree, so this is the only moment its value
     moves.
 
-    Owner-gated like the read it belongs to. A page nothing has armed answers 409: the
-    remedy is to re-read the dashboard, which arms one.
+    Owner-gated like the read it belongs to: only an owner's tab is sent the pushes
+    whose gaps this answers. A page nothing has armed answers 409: the remedy is to
+    re-read the dashboard, which arms one.
     """
     resolved = await _resolve(request)
     if isinstance(resolved, web.Response):
         return resolved
-    owner_denied = await _owner_only(request, "members.dashboard")
+    owner_denied = await require_owner_dashboard_request(request, "members.dashboard")
     if owner_denied is not None:
         return owner_denied
     slug, _member = resolved

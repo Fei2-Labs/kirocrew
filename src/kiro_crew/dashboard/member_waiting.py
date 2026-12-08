@@ -44,7 +44,9 @@ from kiro_crew.crew_log.entry_types import (
     CREWMATE_TEXT_LIMIT,
     CREWMATE_WAITING_LIMIT,
 )
+from kiro_crew.dashboard.slot_row_memo import is_posted_note_row
 from kiro_crew.history import HUMAN_TURN_META_KEY
+from kiro_crew.imessage.plaintext import _grapheme_boundary
 from kiro_crew.warm_task_brief_contract import WARM_TASK_BRIEF_MESSAGE_KINDS
 
 logger = logging.getLogger(__name__)
@@ -62,7 +64,12 @@ OPTION_MAX_CHARS = 80
 
 def _clip(text: str, limit: int) -> str:
     text = " ".join(text.split())
-    return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
+    if len(text) <= limit:
+        return text
+    # Pulled back to a whole character (a flag, an accent, a vowel sign) so no half
+    # shows before the ellipsis; one character wider than the limit keeps the plain cut.
+    cut = _grapheme_boundary(text, limit - 1) or (limit - 1)
+    return text[:cut].rstrip() + "…"
 
 
 def _option_items(rows: list[dict[str, Any]], answered_at: float = 0.0) -> list[dict[str, Any]]:
@@ -168,16 +175,11 @@ _PRESSED_STATUSES = frozenset({"applied", "partial", "failed", "cancelled"})
 def chip_bar_options(text: str) -> list[str]:
     """The last marker's choices, split as the chip bar splits them.
 
-    Pipes when the marker's own line has one, else commas. The one rule both
-    the warm brief's copy and this reader use, so they cannot disagree.
+    The warm brief's copy and this reader both call it, so they cannot disagree.
     """
     from kiro_crew.dashboard.state import _parse_options
 
-    options = _parse_options(text)
-    marker = text[text.rfind("[OPTION") :].split("\n", 1)[0]
-    if len(options) == 1 and "|" not in marker:
-        options = [o.strip() for o in options[0].split(",") if o.strip()]
-    return options
+    return _parse_options(text)
 
 
 def pending_options(rows: list[dict[str, Any]]) -> str | None:
@@ -199,9 +201,7 @@ def pending_options(rows: list[dict[str, Any]]) -> str | None:
         # A live Stop card carries its kind only in ``cls``; the shared check reads both.
         if role in ("user", "queued") or is_stop_event_row(row):
             return ""
-        note = role == "inject" and (
-            "reconcile-note" in str(row.get("cls") or "") or bool(meta.get("noteSession"))
-        )
+        note = is_posted_note_row(row)
         speech = role == "assistant" and not is_system_notice(role, meta)
         if not (note or speech) or meta.get("kind") in WARM_TASK_BRIEF_MESSAGE_KINDS:
             continue

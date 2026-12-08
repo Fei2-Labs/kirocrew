@@ -1,7 +1,7 @@
 /** View types the sidebar's owners share. `Slot` is the sidebar's narrowed view of a
  *  chat slot; the wire type is `ChatSlot` in ../../types. */
 import type { CodeChannelInfo, CrewWorkFacts, SessionLink, SourceProviderId, WorkAggregate } from '../../types'
-import type { SessionAttribution } from '../../api/sharedCrew'
+import type { PublicPrincipal, SessionAttribution } from '../../api/sharedCrew'
 
 export interface Slot {
   key: string
@@ -86,9 +86,18 @@ export interface Slot {
   // button. Always false while a turn runs. Read by the goal-loop subtitle so a
   // stalled loop stops pulsing as if it were working.
   interrupted?: boolean
+  // `interrupted`, but for a turn cut short longer ago than the bulk Resume
+  // offers (`is_interruption_stale`). The row and the composer still treat the
+  // session as interrupted; only the "Resume N sessions" row leaves it out.
+  interrupted_stale?: boolean
+  // The interrupted turn ended on a sign-in error with nothing after it
+  // (`newest_error_is_sign_in`), so the row names the sign-in first.
+  interrupted_by_sign_in?: boolean
   // The slot snapshot can report live child work before the detailed activity
   // map hydrates after reconnect. Never present that gap as an idle interruption.
   subagents_running?: boolean
+  // Sub-agents queued for this session, as the slots push last published them.
+  subagents_queued?: number
   // Queued turns are also a server-rejected Resume state, even when the slot's
   // own turn is currently idle.
   queue_depth?: number
@@ -109,6 +118,8 @@ export interface Slot {
   // positive claim only: a falsy value never means "mismatch".
   effective_agent?: string
   model?: string  // '' / absent = provider-default ("auto")
+  /** The session's own effort level; '' / absent = runs at the configured default. */
+  reasoning_effort?: string
   // Message count from the slot payload. Already carried by every ChatSlot
   // (redux seeds it in addSlotOptimistic and SessionGridView renders it); it was
   // simply never declared on this local view of the type.
@@ -120,9 +131,15 @@ export interface Slot {
    *  matter what the backend sends. */
   executor?: 'local' | 'remote'
   instance_id?: string
+  /** A read-only cron run transcript — see `ChatSlot` in ../../types. */
+  cron_run_read_only?: boolean
   created?: string
   /** Shared Crew creator, when the gateway records one. Display only. */
   attribution?: SessionAttribution | null
+  /** Shared Crew: who has written here, creator first (`shared_crew.participants`). Display only. */
+  participants?: PublicPrincipal[]
+  /** How many people the gateway's capped `participants` list dropped. */
+  participants_dropped?: number
   last_ts?: string
   // Settled activity instant: the last prompt or turn completion, NOT every
   // streamed row. What the list is ordered, segmented and labelled by — see
@@ -142,6 +159,8 @@ export interface Slot {
   pinned?: boolean
   /** The per-row mute (see ChatSlot.muted); drawn as a marker at rest. */
   muted?: boolean
+  /** The per-session chip switch (see ChatSlot.source_links_off). */
+  source_links_off?: boolean
   /** A worker tab's process: `released` once the idle sweep stopped it. */
   process?: 'live' | 'released'
   tags?: string[]

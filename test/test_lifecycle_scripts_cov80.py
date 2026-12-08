@@ -10,6 +10,8 @@ temp-file cleanup in ``finally``.
 from __future__ import annotations
 
 import asyncio
+import threading
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -103,6 +105,27 @@ async def test_missing_app_directory_fails_without_spawning(monkeypatch, tmp_pat
 
 
 @pytest.mark.asyncio
+async def test_app_directory_check_runs_off_the_event_loop(monkeypatch, tmp_path) -> None:
+    app_root = tmp_path / "absent-app"
+    monkeypatch.setattr(lifecycle_scripts, "apps_dir", lambda: tmp_path)
+    monkeypatch.setattr(lifecycle_scripts, "app_execution_denied", lambda *a, **k: None)
+    loop_thread = threading.current_thread()
+    seen: list[threading.Thread] = []
+    real_is_dir = Path.is_dir
+
+    def _recording_is_dir(self: Path) -> bool:
+        if self == app_root:
+            seen.append(threading.current_thread())
+        return real_is_dir(self)
+
+    monkeypatch.setattr(Path, "is_dir", _recording_is_dir)
+    result = await lifecycle_scripts.run_lifecycle_script("absent-app", "echo hi")
+    assert result["failed"] is True
+    assert seen, "the app directory was never checked"
+    assert loop_thread not in seen, "the app directory check ran on the event loop thread"
+
+
+@pytest.mark.asyncio
 async def test_extra_env_is_merged_into_the_minimal_env(admit, tmp_path) -> None:
     (tmp_path / "demo-app").mkdir()
     calls = admit(_Process(output=b"ok\n"))
@@ -155,8 +178,9 @@ async def test_timeout_kills_the_process_tree(admit, monkeypatch, tmp_path) -> N
     # trap can run), then the shared helper escalates the whole tree to
     # SIGKILL when the child ignored the TERM.
     assert killed == [(proc.pid, platform_compat.SIGTERM), (proc.pid, platform_compat.SIGKILL)]
-    # The pid-scoped kill is the helper's second barrel after the tree signal.
-    assert proc.killed is True
+    # The tree SIGKILL worked, so no pid-scoped kill follows it: that kill
+    # polls first and could reap the child before asyncio's watcher.
+    assert proc.killed is False
     # The critical pin: every post-kill wait drains pipes via communicate();
     # a bare wait() on a killed child blocked writing into a full pipe would
     # hang the caller forever. Calls: the site's own wait, the TERM

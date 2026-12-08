@@ -421,7 +421,7 @@ class AcpPromptStats:
         """Drop the usage counts after a successful compaction.
 
         The compacted transcript's true size is unknown until the next turn's
-        telemetry reports it, and the pre-compaction counts no longer describe
+        telemetry reports it, and the pre-compaction counts do not describe
         the session. Keeping them would re-broadcast a stale meter, and —
         worse — a stale ``context_tokens_from_usage=True`` gates
         ``_track_metadata`` / ``_backfill_context_window``, so even a fresh
@@ -442,7 +442,7 @@ class AcpPromptStats:
         """Re-anchor the token stats to a new model's context window.
 
         Called after a mid-session ``session/set_model``: the previous model's
-        window no longer describes the session, and ``context_tokens_from_usage``
+        window does not describe the session, and ``context_tokens_from_usage``
         must drop so the next metadata percentage can re-derive against the new
         model (a stale True gates ``_backfill_context_window`` forever when the
         new model streams only ``contextUsagePercentage``). ``context_used_tokens``

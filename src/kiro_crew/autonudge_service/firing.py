@@ -30,10 +30,12 @@ from kiro_crew.autonudge_service.gate import (
     _WAKE_FOLLOWUP_TICKS,
     _delivery_basis,
     _DeliveryBasis,
+    _failure_streak,
     _note_ledger_wake,
     _record_delivered_reading,
     _record_delivered_revision,
 )
+from kiro_crew.autonudge_service.memory_hold import holds_for_critical_memory
 from kiro_crew.autonudge_service.model import (
     _CONSECUTIVE_FAILURE_STANDDOWN_AFTER,
     _START_FAILURE_BACKOFF_AFTER,
@@ -97,12 +99,10 @@ async def _timer(self: AutoNudgeService, loop: NudgeLoop, delay: float | None = 
     # not retain that chain or count its writes toward that transaction.
     self._admitted_transaction_owner.set(None)
     self._admitted_transaction_submissions.set(None)
-    # A boot hold is a plain nap ahead of the countdown: the countdown itself can
-    # end early on a subject read, which would undo the boot spacing.
-    hold = self._boot_holds.pop(loop.id, 0.0)
+    # A loop due at boot waits its turn ahead of the countdown: the countdown itself
+    # can end early on a subject read, which would undo the boot pacing.
     try:
-        if hold > 0:
-            await asyncio.sleep(hold)
+        await self._boot_pacer.wait_turn(loop.id)
         await sleep_until_cycle(self, loop, loop.idle_secs if delay is None else delay)
     except asyncio.CancelledError:
         return
@@ -137,6 +137,10 @@ async def _timer(self: AutoNudgeService, loop: NudgeLoop, delay: float | None = 
 
 async def _run_timer_callback(self: AutoNudgeService, loop: NudgeLoop) -> None:
     """Run one admitted post-sleep callback through durable bookkeeping."""
+    # Ahead of everything else: a held tick re-arms itself and must leave the push
+    # marks and the owed boot replay below for the tick that does run.
+    if await holds_for_critical_memory(self, loop):
+        return
     # Whether THIS tick is one a worker's push armed. Moved off the armed-timer mark
     # the moment the tick starts, so a push landing from here on is news this tick may
     # not see and is free to arm the next one; and reset on every tick, so a tick that
@@ -146,6 +150,8 @@ async def _run_timer_callback(self: AutoNudgeService, loop: NudgeLoop) -> None:
         self._pushed_running.add(loop.id)
     else:
         self._pushed_running.discard(loop.id)
+    # A tick has started: it settles any boot replay this loop owed.
+    self._boot_replays.discard(loop.id)
     # Reached before either dispatch: a fire settles through the same refused writer,
     # so an unattended turn would go out with no restart able to tell that it had.
     if self._store.load_refused:
@@ -196,10 +202,17 @@ async def _run_timer_callback(self: AutoNudgeService, loop: NudgeLoop) -> None:
     # never armed, so the stale file can kill nothing in between. No
     # ``expired`` here: that event says the loop stopped SHORT of its goal, and
     # this stop is the agent reporting the goal reached.
-    if loop.stop_sentinel_path and Path(loop.stop_sentinel_path).exists():
+    sentinel_found = False
+    if loop.stop_sentinel_path:
+        sentinel_found = await asyncio.to_thread(Path(loop.stop_sentinel_path).exists)
+    if sentinel_found:
         logger.info("AutoNudge: stop sentinel found for %s — deactivating loop", loop.id)
         await _tick_update(self, loop.id, active=False, stopped_reason=STOP_SENTINEL_REASON)
         return
+    # Remote dispatch (preview): pull this board's remote worker reports first, so the
+    # hold and the gate below read them on this tick. A board with no remote item, or
+    # a build with no puller, makes no peer call.
+    await self._pull_remote_reports(loop)
     # The person-wait HOLD, ahead of both bounds: a work-ledger watch whose open items
     # all wait on a person, unchanged since its last delivered turn, has nothing to
     # read. Held, it fires no turn, takes no floor turn (the gate below is never
@@ -352,6 +365,7 @@ async def _run_timer_callback(self: AutoNudgeService, loop: NudgeLoop) -> None:
             monitor_loop_metrics.record_tick(loop, monitor_loop_metrics.OUTCOME_QUIET)
             now = time.time()
             fresh = now + loop.idle_secs
+            previous_due = loop.next_due_ts
             if pushed and loop.next_due_ts > now:
                 # A tick a worker's push brought forward is extra: keep the earlier
                 # deadline so a quiet push never delays the scheduled check.
@@ -360,6 +374,10 @@ async def _run_timer_callback(self: AutoNudgeService, loop: NudgeLoop) -> None:
                 loop.next_due_ts = fresh
             self._persist_soon()
             self._arm_from_deadline(loop)
+            # The dashboard learns a deadline only from a state frame; without one
+            # its countdown reads "due" once the old deadline passes.
+            if loop.next_due_ts != previous_due and self._loops.get(loop.id) is loop:
+                self._emit("updated", loop)
         return
     self._firing.add(loop.id)
     try:
@@ -499,6 +517,8 @@ async def _run_fire_cycle(self: AutoNudgeService, loop: NudgeLoop) -> None:
                 exc_info=True,
             )
             return
+    # Before the await: the turn carrying a wake can fail before delivery returns.
+    sent_streak = _failure_streak(loop)
     callback_raised = False
     try:
         delivered = await self._on_fire(loop)
@@ -530,7 +550,9 @@ async def _run_fire_cycle(self: AutoNudgeService, loop: NudgeLoop) -> None:
         tick_outcome = None
     if tick_outcome is not None:
         monitor_loop_metrics.record_tick(loop, tick_outcome)
-    await self._settle_fire_cycle(loop, delivered, delivery_basis, claim_from, claim_ts, claimed_ts)
+    await self._settle_fire_cycle(
+        loop, delivered, delivery_basis, claim_from, claim_ts, claimed_ts, sent_streak
+    )
     if not delivered:
         return
     monitor = loop.monitor
@@ -550,6 +572,7 @@ async def _settle_fire_cycle(
     claim_from: int,
     claim_ts: float,
     claimed_ts: float,
+    sent_streak: int,
 ) -> None:
     """Charge and persist one fire whose delivery has returned; re-arm a refused one.
 
@@ -560,6 +583,8 @@ async def _settle_fire_cycle(
     ``delivery_basis`` is the pull-request reading the fire body took before the
     dispatch (:func:`gate._delivery_basis`), recorded here on a delivered turn so a
     repeat of the same short reading can be held instead of delivered again.
+    ``sent_streak`` is the failure streak read before the dispatch, the baseline
+    of a delivered work-ledger wake's retry (:func:`gate._note_ledger_wake`).
     """
     claimed_wake = loop.id in self._pending_monitor_wake
     # Taken, not merely tested: the claim carries the wake's own text, and the
@@ -677,7 +702,7 @@ async def _settle_fire_cycle(
         if loop.monitor.kind != probes.WORK_LEDGER:
             loop.monitor.followup_ticks = _WAKE_FOLLOWUP_TICKS
         else:
-            _note_ledger_wake(self, loop)
+            _note_ledger_wake(self, loop, sent_streak)
     if delivered and claimed_floor and loop.monitor is not None:
         # The floor's turn happened. No follow-up allowance goes with it: the floor
         # exists to break a silence, not to protect work the agent had already
@@ -803,7 +828,7 @@ async def _finish_fire_cycle(self: AutoNudgeService, loop: NudgeLoop) -> None:
     # after the previous turn finished; the busy-skip + backoff above
     # handles any overlap.
     if is_channel_key(loop.slot_key) and loop.active and loop.id in self._loops:
-        self._arm_from_deadline(loop)
+        self._arm_from_deadline(loop, after_turn=True)
 
 
 # How much one automatic extension of a work-ledger watch adds: a quarter of the
@@ -834,15 +859,52 @@ def _ledger_person_wait_fp(
     return person_wait_fingerprint(conductor_key, worker_closed=worker_closed)
 
 
+def _ledger_person_wait_asked(conductor_key: str) -> bool:
+    """Whether every open item's question carries a current ``ask`` record. Blocking."""
+    from kiro_crew.probes.work_ledger import person_wait_asked
+
+    return person_wait_asked(conductor_key)
+
+
+async def _pull_remote_reports(self: AutoNudgeService, loop: NudgeLoop) -> None:
+    """Pull a work-ledger watch's remote worker reports into its ledger. Never raises.
+
+    The injected puller (``remote_puller.on_patrol_tick``) is bounded per board and
+    decides itself whether the board needs a pull; the probe cannot reach a peer. It
+    also sweeps retired peer slots to close (``remote_puller.sweep_closes``).
+    """
+    pull = self._remote_report_puller
+    if pull is None or not loop.active or not self._observes_work_ledger(loop):
+        return
+    # The pull files reports, and each filed report pushes a pull-forward
+    # (``conductor_wake`` -> ``fire_now``). Re-arming now would cancel THIS tick, the
+    # one about to read what the pull filed. Held in ``_firing`` for the pull, such a
+    # push is refused (``defer_if_firing``) and its deferral is dropped after: this
+    # tick reads the ledger next. shortcut: a push landing after the pull still re-arms
+    # and costs one extra pull; widen the span if that shows up.
+    held = loop.id not in self._firing
+    if held:
+        self._firing.add(loop.id)
+    try:
+        await pull(loop.slot_key)
+    except Exception:  # noqa: BLE001 - a failed pull must never fail the tick
+        logger.debug("AutoNudge: remote report pull failed for loop %s", loop.id, exc_info=True)
+    finally:
+        if held:
+            self._firing.discard(loop.id)
+            self._pulled_forward.discard(loop.id)
+
+
 async def _holds_for_person_wait(self: AutoNudgeService, loop: NudgeLoop) -> bool:
     """Whether this tick of a work-ledger watch holds because everyone waits on a person.
 
     Holds when every open item is ``blocked`` / ``question`` with reason ``approval``
     or ``needs_human`` AND the ledger's fingerprint equals the one recorded at the
-    loop's last delivered turn (``ledger_seen_fp``). The fingerprint covers only
+    loop's last delivered turn (``ledger_seen_fp``) AND each item carries a current
+    ``ask`` record (``person_wait_asked``, read only once the fingerprint matches). The fingerprint covers only
     worker-owned fields, so a worker's report releases the hold on the next tick with
-    no re-arm (its push also pulls that tick forward); the conductor's own writes
-    leave it held.
+    no re-arm (its push also pulls that tick forward). A conductor ``decide`` or
+    ``close`` clears the ask record and so releases it; its other writes leave it held.
 
     A held tick re-arms at the loop's own interval, the way a quiet tick does, so the
     next check costs one ledger read and no model call. Doubt never holds: an
@@ -858,7 +920,14 @@ async def _holds_for_person_wait(self: AutoNudgeService, loop: NudgeLoop) -> boo
         None, _ledger_person_wait_fp, loop.slot_key, self._worker_closed
     )
     self._ledger_tick_fp[loop.id] = fp or ""
-    if fp and loop.ledger_seen_fp == fp:
+    # Read only once the fingerprint matches: the ask gate is the conductor's write,
+    # so it stays out of the fingerprint and decides the hold alone.
+    held = bool(fp) and loop.ledger_seen_fp == fp
+    if held:
+        held = await asyncio.get_running_loop().run_in_executor(
+            None, _ledger_person_wait_asked, loop.slot_key
+        )
+    if held:
         if not (loop.active and self._loops.get(loop.id) is loop):
             return True
         if not loop.waiting_on_person:
@@ -874,10 +943,12 @@ async def _holds_for_person_wait(self: AutoNudgeService, loop: NudgeLoop) -> boo
                 "until the ledger moves",
                 loop.id,
             )
-            self._emit("updated", loop)
         loop.next_due_ts = time.time() + loop.idle_secs
         self._persist_soon()
         self._arm_from_deadline(loop)
+        # Every held tick moves the deadline, so every one announces it: a dashboard
+        # left on an old deadline reads the held loop as due and disables Nudge now.
+        self._emit("updated", loop)
         return True
     if loop.waiting_on_person:
         if not await _commit_person_wait(self, loop, held=False):
@@ -885,6 +956,7 @@ async def _holds_for_person_wait(self: AutoNudgeService, loop: NudgeLoop) -> boo
             # interval rather than acting on a release nothing recorded.
             loop.next_due_ts = time.time() + loop.idle_secs
             self._arm_from_deadline(loop)
+            self._emit("updated", loop)
             return True
         logger.warning(
             "AutoNudge: loop %s released from its person-wait hold -- the ledger moved",
@@ -1158,8 +1230,10 @@ async def fire_now(
         )
         return loop, "", 200
     # A person asked for this turn, so it must not meet the person-wait hold:
-    # forgetting what the last turn saw makes the next tick fire.
+    # forgetting what the last turn saw makes the next tick fire. Nor the memory
+    # hold: the press is the person's own call (``memory_hold``).
     loop.ledger_seen_fp = ""
+    self._manual_ticks.add(loop_id)
     logger.info(
         "AutoNudge: loop %s brought forward by hand — cycle %d armed to run now",
         loop.id,

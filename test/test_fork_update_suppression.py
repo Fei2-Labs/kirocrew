@@ -45,16 +45,16 @@ def _manifest(version: str, **extra: object) -> bytes:
 
 
 @pytest.fixture(autouse=True)
-def _isolate(monkeypatch):
+def _isolate(_floor_monkeypatch):
     saved = dict(updates._update_info)
     fork_version.reset_cache_for_tests()
-    monkeypatch.setattr(updates, "_release_channel", lambda: _CHANNEL)
-    monkeypatch.setattr(
+    _floor_monkeypatch.setattr(updates, "_release_channel", lambda: _CHANNEL)
+    _floor_monkeypatch.setattr(
         updates, "_cdn_bases", lambda: ("https://feed.invalid", "https://cdn.invalid")
     )
     from kiro_crew.platform import wheel_engine
 
-    monkeypatch.setattr(wheel_engine, "running_from_managed_venv", lambda: False)
+    _floor_monkeypatch.setattr(wheel_engine, "running_from_managed_venv", lambda: False)
     yield
     updates._update_info.clear()
     updates._update_info.update(saved)

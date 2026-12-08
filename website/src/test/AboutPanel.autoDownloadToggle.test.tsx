@@ -138,14 +138,14 @@ describe('AboutPanel desktop auto-download toggle', () => {
     // Read side by side with the gateway switch, so the pair tells apart at a glance.
     mount({ ...BASE_INFO, autoDownload: true }, vi.fn().mockResolvedValue({ ok: true }))
     await waitForInfo()
-    const row = toggle().closest('[role="button"]') as HTMLElement
+    const row = toggle().closest('[data-setting-label]') as HTMLElement
     expect(row).toHaveTextContent(i18nT('pages.settings.aboutPanel.install_app_updates_automatically_hint'))
     expect(row.querySelector('[data-settings-hint]')).toBeNull()
   })
 
   it('holds the row, anchor included, until a slow getInfo() answers', async () => {
-    // A search deep link probes for the row once, ~100 ms after the tab opens;
-    // a getInfo() slower than that must not leave it nothing to find.
+    // A search deep link rings the row once it is on the page; a slow getInfo()
+    // must not hold that back until it answers.
     mount(new Promise(resolve => setTimeout(() => resolve({ ...BASE_INFO, autoDownload: false }), 150)) as never,
       vi.fn().mockResolvedValue({ ok: true }))
     const entry = SETTINGS_REGISTRY.find(e => e.id === 'about.install-app-updates-automatically')

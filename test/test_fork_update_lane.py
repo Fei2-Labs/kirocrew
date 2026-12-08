@@ -11,6 +11,7 @@ and ``_release_is_newer`` orders by effective version before the sha tiebreak.
 
 from __future__ import annotations
 
+import hashlib
 import json
 from types import SimpleNamespace
 
@@ -83,13 +84,13 @@ class TestReleaseIsNewer:
     """Version ordering decides; sha only breaks a same-version tie."""
 
     @pytest.fixture(autouse=True)
-    def _pin_build(self, monkeypatch):
-        monkeypatch.setattr(kiro_crew, "__version__", "0.13.0.1")
-        monkeypatch.setattr(updates_fork, "_current_fork_sha", lambda: "fe68bd64")
+    def _pin_build(self, _floor_monkeypatch):
+        _floor_monkeypatch.setattr(kiro_crew, "__version__", "0.13.0.1")
+        _floor_monkeypatch.setattr(updates_fork, "_current_fork_sha", lambda: "fe68bd64")
 
     def test_an_older_release_is_not_an_upgrade(self):
-        # The reported bug: latest release v0.13.0 vs running 0.13.0.1 used to
-        # read available because the shas differ.
+        # The pinned case: latest release v0.13.0 vs running 0.13.0.1 must not
+        # read available merely because the shas differ.
         available, remote_version, _ = updates_fork._release_is_newer("v0.13.0+fork.g00000000")
         assert available is False
         assert remote_version == "0.13.0"
@@ -137,8 +138,12 @@ class TestApplyNeverRestartsARunningGateway:
         monkeypatch.setattr(
             updates_fork, "_release_is_newer", lambda tag: (True, "0.14.0", "abc123")
         )
-        monkeypatch.setattr(updates_fork, "_find_wheel_url", lambda rel: "https://example/x.whl")
-        monkeypatch.setattr("urllib.request.urlretrieve", lambda *a, **k: None)
+        monkeypatch.setattr(
+            updates_fork,
+            "_find_wheel_asset",
+            lambda rel: ("https://example/x.whl", "sha256:" + "0" * 64),
+        )
+        monkeypatch.setattr(updates_fork, "_download_wheel", lambda *a, **k: "")
 
         class _Ok:
             returncode = 0
@@ -157,6 +162,133 @@ class TestApplyNeverRestartsARunningGateway:
         assert body["restart_required"] is True
         assert body["message"] == "Installed. Restart the gateway to run it."
         assert not state._background_tasks
+
+
+class TestWheelAssetIntegrity:
+    def test_find_wheel_asset_reads_the_github_digest(self):
+        asset = {
+            "name": "kirocrew-0.14.0-py3-none-any.whl",
+            "browser_download_url": "https://example/x.whl",
+            "digest": "sha256:" + "a" * 64,
+        }
+        assert updates_fork._find_wheel_asset({"assets": [asset]}) == (
+            "https://example/x.whl",
+            "sha256:" + "a" * 64,
+        )
+
+    def test_download_writes_the_wheel_when_the_digest_matches(self, monkeypatch, tmp_path):
+        payload = b"wheel-bytes" * 100
+        expected = hashlib.sha256(payload).hexdigest()
+
+        class _Response:
+            def __init__(self, chunks):
+                self._chunks = list(chunks)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self, _size=-1):
+                return self._chunks.pop(0) if self._chunks else b""
+
+        monkeypatch.setattr(
+            "urllib.request.urlopen",
+            lambda _req, timeout: _Response([payload[:100], payload[100:]]),
+        )
+        wheel = tmp_path / "x.whl"
+        assert updates_fork._download_wheel("https://example/x.whl", str(wheel), expected) == ""
+        assert wheel.read_bytes() == payload
+
+    def test_download_refuses_a_digest_mismatch(self, monkeypatch, tmp_path):
+        class _Response:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self, _size=-1):
+                return b""
+
+        monkeypatch.setattr("urllib.request.urlopen", lambda _req, timeout: _Response())
+        error = updates_fork._download_wheel(
+            "https://example/x.whl", str(tmp_path / "x.whl"), "0" * 64
+        )
+        assert error == "downloaded wheel sha256 mismatch"
+
+    @pytest.mark.asyncio
+    async def test_apply_refuses_a_wheel_asset_without_a_digest(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(updates_fork.tempfile, "mkdtemp", lambda **k: str(tmp_path))
+        monkeypatch.setattr(updates, "require_owner_dashboard_request", lambda *a, **k: _none())
+        monkeypatch.setattr(updates_fork, "_wheel_lane_refusal", lambda: _none())
+        monkeypatch.setattr(updates_fork, "_fetch_latest_release", lambda: _release())
+        monkeypatch.setattr(
+            updates_fork, "_release_is_newer", lambda tag: (True, "0.14.0", "abc123")
+        )
+        monkeypatch.setattr(
+            updates_fork, "_find_wheel_asset", lambda rel: ("https://example/x.whl", "")
+        )
+
+        def _download_never(*args, **kwargs):  # pragma: no cover - must not run
+            raise AssertionError("a wheel without a digest must not be downloaded")
+
+        monkeypatch.setattr(updates_fork, "_download_wheel", _download_never)
+        request = SimpleNamespace(app={"state": SimpleNamespace(_background_tasks=set())})
+        resp = await updates_fork.api_update_fork_apply(request)
+        assert resp.status == 502
+        assert json.loads(resp.text)["code"] == "fork_release_wheel_digest_missing"
+
+    @pytest.mark.asyncio
+    async def test_apply_never_installs_a_wheel_whose_digest_mismatches(
+        self, monkeypatch, tmp_path
+    ):
+        monkeypatch.setattr(updates_fork.tempfile, "mkdtemp", lambda **k: str(tmp_path))
+        monkeypatch.setattr(updates, "require_owner_dashboard_request", lambda *a, **k: _none())
+        monkeypatch.setattr(updates_fork, "_wheel_lane_refusal", lambda: _none())
+        monkeypatch.setattr(updates_fork, "_fetch_latest_release", lambda: _release())
+        monkeypatch.setattr(
+            updates_fork, "_release_is_newer", lambda tag: (True, "0.14.0", "abc123")
+        )
+        monkeypatch.setattr(
+            updates_fork,
+            "_find_wheel_asset",
+            lambda rel: ("https://example/x.whl", "sha256:" + "0" * 64),
+        )
+        monkeypatch.setattr(
+            updates_fork, "_download_wheel", lambda *a, **k: "downloaded wheel sha256 mismatch"
+        )
+
+        def _pip_never(*args, **kwargs):  # pragma: no cover - must not run
+            raise AssertionError("a wheel that failed its digest check must not be installed")
+
+        monkeypatch.setattr(updates_fork.subprocess, "run", _pip_never)
+        request = SimpleNamespace(app={"state": SimpleNamespace(_background_tasks=set())})
+        resp = await updates_fork.api_update_fork_apply(request)
+        assert resp.status == 500
+        body = json.loads(resp.text)
+        assert body["code"] == "fork_update_install_failed"
+        assert body["error"] == "downloaded wheel sha256 mismatch"
+
+    @pytest.mark.parametrize("url", [None, "", 7])
+    def test_a_wheel_asset_without_a_usable_url_is_no_asset(self, url):
+        asset = {"name": "kirocrew-0.14.0-py3-none-any.whl", "browser_download_url": url}
+        release = {"assets": [asset]}
+        assert updates_fork._find_wheel_asset(release) is None
+        assert updates_fork._find_wheel_url(release) is None
+
+    def test_find_wheel_url_returns_the_wheel_assets_url(self):
+        release = {
+            "assets": [
+                {"name": "notes.txt", "browser_download_url": "https://example/notes.txt"},
+                {
+                    "name": "kirocrew-0.14.0-py3-none-any.whl",
+                    "browser_download_url": "https://example/x.whl",
+                },
+            ]
+        }
+        assert updates_fork._find_wheel_url(release) == "https://example/x.whl"
 
 
 async def _none():

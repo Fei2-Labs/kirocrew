@@ -15,6 +15,8 @@ tier's target paths, refusal wording and exemptions in ``test_hooks_path_tier.py
 
 from __future__ import annotations
 
+import ntpath
+import os
 from types import SimpleNamespace
 
 import pytest
@@ -33,6 +35,7 @@ from kiro_crew.hooks import (
     HooksConfig,
     TransformHook,
     UserDeniedPattern,
+    _hook_tool_matches,
     _tool_matches,
     untruncated_shell_title,
 )
@@ -58,6 +61,26 @@ class TestToolMatches:
     def test_contains_wildcard(self):
         assert _tool_matches("*phone*", "enterprise-mcp--phonebook")
         assert not _tool_matches("*phone*", "enterprise-mcp--search")
+
+    def test_a_pipe_stays_a_literal_in_approve_and_deny_patterns(self):
+        # Only a hook's tool matcher reads ``|`` as alternatives; here it would
+        # widen a pattern already saved.
+        assert not _tool_matches("fs_write|execute_bash", "fs_write")
+        assert not _tool_matches("fs_write|execute_bash", "execute_bash")
+
+    def test_a_hook_matcher_with_a_glob_or_a_space_stays_one_pattern(self):
+        # Split, its parts would meet calls its author never named: ``*|sh*``
+        # would hold ``*``.
+        assert _hook_tool_matches("*curl * | sh*", "curl -s x | sh")
+        assert _hook_tool_matches("*env|grep*", "env|grep AWS_SECRET")
+        assert not _hook_tool_matches("*|sh*", "fs_read")
+
+    def test_a_pipe_hook_matcher_still_meets_a_title_that_spells_it(self):
+        # A PreToolUse fire names a shell call by its title too, so a deny hook
+        # on ``ls|wc`` keeps meeting the command ``ls|wc``.
+        assert _hook_tool_matches("ls|wc", "ls|wc")
+        assert _hook_tool_matches("ls|wc", "ls")
+        assert not _hook_tool_matches("ls|wc", "ls -la")
 
 
 class TestMessageHooks:
@@ -146,6 +169,24 @@ class TestToolHooks:
         cfg = HooksConfig(auto_approve_tools=["ls *"])
         mgr = HookManager(cfg)
         assert mgr.on_tool_call("Running: ls *").action == TOOL_AUTO_APPROVE
+
+    def test_approve_grant_does_not_fold_separators_under_windows_normcase(self, monkeypatch):
+        """On Windows ``fnmatch`` folds ``/`` into ``\\``; an approve grant must not.
+
+        Deny and confirm lists keep the folding: there it only denies or asks more.
+        """
+        monkeypatch.setattr(os.path, "normcase", ntpath.normcase)
+        mgr = HookManager(
+            HooksConfig(
+                auto_approve_tools=["Running: deploy /q prod", "Running: cat docs\\a.md"],
+                auto_deny_tools=["Running: wipe /q *"],
+            )
+        )
+        assert mgr.on_tool_call("Running: deploy /q prod").action == TOOL_AUTO_APPROVE
+        assert mgr.on_tool_call("Running: DEPLOY /Q PROD").action == TOOL_AUTO_APPROVE
+        assert mgr.on_tool_call("Running: deploy \\q prod").action == TOOL_ALLOW
+        assert mgr.on_tool_call("Running: cat docs/a.md").action == TOOL_ALLOW
+        assert mgr.on_tool_call("Running: wipe \\q x").action == TOOL_DENY
 
     def test_running_prefix_stripped_for_deny(self):
         cfg = HooksConfig(auto_deny_tools=["rm *"])
@@ -548,6 +589,13 @@ def _denied_grant():
     return SpecDeniedGrant(denied_commands=("make clean",))
 
 
+def _parent_limits():
+    """Built at use time from the gate's own binding, like :func:`_denied_grant`."""
+    from kiro_crew.hooks import SpecParentLimits
+
+    return SpecParentLimits(agent="boss", shell_allowlist=("git status",))
+
+
 class TestHookGateKwargs:
     """``hook_gate_kwargs`` is the ONE extraction of the event-derived
     ``on_tool_call`` arguments. A dispatcher that hand-copies the fields it
@@ -573,6 +621,7 @@ class TestHookGateKwargs:
             "agent",
             "app",
             "resolved_agent",
+            "app_run",
             "classifier_only",
             "trust_reads",
             "deny_waivers",
@@ -603,10 +652,15 @@ class TestHookGateKwargs:
         "spec_write_allowlist": "spec_write_allowlist",
         "spec_write_cwd": "spec_write_cwd",
         "spec_denied_grant": "spec_denied_grant",
+        "spec_unjudged_denies": "spec_unjudged_denies",
         "spec_shell_readonly": "spec_shell_readonly",
         "spec_granted_paths": "spec_granted_paths",
         "spec_granted_read_paths": "spec_granted_read_paths",
+        "spec_parent_limits": "spec_parent_limits",
         "harness_builtin_tool": "harness_builtin_tool",
+        # Derived, not verbatim: ``proven_fetch_url`` reads this id together with
+        # ``raw_params_trusted`` and the ``url`` of ``raw_tool_params``.
+        "fetch_url": "harness_tool_id",
         "deepseek_tool_name": "deepseek_tool_name",
         "spawn_target": "spawn_target",
     }
@@ -640,9 +694,11 @@ class TestHookGateKwargs:
             spec_write_allowlist=("/w/out",),
             spec_write_cwd="/w",
             spec_denied_grant=_denied_grant(),
+            spec_unjudged_denies=("rm .*(a|b)",),
             spec_shell_readonly=True,
             spec_granted_paths=("/w/out/**",),
             spec_granted_read_paths=("/w/docs/**",),
+            spec_parent_limits=(_parent_limits(),),
             harness_builtin_tool="web_fetch",
             deepseek_tool_name="read",
             spawn_target="helper",
@@ -668,10 +724,13 @@ class TestHookGateKwargs:
             "spec_write_allowlist": ("/w/out",),
             "spec_write_cwd": "/w",
             "spec_denied_grant": _denied_grant(),
+            "spec_unjudged_denies": ("rm .*(a|b)",),
             "spec_shell_readonly": True,
             "spec_granted_paths": ("/w/out/**",),
             "spec_granted_read_paths": ("/w/docs/**",),
+            "spec_parent_limits": (_parent_limits(),),
             "harness_builtin_tool": "web_fetch",
+            "fetch_url": "",
             "deepseek_tool_name": "read",
             "spawn_target": "helper",
         }
@@ -709,10 +768,13 @@ class TestHookGateKwargs:
             "spec_write_allowlist": None,
             "spec_write_cwd": "",
             "spec_denied_grant": None,
+            "spec_unjudged_denies": (),
             "spec_shell_readonly": False,
             "spec_granted_paths": (),
             "spec_granted_read_paths": (),
+            "spec_parent_limits": (),
             "harness_builtin_tool": "",
+            "fetch_url": "",
             "deepseek_tool_name": "",
             "spawn_target": "",
         }
@@ -790,8 +852,8 @@ class TestHookGateKwargs:
 
     def test_the_toolcall_from_an_event_is_the_whole_gate_input(self, monkeypatch):
         """COMPLETENESS, observed: ``ToolCall.from_event`` fills every field of the
-        gate's input from the event (``resolved_agent`` excepted -- no event carries
-        it, so the site supplies it), the helper's output is exactly that call in
+        gate's input from the event (``resolved_agent`` and ``app_run`` excepted -- no
+        event carries them, so the site supplies them), the helper's output is exactly that call in
         keyword form, and the keyword gate hands ``judge`` that same call plus the
         surface. A field added to the gate's input is therefore extracted once, for
         both forms, or this fails -- the failure mode the issue names is a new field
@@ -815,19 +877,25 @@ class TestHookGateKwargs:
         probe.spec_write_allowlist = ("<spec_write_allowlist>",)
         probe.spec_write_cwd = "<spec_write_cwd>"
         probe.spec_denied_grant = _denied_grant()
+        probe.spec_unjudged_denies = ("<spec_unjudged_denies>",)
         probe.spec_shell_readonly = True
         probe.spec_granted_paths = ("<spec_granted_paths>",)
         probe.spec_granted_read_paths = ("<spec_granted_read_paths>",)
+        probe.spec_parent_limits = (_parent_limits(),)
+        # A proven fetch, so the one derived field is filled too.
+        probe.harness_tool_id = "claude#WebFetch"
+        probe.raw_params_trusted = True
+        probe.raw_tool_params = {"url": "https://example.com/<raw_tool_params>"}
         call = ToolCall.from_event(probe)
         blank = ToolCall(title="")
         unfilled = [
             field.name
             for field in dataclasses.fields(ToolCall)
-            if field.name not in ("title", "resolved_agent")
+            if field.name not in ("title", "resolved_agent", "app_run")
             and getattr(call, field.name) == getattr(blank, field.name)
         ]
         assert unfilled == [], f"ToolCall fields no event attribute fills: {unfilled}"
-        assert (call.title, call.resolved_agent) == ("<title>", "")
+        assert (call.title, call.resolved_agent, call.app_run) == ("<title>", "", ("", ""))
         assert ToolCall.from_event(probe, resolved_agent="kirocrew").resolved_agent == "kirocrew"
         with pytest.raises(TypeError, match="resolved_agnet"):
             ToolCall.from_event(probe, resolved_agnet="typo")
@@ -855,10 +923,17 @@ class TestHookGateKwargs:
                 "spec_write_allowlist",
                 "spec_granted_paths",
                 "spec_granted_read_paths",
+                "spec_unjudged_denies",
             ):
                 assert got[kwarg] == (f"<{attr}>",)
             elif kwarg == "spec_denied_grant":
                 assert got[kwarg] == _denied_grant()
+            elif kwarg == "spec_parent_limits":
+                assert got[kwarg] == (_parent_limits(),)
+            elif kwarg == "raw_params":
+                assert got[kwarg] is probe.raw_tool_params
+            elif kwarg == "fetch_url":
+                assert got[kwarg] == probe.raw_tool_params["url"]
             else:
                 assert got[kwarg] == f"<{attr}>", kwarg
 
@@ -878,7 +953,8 @@ class TestHookGateKwargs:
         shim = inspect.signature(HookManager.on_tool_call).parameters
         assert [n for n, p in shim.items() if p.kind is not p.KEYWORD_ONLY] == ["self", "tool_name"]
         assert keyword_only(HookManager.on_tool_call) == set(call.kwargs()) | self.SURFACE_KWARGS
-        assert keyword_only(HookManager.judge) | {"resolved_agent"} == self.SURFACE_KWARGS
+        site_supplied = {"resolved_agent", "app_run"}
+        assert keyword_only(HookManager.judge) | site_supplied == self.SURFACE_KWARGS
 
         # And the keyword gate judges exactly that call, with the surface beside it.
         seen = []
@@ -898,9 +974,16 @@ class TestHookGateKwargs:
             "pre_tool_hooks_fire": True,
         }
         HookManager().on_tool_call(
-            probe.title, resolved_agent="kirocrew", **surface, **hook_gate_kwargs(probe)
+            probe.title,
+            resolved_agent="kirocrew",
+            app_run=("clock", "clock-keeper"),
+            **surface,
+            **hook_gate_kwargs(probe),
         )
-        assert seen == [(dataclasses.replace(call, resolved_agent="kirocrew"), surface)]
+        judged = dataclasses.replace(
+            call, resolved_agent="kirocrew", app_run=("clock", "clock-keeper")
+        )
+        assert seen == [(judged, surface)]
 
     # Sites the structural scan treats specially. Each entry is a reviewed
     # decision, not drift: a new entry needs a reason in the site's comment.
@@ -1112,7 +1195,7 @@ class TestHookGateKwargs:
         not_hook_judge_sites: set[tuple[str, str]] = set()
         for path in root.rglob("*.py"):
             rel = path.relative_to(root).as_posix()
-            if "/tests/" in f"/{rel}" or rel == "hooks.py":
+            if "/tests/" in f"/{rel}" or rel in ("hooks.py", "hook_runtime/hook_manager.py"):
                 continue
             text = path.read_text(encoding="utf-8")
             for line, call in self._gate_calls(text):

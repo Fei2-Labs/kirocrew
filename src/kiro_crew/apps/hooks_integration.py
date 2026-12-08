@@ -12,7 +12,11 @@ lifecycle points. An app that declares no hooks is a no-op.
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import logging
+import re
+import threading
+from concurrent.futures import Executor, ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -35,9 +39,16 @@ from kiro_crew.apps.execution import (
 from kiro_crew.apps.job_routes import register_job_routes
 from kiro_crew.apps.job_sdk import forget_sdk, get_sdk, reconcile_all, register_sdk
 from kiro_crew.apps.lifecycle import LifecycleDispatcher
-from kiro_crew.apps.manager import app_dir, approved_manifest_permissions, list_apps
+from kiro_crew.apps.manager import (
+    app_dir,
+    app_lifecycle_lock,
+    approved_manifest_permissions,
+    get_app,
+    list_apps,
+)
 from kiro_crew.apps.module_loader import clear_all_shutdown_callables
 from kiro_crew.apps.route_registry import RouteRegistry
+from kiro_crew.apps.sel_routes import register_sel_routes
 from kiro_crew.cron import CronStoreBusy, CronStoreUnreadable
 from kiro_crew.dashboard.token_auth import replace_legacy_app_secret
 from kiro_crew.executors import subprocess_executor
@@ -114,7 +125,7 @@ def hook_signature(app_info: dict[str, Any]) -> tuple[Any, ...]:
     rels = sorted(
         {
             spec.split(":", 1)[0].replace(".", "/") + ".py"
-            for key in ("on_startup", "on_shutdown", "routes")
+            for key in ("on_startup", "on_shutdown", "routes", "on_browser_media_ended")
             if (spec := hooks.get(key, ""))
             if spec.split(":", 1)[0]
         }
@@ -300,6 +311,7 @@ def init_hooks_system(
     # /api/apps/{app_name}/{path:.*} would otherwise swallow every _jobs request
     # and answer it from the app's own dispatch table.
     register_job_routes(app)
+    register_sel_routes(app)
 
     _route_registry = RouteRegistry(app)
     _route_registry.ensure_catch_all()
@@ -322,6 +334,46 @@ def get_route_registry() -> RouteRegistry | None:
 def get_lifecycle_dispatcher() -> LifecycleDispatcher | None:
     """Get the global LifecycleDispatcher instance."""
     return _lifecycle_dispatcher
+
+
+#: How long an app event waits for its app's lifecycle lock (held while the app is
+#: being enabled, disabled, updated or uninstalled) before it is dropped.
+_EVENT_ADMIT_TIMEOUT_SEC = 10.0
+
+
+async def dispatch_app_event(app_name: str, hook_name: str, event: dict[str, Any]) -> bool:
+    """Hand *event* to *app_name*'s ``backend.hooks.<hook_name>``; ``True`` when it ran.
+
+    Only to an app whose hooks this gateway has loaded, that is still enabled and
+    still allowed to execute: a disabled, uninstalled or untrusted app gets nothing.
+    The checks and the start run under the app's lifecycle lock, the lock disable,
+    uninstall and trust withdrawal hold around their teardown, and the started hook
+    is owned like a retained startup hook, so that teardown waits for it. An event
+    that cannot take the lock within ``_EVENT_ADMIT_TIMEOUT_SEC`` is dropped.
+    """
+    dispatcher = _lifecycle_dispatcher
+    if dispatcher is None or app_name not in _loaded_hook_signatures:
+        return False
+    lock = app_lifecycle_lock(app_name)
+    try:
+        await asyncio.wait_for(lock.acquire(), _EVENT_ADMIT_TIMEOUT_SEC)
+    except asyncio.TimeoutError:
+        return False
+    try:
+        if app_name not in _loaded_hook_signatures:
+            return False
+        if await asyncio.to_thread(hook_enable_denied, app_name):
+            return False
+        app_info = await asyncio.to_thread(get_app, app_name)
+        if not app_info or not app_info.get("enabled"):
+            return False
+        task = await dispatcher.start_event(app_info, hook_name, event)
+    finally:
+        lock.release()
+    if task is None:
+        return False
+    hook_path = dispatcher._get_hook(app_info, hook_name)
+    return await dispatcher.finish_event(app_name, hook_name, hook_path, task)
 
 
 async def stop_retained_startup_hooks(app_name: str, *, bounded: bool) -> bool:
@@ -428,7 +480,9 @@ async def on_app_enable(
     Returns dict with hook results to include in the enable response.
     """
     result: dict[str, Any] = {}
-    denied = app_execution_denied(
+    # Off-loop: a granted app's admission reads its installed row (``get_app``).
+    denied = await asyncio.to_thread(
+        app_execution_denied,
         app_name,
         action="hook_enable_register",
         app_root=_app_hook_root(app_name),
@@ -639,6 +693,36 @@ async def stop_app_startup_hooks(app_name: str, *, bounded: bool = False) -> boo
     return await _lifecycle_dispatcher.stop_detached_startup_hooks(app_name, bounded=bounded)
 
 
+#: The ``cron_cleanup`` note ``_cleanup_app_crons`` writes when it removed jobs.
+#: Its only other note starts with ``failed:``, so a reader classifying the field
+#: asks :func:`is_cron_cleanup_removed_note` rather than copying this shape.
+_CRON_CLEANUP_REMOVED_NOTE = re.compile(r"removed [1-9][0-9]* job\(s\)")
+
+
+def _cron_cleanup_removed_note(removed: int) -> str:
+    return f"removed {removed} job(s)"
+
+
+def is_cron_cleanup_removed_note(value: str) -> bool:
+    """True for the exact note a successful cron cleanup wrote, nothing wider."""
+    return _CRON_CLEANUP_REMOVED_NOTE.fullmatch(value) is not None
+
+
+#: The ``job_cleanup`` note ``_cleanup_app_jobs`` writes when it removed run
+#: records and left nothing behind. Its other notes start with ``partial:`` or
+#: ``failed:``; a reader asks :func:`is_job_cleanup_removed_note` for this one.
+_JOB_CLEANUP_REMOVED_NOTE = re.compile(r"removed [1-9][0-9]* run record\(s\)")
+
+
+def _job_cleanup_removed_note(removed: int) -> str:
+    return f"removed {removed} run record(s)"
+
+
+def is_job_cleanup_removed_note(value: str) -> bool:
+    """True for the exact note a clean job cleanup wrote, nothing wider."""
+    return _JOB_CLEANUP_REMOVED_NOTE.fullmatch(value) is not None
+
+
 async def _cleanup_app_crons(
     app_name: str, result: dict[str, Any], *, keep_manifest_crons: bool = False
 ) -> None:
@@ -675,7 +759,7 @@ async def _cleanup_app_crons(
         result["cron_cleanup"] = "failed: cron store busy — jobs may still be enabled"
         return
     if removed:
-        result["cron_cleanup"] = f"removed {removed} job(s)"
+        result["cron_cleanup"] = _cron_cleanup_removed_note(removed)
 
 
 async def _cleanup_app_jobs(app_name: str, result: dict[str, Any]) -> None:
@@ -723,7 +807,7 @@ async def _cleanup_app_jobs(app_name: str, result: dict[str, Any]) -> None:
                 ),
             )
         elif cleanup.removed:
-            result["job_cleanup"] = f"removed {cleanup.removed} run record(s)"
+            result["job_cleanup"] = _job_cleanup_removed_note(cleanup.removed)
     except OSError as exc:
         logger.warning("App %s: job cleanup could not complete on disable: %s", app_name, exc)
         result["job_cleanup"] = "failed: run records may remain"
@@ -746,6 +830,12 @@ async def on_app_disable(
     keep_manifest_crons: bool = False,
 ) -> dict[str, Any]:
     """Called before an app is disabled — deregister routes and invoke shutdown hook.
+
+    It also stops the app's long-lived sandboxed children in this process, after its
+    own ``on_shutdown`` and before its routes and modules go, so no teardown that
+    unloads the app's code leaves them running: the dashboard's, uninstall's and the
+    hook reconciler's (a reload, a denied reinstall, an outside disable). A tree that
+    does not confirm its stop is reported as ``sandboxed_children: "failed: ..."``.
 
     ``keep_manifest_crons=True`` is for a teardown that an enable of the same
     app follows at once (a code reload): the cron jobs its current manifest
@@ -805,6 +895,13 @@ async def on_app_disable(
         )
         result["hooks_shutdown"] = "ok" if success else "failed"
 
+    # The app's own shutdown code had its chance to stop its children; what is left is
+    # third-party code still running, ended here before the modules unload.
+    from kiro_crew.apps.teardown import stop_sandboxed_children
+
+    if (children_note := await stop_sandboxed_children(app_name)) is not None:
+        result["sandboxed_children"] = f"failed: {children_note}"
+
     # Deregister routes
     if _route_registry:
         _route_registry.deregister_app_routes(app_name)
@@ -861,7 +958,9 @@ async def on_gateway_startup(
     # route handlers (and vice versa), matching the on_app_enable approach.
     for app_info in sorted(enabled, key=lambda a: a.get("name", "")):
         name = app_info.get("name", "")
-        denied = app_execution_denied(
+        # Off-loop: a granted app's admission reads its installed row (``get_app``).
+        denied = await asyncio.to_thread(
+            app_execution_denied,
             name,
             action="hook_boot_register",
             app_root=_app_hook_root(name),
@@ -1007,7 +1106,8 @@ async def on_gateway_startup(
 #: ``GRACEFUL_SHUTDOWN_SECS`` caps at 10s before the supervisor force-exits;
 #: each individual stop can spend up to the 5s SIGTERM grace before its SIGKILL
 #: escalation, so the stops run concurrently and this bound keeps the sweep as
-#: a whole from consuming the budget the rest of cleanup still needs.
+#: a whole from consuming the budget the rest of cleanup still needs. The
+#: sandboxed-child sweep runs beside it and is cut at the same bound.
 _BACKEND_STOP_BUDGET_SECS = 6.0
 
 
@@ -1053,8 +1153,14 @@ async def on_gateway_shutdown() -> None:
         # the sweep from the finally block means that cancellation still stops
         # the spawned backends (a task may keep awaiting during cleanup after
         # a single cancel request), instead of force-exiting with every one of
-        # them orphaned — the exact defect this function exists to fix.
-        await _stop_spawned_backends()
+        # them orphaned — the exact defect this function exists to fix. The
+        # sandboxed-child sweep runs beside it under the same bound, so the two
+        # together take no more of the graceful budget than the backend sweep.
+        backends, _ = await asyncio.gather(
+            _stop_spawned_backends(), _stop_sandboxed_children(), return_exceptions=True
+        )
+        if isinstance(backends, BaseException):
+            raise backends
 
     # Shutdown hooks have run (they needed the cached on_shutdown callables while
     # the cache was still valid) and backends are stopped. Drop the whole shutdown
@@ -1062,6 +1168,31 @@ async def on_gateway_shutdown() -> None:
     # without this a callable captured this generation would survive into an
     # in-process gateway restart and be selected to stop a NEWLY loaded worker.
     clear_all_shutdown_callables()
+
+
+async def _stop_sandboxed_children() -> None:
+    """Stop every long-lived sandboxed child an in-process app started here.
+
+    ``stop_all_children`` asks every tree to end before it waits on any, so a stop
+    ends each through its own SIGTERM grace. The wait for them to confirm is cut at
+    ``_BACKEND_STOP_BUDGET_SECS``: one child's grace may be 30s, and the graceful
+    shutdown has 10s for everything. A tree still ending at the cut ends with this
+    process anyway (``apps/backend_sdk/children.py``: the supervisor's control pipe on
+    Linux, the Job's last handle on Windows). The wait is shielded, so the cut releases
+    shutdown without cancelling it. Never raises: shutdown goes on.
+    """
+    try:
+        from kiro_crew.apps.sandboxed_child_host import stop_all_children
+
+        await asyncio.wait_for(asyncio.shield(stop_all_children()), _BACKEND_STOP_BUDGET_SECS)
+    except asyncio.TimeoutError:
+        logger.warning(
+            "sandboxed children did not confirm their stop within %.0fs at gateway "
+            "shutdown; they end with this process",
+            _BACKEND_STOP_BUDGET_SECS,
+        )
+    except Exception:  # noqa: BLE001 - shutdown must still finish
+        logger.warning("stopping sandboxed children at shutdown failed", exc_info=True)
 
 
 async def _stop_spawned_backends() -> None:
@@ -1073,18 +1204,50 @@ async def _stop_spawned_backends() -> None:
     module lock — off the loop like every other blocking step.
     """
     names = await asyncio.to_thread(spawned_backend_names)
-    if not names:
-        return
+    if names:
+        await _stop_backends(names, subprocess_executor())
 
+
+#: Every backend stop a shutdown sweep has handed to a worker and that has not
+#: returned yet, with its app name, whichever sweep started it. A stop drops the
+#: backend's tracking and pidfile records before it signals, so once it runs,
+#: only this table still knows the stop is unfinished: the exit sweep waits on it
+#: before the hard exit. Added on the loop, dropped from the worker thread that
+#: finishes the stop.
+_unfinished_stops: dict[concurrent.futures.Future[bool], str] = {}
+_unfinished_stops_lock = threading.Lock()
+
+
+def _submit_stop(executor: Executor, name: str) -> concurrent.futures.Future[bool]:
+    future = executor.submit(stop_app_backend, name)
+    with _unfinished_stops_lock:
+        _unfinished_stops[future] = name
+    future.add_done_callback(_forget_stop)
+    return future
+
+
+def _forget_stop(future: concurrent.futures.Future[bool]) -> None:
+    with _unfinished_stops_lock:
+        _unfinished_stops.pop(future, None)
+
+
+async def _stop_backends(names: list[str], executor: Executor) -> None:
+    """Stop each of *names* on *executor*, concurrently, under one budget."""
     # Each stop signals a process group and waits on it — blocking syscalls,
     # so offloaded to the subprocess executor. All stops start CONCURRENTLY
     # under ONE shared deadline: awaiting them serially would multiply the
     # per-app SIGTERM grace by the number of apps and blow the gateway's
     # cooperative shutdown budget, so the supervisor's force-exit would orphan
     # every backend the sweep had not reached yet.
-    loop = asyncio.get_running_loop()
-    stops = [loop.run_in_executor(subprocess_executor(), stop_app_backend, name) for name in names]
-    gathered = asyncio.gather(*stops, return_exceptions=True)
+    await _await_stops([(name, _submit_stop(executor, name)) for name in names])
+
+
+async def _await_stops(stops: list[tuple[str, concurrent.futures.Future[bool]]]) -> None:
+    """Await *stops* (``(app name, future)``) under one budget, then log each result."""
+    names = [name for name, _ in stops]
+    gathered = asyncio.gather(
+        *(asyncio.wrap_future(future) for _, future in stops), return_exceptions=True
+    )
     try:
         # The gather is SHIELDED so a deadline overrun (or a cancellation of
         # this coroutine) releases the caller WITHOUT cancelling the stops.
@@ -1115,3 +1278,41 @@ async def _stop_spawned_backends() -> None:
             )
         elif result:
             logger.info("Stopped app backend on gateway shutdown: %s", name)
+
+
+async def stop_spawned_backends_at_exit() -> None:
+    """Finish every backend stop before the process exits, under one budget.
+
+    The gateway's exit path calls this after the graceful shutdown, whether that
+    finished or ran out of time. :func:`on_gateway_shutdown` is a dashboard cleanup
+    hook, and the web server runs its cleanup hooks only after its in-flight
+    requests have drained. A request that outlives the graceful budget (an open
+    ``/api/logs`` stream waits up to 30s between entries) means the budget cuts the
+    shutdown before any cleanup hook runs. The hard exit that follows would then
+    leave every spawned backend, with its sandbox wrapper, running under PID 1 and
+    still holding its port.
+
+    A stop drops the tracking and pidfile records before it signals, then waits up
+    to 5s before its SIGKILL escalation, and the hard exit ends any stop still in
+    that wait, or still queued, leaving a backend nothing records. So this awaits
+    two kinds of stop together. A stop the cleanup hook started and that is
+    already running is awaited where it runs. One still queued is cancelled: it
+    has not dropped its records, so its backend is still tracked. Every backend
+    still tracked is then stopped on its own worker, rather than a slot in the
+    shared subprocess pool, so every SIGTERM goes out at once. With nothing
+    running and nothing tracked, it returns at once.
+    """
+    with _unfinished_stops_lock:
+        unfinished = list(_unfinished_stops.items())
+    # ``cancel`` succeeds only on a stop no worker has picked up yet.
+    stops = [(name, future) for future, name in unfinished if not future.cancel()]
+    names = await asyncio.to_thread(spawned_backend_names)
+    if not names:
+        if stops:
+            await _await_stops(stops)
+        return
+    pool = ThreadPoolExecutor(max_workers=len(names), thread_name_prefix="mc-exit-backend-stop")
+    try:
+        await _await_stops(stops + [(name, _submit_stop(pool, name)) for name in names])
+    finally:
+        pool.shutdown(wait=False)

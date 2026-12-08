@@ -250,9 +250,11 @@ function parseNetstatListenPids(stdout, port) {
   return [...pids];
 }
 
+// windowsHide adds CREATE_NO_WINDOW. Without it, every probe this GUI app runs
+// gets a new console of its own, which a terminal-run netstat never pays for.
 function execFileText(execFileFn, command, args, timeout) {
   return new Promise((resolve, reject) => {
-    execFileFn(command, args, { timeout }, (err, stdout) => {
+    execFileFn(command, args, { timeout, windowsHide: true }, (err, stdout) => {
       if (err) return reject(err);
       resolve(String(stdout || ""));
     });
@@ -341,8 +343,9 @@ function unwrapWmicProcessIdentity(stdout) {
 /**
  * Return a process command line. PowerShell is preferred because WMIC is
  * optional on current Windows releases; WMIC remains the compatibility
- * fallback. Failure to identify a process returns an empty string so callers
- * classify it as foreign and never terminate it.
+ * fallback. Failure to identify a process returns an empty string, which
+ * callers treat as an UNIDENTIFIED holder -- never as a process proven to be
+ * someone else's, and never as one safe to terminate.
  */
 async function windowsProcessCommand(
   pid,
@@ -416,6 +419,25 @@ async function windowsTaskkill(
   // The Python half of the product already settled this: cli_server.py's stop
   // path uses platform_compat.kill_process_tree ("a single-PID kill_pid would
   // orphan them"). Same invariant, same reason, both sides.
+  await windowsTaskkillTree(safePid, { execFileFn, timeoutMs, tools });
+}
+
+/**
+ * Tree-kill a pid WITHOUT the command-line identity check. Only for a process
+ * this app spawned and still holds a live ChildProcess handle to: Windows does
+ * not reuse a pid while a handle to it is open, so the pid is provably that
+ * child, and a slow identity read must not turn the tree kill into a parent-only
+ * kill. Any other pid goes through windowsTaskkill.
+ */
+async function windowsTaskkillTree(
+  pid,
+  {
+    execFileFn = execFile,
+    timeoutMs = 10000,
+    tools = WINDOWS_SYSTEM_TOOLS,
+  } = {}
+) {
+  const safePid = positiveInteger(pid, "pid");
   await execFileText(
     execFileFn,
     tools.taskkill,
@@ -434,4 +456,5 @@ module.exports = {
   windowsListenPidsRetrying,
   windowsProcessCommand,
   windowsTaskkill,
+  windowsTaskkillTree,
 };

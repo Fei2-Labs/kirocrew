@@ -32,6 +32,7 @@ from kiro_crew.acp.types import (
     ACP_BACKENDS_KNOWN,
 )
 from kiro_crew.acp_backends import selectable_backends
+from kiro_crew.testing.wait import default_timeout
 
 
 def test_descriptors_and_known_ids_agree_in_both_directions() -> None:
@@ -133,8 +134,8 @@ def test_dialects() -> None:
 def test_session_sharing_matches_the_advertised_set_not_the_runtime_arm() -> None:
     """Sharing is narrower than "runs on the multiplexed runtime".
 
-    This test previously asserted KAS claims the capability because it takes the
-    runtime arm. That conflated two different facts:
+    Asserting KAS claims the capability because it takes the runtime arm would
+    conflate two different facts:
     ``ACP_BACKENDS_ACP_RUNTIME`` is a deliberate SUPERSET of
     ``ACP_BACKENDS_SESSION_SHARING`` — running there is necessary for sharing but
     not sufficient, and KAS is held out until keep-aware teardown lands. The
@@ -148,19 +149,23 @@ def test_session_sharing_matches_the_advertised_set_not_the_runtime_arm() -> Non
             backend in ACP_BACKENDS_SESSION_SHARING
         ), backend
     # claude runs one process per session on the legacy client path, so it never
-    # shares. codex USED to be the second half of this pair and no longer is:
-    # upstream graduated it onto AcpRuntime and measured both halves sharing
-    # rests on (session/close evicts, a load restores from the sessionId alone).
-    # The loop above is the authority either way -- this line only names the
-    # harness whose answer is a property of its PROCESS MODEL rather than of a
-    # membership decision.
+    # shares. codex is not the second half of this pair: it runs on AcpRuntime,
+    # where session/close evicts and a load restores from the sessionId alone --
+    # both halves sharing rests on. The loop above is the authority either way --
+    # this line only names the harness whose answer is a property of its
+    # PROCESS MODEL rather than of a membership decision.
     assert not backends.supports(ACP_BACKEND_CLAUDE, CAP_SESSION_SHARING)
 
 
 def test_kas_distinguishes_measured_absence_from_unverified_inheritance() -> None:
     """KAS must not turn a shared code path into a verified backend claim."""
+    # CAP_SESSION_SHARING graduated to SUPPORTED when keep-aware teardown
+    # landed upstream (``AcpSessionProvider.shutdown`` keeps the engine-side
+    # record a restarted load resumes from; ``test_kas_subagent_sharing_real.py``
+    # measured it), which is what ``ACP_BACKENDS_SESSION_SHARING`` membership
+    # now records.
     measured = {
-        backends.CAP_SESSION_SHARING: Level.UNAVAILABLE,
+        backends.CAP_SESSION_SHARING: Level.SUPPORTED,
         backends.CAP_AGENT_PROFILES: Level.DEGRADED,
         backends.CAP_MID_TURN_STEER: Level.SUPPORTED,
     }
@@ -358,7 +363,7 @@ class TestCachedRegistryAdapters:
             capture_output=True,
             text=True,
             encoding="utf-8",
-            timeout=30,
+            timeout=default_timeout(),
             check=False,
         )
         assert packed.returncode == 0, packed.stderr
@@ -380,7 +385,7 @@ class TestCachedRegistryAdapters:
             capture_output=True,
             text=True,
             encoding="utf-8",
-            timeout=30,
+            timeout=default_timeout(),
             check=False,
         )
         assert result.returncode == 0, result.stderr

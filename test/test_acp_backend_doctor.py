@@ -111,10 +111,10 @@ class TestToolGateRow:
     """The probe-backed half of the row.
 
     Written against claude, the backend whose verdict is still resolved by reading
-    a file. Codex used to be the example here; its routing moved to SESSION_CONFIG,
+    a file. Codex cannot be the example: its routing lives in SESSION_CONFIG,
     where the verdict is a contract the session discharges rather than something
-    the doctor can read off disk, so keeping the coverage on codex would have
-    asserted a bypass path that no longer exists.
+    the doctor can read off disk, so coverage on codex would assert a bypass
+    path that does not exist.
     """
 
     def _bypass(self, work_dir: Path) -> None:

@@ -58,11 +58,14 @@ def post_compaction_parts(
     context_provider: Any,
     native_launch_sources: Collection[str],
     query_text: str = "",
+    steering_off: frozenset[str] = frozenset(),
 ) -> list[str]:
     """What a turn re-injects after a confirmed compaction dropped session start.
 
-    The agent contract, the memory activity index, the skills index (same gate and
-    glob restriction as session start), the learned-lessons block (same store,
+    The agent contract, the critical rules (same variant and opt-out as session
+    start, left out where the session head holds that exact text), the memory
+    activity index, the skills index (same gate and glob restriction as session
+    start), the owner's preferences and the learned-lessons block (same store,
     gates and budgets as session start, ranked against *query_text*, the user's
     own text for this turn), the CURRENT reply-style preferences, the Claude Code
     backend's steering resources (same gate as session start) and the CURRENT
@@ -76,6 +79,7 @@ def post_compaction_parts(
     resources and folder steering stay out of a prompt other people read.
     """
     from kiro_crew import context as ctx  # circular import: the facade imports this owner
+    from kiro_crew import session_head as _session_head
 
     parts: list[str] = []
     _essentials = essentials
@@ -92,12 +96,21 @@ def post_compaction_parts(
         project=project or template_dir,
         mode=mode,
         session_key=session_key,
-        is_cc=is_cc,
         private_owner=private_owner,
         session_start=False,
+        provider_type=provider_type,
+        # The live session's own mount, which a crewmate worker's conducting rules follow.
+        member_dispatch_mounted=getattr(context_provider, "member_dispatch_mounted", None),
     )
     if _agent_prompt:
         parts.append(f"[AGENT SYSTEM PROMPT]\n{_agent_prompt}\n[END AGENT SYSTEM PROMPT]\n\n")
+    # The reply contract went with it, and only its short reminder rides the next
+    # message. A minimal session start sent none; a session head keeps its copy.
+    if not minimal_context and ctx._agent_includes_crew_context(agent):
+        _rules = ctx._critical_rules_for(session_key, runtime_source)
+        _held = context_provider.native_context_documents if context_provider is not None else {}
+        if not _session_head.holds(_held, _session_head.RULES_KEY, _rules):
+            parts.append(_rules)
     # The tool-name rule went with the session start too, and the contract just
     # restored names the tools bare again. Minimal turns carried it as well.
     _tool_names_part = _tool_names.tool_names_block(provider_type)
@@ -161,9 +174,87 @@ def post_compaction_parts(
                 + ctx._neutralize_structural_markers(skills_ctx)
                 + "\n[END REINJECTED]\n\n"
             )
-    # Lessons are session-start context too: the user's standing corrections
-    # went with the compaction, and nothing else brings them back (the
-    # per-message block only adds new matches, and is off by default).
+    # Preferences and lessons are session-start context too: the user's standing
+    # rules and corrections went with the compaction, and nothing else brings
+    # them back (the per-message block only adds new matches, and is off by default).
+    parts.extend(
+        lessons_parts(
+            builder,
+            session_key=session_key,
+            project=project,
+            private_owner=private_owner,
+            blocks_reads=blocks_reads,
+            context_groups=context_groups,
+            workspace=workspace,
+            memory_store=memory_store,
+            model_window=model_window,
+            essentials=_essentials,
+            query_text=query_text,
+        )
+    )
+    if _prefs:
+        parts.append("[REINJECTED AFTER COMPACTION — response preferences]\n" + _prefs)
+    parts.extend(
+        steering_parts(
+            agent=agent,
+            project=project,
+            context_groups=context_groups,
+            model_window=model_window,
+            steering_dirs=steering_dirs,
+            essentials=_essentials,
+            provider_type=provider_type,
+            context_provider=context_provider,
+            native_launch_sources=native_launch_sources,
+            steering_off=steering_off,
+        )
+    )
+    return parts
+
+
+def lessons_parts(
+    builder: ContextBuilder,
+    *,
+    session_key: str | None,
+    project: str | None,
+    private_owner: bool,
+    blocks_reads: bool,
+    context_groups: frozenset[str] | None,
+    workspace: str | None,
+    memory_store: str | None,
+    model_window: int | None,
+    essentials: str,
+    query_text: str,
+) -> list[str]:
+    """The owner's preferences and learned lessons a turn re-sends when session start may be gone.
+
+    Same store, gates and budgets as session start, ranked against *query_text*:
+    the whole preferences document and the ``pref.*`` rows under their startup
+    allowance, then the lessons block.
+    """
+    from kiro_crew import context as ctx  # circular import: the facade imports this owner
+
+    parts: list[str] = []
+    _essentials = essentials
+    _prefs_ctx = _store_admission.compaction_preferences_block(
+        builder,
+        private=private_owner,
+        blocks_reads=blocks_reads,
+        context_groups=context_groups,
+        workspace=workspace,
+        memory_store=memory_store,
+        model_window=model_window,
+        essentials=_essentials,
+        query_text=query_text,
+        session_key=session_key,
+    )
+    if _prefs_ctx:
+        # The preferences document and its rows are user- and agent-written:
+        # scrub the payload, keep the trusted wrapper outside it.
+        parts.append(
+            "[REINJECTED AFTER COMPACTION — owner preferences]\n"
+            + ctx._neutralize_structural_markers(_prefs_ctx)
+            + "\n[END REINJECTED]\n\n"
+        )
     _lessons_ctx = _store_admission.compaction_lessons_block(
         builder,
         private=private_owner,
@@ -175,11 +266,15 @@ def post_compaction_parts(
         model_window=model_window,
         essentials=_essentials,
         query_text=query_text,
+        session_key=session_key,
     )
     if _lessons_ctx:
-        if session_key and ctx.KiroCrewConfig.load().memory.inject_lessons_per_turn:
+        per_turn = ctx.KiroCrewConfig.load().memory.inject_lessons_per_turn
+        if session_key and per_turn != "off":
             # The block as sent: per-message lessons skip what it holds.
-            builder._remember_startup_lessons(session_key, _lessons_ctx)
+            builder._remember_startup_lessons(
+                session_key, _lessons_ctx, shadow=per_turn == "shadow"
+            )
         # Lesson text is user- and agent-written: scrub the payload, keep the
         # trusted wrapper outside it.
         parts.append(
@@ -187,9 +282,29 @@ def post_compaction_parts(
             + ctx._neutralize_structural_markers(_lessons_ctx)
             + "\n[END REINJECTED]\n\n"
         )
-    if _prefs:
-        parts.append("[REINJECTED AFTER COMPACTION — response preferences]\n" + _prefs)
-    # A harness that reads no agent ``resources`` (Claude Code, Codex) got the
+    return parts
+
+
+def steering_parts(
+    *,
+    agent: str | None,
+    project: str | None,
+    context_groups: frozenset[str] | None,
+    model_window: int | None,
+    steering_dirs: tuple[str, ...],
+    essentials: str,
+    provider_type: str | None,
+    context_provider: Any,
+    native_launch_sources: Collection[str],
+    steering_off: frozenset[str] = frozenset(),
+) -> list[str]:
+    """The steering resources and CURRENT folder steering a turn re-sends when
+    session start may be gone, under the same gates as session start."""
+    from kiro_crew import context as ctx  # circular import: the facade imports this owner
+
+    parts: list[str] = []
+    _essentials = essentials
+    # A harness that reads no agent ``resources`` (Claude Code, Codex, OpenCode, Pi) got the
     # agent config's steering resources as session-start prompt text, so the
     # compaction dropped them; kiro-cli keeps its natively loaded ``resources``,
     # so the gate is the session-start one.
@@ -200,6 +315,9 @@ def post_compaction_parts(
         essentials=_essentials,
         context_groups=context_groups,
         project=project,
+        steering_off=steering_off,
+        loads_project_memory=context_provider is not None
+        and bool(context_provider.loads_project_memory),
     )
     if _steering_ctx:
         parts.append(
@@ -215,7 +333,11 @@ def post_compaction_parts(
     # non-fresh turn above, so they need no separate block. The payload
     # is operator-authored files; the renderer scrubs their bodies and
     # labels before minting the genuine frame.
-    if steering_dirs and not _essentials:
+    if (
+        steering_dirs
+        and not _essentials
+        and _inclusion._group_included(context_groups, _inclusion.CONTEXT_GROUP_PROJECT)
+    ):
         _caps_fs = ctx._resolve_caps(model_window)
         _skip_folder_roots, _declared_sources = _inclusion._folder_steering_delivery_snapshot(
             provider_type=provider_type,
@@ -241,6 +363,46 @@ def post_compaction_parts(
                 + "\n[END REINJECTED]\n\n"
             )
     return parts
+
+
+def conductor_reread_part(
+    *, agent: str | None, mode: str, session_key: str | None, dispatch_mounted: bool | None
+) -> str:
+    """The goal-conductor re-read pointer for a conductor's post-compaction turn, or ``""``.
+
+    A conductor runs on the ``goal-conductor`` skill, and the compaction dropped the
+    body it read; the skills index re-injected above names the skill but not that it
+    was read and lost. Two kinds get the line: a chat on the conductor whose charter
+    names that skill (``kirocrew-conductor`` and its deprecated aliases; the pipeline,
+    security and team-lead conductors run their own skills) and a crewmate's chat
+    that runs the ledger patrol, under the same gate session start appends
+    ``conductor.patrol`` with (``session_start``: a member DM slot that holds the
+    dispatch tools, on a binding with the ledger tools). Workers and plain chats get
+    nothing.
+    """
+    from kiro_crew import crew_mode
+
+    root = crew_mode.DEFAULT_CREW_MODE_AGENT
+    if agent != root and crew_mode.CONDUCTOR_ALIASES.get(agent or "") != root:
+        from kiro_crew import context as ctx  # circular import: the facade imports this owner
+        from kiro_crew.crewmate_harness import crewmate_for_session
+        from kiro_crew.member_mate_tools import binding_has_ledger_tools
+        from kiro_crew.members import DM_SLOT_MODE
+
+        if mode != DM_SLOT_MODE:
+            return ""
+        cfg = ctx.KiroCrewConfig.load()
+        crewmate = crewmate_for_session(cfg, session_key)
+        if not (
+            ctx._member_dispatch_held(dispatch_mounted, cfg, crewmate)
+            and binding_has_ledger_tools(cfg.agents.get(crewmate))
+        ):
+            return ""
+    return (
+        "[REINJECTED AFTER COMPACTION — goal-conductor]\n"
+        "You were compacted: re-read the goal-conductor skill before your next action.\n"
+        "[END REINJECTED]\n\n"
+    )
 
 
 def ledger_reinjection_part(session_key: str | None, turn_text: str) -> str:
@@ -374,6 +536,55 @@ def thread_context_parts(
     return blocks
 
 
+def project_line(
+    *, project: str | None, context_groups: frozenset[str] | None, session_key: str | None
+) -> str:
+    """The turn's ``[PROJECT]`` line, ``""`` when it carries none.
+
+    :func:`rail_parts` adds it to every turn; ``build_message`` also binds it as a
+    delivery slot, so the engine is sent an unchanged line once per conversation.
+    """
+    from kiro_crew.session_environment import remote_workspace_for
+
+    # A remote session works in the GUEST's directory; naming the gateway checkout
+    # (which its tools cannot reach) sent the model to the wrong machine. Values
+    # come from operator config (profile name, workdir).
+    remote = remote_workspace_for(session_key)
+    if not _inclusion._group_included(context_groups, _inclusion.CONTEXT_GROUP_PROJECT):
+        return ""
+    if remote is not None and not remote[1]:
+        # No directory: the agent itself runs in a Kiro cloud sandbox, which Kiro
+        # Crew never reaches, so name the sandbox and nothing on the gateway.
+        return (
+            f"[PROJECT] This session runs in a Kiro Cloud Sessions sandbox ({remote[0]}). "
+            "Its files, commands and tools all live in that sandbox. Kiro Crew's own "
+            "tools, MCP servers and the gateway machine's files are not available "
+            "there.\n\n"
+        )
+    if remote is not None:
+        env_name, env_workdir = remote
+        return (
+            f"[PROJECT] This session runs in a remote environment ({env_name}). "
+            f"Its working directory is {env_workdir} on that remote machine, "
+            "reached only through the @workspace tools (read_file, write_file, "
+            "edit_file, list_directory, glob, grep, run_command). Files, commands, "
+            "the OS and installed tools all describe that remote machine. "
+            "Subagents you spawn run in the same remote environment. "
+            "The gateway machine that hosts you is a different computer, and "
+            "anything describing it (paths, host memory) is not this session's "
+            "workspace.\n\n"
+        )
+    if project:
+        return (
+            f"[PROJECT] Active project directory: {project}\n"
+            "This is the codebase you are working in for this session. "
+            "File search, @-mentions, and code references are scoped to "
+            "this directory. Prefer files and patterns from this project "
+            "when answering questions.\n\n"
+        )
+    return ""
+
+
 def rail_parts(
     *,
     project: str | None,
@@ -398,33 +609,14 @@ def rail_parts(
     # the active project, even when set/changed after session start.
     from kiro_crew.session_environment import remote_workspace_for
 
-    # A remote session works in the GUEST's directory; naming the gateway checkout
-    # (which its tools cannot reach) sent the model to the wrong machine. Values
-    # come from operator config (profile name, workdir).
     remote = remote_workspace_for(session_key)
     project_on = _inclusion._group_included(context_groups, _inclusion.CONTEXT_GROUP_PROJECT)
-    if remote is not None and project_on and not remote[1]:
-        # No directory: the agent itself runs in a Kiro cloud sandbox, which Kiro
-        # Crew never reaches, so name the sandbox and nothing on the gateway.
-        parts.append(
-            f"[PROJECT] This session runs in a Kiro Cloud Sessions sandbox ({remote[0]}). "
-            "Its files, commands and tools all live in that sandbox. Kiro Crew's own "
-            "tools, MCP servers and the gateway machine's files are not available "
-            "there.\n\n"
-        )
-    elif remote is not None and project_on:
-        env_name, env_workdir = remote
-        parts.append(
-            f"[PROJECT] This session runs in a remote environment ({env_name}). "
-            f"Its working directory is {env_workdir} on that remote machine, "
-            "reached only through the @workspace tools (read_file, write_file, "
-            "edit_file, list_directory, glob, grep, run_command). Files, commands, "
-            "the OS and installed tools all describe that remote machine. "
-            "Subagents you spawn run in the same remote environment. "
-            "The gateway machine that hosts you is a different computer, and "
-            "anything describing it (paths, host memory) is not this session's "
-            "workspace.\n\n"
-        )
+    _project_line = project_line(
+        project=project, context_groups=context_groups, session_key=session_key
+    )
+    if _project_line:
+        parts.append(_project_line)
+    if remote is not None and project_on and remote[1]:
         from kiro_crew.session_environment import take_workspace_recreated
 
         if take_workspace_recreated(session_key):
@@ -434,14 +626,6 @@ def rail_parts(
                 "conversation are gone. Re-clone or rebuild before relying on them; "
                 "anything pushed to git is still on its remote.\n\n"
             )
-    elif project and project_on:
-        parts.append(
-            f"[PROJECT] Active project directory: {project}\n"
-            "This is the codebase you are working in for this session. "
-            "File search, @-mentions, and code references are scoped to "
-            "this directory. Prefer files and patterns from this project "
-            "when answering questions.\n\n"
-        )
 
     # Board state — the session's dashboard board tags, so the agent knows
     # its own workflow lane and which tags it is allowed to change with
@@ -518,7 +702,7 @@ def rail_parts(
             if _rline:
                 parts.append(_rline + "\n\n")
                 logger.info(
-                    "🔍 Injected resource pressure line (posture=%s, avail=%.1fGB)",
+                    "Injected resource pressure line (posture=%s, avail=%.1fGB)",
                     _rstatus.posture,
                     _rstatus.available_gb,
                 )
@@ -596,7 +780,12 @@ def interactive_guidance(
     minimal_context: bool,
     producer_is_user_facing: bool = False,
 ) -> list[str]:
-    """The per-turn ``[OPTIONS:]`` and dashboard-tool guidance paragraphs.
+    """The ``[OPTIONS:]`` and dashboard-tool guidance paragraphs of a turn.
+
+    Every built message carries them. Whether the engine is sent them again is
+    the provider's call at the wire (``build_message`` binds the block as the
+    turn's delivery envelope): once per engine conversation on a harness whose
+    compaction Kiro Crew sees (a member's chat included), every message elsewhere.
 
     *producer_is_user_facing* says a person sent this turn on a dashboard
     slot. It defaults to False, the applier's own default, so a caller that
@@ -642,15 +831,23 @@ def interactive_guidance(
                         "Do not enable generation, spawn a builder or publish a duplicate "
                         "status artifact.)"
                     )
+                # A conductor's offer to let workers grill a costly choice, and the
+                # ``[GRILL:]`` card line it answers a pick with: only while the
+                # ``worker_grill`` feature preview is on. Off, nothing is added.
+                from kiro_crew.worker_grill_preview import guidance_for
+
+                _grill = guidance_for(agent, current_config)
+                if _grill:
+                    _interactive_guidance.append(_grill)
             _interactive_guidance.append(
                 "\n\n(The ask_question tool shows a dashboard card and BLOCKS until the "
                 "user responds; the answers are its tool result. "
                 "DEFAULT TO SILENCE: use it only when work cannot continue without a "
-                "human-only decision (permission, irreversible/costly action, or an "
-                "uninferable preference). Decide anything you can read, run, search "
+                "human-only decision (one of the ask cases (a)-(e) in CRITICAL "
+                "RULES). Decide anything you can read, run, search "
                 "or infer yourself; never ask to reconfirm an authorized plan or "
                 "merely because a choice exists. Do not end your turn after calling "
-                "unless the result says so. When ending anyway, [OPTIONS:] is cheaper.)"
+                "unless the result says so.)"
             )
             # A follow-up card is distinct from both: it offers concrete NEXT
             # tasks after work is done, optionally handing one to a worktree.
@@ -672,12 +869,33 @@ def interactive_guidance(
     return _interactive_guidance
 
 
+def recall_query(text: str, user_text_range: tuple[int, int]) -> str:
+    """What session-start recall ranks: the user's own span of *text*.
+
+    The context a dispatcher put in front of that span (a sub-agent notice, a
+    drained pending-context block, a cancelled-turn restore) ranks nothing, as
+    on the per-message and post-compaction lesson paths. An ``@prompt`` turn
+    reports an empty span where the prompt body that replaced its text begins,
+    so that body, still without what was put in front of it, is what ranks.
+    """
+    start, end = user_text_range
+    return text[start:end] or text[start:]
+
+
 def user_turn(
-    text: str, hook_result: HookResult, user_text_range: tuple[int, int] | None
+    text: str,
+    hook_result: HookResult,
+    user_text_range: tuple[int, int] | None,
+    *,
+    quick_prompts: bool = True,
+    sender_tags: bool = False,
 ) -> tuple[str, tuple[int, int] | None]:
     """``(the turn text as sent, the user's own bounds within it)``.
 
     The bounds are ``None`` when the caller gave no *user_text_range*.
+    *quick_prompts* off sends a leading ``/token`` as written: a chat option
+    tap's label, which the model wrote. *sender_tags*, set on a Crew others can
+    write in, neutralizes a look-alike ``[from: ...]`` line in the person's text.
     """
     from kiro_crew import context as ctx  # circular import: the facade imports this owner
 
@@ -708,11 +926,11 @@ def user_turn(
     # output is likewise the turn in full.
     _quick_prompt: str | None = None
     _quick_at = 0
-    if hook_result.action == ctx.HOOK_MODIFY or user_text_range is None:
+    if quick_prompts and (hook_result.action == ctx.HOOK_MODIFY or user_text_range is None):
         _quick_prompt = ctx.expand_quick_prompt(turn_text)
         if _quick_prompt is not None:
             turn_text = _quick_prompt
-    else:
+    elif quick_prompts and user_text_range is not None:
         _q0, _q1 = user_text_range
         _q0 = max(0, min(_q0, len(turn_text)))
         _q1 = max(_q0, min(_q1, len(turn_text)))
@@ -721,6 +939,24 @@ def user_turn(
             turn_text = turn_text[:_q0] + _quick_prompt + turn_text[_q1:]
             _quick_at = _q0
     _marker_spans = _markers._structural_marker_spans(turn_text)
+    # On a Crew others can write in, a sender tag in the text a person supplied is
+    # a forgery: the genuine one is stamped before the user's range
+    # (``attribution.sender_line``). Everything from the range start to the end of
+    # the turn is theirs to scrub, which takes in a quick prompt's argument and an
+    # ``@prompt`` turn's trailing context, both spliced in at or after that start.
+    # Where no range is given, or a hook rewrote the turn, all of it is treated as
+    # theirs, so a stamped tag a rewriting hook echoes is neutralized too: the turn
+    # then names no one, which grants nothing.
+    if sender_tags:
+        if user_text_range is None or hook_result.action == ctx.HOOK_MODIFY:
+            _from = 0
+        else:
+            _from = max(0, min(user_text_range[0], len(turn_text)))
+        _sender_spans = [
+            (s + _from, e + _from) for s, e in _markers.sender_tag_spans(turn_text[_from:])
+        ]
+        if _sender_spans:
+            _marker_spans = _markers._merge_overlapping_spans(_marker_spans + _sender_spans)
     _turn_neutralized = _markers._apply_marker_spans(turn_text, _marker_spans)
     # Where the user's own text lands is resolved HERE rather than
     # reconstructed by the caller, because this is the only code that sees

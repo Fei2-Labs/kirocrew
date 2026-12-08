@@ -1,8 +1,10 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
+import { describe, it, expect, vi, beforeEach, afterEach, onTestFinished } from 'vitest'
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import userEvent from '@testing-library/user-event'
 import type { ReactNode } from 'react'
-import { columnLetter, detectFileType, HtmlViewer, JsonlViewer, OfficeViewer, SheetViewer } from '../components/FileRenderers'
+import { columnLetter, CsvViewer, detectFileType, HtmlViewer, JsonlViewer, JsonViewer, OfficeViewer, SheetViewer } from '../components/FileRenderers'
+import { installInitialResizeObserver } from './initialResizeObserver'
 import { consumeChatHandoff, installSoftNavigate, __resetNavSeamForTests } from '../utils/errorReport'
 
 // `useCanOpenFile` reads both of these, and it is the gate deciding whether the
@@ -49,6 +51,7 @@ import { api } from '../api/client'
 import { copyToClipboard } from '../utils/clipboard'
 import { ApiError } from '../api/apiError'
 import { i18nT } from '../i18n/t'
+import { i18next } from '../i18n/all'
 
 describe('detectFileType', () => {
   it('returns jsonl for .jsonl files', () => {
@@ -89,6 +92,29 @@ describe('detectFileType', () => {
     // reclassified as 'office' or the download-only card would replace the
     // working inline preview.
     expect(detectFileType('paper.pdf')).toBe('pdf')
+  })
+})
+
+describe('viewer count notices', () => {
+  it('groups the CSV row total in the truncation notice', () => {
+    const csv = ['name', ...Array.from({ length: 1234 }, (_, i) => `r${i}`)].join('\n')
+    render(<CsvViewer content={csv} filePath="/ws/data.csv" />)
+    expect(screen.getByText('Showing 500 of 1,234 rows')).toBeInTheDocument()
+  })
+
+  it('groups the JSONL line count and the remaining count', () => {
+    const lines = Array.from({ length: 1500 }, (_, i) => JSON.stringify({ i }))
+    render(<JsonlViewer content={lines.join('\n')} />)
+    expect(screen.getByText('1,500 lines')).toBeInTheDocument()
+    expect(screen.getByText(/\(1,400 remaining\)/)).toBeInTheDocument()
+  })
+
+  it('groups the raw content length of unparseable JSON in the active language', async () => {
+    // Restored even when the test times out, which skips a `finally`.
+    onTestFinished(async () => { await i18next.changeLanguage('en') })
+    await i18next.changeLanguage('de')
+    render(<JsonViewer content={'{' + 'x'.repeat(12344)} />)
+    expect(screen.getByText('Rohinhalt wird angezeigt (12.345 Zeichen, davon die ersten 2.000)')).toBeInTheDocument()
   })
 })
 
@@ -561,7 +587,7 @@ describe('OfficeViewer', () => {
   it('extracts the basename from a Windows path with backslash separators', async () => {
     // Kiro Crew ships native on Windows where filePath arrives as
     // C:\Users\...\report.docx. A `/`-only split would surface the whole
-    // path — split on BOTH separators to match MarkdownRenderer/VectorMemoryCard.
+    // path — split on BOTH separators to match MarkdownRenderer.
     stubPreview({}, false, 415)  // force fallback so the download card is visible
     renderWithQuery(<OfficeViewer filePath="C:\\Users\\harpreet\\Documents\\report.docx" />)
     await waitFor(() => {
@@ -751,6 +777,18 @@ describe('SheetViewer', () => {
     fireEvent.click(tab)
     expect(await screen.findByText('WACC')).toBeInTheDocument()
     expect(screen.getByText(/Showing first 1 rows/)).toBeInTheDocument()
+  })
+
+  it('groups the row and sheet counts in the truncation notice', async () => {
+    const big = {
+      sheets: [{ name: 'Log', rows: Array.from({ length: 1000 }, (_, i) => [i]), truncated_rows: true, truncated_cols: false }],
+      total_sheets: 1200,
+      truncated_sheets: true,
+    }
+    stubFetch(async () => ({ ok: true, json: async () => big }))
+    render(<SheetViewer filePath="/ws/outbox/log.xlsx" />)
+    expect(await screen.findByText(/Showing first 1,000 rows/)).toBeInTheDocument()
+    expect(screen.getByText(/Showing 1 of 1,200 sheets/)).toBeInTheDocument()
   })
 
   it('explains formula cells in the footer when the sheet contains any', async () => {
@@ -951,6 +989,49 @@ describe('OfficeViewer structured blocks', () => {
     renderWithQuery(<OfficeViewer filePath="/home/user/docs/narrow.docx" />)
     await waitFor(() => expect(screen.getByText('Region')).toBeInTheDocument())
     expect(screen.queryByTestId('office-table-cols-truncated')).toBeNull()
+  })
+
+  /** `hidden` px of table beyond the right edge of a 320px scroller. jsdom does
+   *  no layout, so the geometry the scroller reads is stubbed. */
+  function stubTableGeometry(hidden: number) {
+    const proto = window.HTMLElement.prototype
+    vi.spyOn(proto, 'clientWidth', 'get').mockReturnValue(320)
+    vi.spyOn(proto, 'scrollWidth', 'get').mockReturnValue(320 + hidden)
+    vi.spyOn(proto, 'scrollLeft', 'get').mockReturnValue(0)
+  }
+
+  const WIDE_TABLE = { type: 'table', rows: [['Region', 'Owner', 'Total'], ['EU', 'Platform team', '12']] }
+
+  it('makes a clipped document table, whose cells hold nothing focusable, a named Tab stop', async () => {
+    // Cells are plain text, so without its own stop the scroller is unnamed,
+    // or skipped by an engine that does not focus scrollers itself.
+    stubTableGeometry(240)
+    stubByFormat([WIDE_TABLE], null)
+    // The scroller's edges are first measured on the observer's first delivery.
+    installInitialResizeObserver()
+    onTestFinished(() => { vi.unstubAllGlobals() })
+    renderWithQuery(<OfficeViewer filePath="/home/user/docs/wide.docx" />)
+    const region = await screen.findByRole('region', { name: 'Table' })
+    expect(region).toHaveAttribute('tabindex', '0')
+    expect(region.querySelector('table')).not.toBeNull()
+    // The real key path: one Tab from the stop before the table -- the
+    // document's own scroll region, which scrolls only vertically -- lands on it.
+    const user = userEvent.setup()
+    screen.getByRole('region', { name: 'wide.docx' }).focus()
+    await user.tab()
+    expect(region).toHaveFocus()
+  })
+
+  it('leaves a document table that fits out of the Tab order', async () => {
+    stubTableGeometry(0)
+    stubByFormat([WIDE_TABLE], null)
+    const { container } = renderWithQuery(<OfficeViewer filePath="/home/user/docs/wide.docx" />)
+    await waitFor(() => expect(screen.getByText('Region')).toBeInTheDocument())
+    const scroller = container.querySelector('table')!.parentElement!
+    expect(scroller).not.toHaveAttribute('tabindex')
+    expect(scroller).not.toHaveAttribute('role')
+    expect(scroller).not.toHaveAttribute('aria-label')
+    expect(screen.queryByRole('region', { name: 'Table' })).toBeNull()
   })
 
   it('skips a block type this build does not know', async () => {

@@ -541,3 +541,54 @@ def _decline_shared_agent_home(*, audit: bool = True) -> Path | None:
             ),
         )
     return kiro_agents_dir_path() / AGENT_FILENAME
+
+
+def _worktree_declined_spec_hint() -> str:
+    """The sentence a missing-agent refusal adds when this guard is the reason.
+
+    A gateway whose code runs from a linked git worktree is refused the shared agent
+    home, so on a home with no specs nothing ever writes one and every session fails
+    as "definition is missing" with no hint why. Empty when that is not the cause:
+    a home that holds ``kirocrew.json`` was written by someone, so a spec missing
+    from it is not this guard's doing. Read-only: ``audit=False`` emits no audit
+    event and no warning.
+    """
+    if not _in_linked_git_worktree(Path(__file__).resolve()):
+        return ""
+    if (kiro_agents_dir_path() / AGENT_FILENAME).exists():
+        return ""
+    if _decline_shared_agent_home(audit=False) is None:
+        return ""
+    return (
+        " This gateway runs from a linked git worktree, so it is not allowed to write "
+        f"agent definitions into the shared agent home {kiro_agents_dir_path()}. "
+        "Run it from a main clone or a regular install."
+    )
+
+
+def _damaged_spec_declined_hint() -> str:
+    """How a person gets ``kirocrew.json`` rebuilt when this guard refuses the rebuild.
+
+    A refused session start on an unreadable or damaged main spec would tell the
+    person to delete it and restart, but the rebuild asks this guard first, so on an
+    agents home this instance must not own nothing writes a new file. The remedy is
+    the one the guard's own warning gives; a linked git worktree is refused even an
+    empty home, so there deleting the specs would not help at all. Empty when the
+    guard admits the write. Read-only: ``audit=False`` emits no audit event and no
+    warning.
+    """
+    if _decline_shared_agent_home(audit=False) is None:
+        return ""
+    agents = kiro_agents_dir_path()
+    if _in_linked_git_worktree(Path(__file__).resolve()):
+        return (
+            f"This gateway runs from a linked git worktree, which may not write the shared "
+            f"agent home {agents}, so it cannot rebuild the file. Run Kiro Crew from a "
+            "main clone or a regular install, which rebuilds it."
+        )
+    return (
+        f"This instance does not own the shared agent home {agents}, so it does not "
+        "rebuild the file. If no other Kiro Crew install uses that folder, remove the "
+        f"kirocrew*.json files under {agents} and restart Kiro Crew, and it will write "
+        "its own."
+    )

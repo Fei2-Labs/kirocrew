@@ -1,5 +1,7 @@
 import { QueryClient } from '@tanstack/react-query'
 import { isEdgeChallengeError, isPermissionRefusal } from './apiError'
+import { edgeThrottleDelayMs } from './edgeThrottleRetry'
+import { isInstancesDisabledError } from '../utils/instancesDisabled'
 
 /**
  * True when the error is an HTTP 429 (edge/proxy rate limit). When the
@@ -44,6 +46,28 @@ export const retryPolicy = (failureCount: number, error: unknown): boolean =>
     : isDeadlineError(error) ? false
       : isThrottleError(error) ? failureCount < 4 : failureCount < 1
 
+/**
+ * What every observer of the `['instances']` key does while `/api/instances`
+ * answers `instances_disabled`: no retry, and no re-read when the tab is shown
+ * again. That 403 answers the same until the setting is written, and each ask
+ * writes a denied row to the gateway's security event log. React Query treats
+ * an errored read with no data as stale whatever `staleTime` says, so without
+ * the focus rule its own `visibilitychange` listener re-asked on every return
+ * to the tab. Set on the key prefix, not per `useQuery`: the key has many
+ * observers, its sub-keys (`['instances', 'versions']` and the like) read the
+ * same gated routes, and a rule only one observer carries is only as strong
+ * as the weakest one. An observer's own option still wins over these.
+ * The 60 s poll is the viewport's alone (`instancesPollInterval`), and a new
+ * observer still asks on mount, so Settings opened after the feature was
+ * turned on elsewhere reads the current answer.
+ */
+export const instancesQueryDefaults = {
+  retry: (failureCount: number, error: unknown): boolean =>
+    isInstancesDisabledError(error) ? false : retryPolicy(failureCount, error),
+  refetchOnWindowFocus: (query: { state: { error?: unknown } }): boolean =>
+    !isInstancesDisabledError(query.state.error),
+}
+
 /** A failure the gateway's own handler did not answer: a fetch rejection
  *  (`TypeError: Failed to fetch` -- a restart, a dropped forwarded link) or a
  *  fronting proxy's 502/504, plus the gateway's own "retry shortly" 503. */
@@ -83,7 +107,7 @@ export const refetchWhileFailed = (query: { state: { status: string; error?: unk
  */
 export const retryDelayPolicy = (attempt: number, error: unknown): number =>
   isThrottleError(error)
-    ? Math.min(1_000 * 2 ** attempt, 15_000) + Math.random() * 500
+    ? edgeThrottleDelayMs(attempt)
     : Math.min(1_000 * 2 ** attempt, 30_000)
 
 /**
@@ -97,7 +121,7 @@ export const retryDelayPolicy = (attempt: number, error: unknown): number =>
  * client can reach another's through a mutated object.
  */
 export function newQueryClient(): QueryClient {
-  return new QueryClient({
+  const client = new QueryClient({
     defaultOptions: {
       queries: {
         retry: retryPolicy,
@@ -112,6 +136,8 @@ export function newQueryClient(): QueryClient {
       },
     },
   })
+  client.setQueryDefaults(['instances'], instancesQueryDefaults)
+  return client
 }
 
 /**

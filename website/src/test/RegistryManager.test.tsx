@@ -1,6 +1,8 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { render, screen, fireEvent, waitFor } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { Provider } from 'react-redux'
+import { createConnectedTestStore } from './helpers'
 import RegistryManager from '../components/RegistryManager'
 
 const mockListRegistries = vi.fn()
@@ -17,7 +19,7 @@ vi.mock('../api/client', () => ({
 
 const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
 const Wrapper = ({ children }: { children: React.ReactNode }) => (
-  <QueryClientProvider client={qc}>{children}</QueryClientProvider>
+  <Provider store={createConnectedTestStore()}><QueryClientProvider client={qc}>{children}</QueryClientProvider></Provider>
 )
 
 // A deferred promise so we can assert pending UI before resolving.
@@ -60,6 +62,19 @@ describe('RegistryManager', () => {
     await waitFor(() => screen.getByText('Add Registry'))
     fireEvent.click(screen.getByText('Add Registry'))
     expect(screen.getByPlaceholderText(/app-registry/)).toBeInTheDocument()
+  })
+
+  it('gives the add form buttons a resting fill and a strong edge on its tint', async () => {
+    mockListRegistries.mockResolvedValue({ registries: [] })
+    render(<RegistryManager />, { wrapper: Wrapper })
+    await waitFor(() => screen.getByText('Add Registry'))
+    fireEvent.click(screen.getByText('Add Registry'))
+    for (const name of ['Cancel', 'Add Registry']) {
+      const button = screen.getByRole('button', { name })
+      expect(button).toHaveClass('bg-bg-elevated', 'border-border-strong')
+      expect(button).not.toHaveClass('bg-transparent')
+      expect(button).not.toHaveClass('border-border')
+    }
   })
 
   it('shows main as the branch placeholder (backend owns the default)', async () => {

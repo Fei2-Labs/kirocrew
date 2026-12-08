@@ -221,32 +221,12 @@ def _refusal_diagnostic_id(row: dict[str, Any]) -> str:
     the reason, and re-deriving it here would let the two disagree about which rule
     fired.
 
-    Read from the LAST line carrying the prefix, and only from a line that STARTS
-    with it. :func:`~kiro_crew.security.diagnostics.annotate_refusal` appends the
-    diagnostic on its own final line, so the last such line is the gateway's own;
-    an earlier one is inside the refusal text, and a refusal reason can quote the
-    subject that caused it. Taking the first match would let quoted text name the
-    rule. The token is then passed through the writer's own validator, so a value
-    that is not a diagnostic id is dropped rather than echoed to the operator as
-    one.
+    Read by :func:`~kiro_crew.security.diagnostics.refusal_rule_id`, which takes
+    the LAST diagnostic line, so quoted text inside the refusal cannot name the rule.
     """
-    from kiro_crew.security.diagnostics import (
-        _UNNAMED,
-        REFUSAL_DIAGNOSTIC_PREFIX,
-        _diagnostic_id,
-    )
+    from kiro_crew.security.diagnostics import refusal_rule_id
 
-    for line in reversed(str(row.get("error") or "").splitlines()):
-        if not line.startswith(REFUSAL_DIAGNOSTIC_PREFIX):
-            continue
-        tail = line[len(REFUSAL_DIAGNOSTIC_PREFIX) :]
-        for token in tail.split():
-            if not token.startswith("rule="):
-                continue
-            value = _diagnostic_id(token[len("rule=") :])
-            return "" if value == _UNNAMED else value
-        return ""
-    return ""
+    return refusal_rule_id(str(row.get("error") or ""))
 
 
 # --------------------------------------------------------------------------- #
@@ -801,13 +781,19 @@ def _daemon_block() -> dict[str, Any]:
 
     mine = code_fingerprint()
     try:
-        from kiro_crew.mcp_gateway.daemon_control import describe_daemon
+        from kiro_crew.mcp_gateway.daemon_control import (
+            PROBE_ABSENT,
+            describe_daemon_detailed,
+        )
 
-        info = describe_daemon()
+        probe = describe_daemon_detailed()
     except Exception:
         return {"running": None, "matches_this_install": None}
+    info = probe.info
     if info is None:
-        return {"running": False, "matches_this_install": None}
+        # Only a measured absence is "not running"; any other failed probe is unmeasured.
+        running = False if probe.outcome == PROBE_ABSENT else None
+        return {"running": running, "matches_this_install": None}
     theirs = getattr(info, "fingerprint", "") or ""
     return {
         "running": True,
@@ -827,9 +813,9 @@ async def api_debug_gateway(request: web.Request) -> web.Response:
     ``_daemon_block`` probes a unix socket, and ``code_fingerprint`` walks the
     package tree on its first call. Assembling that on the loop would stall the
     gateway for the length of a git invocation on every call — a debug tool that
-    causes the symptom it exists to measure. ``describe_daemon`` additionally
+    causes the symptom it exists to measure. ``describe_daemon_detailed`` additionally
     REFUSES to run inside a running loop (it would need the async probe), so on the
-    loop it returns nothing and the answer would silently claim no daemon.
+    loop the daemon could never be described.
     """
     denied = await _authorize_debug_read(request, "gateway", "debug.gateway")
     if denied is not None:
@@ -922,7 +908,12 @@ def _parse_window(since: str) -> float | None:
         return None
     units = {"s": 1, "m": 60, "h": 3600, "d": 86400}
     if value[-1] in units and value[:-1].replace(".", "", 1).isdigit():
-        return time.time() - float(value[:-1]) * units[value[-1]]
+        try:
+            return time.time() - float(value[:-1]) * units[value[-1]]
+        except ValueError:
+            # ``str.isdigit`` also passes "²" and "①", which ``float`` refuses:
+            # read the value as no window, like any other unreadable one.
+            pass
     try:
         return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
     except ValueError:

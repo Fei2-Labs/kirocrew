@@ -36,11 +36,13 @@ from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from kiro_crew import mcp_cleanup
 from kiro_crew.acp.kas_tool_limits import kas_globs, unmatched_disabled_globs
 from kiro_crew.mcp_cleanup import (  # noqa: F401 - include_mcp_json is re-exported
     KIROCREW_BIN_MCP_SERVERS,
     include_mcp_json,
     mcp_entry_is_muted,
+    mcp_server_muted_in_any_store,
 )
 
 if TYPE_CHECKING:
@@ -67,6 +69,9 @@ KAS_REMOTE_MCP_TIMEOUT_MS = 300_000
 #: whatever the agent says, so an exclusion would only hide their tools.
 _MANDATORY_ENV = "ASBX_KIRO_MANDATORY_MCPS"
 
+#: Stub names the "not sent" log line spells out before it counts the rest.
+_LOGGED_STUB_NAME_CAP = 8
+
 
 def _unreadable_line(exc: NativeSettingsUnreadable) -> str:
     """The session-start line for a settings file *exc* says could not be read."""
@@ -79,12 +84,68 @@ def _unreadable_line(exc: NativeSettingsUnreadable) -> str:
     )
 
 
+#: How a notice names the ``mcp.json`` under ``KIRO_HOME``.
+KIRO_HOME_SOURCE = "the Kiro home's MCP settings"
+
+
+def _kiro_home_servers(notices: list[str]) -> dict[str, Any]:
+    """The servers of ``$KIRO_HOME/settings/mcp.json``, when that is not Crew's global file.
+
+    KAS reads its global ``mcp.json`` under ``KIRO_HOME``
+    (:func:`kiro_crew.config.paths.kiro_home`); Crew's own global path
+    (``agent._KIRO_MCP_JSON``) does not follow that variable. Where the two
+    differ, KAS starts servers that only its own file names, so they are named
+    here for :func:`excluded_whole`. Read only to name servers and their
+    ``disabledTools``: it adds exclusions, and a server that Crew's global file
+    names too keeps that file's ``disabledTools`` (:func:`_shared_entry`). Empty
+    when ``KIRO_HOME`` is unset or names
+    Crew's own file. A file that cannot be read adds one line to *notices* and
+    names nothing, so the session still starts.
+    """
+    if not os.environ.get("KIRO_HOME"):
+        return {}
+    from kiro_crew import agent as agent_mod
+    from kiro_crew.acp.session_mcp import (
+        NativeSettingsUnreadable,
+        _read_mcp_settings,
+        _unreadable_reason,
+    )
+    from kiro_crew.config.paths import kiro_home
+
+    path = kiro_home() / "settings" / "mcp.json"
+    # ``kiro_home`` resolves links; compare like with like so one file is read once.
+    try:
+        if path == agent_mod._kiro_mcp_json().resolve():
+            return {}
+    except (OSError, RuntimeError):
+        # An unresolvable Crew file must not hide the distinct Kiro home settings.
+        pass
+    try:
+        settings = _read_mcp_settings(path)
+    except (OSError, ValueError) as exc:
+        notices.append(
+            _unreadable_line(
+                NativeSettingsUnreadable(KIRO_HOME_SOURCE, path, _unreadable_reason(exc))
+            )
+        )
+        logger.warning("KAS: the Kiro home's MCP settings are unreadable; its servers are unnamed")
+        return {}
+    declared = settings.get("mcpServers") if isinstance(settings, dict) else None
+    return dict(declared) if isinstance(declared, dict) else {}
+
+
 def _file_servers(work_dir: str | Path | None, notices: list[str]) -> dict[str, Any]:
     """The mcp.json servers KAS reads, the workspace entry winning a shared name.
 
+    Crew's global file, then the one under ``KIRO_HOME`` when that is another
+    file (:func:`_kiro_home_servers`), then the workspace's.
     Each file that cannot be read adds one line to *notices*, naming it and why.
     """
-    from kiro_crew.acp.session_mcp import NativeSettingsUnreadable, native_settings_sources
+    from kiro_crew.acp.session_mcp import (
+        NATIVE_SOURCE_GLOBAL,
+        NativeSettingsUnreadable,
+        native_settings_sources,
+    )
 
     try:
         sources = native_settings_sources(work_dir)
@@ -98,12 +159,41 @@ def _file_servers(work_dir: str | Path | None, notices: list[str]) -> dict[str, 
         except NativeSettingsUnreadable as global_exc:
             if global_exc.path != exc.path:
                 notices.append(_unreadable_line(global_exc))
-            # KAS cannot use a global file Crew cannot read either; no servers to name.
-            return {}
-    servers: dict[str, Any] = {}
+            # Crew's global file names nothing; the one KAS reads still does.
+            return _kiro_home_servers(notices)
+    servers = _kiro_home_servers(notices)
     for source in sources:  # global first, so the project file overrides
-        servers.update(source.servers)
+        if source.label == NATIVE_SOURCE_GLOBAL:
+            shared = {
+                n: _shared_entry(e, servers[n]) for n, e in source.servers.items() if n in servers
+            }
+            servers = {**source.servers, **servers, **shared}
+        else:
+            servers.update(source.servers)
     return servers
+
+
+def _shared_entry(crew: Any, home: Any) -> Any:
+    """The entry for a server that Crew's global file and the ``KIRO_HOME`` file both name.
+
+    KAS starts the server from its own file while the gateway still pools the one
+    in Crew's, where the dashboard writes its tool switches. So the entry is the
+    ``KIRO_HOME`` one carrying the ``disabledTools`` of both: each file's own, a
+    muted entry adding none (:func:`_glob_disabled_tools`), and neither removing
+    the other's. Whether the server is muted follows the ``KIRO_HOME`` entry,
+    the one KAS reads.
+    """
+    if isinstance(home, dict) and mcp_entry_is_muted(home):
+        return home
+    tools: list[str] = []
+    for entry in (crew, home):
+        listed = entry.get("disabledTools") if isinstance(entry, dict) else None
+        if isinstance(listed, list) and not mcp_entry_is_muted(entry):
+            tools += [tool for tool in listed if isinstance(tool, str)]
+    if not tools:
+        return home
+    base = home if isinstance(home, dict) else {}
+    return {**base, "disabledTools": list(dict.fromkeys(tools))}
 
 
 def _init_timeout_ms(work_dir: str | Path | None) -> int | None:
@@ -117,7 +207,7 @@ def _init_timeout_ms(work_dir: str | Path | None) -> int | None:
     from kiro_crew.acp.session_mcp import _read_mcp_settings
 
     # Beside the global mcp.json: kiro-cli keeps both in ``~/.kiro/settings``.
-    paths = [agent_mod._KIRO_MCP_JSON.parent / "cli.json"]
+    paths = [agent_mod._kiro_mcp_json().parent / "cli.json"]
     if work_dir:
         paths.append(Path(work_dir) / ".kiro" / "settings" / "cli.json")
     found: int | None = None
@@ -181,6 +271,26 @@ def _glob_disabled_tools(entry: Any) -> list[str]:
     ]
 
 
+def declared_servers(
+    spec: Mapping[str, Any], *, scope_muted: frozenset[str] | None = None
+) -> list[str]:
+    """Names *spec* declares that ``mcp_server_muted_in_any_store`` leaves on.
+
+    *scope_muted* is the caller's one MCP scope reading for the projection.
+    """
+    servers = spec.get("mcpServers")
+    if not isinstance(servers, dict):
+        return []
+    # Read through the module, so the one scope reader stays the patch seam.
+    if scope_muted is None:
+        scope_muted = mcp_cleanup.mcp_scope_muted_aliases()
+    return [
+        n
+        for n, e in servers.items()
+        if not mcp_server_muted_in_any_store(n, e, scope_muted=scope_muted)
+    ]
+
+
 def stamp_settings_mcp(
     custom_agents: list[dict[str, Any]],
     agent_id: str,
@@ -198,10 +308,11 @@ def stamp_settings_mcp(
     because only then are the block and the session-level array the ones sent.
     The stamp is a Crew-only key (``kas_permissions.CREW_ONLY_ENTRY_KEYS``).
 
-    *declared* is the server names the agent's own spec lists, read before
-    projection: a name there may reach KAS in the session-level array instead
-    of the block, and it is still the agent's. *legacy_mcp_json* marks an agent
-    file that keeps the earlier behaviour (:mod:`kiro_crew.acp.kas_mcp_json_legacy`).
+    *declared* is the server names the agent's own spec lists and leaves on
+    (:func:`declared_servers`), read before projection: a name there may reach
+    KAS in the session-level array instead of the block, and it is still the
+    agent's. *legacy_mcp_json* marks an agent file that keeps the earlier
+    behaviour (:mod:`kiro_crew.acp.kas_mcp_json_legacy`).
     *notices* gets one session-start line per mcp.json file that could not be read.
     *unmatched* gets ``(server, pattern)`` for each file glob of a server this
     block carries that KAS cannot match (:func:`kas_tool_limits.unmatched_globs_notice`).
@@ -252,9 +363,10 @@ def finish_settings_mcp(agent: dict[str, Any]) -> dict[str, Any]:
     KAS cannot match is carried as written (the session-start notice names it).
     An entry without a stamp is returned as is.
 
-    Only Crew's own servers are hoisted into the session-level array, on
-    ``session/new`` and ``session/load`` alike, so every user server the block
-    keeps gets the ``timeout`` here (KAS's session-level element has no slot).
+    Every user server the block keeps gets the ``timeout`` here. A server the
+    hoist moves to the session-level array carries a ``_meta.kiro.timeout``
+    instead: Crew's own 120 s, and this same budget for each pooled broker stub
+    and, on an engine that reads it there, each of the agent's stdio servers.
     """
     stamp = agent.get(CREW_SETTINGS_MCP_KEY)
     if not isinstance(stamp, dict):
@@ -300,10 +412,17 @@ def without_excluded_stubs(servers: list[Any], agents: Any) -> list[Any]:
     # Imported here: mcp_session_report reaches this module through kas_permissions.
     from kiro_crew.acp.mcp_session_report import NAME_CAP, sanitize_sink_text
 
-    for name in sorted(dropped):
-        # The name comes from a settings file a checkout can supply.
-        shown = sanitize_sink_text(str(name), NAME_CAP)
-        logger.info("pooled stub %s not sent: the agent does not load mcp.json servers", shown)
+    # One line per call: this runs on every session start, so a line per server
+    # would repeat the whole list each time. A name comes from a settings file a
+    # checkout can supply, so each is sanitized.
+    names = [sanitize_sink_text(str(name), NAME_CAP) for name in sorted(dropped)]
+    more = len(names) - _LOGGED_STUB_NAME_CAP
+    logger.info(
+        "%d pooled stub(s) not sent: the agent does not load mcp.json servers: %s%s",
+        len(names),
+        ", ".join(names[:_LOGGED_STUB_NAME_CAP]),
+        f" (+{more} more)" if more > 0 else "",
+    )
     return [e for e in servers if not (isinstance(e, dict) and e.get("name") in dropped)]
 
 

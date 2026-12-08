@@ -76,12 +76,11 @@ _GIT_SUMMARY_LINES = 2
 
 
 def _git_stderr_summary(stderr: str | None) -> str:
-    """git's last diagnostic stderr lines, with the access-rights advisory removed.
+    """git's diagnosis from stderr, advisory removed; callers redact it before bounding it.
 
-    Blank lines, the advisory block and the clone progress line are dropped, then
-    the last ``_GIT_SUMMARY_LINES`` remaining lines are joined with a space. A
-    stream that holds nothing but those falls back to its last line. Callers redact
-    the result before bounding it, so the bound can never cut a credential mid-match.
+    Blank lines, the advisory block and the clone progress line are dropped. A first
+    ``fatal:`` line outside the last ``_GIT_SUMMARY_LINES`` left is returned alone (a failed
+    checkout ends on a recovery hint); else those are space-joined, or the raw last line kept.
     """
     lines = [ln.strip() for ln in (stderr or "").strip().splitlines()]
     kept = [
@@ -89,9 +88,9 @@ def _git_stderr_summary(stderr: str | None) -> str:
         for ln in lines
         if ln and not _GIT_ADVISORY.match(ln) and not _GIT_CLONE_PROGRESS.match(ln)
     ]
-    if not kept:
-        return lines[-1] if lines else ""
-    return " ".join(kept[-_GIT_SUMMARY_LINES:])
+    tail = kept[-_GIT_SUMMARY_LINES:] or lines[-1:]
+    fatal = next((ln for ln in kept if ln.startswith("fatal:") and ln not in tail), "")
+    return fatal or " ".join(tail)
 
 
 def _git_cwd(repo: Path | str) -> str:
@@ -302,6 +301,12 @@ def _origin_urls(repo: Path, *, push: bool) -> list[str] | None:
     disabled" for a clone whose remotes were never read — a misleading 409.
     """
     key = "remote.origin.pushurl" if push else "remote.origin.url"
+    return _local_config_values(repo, key)
+
+
+def _local_config_values(repo: Path, key: str) -> list[str] | None:
+    """Every value of ``key`` in the clone's local config; same contract as
+    :func:`_origin_urls`."""
     where = _git_cwd(repo)
     try:
         proc = subprocess.run(
@@ -699,6 +704,52 @@ def _repository_is_isolated(repo: Path) -> bool:
     return _repository_is_safe(repo) and _push_disabled(repo)
 
 
+#: Local git config key holding which project a clone was made from. `_disable_push`
+#: replaces both origin urls with the sentinel, so after setup the origin cannot say
+#: which repository the clone holds; this key does. It stores a digest, not the url, so
+#: agent-run Bash in the clone cannot read the real remote from git (see `_ok`).
+_CLONE_IDENTITY_KEY = "kirocrew.cloneidentity"
+
+
+def _clone_identity(spec: CloneSpec) -> str:
+    """The digest a clone of ``spec`` records. Lower-cased: both forges fold case."""
+    return hashlib.sha256(f"{spec.host}/{spec.path}".lower().encode("utf-8")).hexdigest()
+
+
+def _record_clone_identity(repo: Path, identity: str) -> bool:
+    """Write ``identity`` as the clone's only identity value. True on success."""
+    where = _git_cwd(repo)
+    try:
+        proc = subprocess.run(
+            [
+                "git",
+                "-C",
+                where,
+                *_GIT_SAFE_CONFIG,
+                "config",
+                "--local",
+                "--no-includes",
+                "--replace-all",
+                _CLONE_IDENTITY_KEY,
+                identity,
+            ],
+            capture_output=True,
+            timeout=30,
+            shell=False,
+            env=_git_env(),
+            cwd=where,
+            **UTF8_TEXT,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    try:
+        return proc.returncode == 0 and _local_config_values(repo, _CLONE_IDENTITY_KEY) == [
+            identity
+        ]
+    except IsolationProbeError:
+        return False
+
+
 @dataclass
 class CloneSpec:
     """The validated, derived clone target, built only from validated components."""
@@ -756,7 +807,9 @@ def _gitlab_dir_name(host: str, path: str) -> str:
     case-insensitive), so two projects whose readable parts fold together stay apart.
     """
     readable = _keep_allowed(f"{host}--{path}", _GITLAB_SEGMENT_CHARS, "--").strip("-.")
-    digest = hashlib.sha256(f"{host}/{path}".lower().encode("utf-8")).hexdigest()[:12]
+    # 128 bits: wide enough that no two projects share a name, short enough that the
+    # longest accepted host/path still fits a 255-byte file name.
+    digest = hashlib.sha256(f"{host}/{path}".lower().encode("utf-8")).hexdigest()[:32]
     return f"gitlab+{readable}--{digest}"
 
 
@@ -1002,6 +1055,18 @@ def _setup_safe_clone(url: str, scratch_root: Path, *, timeout_s: int = 300) -> 
     if git_dir.is_dir():
         if not _repository_is_safe(dest):
             return {}, f"Existing clone at {dest} failed Git metadata safety verification."
+        # The origin cannot prove identity on reuse: after setup it is always the
+        # sentinel. The recorded identity can. A clone made before identities were
+        # recorded has none; it is adopted once (its name is all it was ever checked on).
+        identity = _clone_identity(spec)
+        recorded = _local_config_values(dest, _CLONE_IDENTITY_KEY)
+        if recorded is None or len(recorded) > 1:
+            return {}, f"Existing clone at {dest} has an ambiguous identity — refusing reuse."
+        if recorded and recorded[0] != identity:
+            return {}, (
+                f"Existing clone at {dest} was made from a different repository than "
+                f"{spec.display!r} — refusing to reuse it."
+            )
         origins = _origin_urls(dest, push=False)
         if origins is None or len(origins) != 1:
             return {}, f"Existing clone at {dest} has ambiguous origin URLs — refusing reuse."
@@ -1011,6 +1076,8 @@ def _setup_safe_clone(url: str, scratch_root: Path, *, timeout_s: int = 300) -> 
                 f"Existing clone at {dest} has origin {actual_origin!r}, which does not "
                 f"match the requested {spec.clone_url!r} — refusing to reuse it."
             )
+        if not recorded and not _record_clone_identity(dest, identity):
+            return {}, f"Could not record the identity of the clone at {dest} — refusing reuse."
         _disable_push(dest)
         result = _ok(spec, dest, reused=True)
         if not result.get("push_disabled"):
@@ -1027,11 +1094,11 @@ def _setup_safe_clone(url: str, scratch_root: Path, *, timeout_s: int = 300) -> 
     # parent (the scratch root, created above) is named as ``cwd``; the operand is made
     # absolute so it is not re-resolved against that cwd.
     dest_where = _git_cwd(dest)
-    # The credential helper belongs to the target's forge: `glab` holds GitLab logins,
-    # `gh` GitHub ones. Global/system git config is disabled above, so this one helper
-    # is the only way a private https clone authenticates. The glab helper runs under
-    # the same host pin as every other glab child, so an ambient gitlab.com token never
-    # answers a self-managed host's credential request.
+    # The credential helper belongs to the target's forge (`glab` for GitLab, `gh` for
+    # GitHub) and, with global/system git config disabled, is a private clone's only login;
+    # glab runs host-pinned so an ambient gitlab.com token never answers a self-managed host.
+    # The isolation also drops a user's `core.longpaths`, so on Windows the clone writes it
+    # into its own config, which the checkout and every later git call in the clone honour.
     clone_env = _git_env(network_protocol=protocol)
     if spec.provider == PROVIDER_GITLAB:
         helper = "credential.helper=!glab auth git-credential"
@@ -1046,6 +1113,7 @@ def _setup_safe_clone(url: str, scratch_root: Path, *, timeout_s: int = 300) -> 
                 "-c",
                 helper,
                 "clone",
+                *(["--config", "core.longpaths=true"] if IS_WINDOWS else []),
                 "--origin",
                 "origin",
                 spec.clone_url,
@@ -1068,10 +1136,10 @@ def _setup_safe_clone(url: str, scratch_root: Path, *, timeout_s: int = 300) -> 
     if proc.returncode != 0:
         detail = _git_stderr_summary(proc.stderr)
         rmtree_force(dest)
-        # Redact BEFORE the bound (here and at every sibling site below): the slice
-        # can cut a credential in the echoed remote URL mid-match, leaving a fragment
-        # no downstream redaction pass recognises.
-        return {}, f"git clone failed: {redact_via_context(detail)[:200]}"
+        # Redact BEFORE the bound (here and at every sibling site below): a slice can cut
+        # a credential in the echoed URL mid-match. 500, not 200: a checkout fatal names a
+        # tracked path, which alone can pass Windows' 260-character path limit.
+        return {}, f"git clone failed: {redact_via_context(detail)[:500]}"
     try:
         safe = _repository_is_safe(dest)
     except IsolationProbeError:
@@ -1083,6 +1151,9 @@ def _setup_safe_clone(url: str, scratch_root: Path, *, timeout_s: int = 300) -> 
     if not safe:
         rmtree_force(dest)
         return {}, "cloned repository failed Git metadata safety verification"
+    if not _record_clone_identity(dest, _clone_identity(spec)):
+        rmtree_force(dest)
+        return {}, "could not record the clone's identity — refusing"
 
     _disable_push(dest)
     result = _ok(spec, dest, reused=False)

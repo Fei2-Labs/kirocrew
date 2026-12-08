@@ -12,6 +12,7 @@ import contextlib
 import errno
 import json
 import re
+import signal
 import threading
 import time
 from pathlib import Path
@@ -121,6 +122,8 @@ class TestCronServiceCancel:
         assert total == 1
         assert runs[0]["status"] == "cancelled"
         assert runs[0]["trigger"] == "manual"
+        # The run's marker token, which the next boot's breaker looks the run up by.
+        assert runs[0]["run_id"] == claim.marker_run
         mock_sel().log_tool_invocation.assert_called_once()
         assert mock_sel().log_tool_invocation.call_args.kwargs["tool_name"] == "cron_cancel"
 
@@ -588,6 +591,8 @@ class TestCronServiceCancel:
         assert row["error"] == "Interrupted: the cron service stopped before this run finished"
         assert row["summary"] == row["error"]
         assert prior_error not in json.dumps(row)
+        # The marker token, so a marker the best-effort clear left is not filed again.
+        assert row["run_id"] == claim.marker_run
         merged = mock_merge.call_args.args[0]
         assert (merged.last_status, merged.last_error) == ("error", prior_error)
         assert (job.last_status, job.last_error) == ("error", prior_error)
@@ -871,28 +876,24 @@ class TestSubprocessRegistry:
         ):
             t = threading.Thread(target=_run)
             t.start()
-            # Wait for the subprocess to register.
+            # Wait for the subprocess to register, or for the run to end without
+            # one: a spawn that failed fast must fail here, not after the wait's bound.
             wait_until(
-                lambda: "cancelme" in _RUNNING_PROCS,
+                lambda: "cancelme" in _RUNNING_PROCS or not t.is_alive(),
                 describe=lambda: f"running={list(_RUNNING_PROCS)}",
             )
-            assert "cancelme" in _RUNNING_PROCS
-            started = time.time()
+            assert "cancelme" in _RUNNING_PROCS, f"the command never registered: {result}"
             assert kill_running_process("cancelme") is True
-            # Poll for thread death (same pattern as the registration wait
-            # above) instead of one fixed-budget join: an instantaneous
-            # is_alive() read behind a single join can report a still-dying
-            # thread on a loaded runner even when SIGTERM worked. The 20s
-            # deadline stays comfortably below the child's 30s sleep, so
-            # passing still proves death-by-cancellation, not natural expiry.
-            deadline = started + 20
-            while time.time() < deadline and t.is_alive():
-                t.join(timeout=0.1)
-        assert not t.is_alive(), "thread still alive 20s after SIGTERM"
-        # 25, not 20: the final join may return ~0.1s past the poll deadline
-        # with the thread already dead; the headroom keeps that success from
-        # failing here while staying well below the 30s natural expiry.
-        assert time.time() - started < 25  # died well before the 30s sleep
+            # Lost-run bound only: what proves the cancellation is the exit code below.
+            wait_until(
+                lambda: not t.is_alive(),
+                describe=lambda: "the cancelled command's thread is still running",
+            )
+        # The child died of the SIGTERM the cancel sent: a natural expiry of the
+        # 30 s sleep exits 0, and a SIGTERM that did not land is escalated to SIGKILL.
+        assert (
+            result["exit_code"] == -signal.SIGTERM
+        ), f"cancelled command exited {result['exit_code']}, not by the cancel's SIGTERM"
         assert result["status"] == "cancelled"
         assert "cancelme" not in _RUNNING_PROCS
         assert "cancelme" not in _CANCELLED_PROC_JOBS  # flag consumed

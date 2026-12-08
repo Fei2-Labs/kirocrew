@@ -21,7 +21,9 @@ from handlers_taskrunner_coverage_helpers import (  # noqa: F401 -- the autouse 
     _request,
     _stub_sel,
 )
+from taskrunner_switch_helpers import turn_task_runner_off
 
+from kiro_crew import session_directive
 from kiro_crew.acp.types import (
     EVENT_COMPLETE,
     EVENT_PERMISSION_REQUEST,
@@ -81,14 +83,11 @@ class TestRefineStart:
         assert state._background_tasks == set()
 
     @pytest.mark.asyncio
-    async def test_disabled_task_runner_app_refuses_refine(self) -> None:
-        # A refine is a model session the disabled page could not show or stop.
+    async def test_task_runner_turned_off_refuses_refine(self) -> None:
+        # A refine is a model session Task Runner, turned off, must not start.
         state = _refine_state()
-        with patch(
-            "kiro_crew.apps.manager._read_installed",
-            return_value=SimpleNamespace(enabled=False),
-        ):
-            resp = await api_taskrunner_refine(_request(state, json_body={"input": "build it"}))
+        turn_task_runner_off()
+        resp = await api_taskrunner_refine(_request(state, json_body={"input": "build it"}))
         assert resp.status == 409
         assert _body(resp)["code"] == "app_disabled"
         assert state._refine_task is None
@@ -282,6 +281,24 @@ class TestRunRefine:
         state.sessions.release.assert_called_once()
         state.sessions.reset.assert_awaited_once()
         state.push_refresh.assert_called_once_with("taskrunner")
+
+    @pytest.mark.asyncio
+    async def test_a_quoted_directive_marker_line_is_kept_out_of_the_spec(self) -> None:
+        """The refine turn runs the default spec, which pre-grants the directive tools,
+        so the draft may quote a marker line: protocol, kept out of the final text."""
+        quoted = session_directive.encode("autonudge_stop", {"reason": "done"}, "Stop REQUESTED.")
+        state = _refine_state()
+        state.sessions = self._sessions(
+            [
+                AcpEvent(kind=EVENT_TEXT_CHUNK, text="# Task: t\n" + quoted[:-9]),
+                AcpEvent(kind=EVENT_TEXT_CHUNK, text=quoted[-9:] + "\nDone."),
+                AcpEvent(kind=EVENT_COMPLETE),
+            ]
+        )
+        await _run_refine(state, "build a thing")
+        final = state.broadcast_ws.call_args.args[1]
+        assert final["status"] == "done"
+        assert final["text"] == "# Task: t\nStop REQUESTED.\nDone."
 
     @pytest.mark.asyncio
     async def test_streaming_chunks_are_throttle_pushed(

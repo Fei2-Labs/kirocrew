@@ -129,17 +129,12 @@ def test_registry_model_translation_still_runs_for_kiro(
 ) -> None:
     """The default path keeps its translation boundary.
 
-    PINS A MODEL EXPLICITLY, added at the 2026-09-21 sync. This test used to
-    leave ``agent.model`` at whatever the loaded config carried, which is the
-    ``auto`` default -- and upstream then added a correct short-circuit: a pin
-    equal to ``DEFAULT_MODEL`` resolves to ``""`` (the nothing-pinned spelling
-    every tier below reads) BEFORE the namespace translation runs.
-
-    So the old form was asserting that translation runs when there is nothing to
-    translate, which passed only because the short-circuit did not exist yet.
-    Relaxing the assertion instead would have thrown away the boundary this test
-    is here for; pinning a model restores the precondition the assertion always
-    needed.
+    PINS A MODEL EXPLICITLY. Leaving ``agent.model`` at whatever the loaded
+    config carries would mean the ``auto`` default -- and a pin equal to
+    ``DEFAULT_MODEL`` resolves to ``""`` (the nothing-pinned spelling every
+    tier below reads) BEFORE the namespace translation runs, so the test would
+    assert that translation runs when there is nothing to translate. Pinning a
+    model is the precondition the assertion needs.
 
     The pin is READ OUT OF THE REGISTRY rather than written as a literal, per the
     never-hardcode-a-model-id rule: the point is that SOME registry-native id

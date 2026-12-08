@@ -10,6 +10,10 @@ declare global {
     platform?: string
     isElectron?: boolean
     linuxFrameless?: boolean
+    /** This shell answers frameless-Linux application-menu IPC. Optional:
+     *  absent on a shell older than the feature, whose `menuItems` guard is
+     *  still Windows-only and returns `[]` for a Linux window. */
+    linuxAppMenu?: boolean
     getPathForFile?: (file: File) => string
     windowControl?: (action: string) => void
   }
@@ -19,6 +23,16 @@ declare global {
     usedHeapKB: number | null
     limitHeapKB: number | null
     externalKB: number | null
+  }
+
+  /** What the remote Crews loaded in this window cost (`remote-crew:usage`). */
+  interface RemoteCrewUsage {
+    /** Remote Crews loaded now, SSH and relay. */
+    panes: number
+    /** Of those, panes in the main window's own process: counted, not measured. */
+    sharedPanes: number
+    memoryMb: number
+    cpuPercent: number
   }
 
   interface ElectronMenuSeparator {
@@ -32,6 +46,17 @@ declare global {
     label: string
     accelerator: string
     enabled: boolean
+    /**
+     * True when THIS ROW was disabled by the app-menu:* per-action gate
+     * (LOCAL_ONLY_* set membership and a remote sender). False when a row is
+     * disabled for any other reason — Electron's own dispatch marks role
+     * items disabled based on runtime state (an `undo` role with no history,
+     * a `paste` role for a WebContents that lost text-selection focus,
+     * etc.). The renderer scopes its "unavailable from this window —
+     * shortcut still works here" affordance to `gated: true` rows only,
+     * because that message is only accurate for gate-caused disables.
+     */
+    gated: boolean
     checked: boolean
   }
 
@@ -63,10 +88,20 @@ declare global {
     watchCursorAway?: (cb: (away: boolean) => void) => (() => void) | undefined
     setDevMode: (enabled: boolean) => void
     getAppMenuItems: (id: string) => Promise<ElectronAppMenuItem[]>
-    executeAppMenuItem: (id: string, index: number) => void
+    /**
+     * Answers whether the per-action gate dispatched the click. Returns `void`
+     * on a shell older than that gate, whose bridge is still a fire-and-forget
+     * `send` — it has already forwarded the command and cannot answer. A
+     * caller must therefore treat a non-thenable answer as dispatched and
+     * require strict `true` only of one that acknowledges.
+     */
+    executeAppMenuItem: (id: string, index: number) => Promise<boolean> | void
     onNavigate: (cb: (path: string) => void) => () => void
     /** View > Toggle Focus Mode. Optional: absent on a shell older than the menu item. */
     onToggleFocusMode?: (cb: () => void) => () => void
+    /** The OS session locked (macOS and Windows only). Optional: absent in a
+     *  browser and on an older shell. */
+    onSessionLocked?: (cb: () => void) => () => void
     /** A macOS swipe the shell relays as one route-history step (-1 Back,
      *  1 Forward). Optional: absent in a browser and on an older shell. */
     onHistoryStep?: (cb: (delta: unknown) => void) => () => void
@@ -74,16 +109,25 @@ declare global {
      *  Chromium's gesture-scroll events (macOS only). Optional: absent in a
      *  browser and on an older shell. See lib/scrollTouch. */
     onScrollTouch?: (cb: (phase: unknown) => void) => () => void
+    /** macOS Natural scrolling: `true` on, `false` off, `null` not known yet
+     *  (macOS only). Optional: absent in a browser and on an older shell. See
+     *  lib/scrollTouch `shellNaturalScrolling`. */
+    getNaturalScrolling?: () => unknown
     /** `menuBarOverlap` is false when macOS placed the fullscreen window below
      *  the menu bar (a notched display), so no band needs keeping clear. */
-    onFullScreenChanged: (cb: (isFullScreen: boolean, menuBarOverlap: boolean) => void) => () => void
+    onFullScreenChanged: (cb: (isFullScreen: boolean, menuBarOverlap: boolean, pageRaised: boolean) => void) => () => void
     setBadgeCount: (count: number) => void
     reportMicDenied: () => void
     reportMemorySample: (sample: ElectronMemorySample) => void
     heapStatisticsKB: () => { usedHeapKB: number | null } | null
     getGlobalHotkey: () => Promise<ElectronGlobalHotkeyInfo>
+    /** Store and bind a recorded summon hotkey ("" turns it off); resolves what is bound afterwards.
+     *  Absent on a remote gateway window and an older shell, where the config file is the way to change it. */
+    setGlobalHotkey?: (accelerator: string) => Promise<ElectronGlobalHotkeyInfo>
     /** Evict the HTTP cache of one loopback pane origin; resolves to whether a purge ran. */
     clearPaneHttpCache?: (origin: string) => Promise<boolean>
+    /** Memory and CPU of the remote Crews loaded in this window. Absent on a remote gateway window and an older shell. */
+    remoteCrewUsage?: (origins: string[]) => Promise<RemoteCrewUsage>
     /** Copy the image drawn at a main-frame point (CSS pixels). Optional: absent on an older shell. */
     copyImageAt?: (x: number, y: number) => Promise<boolean>
   }
@@ -112,6 +156,20 @@ declare global {
     set: (show: boolean) => Promise<TrayIconState>
   }
 
+  /** Whether minimizing hides the window to the tray. Offered on Windows, and
+   *  on Linux when the desktop has a tray; it can be turned on only while the
+   *  tray icon shows. */
+  interface MinimizeToTrayState {
+    on: boolean
+    offered: boolean
+    canEnable: boolean
+  }
+
+  interface MinimizeToTrayAPI {
+    get: () => Promise<MinimizeToTrayState>
+    set: (on: boolean) => Promise<MinimizeToTrayState>
+  }
+
   /** First-run setup's "connect to a crew on another machine" exit. `start`
    *  opens the desktop app's remote-crew form; on "switching" the window is
    *  about to leave this page for the crew's dashboard. */
@@ -137,8 +195,20 @@ declare global {
     forwardPorts: (ports: number[]) => Promise<Record<string, 'up' | 'down'> | null>
   }
 
+  /** The count of new crashes, the newest one's time and, when the file log is
+   *  off, its cause code; never a path, file name, module name, exception code
+   *  or logs directory. */
+  interface CrashReportsSummary {
+    newCount: number
+    /** ISO 8601 UTC time of the newest new crash, or null when none parses.
+     *  Optional: absent on an older shell. */
+    lastCrashAt?: string | null
+    /** Why Chromium's file log is off this launch, as a cause code; absent when it is on. */
+    nativeLogOff?: 'disk_full' | 'no_access' | 'in_use' | 'unreadable' | 'other'
+  }
+
   interface CrashReportsAPI {
-    get: () => Promise<{ newCount: number }>
+    get: () => Promise<CrashReportsSummary>
     reveal: () => Promise<{ ok: boolean; error?: string }>
   }
 
@@ -171,6 +241,11 @@ declare global {
     available: () => Promise<boolean>
     /** The chosen absolute folder, or null when the user cancels; rejects when no dialog could be shown. */
     pick: () => Promise<string | null>
+  }
+
+  interface WakaTimeConnectAPI {
+    /** Opens this dashboard's WakaTime panel in the system browser; false when the OS hand-off failed. */
+    openInBrowser: () => Promise<boolean>
   }
 
   interface ZoomAPI {
@@ -346,6 +421,9 @@ declare global {
     /** A plain quit and relaunch with no update command of its own; an armed
      *  update is applied by the quit it triggers. Absent on an older shell. */
     relaunch?: () => Promise<UpdateResult>
+    /** Whether `relaunch` would be accepted from this window: false where the
+     *  shell's local-dashboard gate refuses it. Absent on an older shell. */
+    canRelaunch?: () => Promise<boolean>
     getInfo?: () => Promise<(UpdateInfo & { lastState?: UpdateState | null }) | undefined>
     setChannel?: (channel: string) => Promise<UpdateResult>
     setAutoDownload?: (enabled: boolean) => Promise<UpdateResult>
@@ -361,12 +439,14 @@ declare global {
     localGatewayAPI?: LocalGatewayAPI
     closeActionAPI?: CloseActionAPI
     trayIconAPI?: TrayIconAPI
+    minimizeToTrayAPI?: MinimizeToTrayAPI
     remoteCrewSetupAPI?: RemoteCrewSetupAPI
     gatewayRestartAPI?: GatewayRestartAPI
     remoteCrewPaneAPI?: RemoteCrewPaneAPI
     crashReportsAPI?: CrashReportsAPI
     wslAPI?: WslAPI
     folderPickAPI?: FolderPickAPI
+    wakatimeConnectAPI?: WakaTimeConnectAPI
     zoomAPI?: ZoomAPI
     browserAPI?: BrowserAPI
     updateAPI?: UpdateAPI
