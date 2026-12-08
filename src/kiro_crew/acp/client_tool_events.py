@@ -754,6 +754,15 @@ def _extract_tool_event(self: AcpClient, msg: JsonRpcMessage) -> AcpEvent | None
                     event_mcp_server = recovered_server
                     event_tool_name = self._tool_call_tool_name.get(tool_call_id, "")
                     event_tool_trusted = event_mcp_trusted = True
+            # Devin only (H13): its permission frame names nothing but the id, so
+            # the MCP identity, the write target and the title are taken here.
+            if self._is_devin:
+                self._note_devin_tool_call(tool_call_id, update)
+                recovered_server = self._tool_call_mcp_server.get(tool_call_id, "")
+                if recovered_server:
+                    event_mcp_server = recovered_server
+                    event_tool_name = self._tool_call_tool_name.get(tool_call_id, "")
+                    event_tool_trusted = event_mcp_trusted = True
         # A harness that runs calls without a permission request (codex,
         # Antigravity's reads) names them on the event that starts the call, for
         # its PostToolUse spec hooks. The other backends are named by their
@@ -912,6 +921,8 @@ def _extract_tool_call_update(self: AcpClient, msg: JsonRpcMessage) -> AcpEvent 
         # this is what keeps them bounded by the calls still in flight.
         getattr(self, "_copilot_unmatched_titles", {}).pop(tool_use_id, None)
         getattr(self, "_copilot_ambiguous_mcp_calls", set()).discard(tool_use_id)
+    if self._is_devin and update.get("status") in ("completed", "failed"):
+        self._forget_devin_tool_call(tool_use_id)
     # A terminal status is useful even when output parsing finds no text: it
     # closes the observed round-trip without claiming a result body. A
     # non-terminal status leaves the clock running for the real completion.

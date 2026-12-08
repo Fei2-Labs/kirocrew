@@ -14,6 +14,9 @@ each harness loads a deferred tool its own way:
   ``mcp__<server>__<tool>`` (``test/fixtures/acp_frames/claude``).
 * MiMo Code searches its deferred MCP catalog with ``mcp_tool_search``
   (``acp.harness_tool_names.HARNESS_UNASKED_TOOL_IDS``).
+* Devin CLI reaches every MCP tool through its own built-ins: ``mcp_list_tools`` lists
+  a server's tools and ``mcp_call_tool`` calls one by server and name
+  (``test/fixtures/acp_frames/devin/mcp-stdio-mount-live.jsonl``).
 * Every other harness lists each mounted tool directly; Crew turns on no
   deferral there (``agent_sdk.backends_mcp.ACP_BACKENDS_TOOL_SEARCH_OVERLAY``,
   pi's ``exposure: "direct"``).
@@ -90,6 +93,18 @@ def _mimocode_block() -> str:
     )
 
 
+def _devin_block() -> str:
+    return (
+        _OPENING + "On this harness (Devin CLI) an MCP tool is not in your tool list: call "
+        "it through the `mcp_call_tool` built-in, naming its server and the tool.\n"
+        "- List a server's tools with `mcp_list_tools` (the servers with `mcp_list_servers`) "
+        "and copy the server and tool names it shows (for example server `kirocrew-work`, "
+        "tool `work_report`).\n"
+        "- If the listing has no such tool, the server is not mounted for this session; say "
+        "so instead of trying other spellings.\n" + _CLOSING
+    )
+
+
 def _direct_block() -> str:
     return (
         _OPENING + "On this harness every tool you can call is already in your tool list, "
@@ -116,6 +131,7 @@ def tool_names_block(provider_type: str | None) -> str:
         b.ACP_BACKEND_COPILOT: _direct_block,
         b.ACP_BACKEND_STRANDS: _direct_block,
         b.ACP_BACKEND_ANTIGRAVITY: _direct_block,
+        b.ACP_BACKEND_DEVIN: _devin_block,
     }
     backend = backend_of_provider_label(provider_type)
     build = builders.get(backend) if backend is not None else None

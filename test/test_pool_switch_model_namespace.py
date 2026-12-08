@@ -44,6 +44,7 @@ EXPECTED = {
     "copilot": KIRO_SPELLING,
     "mimocode": KIRO_SPELLING,
     "antigravity": KIRO_SPELLING,
+    "devin": KIRO_SPELLING,
     "some-harness-nobody-registered": KIRO_SPELLING,
 }
 

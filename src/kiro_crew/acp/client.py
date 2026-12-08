@@ -883,6 +883,7 @@ _CLIENT_OWNERS: tuple[str, ...] = (
     "kiro_crew.acp.client_elicitation",
     "kiro_crew.acp.client_antigravity",
     "kiro_crew.acp.client_copilot",
+    "kiro_crew.acp.client_devin",
     "kiro_crew.acp.client_claude_session",
     "kiro_crew.acp.client_claude_seed",
     "kiro_crew.acp.client_seed_ownership",

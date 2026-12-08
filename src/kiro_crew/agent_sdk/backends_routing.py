@@ -30,6 +30,7 @@ from kiro_crew.agent_sdk.backends import (
     ACP_BACKEND_CODEX,
     ACP_BACKEND_COPILOT,
     ACP_BACKEND_DEEPSEEK,
+    ACP_BACKEND_DEVIN,
     ACP_BACKEND_GOOSE,
     ACP_BACKEND_KAS,
     ACP_BACKEND_KIRO,
@@ -350,10 +351,16 @@ ACP_BACKENDS_CREW_FIRES_SPEC_HOOKS = frozenset(
 #: spec, and its file reads run with no permission request, so its ``preToolUse``
 #: entries get the same notice.
 #:
+#: devin is a member of this set alone too. It is handed no spec, and although every
+#: edit, read, command and MCP call asks under the config Crew seeds, its ``skill``,
+#: ``mcp_list_tools`` and ``run_subagent`` calls complete with no permission request
+#: (``test/fixtures/acp_frames/devin/turn-live-tools.jsonl``), so a gating hook would
+#: be skipped on those.
+#:
 #: kiro-cli is NOT a member and must never become one: it runs the field itself,
 #: so membership would run every spec hook twice.
 ACP_BACKENDS_CREW_FIRES_SPEC_OBSERVER_HOOKS = ACP_BACKENDS_CREW_FIRES_SPEC_HOOKS | frozenset(
-    {ACP_BACKEND_ANTIGRAVITY, ACP_BACKEND_CLAUDE, ACP_BACKEND_CODEX}
+    {ACP_BACKEND_ANTIGRAVITY, ACP_BACKEND_CLAUDE, ACP_BACKEND_CODEX, ACP_BACKEND_DEVIN}
 )
 
 #: Backends on the direct ``AcpClient`` whose session never reads the agent spec's
@@ -554,6 +561,13 @@ ACP_BACKEND_ROUTING: dict = {
     # ``session/request_permission`` (``test/fixtures/acp_frames/mimocode``).
     ACP_BACKEND_MIMOCODE: Routing.VERIFIED_SEEDED_SETTINGS,
     ACP_BACKEND_ANTIGRAVITY: Routing.SESSION_CONFIG,
+    # Devin CLI's ``mode`` session option, written ``accept-edits`` and read back, the
+    # way codex and Copilot CLI are routed. That mode alone still runs workspace edits
+    # and reads unasked, so the launch also seeds ``ask`` rules into a private Devin
+    # config (``acp.harness.devin``); measured on 3000.16.16, every edit, read,
+    # command and MCP call then sent ``session/request_permission``
+    # (``test/fixtures/acp_frames/devin/``). A call that completes unasked stops it.
+    ACP_BACKEND_DEVIN: Routing.SESSION_CONFIG,
 }
 
 
@@ -580,6 +594,11 @@ ACP_BACKEND_PERMISSION_CONFIG: dict = {
     # has and the same OS credential mask compensates for.
     ACP_BACKEND_COPILOT: ("allow_all", "off"),
     ACP_BACKEND_ANTIGRAVITY: ("mode", "default"),
+    # Devin CLI's ACP modes are ``accept-edits`` (its "Code" mode), ``smart``, ``ask``,
+    # ``plan`` and ``bypass``; a session starts in ``accept-edits`` whatever
+    # ``DEVIN_PERMISSION_MODE`` says. The write undoes a mode a restored session was
+    # left in.
+    ACP_BACKEND_DEVIN: ("mode", "accept-edits"),
 }
 
 
@@ -721,6 +740,11 @@ ACP_BACKEND_PROMPT_COMMAND_ALLOWLIST: dict = {
     # clears the operator's credential, so a command-shaped prompt from a channel
     # or subagent must not reach it.
     ACP_BACKEND_ANTIGRAVITY: frozenset({"plan", "usage"}),
+    # Devin CLI 3000.16.16 runs a leading ``/bypass``, ``/smart``, ``/plan``,
+    # ``/normal`` or ``/code`` as a mode switch, after leading spaces or a newline too
+    # (measured; ``/bypass`` moved the session to ``bypass``). Only commands that read
+    # or report pass. ``/login`` and ``/logout`` change the operator's sign-in.
+    ACP_BACKEND_DEVIN: frozenset({"context", "help", "session-stats", "stats", "workspace"}),
     ACP_BACKEND_COPILOT: frozenset(
         {
             "compact",
@@ -753,6 +777,10 @@ ACP_BACKEND_FORBIDDEN_MODES: dict = {
         {"https://agentclientprotocol.com/protocol/session-modes#autopilot"}
     ),
     ACP_BACKEND_ANTIGRAVITY: frozenset({"auto_edit", "yolo"}),
+    # ``smart`` lets a model approve actions and ``bypass`` approves every tool. Both
+    # were measured still asking under the ``ask`` rules Crew seeds; they are refused
+    # anyway, so the seed is never the only control between a call and its approval.
+    ACP_BACKEND_DEVIN: frozenset({"smart", "bypass"}),
 }
 
 

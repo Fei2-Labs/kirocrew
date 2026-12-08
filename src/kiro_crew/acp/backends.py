@@ -36,6 +36,7 @@ from kiro_crew.acp.types import (
     ACP_BACKEND_CODEX,
     ACP_BACKEND_COPILOT,
     ACP_BACKEND_DEEPSEEK,
+    ACP_BACKEND_DEVIN,
     ACP_BACKEND_GOOSE,
     ACP_BACKEND_KAS,
     ACP_BACKEND_KIRO,
@@ -666,6 +667,43 @@ _MIMOCODE = BackendDescriptor(
     },
 )
 
+_DEVIN = BackendDescriptor(
+    id=ACP_BACKEND_DEVIN,
+    label="Devin",
+    experimental=True,
+    dialect=Dialect.SPEC,
+    # The ask itself comes from the read-only launch config ``acp.harness.devin``
+    # names: under its ask rules every edit, read, search, command and MCP call
+    # sends ``session/request_permission`` (measured on 3000.16.16). The mode write
+    # and its read-back live in the routing table (``agent_sdk/backends_routing.py``,
+    # SESSION_CONFIG), as Copilot CLI's do, so this descriptor names no option.
+    routing=Routing.PERMISSION_REQUEST,
+    signin_command="devin auth login",
+    install_command="curl -fsSL https://static.devin.ai/cli/3000.16.16/setup.sh | bash",
+    # The ACP Registry lists this harness under the same id.
+    registry_id="devin",
+    credential_leaves=(".local/share/devin/credentials.toml",),
+    process_markers=("devin",),
+    permission_config_id="",
+    permission_config_value="",
+    capabilities={
+        CAP_SESSION_SHARING: Level.UNAVAILABLE,
+        # ``thought_level`` (medium/high/max) is advertised per session.
+        CAP_REASONING_EFFORT: Level.DEGRADED,
+        CAP_TOOL_SEARCH: Level.UNAVAILABLE,
+        CAP_AGENT_PROFILES: Level.DEGRADED,
+        CAP_SLASH_COMMANDS: Level.DEGRADED,
+        # A prompt answer carries ``usage`` token counts, not read for it yet.
+        CAP_TURN_USAGE: Level.UNVERIFIED,
+        CAP_BILLING: Level.UNAVAILABLE,
+        # A second process's ``session/load`` restored a conversation the first
+        # one held (``test/fixtures/acp_frames/devin/session-load-live.jsonl``).
+        CAP_NATIVE_RESUME: Level.SUPPORTED,
+        CAP_REGISTRY_MODEL_IDS: Level.UNAVAILABLE,
+        CAP_MID_TURN_STEER: Level.UNAVAILABLE,
+    },
+)
+
 _BY_ID: dict[str, BackendDescriptor] = {
     d.id: d
     for d in (
@@ -681,6 +719,7 @@ _BY_ID: dict[str, BackendDescriptor] = {
         _DEEPSEEK,
         _ANTIGRAVITY,
         _MIMOCODE,
+        _DEVIN,
     )
 }
 

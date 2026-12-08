@@ -55,6 +55,7 @@ from kiro_crew.acp_backends import (
     ACP_BACKEND_CLAUDE,
     ACP_BACKEND_COPILOT,
     ACP_BACKEND_DEEPSEEK,
+    ACP_BACKEND_DEVIN,
     ACP_BACKEND_GOOSE,
     ACP_BACKEND_KAS,
     ACP_BACKEND_KIRO,
@@ -275,7 +276,10 @@ class TestEveryKnownBackendIsClassified:
     #:
     #: ``antigravity``: Antigravity 1.4.4 has no verified manual-compaction command
     #: or status frame; declining is safer than claiming Crew can compact it.
-    UNCLASSIFIED: frozenset = frozenset({"strands", ACP_BACKEND_ANTIGRAVITY})
+    #:
+    #: ``devin``: Devin CLI 3000.16.16's ``/compact`` is not on its prompt allowlist and
+    #: no compaction status was captured, so it declines the same way.
+    UNCLASSIFIED: frozenset = frozenset({"strands", ACP_BACKEND_ANTIGRAVITY, ACP_BACKEND_DEVIN})
 
     def test_every_known_backend_is_classified_or_listed(self) -> None:
         classified = (

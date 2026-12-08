@@ -1,0 +1,281 @@
+[
+  {
+    "action": "update",
+    "events": [],
+    "frame": "session/update",
+    "session_update": "usage_update",
+    "usage": [
+      12036,
+      262000
+    ],
+    "usage_cost": null
+  },
+  {
+    "action": "update",
+    "events": [],
+    "frame": "session/update",
+    "session_update": "usage_update",
+    "usage": [
+      12036,
+      262000
+    ],
+    "usage_cost": null
+  },
+  {
+    "action": "update",
+    "events": [
+      {
+        "is_shell": true,
+        "kind": "tool_call",
+        "raw_tool_params": {
+          "command": "sleep 30",
+          "timeout": 0
+        },
+        "title": "sleep 30",
+        "tool_call_id": "exec:2#call-1",
+        "tool_input": "{\n  \"command\": \"sleep 30\",\n  \"timeout\": 0\n}",
+        "tool_kind": "execute",
+        "wire_title": "Ran sleep"
+      }
+    ],
+    "frame": "session/update",
+    "session_update": "tool_call"
+  },
+  {
+    "action": "permission",
+    "events": [
+      {
+        "is_shell": true,
+        "kind": "permission_request",
+        "mcp_identity_trusted": true,
+        "options": [
+          {
+            "id": "allow_once",
+            "label": "Allow"
+          },
+          {
+            "id": "switch_bypass",
+            "label": "Yes, switch to bypass mode"
+          },
+          {
+            "id": "reject_once",
+            "label": "Reject"
+          }
+        ],
+        "raw_params_trusted": true,
+        "raw_tool_params": {
+          "command": "sleep 30",
+          "timeout": 0
+        },
+        "request_id": "permission-1",
+        "shell_classified": true,
+        "title": "unknown",
+        "tool_call_id": "exec:2#call-1",
+        "tool_input": "{\n  \"command\": \"sleep 30\",\n  \"timeout\": 0\n}"
+      }
+    ],
+    "frame": "session/request_permission",
+    "recorded_options": {
+      "always": "switch_bypass",
+      "once": "allow_once",
+      "reject": "reject_once"
+    }
+  },
+  {
+    "action": "update",
+    "events": [],
+    "frame": "session/update",
+    "session_update": "tool_call_update"
+  },
+  {
+    "action": "update",
+    "events": [],
+    "frame": "session/update",
+    "session_update": "tool_call_update"
+  },
+  {
+    "action": "update",
+    "events": [],
+    "frame": "session/update",
+    "session_update": "tool_call_update"
+  },
+  {
+    "action": "update",
+    "events": [],
+    "frame": "session/update",
+    "session_update": "usage_update",
+    "usage": [
+      12143,
+      262000
+    ],
+    "usage_cost": null
+  },
+  {
+    "action": "update",
+    "events": [],
+    "frame": "session/update",
+    "session_update": "usage_update",
+    "usage": [
+      12143,
+      262000
+    ],
+    "usage_cost": null
+  },
+  {
+    "action": "update",
+    "events": [
+      {
+        "kind": "tool_call",
+        "raw_tool_params": {
+          "shell_id": "5a7831"
+        },
+        "title": "Read shell",
+        "tool_call_id": "get_output:3#call-2",
+        "tool_input": "{\n  \"shell_id\": \"5a7831\"\n}",
+        "tool_kind": "unknown",
+        "wire_title": "Read shell"
+      }
+    ],
+    "frame": "session/update",
+    "session_update": "tool_call"
+  },
+  {
+    "action": "update",
+    "events": [],
+    "frame": "session/update",
+    "session_update": "tool_call_update"
+  },
+  {
+    "action": "update",
+    "events": [
+      {
+        "kind": "tool_result",
+        "tool_call_id": "get_output:3#call-2",
+        "tool_final": true,
+        "tool_status": "completed"
+      }
+    ],
+    "frame": "session/update",
+    "session_update": "tool_call_update"
+  },
+  {
+    "action": "update",
+    "events": [
+      {
+        "kind": "tool_result",
+        "tool_call_id": "exec:2#call-1",
+        "tool_output": "No output yet (still running)",
+        "tool_output_bytes": 29,
+        "tool_output_digest": "9633ab8ba99820c971f85c37a4ee0bad8b67ee988f92265a35811eaa975eb731",
+        "tool_status": "in_progress"
+      }
+    ],
+    "frame": "session/update",
+    "session_update": "tool_call_update"
+  },
+  {
+    "action": "update",
+    "events": [],
+    "frame": "session/update",
+    "session_update": "usage_update",
+    "usage": [
+      12238,
+      262000
+    ],
+    "usage_cost": null
+  },
+  {
+    "action": "update",
+    "events": [],
+    "frame": "session/update",
+    "session_update": "usage_update",
+    "usage": [
+      12238,
+      262000
+    ],
+    "usage_cost": null
+  },
+  {
+    "action": "update",
+    "events": [
+      {
+        "kind": "tool_call",
+        "raw_tool_params": {
+          "shell_id": "5a7831"
+        },
+        "title": "Kill shell",
+        "tool_call_id": "kill_shell:4#call-3",
+        "tool_input": "{\n  \"shell_id\": \"5a7831\"\n}",
+        "tool_kind": "unknown",
+        "wire_title": "Kill shell"
+      }
+    ],
+    "frame": "session/update",
+    "session_update": "tool_call"
+  },
+  {
+    "action": "update",
+    "events": [],
+    "frame": "session/update",
+    "session_update": "tool_call_update"
+  },
+  {
+    "action": "update",
+    "events": [
+      {
+        "kind": "tool_result",
+        "tool_call_id": "kill_shell:4#call-3",
+        "tool_final": true,
+        "tool_status": "completed"
+      }
+    ],
+    "frame": "session/update",
+    "session_update": "tool_call_update"
+  },
+  {
+    "action": "update",
+    "events": [
+      {
+        "kind": "tool_result",
+        "tool_call_id": "exec:2#call-1",
+        "tool_final": true,
+        "tool_status": "completed"
+      }
+    ],
+    "frame": "session/update",
+    "session_update": "tool_call_update"
+  },
+  {
+    "action": "update",
+    "events": [],
+    "frame": "session/update",
+    "session_update": "usage_update",
+    "usage": [
+      12332,
+      262000
+    ],
+    "usage_cost": null
+  },
+  {
+    "action": "update",
+    "events": [],
+    "frame": "session/update",
+    "session_update": "usage_update",
+    "usage": [
+      12332,
+      262000
+    ],
+    "usage_cost": null
+  },
+  {
+    "frame": "response",
+    "id": 6,
+    "prompt_tokens": [
+      12280,
+      52,
+      12160,
+      0
+    ],
+    "stop_reason": "end_turn"
+  }
+]

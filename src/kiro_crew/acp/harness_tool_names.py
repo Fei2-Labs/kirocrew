@@ -67,6 +67,7 @@ from kiro_crew.acp_backends import (
     ACP_BACKEND_ANTIGRAVITY,
     ACP_BACKEND_CLAUDE,
     ACP_BACKEND_CODEX,
+    ACP_BACKEND_DEVIN,
     ACP_BACKEND_GOOSE,
     ACP_BACKEND_MIMOCODE,
     ACP_BACKEND_OPENCODE,
@@ -256,6 +257,24 @@ ANTIGRAVITY_TOOL_IDS_BY_KIRO_TOOL: dict[str, tuple[str, ...]] = {
     "use_subagent": ("start_subagent", "invoke_subagent"),
 }
 
+#: kiro-cli tool name -> Devin CLI's built-in tools, by the name each ``tool_call``
+#: frame stamps in ``_meta["cognition.ai/inferenceToolName"]``. The names are Devin
+#: 3000.16.16's own tool list, as a signed-in session stated it and as its captured
+#: frames named the calls (``test/fixtures/acp_frames/devin/``). ``web_search``,
+#: ``notebook_read`` and ``run_subagent`` are switched off at launch
+#: (``acp.harness.devin``); their rows still name them, because a row for a name that
+#: is never stated matches nothing.
+DEVIN_TOOL_IDS_BY_KIRO_TOOL: dict[str, tuple[str, ...]] = {
+    "execute_bash": ("exec", "write_to_process"),
+    "fs_read": ("read", "notebook_read"),
+    "fs_write": ("write", "edit", "notebook_edit"),
+    "grep": ("grep",),
+    "glob": ("find_file_by_name",),
+    "web_fetch": ("webfetch",),
+    "web_search": ("web_search",),
+    "use_subagent": ("run_subagent",),
+}
+
 #: ACP kinds Antigravity uses when its first tool frame carries no exact name.
 ANTIGRAVITY_TOOL_ID_BY_KIND: dict[str, str] = {
     "execute": "run_command",
@@ -306,6 +325,7 @@ HARNESS_TOOL_TABLES: dict[str, dict[str, tuple[str, ...]]] = {
     ACP_BACKEND_CLAUDE: CLAUDE_TOOL_IDS_BY_KIRO_TOOL,
     ACP_BACKEND_CODEX: CODEX_TOOL_IDS_BY_KIRO_TOOL,
     ACP_BACKEND_MIMOCODE: MIMOCODE_TOOL_IDS_BY_KIRO_TOOL,
+    ACP_BACKEND_DEVIN: DEVIN_TOOL_IDS_BY_KIRO_TOOL,
 }
 
 #: A harness's native tools that can complete with no permission request under its
@@ -347,6 +367,26 @@ HARNESS_UNASKED_TOOL_IDS: dict[str, frozenset[str]] = {
             *ANTIGRAVITY_TOOL_IDS_BY_KIRO_TOOL["fs_read"],
             *ANTIGRAVITY_TOOL_IDS_BY_KIRO_TOOL["grep"],
             *ANTIGRAVITY_TOOL_IDS_BY_KIRO_TOOL["glob"],
+        }
+    ),
+    # Devin 3000.16.16 under Crew's launch config, measured on a signed-in session
+    # with every call allowed: these completed with no permission request. None
+    # reads a workspace file, writes, runs a command or reaches a server's tool:
+    # ``skill`` lists or loads a skill, ``mcp_list_servers`` and ``mcp_list_tools``
+    # list the servers Crew placed and their tools, ``todo_write`` keeps the
+    # session's plan, ``get_output`` and ``kill_shell`` read and stop a command that
+    # asked before it started, and ``read_page_content`` reads only a page the
+    # user's own message attached. Every other tool asked, MCP tools and
+    # ``mcp_read_resource`` included.
+    ACP_BACKEND_DEVIN: frozenset(
+        {
+            "get_output",
+            "kill_shell",
+            "mcp_list_servers",
+            "mcp_list_tools",
+            "read_page_content",
+            "skill",
+            "todo_write",
         }
     ),
 }
@@ -562,10 +602,16 @@ def qualified_harness_tool_id(
     ``@server/tool`` split (see the module docstring). On Antigravity an MCP call is
     ``@server/tool`` from its trusted ``_meta.mcp`` pair: *mcp_tool* is the tool half,
     and the frame's title (*tool_name*, ``probe_echo_probe``) fuses the server into it.
+    On Devin an MCP call is ``@server/tool`` from the pair Crew recovered from its
+    ``mcp__<server>__<tool>`` stamp against the servers it placed.
     """
     if backend not in HARNESS_TOOL_TABLES:
         return ""
-    if backend == ACP_BACKEND_ANTIGRAVITY and mcp_server and (mcp_tool or tool_name):
+    if (
+        backend in (ACP_BACKEND_ANTIGRAVITY, ACP_BACKEND_DEVIN)
+        and mcp_server
+        and (mcp_tool or tool_name)
+    ):
         return f"{backend}{HARNESS_TOOL_ID_SEPARATOR}@{mcp_server}/{mcp_tool or tool_name}"
     if backend == ACP_BACKEND_ANTIGRAVITY and (not tool_name or tool_kind == "execute"):
         # An execute frame's title is the command line, so a one-token command
@@ -599,15 +645,16 @@ def start_event_tool_id(
     """The qualified id a ``tool_call`` event carries for its PostToolUse spec hooks.
 
     Only a harness that runs calls with no permission request names the call this
-    early: codex runs most calls that way, and Antigravity runs its file reads that
-    way, so no permission event ever names those. Every other backend is named by its
+    early: codex runs most calls that way, Antigravity runs its file reads that way,
+    and Devin its skill, listing and shell-output tools, so no permission event ever
+    names those. Every other backend is named by its
     permission request alone, and gets ``""``.
     """
     if backend == ACP_BACKEND_CODEX:
         return qualified_harness_tool_id(ACP_BACKEND_CODEX, stated_name)
-    if backend == ACP_BACKEND_ANTIGRAVITY:
+    if backend in (ACP_BACKEND_ANTIGRAVITY, ACP_BACKEND_DEVIN):
         return qualified_harness_tool_id(
-            ACP_BACKEND_ANTIGRAVITY,
+            backend,
             stated_name,
             tool_kind=tool_kind,
             mcp_server=mcp_server,
@@ -652,9 +699,13 @@ def harness_tool_match_names(tool_id: str) -> tuple[str, ...] | None:
             server, _, tool = split[1:].partition("/")
             forms += [split, f"mcp__{server}__{tool}"]
             fused.append(f"{_fused_server_spelling(backend, server)}_{tool}")
-        if backend in ENVELOPE_NAMED_TOOL_BACKENDS or backend == ACP_BACKEND_ANTIGRAVITY:
-            # The envelope (or Antigravity's trusted ``_meta.mcp`` pair) proved an MCP
-            # server's tool: only its MCP forms name it. The fused spelling is
+        if backend in ENVELOPE_NAMED_TOOL_BACKENDS or backend in (
+            ACP_BACKEND_ANTIGRAVITY,
+            ACP_BACKEND_DEVIN,
+        ):
+            # The envelope (or Antigravity's trusted ``_meta.mcp`` pair, or the pair
+            # Crew recovered for Devin) proved an MCP server's tool: only its MCP
+            # forms name it. The fused spelling is
             # opencode's, and here ``web_fetch`` fused from ``@web/fetch`` (or
             # ``view_file`` from ``@view/file``) is not the built-in its hook means.
             return tuple(dict.fromkeys(forms))
@@ -703,6 +754,8 @@ def _native_match_names(backend: str, name: str) -> tuple[str, ...]:
 #: backend -> {the harness's argument name: the name the gates read}.
 HARNESS_PARAM_ALIASES: dict[str, dict[str, str]] = {
     ACP_BACKEND_MIMOCODE: {"notebook_path": "file_path", "patch_text": "patchText"},
+    # Devin 3000.16.16's notebook tools name their target ``notebook_path`` too.
+    ACP_BACKEND_DEVIN: {"notebook_path": "file_path"},
 }
 
 

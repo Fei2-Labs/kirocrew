@@ -172,6 +172,11 @@ describe('acpBackendName / acpBackendShortName', () => {
     expect(acpBackendName({ id: 'antigravity' })).toBe('Google Antigravity')
     expect(acpBackendShortName('antigravity')).toBe('Google Antigravity')
   })
+
+  it('names the Devin harness by its product name, not its raw id', () => {
+    expect(acpBackendName({ id: 'devin' })).toBe('Devin CLI')
+    expect(acpBackendShortName('devin')).toBe('Devin CLI')
+  })
 })
 
 describe('kasInUse', () => {

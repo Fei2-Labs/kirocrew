@@ -67,6 +67,7 @@ from kiro_crew.agent_sdk.backends import (
     ACP_BACKEND_CODEX,
     ACP_BACKEND_COPILOT,
     ACP_BACKEND_DEEPSEEK,
+    ACP_BACKEND_DEVIN,
     ACP_BACKEND_LAUNCH,
     ACP_BACKEND_OPENCODE,
     ACP_BACKEND_PI,
@@ -130,6 +131,7 @@ UNENFORCED_CONTROLS = (
 #: by is not its adapter's package name.
 _LABELS: dict = {
     ACP_BACKEND_ANTIGRAVITY: "Google Antigravity",
+    ACP_BACKEND_DEVIN: "Devin",
     ACP_BACKEND_CODEX: "OpenAI Codex",
     ACP_BACKEND_PI: "Pi",
     **{backend: record.label for backend, record in sorted(ACP_BACKEND_LAUNCH.items())},

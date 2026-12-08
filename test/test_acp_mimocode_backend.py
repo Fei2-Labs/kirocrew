@@ -1385,6 +1385,15 @@ def test_the_token_leaf_is_fenced_at_home_and_under_its_override(monkeypatch, tm
     assert pairing[_TOKEN_LEAF] == "mimocode/auth.json"
 
 
+#: Harness credential leaves the aws-control standalone list does not carry yet. aws-control
+#: is pinned to its own repository (``apps/adoption-pins.json``), so its list changes there
+#: first, and this fork cannot push to that repository. Shrink-only: once the app's list
+#: carries a leaf, the test below fails until its row here is deleted. Tracked in #139.
+_STANDALONE_FENCE_GAPS: dict[str, str] = {
+    ".local/share/devin/credentials.toml": "Devin CLI, a fork-only harness",
+}
+
+
 def test_every_harness_owned_credential_leaf_is_fenced_standalone() -> None:
     """Without ``kiro_crew.security`` the aws-control local list is the floor; a
     ``host_auth`` credential absent there is bundled standalone."""
@@ -1394,7 +1403,16 @@ def test_every_harness_owned_credential_leaf_is_fenced_standalone() -> None:
         for leaf in decl.adapter_own_leaves
         if not aws_control_sensitive._looks_sensitive_standalone(f"/srv/crew/{leaf}")
     ]
-    assert not missing, f"harness credential leaves the standalone fence lets through: {missing}"
+    assert sorted(missing) == sorted(
+        _STANDALONE_FENCE_GAPS
+    ), f"harness credential leaves the standalone fence lets through: {missing}"
+
+
+@pytest.mark.parametrize("leaf", sorted(_STANDALONE_FENCE_GAPS))
+def test_a_leaf_the_standalone_list_lacks_is_fenced_by_the_shared_validator(leaf) -> None:
+    """The gap is the standalone fallback's alone: the shared validator, which the
+    packager runs whenever it imports, refuses the leaf."""
+    assert security.is_sensitive_path(os.path.join(os.path.expanduser("~"), leaf)) is True
 
 
 def test_the_tool_gate_enforces_the_backend() -> None:

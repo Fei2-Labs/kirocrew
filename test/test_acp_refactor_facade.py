@@ -1884,7 +1884,6 @@ _SHARED_BINDINGS_PATCHED: frozenset[tuple[str, str]] = frozenset(
         ("kiro_crew.acp.client", "AcpClient"),
         ("kiro_crew.acp.client", "logger"),
         ("kiro_crew.acp.client", "redact_exfiltration_urls"),
-        ("kiro_crew.acp.client", "is_sensitive_path"),
         ("kiro_crew.acp.client", "scrub_agent_subprocess_env"),
         ("kiro_crew.acp.client", "wrap_argv"),
         ("kiro_crew.acp.client", "wrap_argv_async"),

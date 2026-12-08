@@ -676,11 +676,31 @@ async def _refuse_identity_drift(self: AcpClient, event: AcpEvent) -> bool:
 
     Copilot CLI publishes no identity channel; its MCP identity is recovered from the
     ``tool_call`` title (``_recover_copilot_mcp_identity``), and a title two placed
-    servers could both have produced is refused here, before any gate reads it.
+    servers could both have produced is refused here, before any gate reads it. Devin
+    stamps an MCP call ``mcp__<server>__<tool>`` (``_note_devin_tool_call``); a stamp
+    no placed server or more than one could have produced is refused here too.
 
     Returns True when the request was refused (rejected on the wire and audited),
     False when it was left to the caller. A False means "not refused BY THIS".
     """
+    if (
+        self._is_devin
+        and event.tool_call_id
+        and getattr(self, "_tool_call_mcp_ambiguous", {}).get(event.tool_call_id)
+    ):
+        logger.warning(
+            "session MCP: refusing a Devin tool approval whose MCP stamp names no server "
+            "Crew placed on this session, or more than one, so its governance cannot be "
+            "applied [session=%s]",
+            self._session_id,
+        )
+        self._audit_spec_restriction(
+            tool_name="mcp__unresolved__unknown",
+            outcome="denied",
+            reason=REFUSAL_FOREIGN_SERVER,
+        )
+        await self.reject_tool(event.request_id)
+        return True
     ambiguous: set[str] = getattr(self, "_copilot_ambiguous_mcp_calls", set())
     if self._is_copilot and (
         COPILOT_IDENTITY_OVERFLOW in ambiguous
@@ -1516,6 +1536,8 @@ def _build_permission_event(self: AcpClient, msg: JsonRpcMessage) -> AcpEvent | 
     if self._is_copilot:
         self._confirm_copilot_mcp_identity(msg)
         restore = self._seed_copilot_edit_targets(msg)
+    elif self._is_devin:
+        msg = self._seed_devin_permission_frame(msg)
     # Compat-shaped like the caches below: an instance built without ``__init__``
     # has no nonce, and no nonce means no dialog is ever read as a gate envelope.
     _gate_nonce = getattr(self, "_pi_gate_nonce", "")

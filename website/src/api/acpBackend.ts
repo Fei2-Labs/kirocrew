@@ -126,6 +126,7 @@ export function acpBackendName(backend: { id: string; policy_id?: string }): str
     case 'codex': return i18nT('pages.developer.agentBackendTab.codex')
     case 'copilot': return i18nT('pages.developer.agentBackendTab.copilot')
     case 'deepseek': return i18nT('pages.developer.agentBackendTab.deepseek')
+    case 'devin': return i18nT('pages.developer.agentBackendTab.devin')
     case 'goose': return i18nT('pages.developer.agentBackendTab.goose')
     case 'mimocode': return i18nT('pages.developer.agentBackendTab.mimocode')
     case 'opencode': return i18nT('pages.developer.agentBackendTab.opencode')

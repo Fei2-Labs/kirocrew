@@ -1026,6 +1026,7 @@ _ADAPTER_MCP_SEAMS = {
     "MimoCodeLaunch": "mimocode",
     "CopilotLaunch": "copilot",
     "AntigravityLaunch": "antigravity",
+    "DevinLaunch": "devin",
     "PiLaunch": "pi",
 }
 

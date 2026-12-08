@@ -1,0 +1,419 @@
+[
+  {
+    "action": "update",
+    "events": [],
+    "frame": "session/update",
+    "session_update": "usage_update",
+    "usage": [
+      10887,
+      262000
+    ],
+    "usage_cost": null
+  },
+  {
+    "action": "update",
+    "events": [],
+    "frame": "session/update",
+    "session_update": "usage_update",
+    "usage": [
+      10887,
+      262000
+    ],
+    "usage_cost": null
+  },
+  {
+    "action": "update",
+    "events": [
+      {
+        "kind": "tool_call",
+        "raw_tool_params": {
+          "file_path": "/work/devin-probe/README.md"
+        },
+        "title": "Read file",
+        "tool_call_id": "read:2#call-3",
+        "tool_input": "{\n  \"file_path\": \"/work/devin-probe/README.md\"\n}",
+        "tool_kind": "read",
+        "wire_title": "Read file"
+      }
+    ],
+    "frame": "session/update",
+    "session_update": "tool_call"
+  },
+  {
+    "action": "permission",
+    "events": [
+      {
+        "kind": "permission_request",
+        "mcp_identity_trusted": true,
+        "options": [
+          {
+            "id": "allow_once",
+            "label": "Allow"
+          },
+          {
+            "id": "switch_bypass",
+            "label": "Yes, switch to bypass mode"
+          },
+          {
+            "id": "reject_once",
+            "label": "Reject"
+          }
+        ],
+        "raw_params_trusted": true,
+        "raw_tool_params": {
+          "file_path": "/work/devin-probe/README.md"
+        },
+        "request_id": "permission-3",
+        "shell_classified": true,
+        "title": "unknown",
+        "tool_call_id": "read:2#call-3",
+        "tool_input": "{\n  \"file_path\": \"/work/devin-probe/README.md\"\n}"
+      }
+    ],
+    "frame": "session/request_permission",
+    "recorded_options": {
+      "always": "switch_bypass",
+      "once": "allow_once",
+      "reject": "reject_once"
+    }
+  },
+  {
+    "action": "update",
+    "events": [],
+    "frame": "session/update",
+    "session_update": "tool_call_update"
+  },
+  {
+    "action": "update",
+    "events": [],
+    "frame": "session/update",
+    "session_update": "tool_call_update"
+  },
+  {
+    "action": "update",
+    "events": [
+      {
+        "kind": "tool_result",
+        "tool_call_id": "read:2#call-3",
+        "tool_final": true,
+        "tool_output": "1 lines",
+        "tool_output_bytes": 7,
+        "tool_output_digest": "a875fe18e1cb02a5698630a3e81567bc1ed983a66226a531a6d3a8bfc4ccfe2e",
+        "tool_status": "completed"
+      }
+    ],
+    "frame": "session/update",
+    "session_update": "tool_call_update"
+  },
+  {
+    "action": "update",
+    "events": [],
+    "frame": "session/update",
+    "session_update": "usage_update",
+    "usage": [
+      11089,
+      262000
+    ],
+    "usage_cost": null
+  },
+  {
+    "action": "update",
+    "events": [],
+    "frame": "session/update",
+    "session_update": "usage_update",
+    "usage": [
+      11089,
+      262000
+    ],
+    "usage_cost": null
+  },
+  {
+    "action": "update",
+    "events": [
+      {
+        "diff_old_text": "Synthetic probe workspace.\n",
+        "diff_path": "/work/devin-probe/README.md",
+        "kind": "tool_call",
+        "raw_tool_params": {
+          "file_path": "/work/devin-probe/README.md",
+          "new_string": "Replaced",
+          "old_string": "Synthetic"
+        },
+        "title": "Edit file",
+        "tool_call_id": "edit:3#call-4",
+        "tool_input": "--- /work/devin-probe/README.md\n+++ /work/devin-probe/README.md\n@@ -1 +1 @@\n-Synthetic probe workspace.\n+Replaced probe workspace.",
+        "tool_kind": "edit",
+        "wire_title": "Edit file"
+      }
+    ],
+    "frame": "session/update",
+    "session_update": "tool_call"
+  },
+  {
+    "action": "permission",
+    "events": [
+      {
+        "kind": "permission_request",
+        "mcp_identity_trusted": true,
+        "options": [
+          {
+            "id": "allow_once",
+            "label": "Allow"
+          },
+          {
+            "id": "switch_bypass",
+            "label": "Yes, switch to bypass mode"
+          },
+          {
+            "id": "reject_once",
+            "label": "Reject"
+          }
+        ],
+        "raw_params_trusted": true,
+        "raw_tool_params": {
+          "file_path": "/work/devin-probe/README.md",
+          "new_string": "Replaced",
+          "old_string": "Synthetic"
+        },
+        "request_id": "permission-4",
+        "shell_classified": true,
+        "title": "unknown",
+        "tool_call_id": "edit:3#call-4",
+        "tool_input": "--- /work/devin-probe/README.md\n+++ /work/devin-probe/README.md\n@@ -1 +1 @@\n-Synthetic probe workspace.\n+Replaced probe workspace."
+      }
+    ],
+    "frame": "session/request_permission",
+    "recorded_options": {
+      "always": "switch_bypass",
+      "once": "allow_once",
+      "reject": "reject_once"
+    }
+  },
+  {
+    "action": "update",
+    "events": [],
+    "frame": "session/update",
+    "session_update": "tool_call_update"
+  },
+  {
+    "action": "update",
+    "events": [],
+    "frame": "session/update",
+    "session_update": "tool_call_update"
+  },
+  {
+    "action": "update",
+    "events": [
+      {
+        "kind": "tool_result",
+        "tool_call_id": "edit:3#call-4",
+        "tool_final": true,
+        "tool_status": "completed"
+      }
+    ],
+    "frame": "session/update",
+    "session_update": "tool_call_update"
+  },
+  {
+    "action": "update",
+    "events": [
+      {
+        "kind": "text_chunk",
+        "text": "Done."
+      }
+    ],
+    "frame": "session/update",
+    "session_update": "agent_message_chunk",
+    "text_chunk": {
+      "text": "Done.",
+      "thinking": false
+    }
+  },
+  {
+    "action": "update",
+    "events": [],
+    "frame": "session/update",
+    "session_update": "usage_update",
+    "usage": [
+      11188,
+      262000
+    ],
+    "usage_cost": null
+  },
+  {
+    "action": "update",
+    "events": [],
+    "frame": "session/update",
+    "session_update": "usage_update",
+    "usage": [
+      11188,
+      262000
+    ],
+    "usage_cost": null
+  },
+  {
+    "frame": "response",
+    "id": 6,
+    "prompt_tokens": [
+      11169,
+      19,
+      11008,
+      0
+    ],
+    "stop_reason": "end_turn"
+  },
+  {
+    "action": "update",
+    "events": [],
+    "frame": "session/update",
+    "session_update": "usage_update",
+    "usage": [
+      11312,
+      262000
+    ],
+    "usage_cost": null
+  },
+  {
+    "action": "update",
+    "events": [],
+    "frame": "session/update",
+    "session_update": "usage_update",
+    "usage": [
+      11312,
+      262000
+    ],
+    "usage_cost": null
+  },
+  {
+    "action": "update",
+    "events": [
+      {
+        "kind": "tool_call",
+        "raw_tool_params": {
+          "file_path": "/work/devin-probe/README.md"
+        },
+        "title": "Read file",
+        "tool_call_id": "read:4#call-5",
+        "tool_input": "{\n  \"file_path\": \"/work/devin-probe/README.md\"\n}",
+        "tool_kind": "read",
+        "wire_title": "Read file"
+      }
+    ],
+    "frame": "session/update",
+    "session_update": "tool_call"
+  },
+  {
+    "action": "permission",
+    "events": [
+      {
+        "kind": "permission_request",
+        "mcp_identity_trusted": true,
+        "options": [
+          {
+            "id": "allow_once",
+            "label": "Allow"
+          },
+          {
+            "id": "switch_bypass",
+            "label": "Yes, switch to bypass mode"
+          },
+          {
+            "id": "reject_once",
+            "label": "Reject"
+          }
+        ],
+        "raw_params_trusted": true,
+        "raw_tool_params": {
+          "file_path": "/work/devin-probe/README.md"
+        },
+        "request_id": "permission-5",
+        "shell_classified": true,
+        "title": "unknown",
+        "tool_call_id": "read:4#call-5",
+        "tool_input": "{\n  \"file_path\": \"/work/devin-probe/README.md\"\n}"
+      }
+    ],
+    "frame": "session/request_permission",
+    "recorded_options": {
+      "always": "switch_bypass",
+      "once": "allow_once",
+      "reject": "reject_once"
+    }
+  },
+  {
+    "action": "update",
+    "events": [],
+    "frame": "session/update",
+    "session_update": "tool_call_update"
+  },
+  {
+    "action": "update",
+    "events": [],
+    "frame": "session/update",
+    "session_update": "tool_call_update"
+  },
+  {
+    "action": "update",
+    "events": [
+      {
+        "kind": "tool_result",
+        "tool_call_id": "read:4#call-5",
+        "tool_final": true,
+        "tool_output": "1 lines",
+        "tool_output_bytes": 7,
+        "tool_output_digest": "a875fe18e1cb02a5698630a3e81567bc1ed983a66226a531a6d3a8bfc4ccfe2e",
+        "tool_status": "completed"
+      }
+    ],
+    "frame": "session/update",
+    "session_update": "tool_call_update"
+  },
+  {
+    "action": "update",
+    "events": [
+      {
+        "kind": "text_chunk",
+        "text": "Replaced"
+      }
+    ],
+    "frame": "session/update",
+    "session_update": "agent_message_chunk",
+    "text_chunk": {
+      "text": "Replaced",
+      "thinking": false
+    }
+  },
+  {
+    "action": "update",
+    "events": [],
+    "frame": "session/update",
+    "session_update": "usage_update",
+    "usage": [
+      11417,
+      262000
+    ],
+    "usage_cost": null
+  },
+  {
+    "action": "update",
+    "events": [],
+    "frame": "session/update",
+    "session_update": "usage_update",
+    "usage": [
+      11417,
+      262000
+    ],
+    "usage_cost": null
+  },
+  {
+    "frame": "response",
+    "id": 7,
+    "prompt_tokens": [
+      11391,
+      26,
+      11264,
+      0
+    ],
+    "stop_reason": "end_turn"
+  }
+]

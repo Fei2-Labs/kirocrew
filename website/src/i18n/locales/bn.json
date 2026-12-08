@@ -14994,6 +14994,7 @@
         "codex": "OpenAI Codex",
         "copilot": "GitHub Copilot CLI",
         "deepseek": "DeepSeek Harness",
+        "devin": "Devin CLI",
         "goose": "goose",
         "mimocode": "MiMo Code",
         "opencode": "OpenCode",

@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any, Callable, ClassVar
 from kiro_crew.acp import batch_guard
 from kiro_crew.acp import client_antigravity as _client_antigravity
 from kiro_crew.acp import client_copilot as _client_copilot
+from kiro_crew.acp import client_devin as _client_devin
 from kiro_crew.acp import client_elicitation as _client_elicitation
 from kiro_crew.acp import client_lifecycle as _client_lifecycle
 from kiro_crew.acp import client_mcp_array as _client_mcp_array
@@ -58,6 +59,7 @@ from kiro_crew.acp.types import (
     ACP_BACKEND_ANTIGRAVITY,
     ACP_BACKEND_COPILOT,
     ACP_BACKEND_DEEPSEEK,
+    ACP_BACKEND_DEVIN,
     ACP_BACKEND_GOOSE,
     ACP_BACKEND_MIMOCODE,
     ACP_BACKEND_OPENCODE,
@@ -665,6 +667,8 @@ class AcpClient:
         self._copilot_ambiguous_mcp_calls: set[str] = set()
         # Copilot CLI kind-``other`` tool_call titles no placed server name matched.
         self._copilot_unmatched_titles: dict[str, str] = {}
+        # Devin tool_call titles by toolCallId, for its title-less permission frames.
+        self._devin_call_titles: dict[str, str] = {}
         # Map JSON-RPC request id → {"once": optionId, "always": optionId} so
         # the host can echo back the exact optionIds the agent advertised.
         # kiro-cli uses "allow_once"/"allow_always"; claude-agent-acp uses
@@ -900,6 +904,7 @@ class AcpClient:
     _mimocode_session_mcp_servers = _client_mcp_array._mimocode_session_mcp_servers
     _copilot_session_mcp_servers = _client_mcp_array._copilot_session_mcp_servers
     _antigravity_session_mcp_servers = _client_mcp_array._antigravity_session_mcp_servers
+    _devin_session_mcp_servers = _client_mcp_array._devin_session_mcp_servers
     _pi_session_mcp_servers = _client_mcp_array._pi_session_mcp_servers
     _republish_pi_mcp_handoff = _client_mcp_array._republish_pi_mcp_handoff
     _claim_stubs_before_session = _client_mcp_array._claim_stubs_before_session
@@ -953,13 +958,16 @@ class AcpClient:
         Copilot CLI judges too: it publishes no identity channel, so its MCP identity is
         recovered from the ``tool_call`` frame, which only the full extractor reads, and
         a call whose identity cannot be established is refused on every answering site,
-        the auto-approve one included.
+        the auto-approve one included. Devin judges for the same reason: its permission
+        frame names only the call's id, and its MCP identity is recovered from the
+        ``tool_call`` frame's stamp.
         """
         return (
             bool(self._spec_denied_tools)
             or self._enforces_zero_tool_ban
             or self.backend in ACP_BACKENDS_META_IDENTITY
             or self._is_copilot
+            or self._is_devin
         )
 
     @property
@@ -969,6 +977,10 @@ class AcpClient:
     @property
     def _is_copilot(self) -> bool:
         return self.backend == ACP_BACKEND_COPILOT
+
+    @property
+    def _is_devin(self) -> bool:
+        return self.backend == ACP_BACKEND_DEVIN
 
     @property
     def _is_mimocode(self) -> bool:
@@ -1441,6 +1453,10 @@ class AcpClient:
     _tripwire_spec_disabled_tool = _client_permissions._tripwire_spec_disabled_tool
     _note_pi_adapter_version = _client_permissions._note_pi_adapter_version
     _refuse_unverified_copilot_version = _client_copilot._refuse_unverified_copilot_version
+    _refuse_unverified_devin_version = _client_devin._refuse_unverified_devin_version
+    _note_devin_tool_call = _client_devin._note_devin_tool_call
+    _seed_devin_permission_frame = _client_devin._seed_devin_permission_frame
+    _forget_devin_tool_call = _client_devin._forget_devin_tool_call
     _refuse_unverified_antigravity_version = (
         _client_antigravity._refuse_unverified_antigravity_version
     )

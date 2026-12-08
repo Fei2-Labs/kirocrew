@@ -24,6 +24,7 @@ from kiro_crew.agent_sdk.backends import (
     ACP_BACKEND_CODEX,
     ACP_BACKEND_COPILOT,
     ACP_BACKEND_DEEPSEEK,
+    ACP_BACKEND_DEVIN,
     ACP_BACKEND_GOOSE,
     ACP_BACKEND_KAS,
     ACP_BACKEND_KIRO,
@@ -219,6 +220,14 @@ STRANDS_PYTHON_CRT_REQUIREMENT = "botocore[crt]"
 #: The CLI's own ``engines.node`` floor.
 STRANDS_NODE_FLOOR = (22, 12, 0)
 
+#: The Devin CLI release Crew's Devin routing was measured on: its ACP mode list,
+#: its ``config.json`` ``ask`` rules making every tool ask, and its prompt commands
+#: that switch modes. The install hint pins this release's own setup script, so a new
+#: install lands on it; a session on another release is named at the handshake
+#: (``acp.harness.devin``). Re-measure with ``scripts/probe_devin_acp.py`` and a
+#: signed-in capture before raising it.
+DEVIN_VERIFIED_VERSION = "3000.16.16"
+
 #: Harness id -> the fixed facts of LAUNCHING it, for the harnesses whose own binary
 #: serves ACP.
 #:
@@ -332,6 +341,23 @@ ACP_BACKEND_LAUNCH: Mapping[str, SelfServedLaunch] = {
         install_command="npm i -g @mimo-ai/cli@0.1",
         protocol_version=1,
         missing_hint="No adapter package is needed: this harness serves ACP itself.",
+    ),
+    # ``--process-model in-process`` runs the agent inside this child, so every Crew
+    # session has its own process and no shared background daemon outlives it.
+    ACP_BACKEND_DEVIN: SelfServedLaunch(
+        label="Devin",
+        binary="devin",
+        acp_args=("acp", "--process-model", "in-process"),
+        bin_env_var="DEVIN_BIN",
+        # The release's own versioned setup script: the unversioned one installs the
+        # newest release, which Crew has not measured.
+        install_command=(
+            f"curl -fsSL https://static.devin.ai/cli/{DEVIN_VERIFIED_VERSION}/setup.sh | bash"
+        ),
+        protocol_version=1,
+        missing_hint="No adapter package is needed: this harness serves ACP itself.",
+        # The folder Devin's own installer links the binary into.
+        install_dirs=("{home}/.local/bin",),
     ),
 }
 

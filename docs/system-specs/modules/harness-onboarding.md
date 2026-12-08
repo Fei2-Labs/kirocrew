@@ -450,7 +450,7 @@ to be fencing your credential before Stage 7 lets an operator choose you.
 | `credential_leaves` | The home-relative leaves you STORE, spliced onto the read-gate floor so an agent's file tools can read none of them. Empty when your entitlement is the host store: those locations are the host's, declared in `identity_stores.py`, and re-declaring them would hand a driver a say over the host's own store. |
 | `home_override_env_vars` | The variables that relocate your credential `$HOME`. Every declared leaf is re-anchored under each of them, which is what keeps a relocated token fenced. |
 | `override_relative_leaves` | Optional. Where each leaf lands under an override, when the override replaces a PREFIX rather than the leaf's parent (OpenCode's `XDG_DATA_HOME` replaces `.local/share`, so its token keeps two segments under the override). Same length as `credential_leaves`, each entry a trailing slice of its own leaf. |
-| `adapter_own_leaves` | The leaf your own child must still read. A SUBSET of `credential_leaves`, and enforced as one: a driver may only ask the mask to spare a leaf its own declaration put on the floor, and `__post_init__` raises otherwise. Know what you are declaring: the spared leaf is readable by the harness's shell too (same process tree, and the shell gate matches no paths by design), so this is the operator's token for that vendor exposed to the model — the posture seven enforced harnesses ship today (codex, OpenCode, goose, Pi, Copilot CLI, MiMo Code, Antigravity). **Check first whether you can avoid it.** Declare `()` and `entitlement_source = host_vault` when the harness resolves a credential from its inherited environment and scrubs that class of variable from its own children: Crew then feeds the key from its vault and your credential files stay masked for the whole tree, which is strictly tighter than a carve-out. The DeepSeek Harness is the worked example. Also declare `()` if the harness can authenticate without the file at all (a keyless local model; Linux presents a masked file as empty) and say so in `sign_in_remedy`. |
+| `adapter_own_leaves` | The leaf your own child must still read. A SUBSET of `credential_leaves`, and enforced as one: a driver may only ask the mask to spare a leaf its own declaration put on the floor, and `__post_init__` raises otherwise. Know what you are declaring: the spared leaf is readable by the harness's shell too (same process tree, and the shell gate matches no paths by design), so this is the operator's token for that vendor exposed to the model — the posture eight enforced harnesses ship today (codex, OpenCode, goose, Pi, Copilot CLI, MiMo Code, Antigravity, Devin CLI). **Check first whether you can avoid it.** Declare `()` and `entitlement_source = host_vault` when the harness resolves a credential from its inherited environment and scrubs that class of variable from its own children: Crew then feeds the key from its vault and your credential files stay masked for the whole tree, which is strictly tighter than a carve-out. The DeepSeek Harness is the worked example. Also declare `()` if the harness can authenticate without the file at all (a keyless local model; Linux presents a masked file as empty) and say so in `sign_in_remedy`. |
 | `sign_in_remedy` | A finished sentence, server-owned and rendered verbatim wherever it appears. Untranslated on purpose — a translated per-harness string is a per-harness edit to thirteen locale files by construction, and the harness nobody remembers to add is exactly the one that needs the sentence. Consumers read it through `host_auth.sign_in_remedy(backend)`, which, for a harness on the host identity store, swaps the bare `kiro-cli login` for the absolute-path command when the spawn runs a copy the shell does not find (the desktop app's bundled one). |
 | `signed_out_message` | The sentence shown where the host has EVIDENCE the harness is signed out (an auth-required raise, the host-store doctor row), so unlike `sign_in_remedy` it may assert the state. Required and non-blank. |
 | `signed_out_signature` | Optional. A phrase copied from a live capture of the harness's own error text that means it cannot reach a model until signed in or configured. Matched case-insensitively in a JSON-RPC error's `data` and `message`; a match shows `signed_out_message` and skips the startup retry. A blank phrase is refused, since it would match every error. |
@@ -1223,3 +1223,73 @@ asking (that session refused it). Crew refuses both as shell calls whose command
 cannot be verified (`antigravity_call_is_unverifiable`). Enterprise policies that may auto-proceed some terminal tools were visible in the
 runtime's source strings but were not driven against an enterprise account, so the
 contribution must not describe them as accepted.
+
+## Worked example: Devin CLI
+
+The run to read for a harness whose ACP modes all auto-approve something, so that
+no mode write alone makes it ask, and whose permission frame names the call by
+`toolCallId` alone. It is in `ACP_BACKENDS_KNOWN` and it IS selectable. Every
+measurement below is on Devin CLI 3000.16.16 (Ubuntu 24.04, x86-64); the signed-in
+captures are in `test/fixtures/acp_frames/devin/`, and the signed-out ones come from
+`python3 -I scripts/probe_devin_acp.py "$(command -v devin)"`, which runs the binary
+in a throwaway home with socket creation blocked.
+
+| Stage | State |
+|---|---|
+| 1 vocabulary | Done — `ACP_BACKEND_DEVIN`, `PROVIDER_LABEL_DEVIN`, policy name mapped, and its own `devin` model namespace. |
+| 2 capability sets | Every set has an explicit decision. Member of `ACP_BACKENDS_SESSION_MCP_ARRAY`, `ACP_BACKENDS_PRUNE_UNSTARTABLE_MCP`, `ACP_BACKENDS_HARNESS_OWNED_SESSIONS`, `ACP_BACKENDS_ACP_CLIENT_SPAWNABLE`, `ACP_BACKENDS_ADVERTISED_MODEL_SELECTION`, `ACP_BACKENDS_MODEL_VIA_CONFIG_OPTION`, `ACP_BACKENDS_EFFORT_VIA_CONFIG_OPTION` (`thought_level`), `ACP_BACKENDS_EFFORT_FROM_ADVERTISED_OPTION`, `ACP_BACKENDS_CREW_FIRES_SPEC_OBSERVER_HOOKS`, `ACP_BACKENDS_UNASKED_NATIVE_TOOLS`, `ACP_BACKENDS_LOCAL_CLEAR` and `ACP_BACKENDS_INDEPENDENT_SETUP`, with an `ACP_BACKEND_PROMPT_HANDLER_COMMANDS` row of `/context` and `/help`. Out of `ACP_BACKENDS_CREW_FIRES_SPEC_HOOKS` and `ACP_BACKENDS_HONOR_ZERO_TOOL_BAN`: its listing and shell-output tools complete without a permission request. Out of `ACP_BACKENDS_LOAD_WITHOUT_MODES` (its load answer carries `modes`), `ACP_BACKENDS_CONFIG_MODEL_SELECT_IS_CANONICAL` (it sends no `models` block), `ACP_BACKENDS_REPORT_USAGE` (each prompt result carries token `usage`, not read yet), `ACP_BACKENDS_META_IDENTITY`, session sharing and the shared runtime, steer (it advertises `cognition.ai/midTurnPrompts`, unmeasured), compaction, Side Chat read-only execution, member capability loading and the four launch-and-reload sets. |
+| native Windows | Refused, as for every enforced harness the Windows harness mask does not list (`tool_gate.WINDOWS_MASK_STATE_FOLDERS`). |
+| 3 spawn path | Done — `devin --config <file> acp --process-model in-process` off the self-served ladder (`acp/harness/devin.py`). `in-process` keeps the agent inside the child Crew started; the default `daemon` model hands it to a background process no Crew sandbox wraps. |
+| 4 handshake | Done — integer `1`; `agentInfo` `affogato` `3000.16.16`. The client refuses any other reported release (`acp/client_devin.py`). |
+| 5 auth declaration | Done — `own_credential_file`, `~/.local/share/devin/credentials.toml` (`XDG_DATA_HOME` re-anchored; the `%APPDATA%` spelling on Windows), adapter-owned because Devin refreshes its token there. `WINDSURF_API_KEY`, which also authenticates it, is removed from the child. A signed-out session opens and answers the first prompt -32000 `Please log in to use Devin`, which is its `signed_out_signature`. |
+| 6 install probe | Done — the self-served ladder (`DEVIN_BIN`, mise, the augmented PATH with `~/.local/bin`); the install command is the versioned `setup.sh` of the verified release. |
+| 7 selectability | **Selectable**, on `Routing.SESSION_CONFIG`. Crew writes `mode=accept-edits`, reads it back, and stops a live session reporting `smart` or `bypass`; the asking itself comes from the launch config below. |
+| 8 live spill | Done. Signed-in captures of shell, write, edit, read, a refused shell call, a stdio MCP round trip, the unasked listing and shell-output tools, and `session/load` in a second process; an end-to-end run through `AcpClient` under the real Linux sandbox. |
+| verified range | Devin CLI **3000.16.16** exactly, refused on any other release: the tool list, the project files Devin reads and the variables it honours are lists that a release can grow. |
+
+Three things this run produced that the checklist did not ask for.
+
+**The first is that the permission state lives in a file, not in a mode.** Every ACP
+mode Devin offers auto-approves something, and `session/new` starts in `accept-edits`
+whatever its config says. What makes it ask is a rule: `permissions.ask` rules for
+`edit`, `exec`, `read`, `grep`, `glob`, `mcp__*`, `Write(**)` and `Exec(**)` raised
+`session/request_permission` for every edit, read, search, command and MCP call, in
+every mode including `bypass`, and a project `allow` of the same breadth did not
+lift them. The rules travel in a file named with the global `--config` option, which
+REPLACES the user config file: measured, a hook, an import switch, an `allow` rule
+and `permission_mode` in `~/.config/devin/config.json` all had no effect under it.
+Two things the replacement does not cover were measured too: `mcp_config.json` in the
+same directory still starts its servers, and installed plugins still load. Both are
+the operator's own, like the ambient user config of other harnesses; a call to a
+server Crew did not place is refused. The file holds no credential, but no agent may
+rewrite the rules that govern it, so it lives in the masked `auth-store-staging`
+directory, content-addressed, and is handed back read-only to the Devin child alone.
+The same file switches off what completed unasked and reaches beyond the session or
+reads a file: `web_search`, `notebook_read`, `add_workspace_directory` and Devin's
+subagents. What still completes unasked (skill and MCP listing, plan, shell output)
+is the `HARNESS_UNASKED_TOOL_IDS` row the completed-unasked tripwire allows.
+
+**The second is a permission frame that names nothing but the call.** Devin's
+`session/request_permission` carries `toolCallId` and its own `_meta`, no `kind`,
+`title` or `rawInput`. Everything a gate judges comes from the `tool_call` frame
+before it, which Devin stamps with the tool's own name
+(`cognition.ai/inferenceToolName`) and, on an MCP call, with `mcp__<server>__<tool>`
+(`cognition.ai/toolName`). The client records that stamp against the servers it
+placed, refuses a stamp no single placed server produced, routes a file write onto
+the write plane by its diff block or target, and seeds the frame's title for the
+person approving. The approval options include `switch_bypass` of kind
+`allow_always`, which would move the whole session to `bypass`; the armed tripwire
+makes every answer once-only, so it is never chosen, and a scope request that offers
+no `allow_once` is refused.
+
+**The third is configuration the repository brings, again, plus slash commands.**
+A project's `.devin/hooks.v1.json` ran its `SessionStart` command with every import
+off, and Devin reads `.devin/hooks.json`, `.devin/mcp_config.json`,
+`.devin/mcp_config.local.json`, `.devin/config.json`, `.devin/config.local.json` and
+`.cognition/config.json` from the work dir up to its git root. A session is refused
+where one of the first four exists, or where a settings file carries anything but
+`ask` and `deny` rules (`devin_repo_config_issue`), fail closed on a file Crew cannot
+read. A leading `/bypass`, `/smart`, `/plan`, `/normal` or `/code`, after spaces or a
+newline too, switched the mode, so a prompt may start only with `/context`, `/help`,
+`/session-stats`, `/stats` or `/workspace`, each answered by Devin itself with no
+model call.

@@ -1778,6 +1778,10 @@ def test_a_missing_self_served_binary_names_its_install_command(
     monkeypatch.delenv(launch.bin_env_var, raising=False)
     monkeypatch.setattr(acp_client, "_mise_which", lambda _name: None)
     monkeypatch.setattr(acp_client, "augmented_path", lambda _path: str(empty))
+    # A row's ``install_dirs`` are searched under the home too (Devin's ``~/.local/bin``),
+    # so the host's own install must not be found there.
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))
     # A host whose sandbox floor passes: a harness that applies the floor before the
     # binary lookup would otherwise refuse with the floor sentence where no backend exists.
     monkeypatch.setattr(launch_mod, "_sandbox_preflight", lambda backend, mode: ())
