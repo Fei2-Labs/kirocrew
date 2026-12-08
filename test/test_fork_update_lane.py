@@ -240,6 +240,56 @@ class TestWheelAssetIntegrity:
         assert resp.status == 502
         assert json.loads(resp.text)["code"] == "fork_release_wheel_digest_missing"
 
+    @pytest.mark.asyncio
+    async def test_apply_never_installs_a_wheel_whose_digest_mismatches(
+        self, monkeypatch, tmp_path
+    ):
+        monkeypatch.setattr(updates_fork.tempfile, "mkdtemp", lambda **k: str(tmp_path))
+        monkeypatch.setattr(updates, "require_owner_dashboard_request", lambda *a, **k: _none())
+        monkeypatch.setattr(updates_fork, "_wheel_lane_refusal", lambda: _none())
+        monkeypatch.setattr(updates_fork, "_fetch_latest_release", lambda: _release())
+        monkeypatch.setattr(
+            updates_fork, "_release_is_newer", lambda tag: (True, "0.14.0", "abc123")
+        )
+        monkeypatch.setattr(
+            updates_fork,
+            "_find_wheel_asset",
+            lambda rel: ("https://example/x.whl", "sha256:" + "0" * 64),
+        )
+        monkeypatch.setattr(
+            updates_fork, "_download_wheel", lambda *a, **k: "downloaded wheel sha256 mismatch"
+        )
+
+        def _pip_never(*args, **kwargs):  # pragma: no cover - must not run
+            raise AssertionError("a wheel that failed its digest check must not be installed")
+
+        monkeypatch.setattr(updates_fork.subprocess, "run", _pip_never)
+        request = SimpleNamespace(app={"state": SimpleNamespace(_background_tasks=set())})
+        resp = await updates_fork.api_update_fork_apply(request)
+        assert resp.status == 500
+        body = json.loads(resp.text)
+        assert body["code"] == "fork_update_install_failed"
+        assert body["error"] == "downloaded wheel sha256 mismatch"
+
+    @pytest.mark.parametrize("url", [None, "", 7])
+    def test_a_wheel_asset_without_a_usable_url_is_no_asset(self, url):
+        asset = {"name": "kirocrew-0.14.0-py3-none-any.whl", "browser_download_url": url}
+        release = {"assets": [asset]}
+        assert updates_fork._find_wheel_asset(release) is None
+        assert updates_fork._find_wheel_url(release) is None
+
+    def test_find_wheel_url_returns_the_wheel_assets_url(self):
+        release = {
+            "assets": [
+                {"name": "notes.txt", "browser_download_url": "https://example/notes.txt"},
+                {
+                    "name": "kirocrew-0.14.0-py3-none-any.whl",
+                    "browser_download_url": "https://example/x.whl",
+                },
+            ]
+        }
+        assert updates_fork._find_wheel_url(release) == "https://example/x.whl"
+
 
 async def _none():
     return None
