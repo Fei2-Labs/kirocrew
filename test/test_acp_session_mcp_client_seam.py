@@ -676,6 +676,51 @@ class TestClientSeam:
     _recorded_results = staticmethod(_recorded_results)
     _adapter_transport = staticmethod(_adapter_transport)
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("path", ["new", "load"])
+    @pytest.mark.parametrize("strict", [True, False])
+    async def test_claude_identity_roster_tracks_the_sent_array(
+        self, tmp_path, agents_dir, monkeypatch, path, strict
+    ):
+        from kiro_crew.acp._dispatch_parts.tool_call_identity import classify_tool_call
+
+        work = tmp_path / "work"
+        work.mkdir()
+        client = self._seeded(work, agent="kirocrew", acp_backend=ACP_BACKEND_CLAUDE)
+        assert isinstance(client, ClaudeAcpClient)
+        client._session_key = "subagent:roster-test" if strict else None
+        if path == "load":
+            client._resume_session_id = "s-old"
+        # Include two same-named entries: identity must remain ambiguous, not
+        # silently become unique when the roster is recorded.
+        servers = [
+            {"name": name, "command": "/bin/example", "args": [], "env": []}
+            for name in ("mounted", "duplicate", "duplicate")
+        ]
+        client._spec_mcp_server_names = frozenset({"stale"})
+        monkeypatch.setattr(client, "_session_mcp_servers", lambda: servers)
+        sent, _ = self._adapter_transport(client, monkeypatch, started_mode="default")
+
+        await client._initialize_session()
+
+        params = dict(sent)[f"session/{path}"]
+        assert params["mcpServers"] == servers
+        assert params["_meta"]["claudeCode"]["options"].get("strictMcpConfig", False) is strict
+        for server, ambiguous in (
+            ("mounted", not strict),
+            ("duplicate", True),
+            ("stale", True),
+            ("unmounted", True),
+        ):
+            identity = classify_tool_call(
+                {"kind": "other", "title": f"mcp__{server}__read_status"},
+                allow_spec_title_identity=True,
+                spec_mcp_server_names=client._spec_mcp_server_names,
+            )
+            assert identity.identity_ambiguous is ambiguous
+            if not ambiguous:
+                assert identity.mcp_server_name == server
+
     def _excluded_client(self, tmp_path, agents_dir, payload):
         _write_spec(agents_dir, servers={"foo": {"command": "/bin/foo"}}, tools=["@foo"])
         self._project_owned_settings(tmp_path, payload)
