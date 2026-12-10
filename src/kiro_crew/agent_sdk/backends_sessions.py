@@ -24,6 +24,7 @@ from kiro_crew.agent_sdk.backends import (
     ACP_BACKEND_CODEX,
     ACP_BACKEND_COPILOT,
     ACP_BACKEND_DEEPSEEK,
+    ACP_BACKEND_DEVIN,
     ACP_BACKEND_GOOSE,
     ACP_BACKEND_KAS,
     ACP_BACKEND_KIRO,
@@ -273,6 +274,8 @@ ACP_BACKENDS_ACP_CLIENT_SPAWNABLE = frozenset(
         ACP_BACKEND_COPILOT,
         ACP_BACKEND_STRANDS,
         ACP_BACKEND_ANTIGRAVITY,
+        # ``DevinLaunch`` is its entry in ``_PROCESS_ADAPTERS``.
+        ACP_BACKEND_DEVIN,
     }
 )
 
@@ -405,6 +408,15 @@ ACP_BACKENDS_HARNESS_OWNED_SESSIONS = frozenset(
         # ``test/fixtures/acp_frames/strands/session-load-live.jsonl``.
         ACP_BACKEND_STRANDS,
         ACP_BACKEND_ANTIGRAVITY,
+        # devin is a member on a capture: Devin CLI 3000.16.16 advertises
+        # ``loadSession`` and, in a SECOND process under the same data home, answered
+        # ``session/load`` for the first one's id, replaying the conversation (its
+        # completed ``tool_call`` included, which the start drain consumes before any
+        # tripwire reads a frame) and answering with ``configOptions`` and ``modes``;
+        # the next prompt answered from the restored history
+        # (``test/fixtures/acp_frames/devin/session-load-live.jsonl``). The load result
+        # carries ``modes``, so it is NOT in ``ACP_BACKENDS_LOAD_WITHOUT_MODES``.
+        ACP_BACKEND_DEVIN,
     }
 )
 

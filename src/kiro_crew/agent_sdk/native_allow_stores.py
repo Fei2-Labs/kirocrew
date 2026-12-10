@@ -25,6 +25,7 @@ from kiro_crew.agent_sdk.backends import (
     ACP_BACKEND_CODEX,
     ACP_BACKEND_COPILOT,
     ACP_BACKEND_DEEPSEEK,
+    ACP_BACKEND_DEVIN,
     ACP_BACKEND_GOOSE,
     ACP_BACKEND_KAS,
     ACP_BACKEND_KIRO,
@@ -106,6 +107,22 @@ NATIVE_ALLOW_STORES: Mapping[str, tuple[NativeAllowStore, ...]] = {
     ACP_BACKEND_COPILOT: tuple(
         NativeAllowStore(f".copilot/{name}", (("COPILOT_HOME", name),))
         for name in ("mcp-config.json", "installed-plugins")
+    ),
+    # A Crew-launched Devin reads its permission settings from Crew's sealed launch
+    # config instead of ~/.config/devin/config.json (``acp.harness.devin``), so that
+    # file is not a store. These two it still reads, measured on 3000.16.16:
+    # mcp_config.json, whose servers start at the next spawn without a prompt, and
+    # the installed plugins, whose hooks and MCP servers run unasked.
+    ACP_BACKEND_DEVIN: (
+        NativeAllowStore(
+            ".config/devin/mcp_config.json", (("XDG_CONFIG_HOME", "devin/mcp_config.json"),)
+        ),
+        *(
+            NativeAllowStore(
+                f".local/share/devin/cli/{name}", (("XDG_DATA_HOME", f"devin/cli/{name}"),)
+            )
+            for name in ("plugins", "plugins_cache")
+        ),
     ),
 }
 

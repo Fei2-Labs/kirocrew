@@ -23,6 +23,7 @@ from kiro_crew.agent_sdk.backends import (
     ACP_BACKEND_CODEX,
     ACP_BACKEND_COPILOT,
     ACP_BACKEND_DEEPSEEK,
+    ACP_BACKEND_DEVIN,
     ACP_BACKEND_GOOSE,
     ACP_BACKEND_KAS,
     ACP_BACKEND_KIRO,
@@ -151,8 +152,13 @@ from kiro_crew.agent_sdk.backends import (
 # was asked ``initialize``, ``tools/list`` and ``tools/call``, and the call came back
 # under opencode's fused title (``crew-probe_crew_probe_echo``) after a permission
 # request (``test/fixtures/acp_frames/mimocode/mcp-stdio-mount-live.jsonl``).
+# devin is a member on a round trip too: Devin CLI 3000.16.16 started the stdio element
+# from the ``session/new`` array and asked it ``initialize``; a signed-in turn listed
+# its tools and asked ``session/request_permission`` before the call, under the name
+# ``mcp__<server>__<tool>`` (``test/fixtures/acp_frames/devin/mcp-stdio-mount-live.jsonl``).
 ACP_BACKENDS_SESSION_MCP_ARRAY: FrozenSet[str] = frozenset(
     {
+        ACP_BACKEND_DEVIN,
         ACP_BACKEND_CLAUDE,
         ACP_BACKEND_CODEX,
         ACP_BACKEND_OPENCODE,
@@ -337,7 +343,14 @@ ACP_BACKENDS_SPEC_SERVERS_OFF_WIRE = frozenset({ACP_BACKEND_KIRO, ACP_BACKEND_KA
 #: without a permission request
 #: (``test/fixtures/acp_frames/antigravity/turn-live-tools.jsonl``), and no mode
 #: makes them ask.
-ACP_BACKENDS_UNASKED_NATIVE_TOOLS = frozenset({ACP_BACKEND_ANTIGRAVITY, ACP_BACKEND_MIMOCODE})
+#:
+#: devin: under the ``ask`` rules Crew seeds every edit, read, command and MCP call
+#: asks, but its skill, MCP listing and shell-output tools complete without a request
+#: (``test/fixtures/acp_frames/devin/unasked-tools-live.jsonl`` and
+#: ``unasked-shell-tools-live.jsonl``).
+ACP_BACKENDS_UNASKED_NATIVE_TOOLS = frozenset(
+    {ACP_BACKEND_ANTIGRAVITY, ACP_BACKEND_DEVIN, ACP_BACKEND_MIMOCODE}
+)
 
 
 # Backends on which an agent spec's ``"tools": []`` is honoured as a total ban --
@@ -546,8 +559,11 @@ ACP_BACKENDS_CREW_OAUTH_BRIDGE = frozenset(
 # the same way -- measured on Antigravity ACP 1.4.4 on Linux with an invalid API key:
 # a ``session/new`` whose array names a command that does not exist still creates
 # the session, and neither the wire nor the server's stderr names the server.
+# devin drops it the same way -- measured on Devin CLI 3000.16.16: a ``session/new``
+# whose array names a command that does not exist still creates the session.
 ACP_BACKENDS_PRUNE_UNSTARTABLE_MCP = frozenset(
     {
+        ACP_BACKEND_DEVIN,
         ACP_BACKEND_ANTIGRAVITY,
         ACP_BACKEND_GOOSE,
         ACP_BACKEND_DEEPSEEK,

@@ -25,6 +25,7 @@ from kiro_crew.agent_sdk.backends import (
     ACP_BACKEND_CODEX,
     ACP_BACKEND_COPILOT,
     ACP_BACKEND_DEEPSEEK,
+    ACP_BACKEND_DEVIN,
     ACP_BACKEND_GOOSE,
     ACP_BACKEND_KAS,
     ACP_BACKEND_KIRO,
@@ -112,6 +113,13 @@ ACP_BACKENDS_AUTO_MODEL = frozenset({ACP_BACKEND_KIRO, ACP_BACKEND_KAS})
 # unknown option id answers "Unknown config option", so a session on a plan with
 # only ``auto`` -- whose ``session/new`` advertises no ``model`` select, as every
 # 1.0.100 capture beside it shows -- keeps its default when a pin is inherited.
+#
+# ``ACP_BACKEND_DEVIN`` is a member: Devin CLI 3000.16.16's ``session/new`` result
+# advertises a ``model`` select whose values are the signed-in account's own catalog
+# (``adaptive`` and the account's models; ``acp_frames/devin/turn-live-tools.jsonl``),
+# a write of one reads back as written, a value outside it is refused -32602, and the
+# ``session/set_model`` verb is not served (-32601). A signed-out session's select is
+# empty (``scripts/probe_devin_acp.py``).
 ACP_BACKENDS_MODEL_VIA_CONFIG_OPTION = frozenset(
     {
         ACP_BACKEND_CLAUDE,
@@ -123,6 +131,7 @@ ACP_BACKENDS_MODEL_VIA_CONFIG_OPTION = frozenset(
         ACP_BACKEND_MIMOCODE,
         ACP_BACKEND_COPILOT,
         ACP_BACKEND_ANTIGRAVITY,
+        ACP_BACKEND_DEVIN,
     }
 )
 
@@ -248,8 +257,14 @@ def effort_refused_by_model(backend: str, exc: BaseException) -> bool:
 # reasoning_effort configuration" (``effort_refused_by_model``), and after a model
 # switch a write of ``high`` reads back as ``high``. A session on a plan with only
 # ``auto`` advertises no such select (the 1.0.100 captures), so it writes nothing.
+#
+# devin IS a member, under pi's spelling ``thought_level``: Devin CLI 3000.16.16's
+# signed-in ``session/new`` result carries that select beside ``model``, offering
+# medium, high and max, spelled as Crew spells them; a write of ``max`` and then of
+# ``medium`` each read back as written, and an unknown level is refused -32602.
 ACP_BACKENDS_EFFORT_VIA_CONFIG_OPTION = frozenset(
     {
+        ACP_BACKEND_DEVIN,
         ACP_BACKEND_CLAUDE,
         ACP_BACKEND_CODEX,
         ACP_BACKEND_COPILOT,
@@ -312,6 +327,7 @@ EFFORT_CONFIG_OPTION_IDS: Mapping[str, str] = {
     ACP_BACKEND_KAS: "effortLevel",
     ACP_BACKEND_PI: "thought_level",
     ACP_BACKEND_ANTIGRAVITY: "thinking_level",
+    ACP_BACKEND_DEVIN: "thought_level",
 }
 
 #: The spelling used by every backend without a row in
@@ -378,8 +394,12 @@ DEFAULT_EFFORT_CONFIG_OPTION_ID = "effort"
 #
 # mimocode is NOT a member: membership presumes the effort channel above, which it is
 # outside. Its levels are model ids, so no advertised effort option exists to read.
+#
+# devin is a member for pi's reason: its model ids are Devin's own catalog, which no
+# registry entry carries, while its ``thought_level`` select sits on the session.
 ACP_BACKENDS_EFFORT_FROM_ADVERTISED_OPTION = frozenset(
     {
+        ACP_BACKEND_DEVIN,
         ACP_BACKEND_ANTIGRAVITY,
         ACP_BACKEND_DEEPSEEK,
         ACP_BACKEND_GOOSE,
@@ -593,6 +613,8 @@ def effort_config_option_clear_value(backend: str) -> str | None:
 # ``models`` block and a ``model`` select (``copilot/model-effort.jsonl``).
 ACP_BACKENDS_ADVERTISED_MODEL_SELECTION = frozenset(
     {
+        # Devin CLI's ``model`` select is the only source of the ids it accepts back.
+        ACP_BACKEND_DEVIN,
         ACP_BACKEND_CLAUDE,
         ACP_BACKEND_CODEX,
         ACP_BACKEND_OPENCODE,
@@ -789,6 +811,9 @@ _MODEL_REGISTRY_NAMESPACE_BY_BACKEND: dict = {
     # Bedrock ids) the Strands CLI resolves, a vocabulary no other harness serves.
     ACP_BACKEND_STRANDS: "strands",
     ACP_BACKEND_ANTIGRAVITY: "antigravity",
+    # devin gets its own key: its ids are the Devin account's catalog (``adaptive``
+    # and the account's models), which no other harness serves.
+    ACP_BACKEND_DEVIN: "devin",
 }
 
 

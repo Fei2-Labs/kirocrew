@@ -73,8 +73,9 @@ seam spawned (`src/kiro_crew/agent_sdk/provider_identity.py`,
 | claude-agent-acp harness | `acp_backend="claude"` | not as a spec file — Crew projects field by field | `providers/mirrors/claude_code.py` is the per-field ruling; [How the other backends consume a spec](#how-the-other-backends-consume-a-spec) is the table |
 
 These rows are different surfaces, not different backends.
-`src/kiro_crew/agent_sdk/backends.py` names twelve (`""`, `kas`, `claude`, `codex`,
-`opencode`, `pi`, `goose`, `deepseek`, `copilot`, `strands`, `antigravity`, `mimocode`),
+`src/kiro_crew/agent_sdk/backends.py` names thirteen (`""`, `kas`, `claude`, `codex`,
+`opencode`, `pi`, `goose`, `deepseek`, `copilot`, `strands`, `antigravity`, `mimocode`,
+`devin`),
 and only `kas` reads the markdown form (`ACP_BACKENDS_MARKDOWN_AGENT_SPECS`).
 [How the other backends consume a spec](#how-the-other-backends-consume-a-spec)
 below is what happens to the other nine.
@@ -97,8 +98,8 @@ you cannot add your own keys to a spec.
 
 ## How the other backends consume a spec
 
-The nine backends missing from the table above — `codex`, `opencode`, `goose`,
-`pi`, `deepseek`, `copilot`, `strands`, `antigravity` and `mimocode` — receive **no agent definition in any shape**: no
+The ten backends missing from the table above — `codex`, `opencode`, `goose`,
+`pi`, `deepseek`, `copilot`, `strands`, `antigravity`, `mimocode` and `devin` — receive **no agent definition in any shape**: no
 `--agent`, and no spec written anywhere, so nothing reads a spec AS a spec
 there. That is not the same as receiving nothing. On most of them individual
 fields still arrive, one at a time, through whichever channel that harness reads
@@ -185,8 +186,8 @@ Four cases, and the difference between them is the whole answer:
   the sub-agent auto-approves what the hook covers, as it does for the chat's
   own agent. The sub-agent's MCP servers get your ssh-agent socket when the
   chat's own agent's servers do.
-- **The nine MIRRORED harnesses get individual fields, decided one by one.**
-  `claude`, `codex`, `opencode`, `goose`, `deepseek`, `copilot`, `strands`, `antigravity` and `mimocode`. Crew reads the spec and a mirror
+- **The ten MIRRORED harnesses get individual fields, decided one by one.**
+  `claude`, `codex`, `opencode`, `goose`, `deepseek`, `copilot`, `strands`, `antigravity`, `mimocode` and `devin`. Crew reads the spec and a mirror
   rules on each field. `providers/mirrors/base.py` is the vocabulary: `Concern`
   is the closed list of things a spec expresses, so adding one obliges every
   backend to answer it; `Disposition` is the four answers (`delivered`,
@@ -198,7 +199,7 @@ Four cases, and the difference between them is the whole answer:
   `session/set_config_option` (`agent_sdk/backends_models.py`,
   `ACP_BACKENDS_MODEL_VIA_CONFIG_OPTION`), and `prompt` arrives as ordinary
   context text. `registry.py` records this as `broker-only`: `MIRRORS` contains
-  the nine harnesses above, while `PROJECTIONS` records all twelve backends.
+  the ten harnesses above, while `PROJECTIONS` records all thirteen backends.
 
 **Where the mirror runs.** At session establishment, on both ACP seams, over the
 shared translation in `acp/session_mcp.py` (`session_mcp_projection`):
@@ -216,7 +217,7 @@ when the harness asks permission for them (`acp/client_permissions.py`,
 `claude_code.py` puts its deny rules in the settings file instead,
 `opencode.py` hands its rules back as `harness_deny_rules` for the client to seed
 into the harness's own `permission` config, and `goose.py`, `deepseek.py`,
-`copilot.py` and `antigravity.py` return an empty deny set and withhold the
+`copilot.py`, `antigravity.py` and `devin.py` return an empty deny set and withhold the
 whole server, which `base.py` calls out on `SessionProjection` itself. A
 mirrored backend's broker stubs are placed by the mirror rather than
 appended afterwards: `AcpClient._pooled_mcp_servers` is inert for a mirror.
@@ -238,6 +239,7 @@ underneath.
 | `goose` | `goose.py` | `mcpServers`, the one channel measured as a round trip rather than as an accepted element; `model` [5] | `tools` → the array's allowlist [3]; `disabledTools` → the server is withheld whole, control plane included [7]; `hooks` → fired by Crew's turn loop | as `codex` except `hooks`, with `permissions.defaultMode` carried as `GOOSE_MODE` in the child's environment |
 | `copilot` | `copilot.py` | `mcpServers` (with stdio also carried in its launch file); the harness-advertised model choice | `tools` → the array's allowlist [3]; `disabledTools` → the server is withheld whole, control plane included [7] | `permissions.defaultMode` → fixed by `allow_all=off`; `prompt`, `resources`, `autoApprove` and `hooks` withheld |
 | `antigravity` | `antigravity.py` | `mcpServers` through the session array; `model` and `thinking_level` config options | `tools` → the array's allowlist [3]; `disabledTools` → the server is withheld whole, control plane included [7] | `permissions.defaultMode` → fixed by `mode=default`; `prompt`, `resources`, `autoApprove` withheld; `hooks` — no channel: Crew's turn loop fires every event but `preToolUse`, because file reads run without a permission request; `toolsSettings` — no channel [11] |
+| `devin` | `devin.py` | `mcpServers` through the session array; `model` and `thought_level` config options | `tools` → the array's allowlist [3]; `disabledTools` → the server is withheld whole, control plane included [7] | `permissions.defaultMode` → fixed by Crew's sealed launch config and `mode=accept-edits`; `prompt`, `resources`, `autoApprove` withheld; `hooks` — no channel: Crew's turn loop fires every event but `preToolUse`, which its unasked listing tools would skip |
 | `pi` | none | — | — | no projection of the spec — kind `broker-only` [8]; `model` and `prompt` still arrive [9] |
 | `deepseek` | `deepseek.py` | `mcpServers` through the session array; `model` through the lane profile before `session/new` | `tools` → the array's allowlist [3]; `disabledTools` → the server is withheld whole, control plane included [7] | `availableModels`, `autoApprove`, `permissions.defaultMode`, `prompt`, `resources` and `hooks` withheld |
 | `strands` | `strands.py` | `mcpServers`, by the `--mcp-config` launch file, never the wire [10]; `model`, as the `--model` launch argument [10] | `tools` → the array's allowlist [3]; `disabledTools` → the server is withheld whole, control plane included [7]; `hooks` → fired by Crew's turn loop | `availableModels` — no vocabulary advertised; `autoApprove` and `permissions.defaultMode` — gate-preserving (Crew's gate module asks for every call); `prompt` — context-instead [10]; `resources` — no-reader [6]; `toolsSettings` — no channel [11] |
@@ -304,7 +306,8 @@ a permission request, so no refusal could make `tools: []` hold
 `ACP_BACKENDS_HONOR_ZERO_TOOL_BAN`). A call that asks is judged like any other, so an
 agent spec relying on `tools: []` on mimocode is not enforced; the pool does not run
 on it. `antigravity` is subtracted the same way: under the `default` mode Crew writes,
-its file reads run without a permission request.
+its file reads run without a permission request. So is `devin`: its skill, listing and
+shell-output tools complete without one.
 
 The knowledge and research pool spawns zero-tool agents and does not rely on the
 native ban alone. On kiro-cli, `--agent` resolves against the project checkout
@@ -420,8 +423,8 @@ disk, so there the injection is refused as before.
    so elsewhere the field is applied nowhere. The other exception is
    `subagent.availableAgents`, which Crew's spawn gate reads from the parent's
    spec on every backend (the `toolsSettings` row). Every mirror says so:
-   `no-channel` on `claude`, `codex`, `opencode`, `goose`, `strands` and
-   `antigravity`, naming those tiers as the channel, and `withheld` on `copilot`,
+   `no-channel` on `claude`, `codex`, `opencode`, `goose`, `strands`,
+   `antigravity` and `devin`, naming those tiers as the channel, and `withheld` on `copilot`,
    `deepseek` and `mimocode`. A new
    chat session whose spec sets it gets one notice naming what goes unapplied:
    `toolsSettings` whole, or each entry other than a declared
@@ -499,7 +502,7 @@ which is what keeps a gap from reading as a decision.
 
 `providers/mirrors/identity.py` is shared by the mirrors that carry identity ON
 an element: `codex.py`, `opencode.py` and `mimocode.py` call it directly, and
-`goose.py`, `copilot.py`, `antigravity.py`, `deepseek.py` and `strands.py` reach it
+`goose.py`, `copilot.py`, `antigravity.py`, `devin.py`, `deepseek.py` and `strands.py` reach it
 through opencode's `place_single_binary_array`.
 `claude_code.py` does not use it at all,
 because a claude MCP child inherits the adapter's process env and needs no
@@ -511,8 +514,8 @@ call.
 How far a per-tool MCP restriction survives is declared separately, as
 `per_tool_deny` on the projection record (`registry.py`, `PerToolDeny`):
 `settings-file` on `claude`, `opencode` and `mimocode`, `per-call` on `codex`, and
-`whole-server` on `goose`, `deepseek`, `copilot`, `strands` and
-`antigravity`. This declaration tells you which form to expect before a session
+`whole-server` on `goose`, `deepseek`, `copilot`, `strands`, `antigravity` and
+`devin`. This declaration tells you which form to expect before a session
 runs; it is not itself the enforcement.
 
 ### What this means for a spec author
@@ -530,13 +533,13 @@ is the part worth knowing before you switch:
   server widens to that server's siblings on every mirrored harness. If that matters,
   the restriction has to be `disabledTools`, not a narrow `tools` ref.
 - **A per-tool restriction can cost the whole server on `goose`, `deepseek`,
-  `codex`, `copilot`, `strands` and `antigravity`.**
+  `codex`, `copilot`, `strands`, `antigravity` and `devin`.**
   `per_tool_deny` on the projection record says which of three forms you get
   BEFORE a session runs. `settings-file` on `claude`, `opencode` and `mimocode` keeps the
   server mounted and the harness refuses the tool; on `opencode`, a lower config
   source that already names the tool can outrank Crew's rule, and that server is
-  withheld. `whole-server` on `goose`, `deepseek`, `copilot`, `strands` and
-  `antigravity` drops the server. `per-call` on `codex` keeps the control
+  withheld. `whole-server` on `goose`, `deepseek`, `copilot`, `strands`,
+  `antigravity` and `devin` drops the server. `per-call` on `codex` keeps the control
   plane mounted and refuses its tool calls; a narrowed third-party server is
   withheld whole because codex can approve a `readOnlyHint` tool internally.
 - **A whole-server exclusion travels as the server's absence.** An
@@ -549,7 +552,7 @@ is the part worth knowing before you switch:
   reaches Crew's gate instead of being pre-approved inside the harness.
 - **`hooks` reaches three mirrors whole, and `resources` only half-reaches.**
   `hooks` is `translated` on `goose`, `opencode` and `strands`, where Crew's
-  turn loop fires it; it is `no-channel` on `claude`, `codex` and `antigravity`
+  turn loop fires it; it is `no-channel` on `claude`, `codex`, `antigravity` and `devin`
   and withheld on `deepseek` and `copilot`. On `mimocode` it is `withheld` as well: that fork's
   projection follows opencode's rules, but some of its tools never ask, so Crew
   does not fire hooks there. Neither URI scheme is loaded natively, but a mapped
@@ -675,7 +678,7 @@ itself:
   runs on KAS's default prompt, as kiro-cli runs it with no prompt, and a
   session-start notice names the file (`kas_prompt.prompt_unread_notice`).
   Every backend that gets the prompt only from the `[AGENT SYSTEM PROMPT]` block
-  (antigravity, claude, codex, opencode, goose, copilot, deepseek, strands, mimocode, pi)
+  (antigravity, claude, codex, opencode, goose, copilot, deepseek, devin, strands, mimocode, pi)
   shows the same notice when a new dashboard chat starts (a resumed chat gets
   none; wherever the block is read, the WARNING still names the file) for a file
   that block's reader cannot use, a file it skips for its location included;

@@ -28,6 +28,7 @@ from conftest import requires_symlinks
 from kiro_crew import acp_backends
 from kiro_crew.acp.client import AcpClient, AcpToolGateUnroutable
 from kiro_crew.acp.harness import copilot as copilot_mod
+from kiro_crew.acp.harness import project_scan
 from kiro_crew.acp.transport_errors import AcpError
 from kiro_crew.acp.types import RECORDED_ALWAYS_ONLY, JsonRpcMessage
 from kiro_crew.agent_sdk import tool_gate as gate
@@ -1414,9 +1415,11 @@ def test_a_symlinked_git_pointer_is_never_opened(tmp_path, monkeypatch) -> None:
     opened: list[str] = []
     real_open = os.open
     monkeypatch.setattr(
-        copilot_mod.os, "open", lambda p, *a, **k: (opened.append(str(p)), real_open(p, *a, **k))[1]
+        project_scan.os,
+        "open",
+        lambda p, *a, **k: (opened.append(str(p)), real_open(p, *a, **k))[1],
     )
-    assert copilot_mod._is_git_root(str(work)) is False
+    assert project_scan.is_git_root(str(work)) is False
     assert opened == []
 
 
@@ -1424,13 +1427,15 @@ def test_a_sensitive_git_pointer_is_never_opened(tmp_path, monkeypatch) -> None:
     work = tmp_path / "work"
     work.mkdir()
     (work / ".git").write_text(f"gitdir: {tmp_path}\n")
-    monkeypatch.setattr(copilot_mod, "is_sensitive_path", lambda p: True)
+    monkeypatch.setattr(project_scan, "is_sensitive_path", lambda p: True)
     opened: list[str] = []
     real_open = os.open
     monkeypatch.setattr(
-        copilot_mod.os, "open", lambda p, *a, **k: (opened.append(str(p)), real_open(p, *a, **k))[1]
+        project_scan.os,
+        "open",
+        lambda p, *a, **k: (opened.append(str(p)), real_open(p, *a, **k))[1],
     )
-    assert copilot_mod._is_git_root(str(work)) is False
+    assert project_scan.is_git_root(str(work)) is False
     assert opened == []
 
 
@@ -1438,7 +1443,7 @@ def test_an_oversized_git_file_is_not_a_pointer(tmp_path) -> None:
     work = tmp_path / "work"
     work.mkdir()
     (work / ".git").write_text(f"gitdir: {tmp_path}\n" + "x" * 5000)
-    assert copilot_mod._is_git_root(str(work)) is False
+    assert project_scan.is_git_root(str(work)) is False
 
 
 @pytest.mark.parametrize("version", ["1.0.200", "1.0.99", ""])
@@ -1519,7 +1524,7 @@ def test_a_fifo_git_is_never_opened(tmp_path) -> None:
     work = tmp_path / "work"
     work.mkdir()
     os.mkfifo(work / ".git")
-    assert copilot_mod._is_git_root(str(work)) is False
+    assert project_scan.is_git_root(str(work)) is False
 
 
 def test_a_hard_linked_git_pointer_is_never_opened(tmp_path) -> None:
@@ -1533,9 +1538,9 @@ def test_a_hard_linked_git_pointer_is_never_opened(tmp_path) -> None:
         os.link(elsewhere, work / ".git")
     except OSError:
         pytest.skip("hard links not permitted")
-    assert copilot_mod._is_git_root(str(work)) is False
+    assert project_scan.is_git_root(str(work)) is False
     os.remove(elsewhere)
-    assert copilot_mod._is_git_root(str(work)) is True
+    assert project_scan.is_git_root(str(work)) is True
 
 
 @pytest.mark.asyncio

@@ -11,6 +11,7 @@ from kiro_crew.acp_backends import (
     ACP_BACKEND_CODEX,
     ACP_BACKEND_COPILOT,
     ACP_BACKEND_DEEPSEEK,
+    ACP_BACKEND_DEVIN,
     ACP_BACKEND_GOOSE,
     ACP_BACKEND_KAS,
     ACP_BACKEND_KIRO,
@@ -40,6 +41,7 @@ PROVIDER_LABEL_COPILOT = "copilot"
 PROVIDER_LABEL_STRANDS = "strands"
 PROVIDER_LABEL_MIMOCODE = "mimocode"
 PROVIDER_LABEL_ANTIGRAVITY = "antigravity"
+PROVIDER_LABEL_DEVIN = "devin"
 
 #: Backend id -> its label. The mapping is what ``provider_label`` resolves
 #: through, so a harness's label and the answer a session persists under are one
@@ -63,4 +65,5 @@ PROVIDER_LABEL_BY_BACKEND: dict = {
     ACP_BACKEND_DEEPSEEK: PROVIDER_LABEL_DEEPSEEK,
     ACP_BACKEND_COPILOT: PROVIDER_LABEL_COPILOT,
     ACP_BACKEND_ANTIGRAVITY: PROVIDER_LABEL_ANTIGRAVITY,
+    ACP_BACKEND_DEVIN: PROVIDER_LABEL_DEVIN,
 }

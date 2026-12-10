@@ -401,6 +401,31 @@ conflict_policy:
       missing there, the fix is an upstream PR, not a fork edit.
 
 divergences:
+  - id: devin-acp-harness
+    what: |
+      The `devin` ACP backend (Devin CLI 3000.16.16): its vocabulary row and
+      capability memberships in `agent_sdk/backends*.py`, the process adapter
+      `acp/harness/devin.py` (sealed `--config` launch file, project-config
+      refusal, environment drops), `acp/client_devin.py` (version pin, MCP
+      identity from the `mcp__<server>__<tool>` stamp, title seed), the Devin
+      rows in `acp/harness_tool_names.py`, `agent_sdk/host_auth.py`,
+      `agent_sdk/native_allow_stores.py` and `providers/mirrors/`, the shared
+      `acp/harness/project_scan.py` that Copilot's refusal also uses, the
+      `test/fixtures/acp_frames/devin/` corpus and the dashboard label.
+    why: |
+      Fork-only harness (#136). Upstream has no `devin` id, so a sync that takes
+      upstream's side of any file in the list above drops a table row while the
+      rest of the harness survives and still imports. The aws-control standalone
+      fence cannot carry Devin's credential leaf (that app is pinned to an
+      upstream repository this fork cannot push to), so
+      `test_acp_mimocode_backend.py` lists it as a known gap (#139).
+    pinned_by: "test/test_acp_devin_backend.py, test/test_harness_parity.py, test/test_acp_frame_replay.py, test/test_acp_launch_goldens.py, test/test_agent_host_contract_parity.py, test/test_agent_backend_editable.py"
+    decided: 2026-12-08
+    note: |
+      After a sync, run the Devin backend tests and check every set that lists
+      ACP_BACKEND_DEVIN still does; a new upstream capability set needs an
+      explicit Devin decision like every other harness.
+
   - id: real-adapter-session-handoff-byte-ceilings
     what: |
       `test/real_adapters/harness_probe/expectations.json` carries exact

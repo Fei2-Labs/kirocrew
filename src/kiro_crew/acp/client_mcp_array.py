@@ -1590,6 +1590,17 @@ def _antigravity_session_mcp_servers(self: AcpClient) -> list:
     return self._session_mcp_servers()
 
 
+def _devin_session_mcp_servers(self: AcpClient) -> list:
+    """MCP server array passed to a Devin CLI ``session/new`` / ``session/load``.
+
+    The Devin twin of :meth:`_antigravity_session_mcp_servers`, measured rather than
+    inherited: Devin 3000.16.16 mounted the stdio element, listed its tools and
+    asked before each call (``test/fixtures/acp_frames/devin/mcp-stdio-mount-live.jsonl``).
+    In-memory only (harness-parity H13).
+    """
+    return self._session_mcp_servers()
+
+
 def _pi_session_mcp_servers(self: AcpClient) -> list:
     """MCP server array passed to a pi ``session/new`` / ``session/load``.
 

@@ -35,6 +35,7 @@ from kiro_crew.acp_backends import (
     ACP_BACKEND_CODEX,
     ACP_BACKEND_COPILOT,
     ACP_BACKEND_DEEPSEEK,
+    ACP_BACKEND_DEVIN,
     ACP_BACKEND_GOOSE,
     ACP_BACKEND_KAS,
     ACP_BACKEND_KIRO,
@@ -49,6 +50,7 @@ from kiro_crew.providers.mirrors.claude_code import ClaudeCodeMirror
 from kiro_crew.providers.mirrors.codex import CodexMirror
 from kiro_crew.providers.mirrors.copilot import CopilotMirror
 from kiro_crew.providers.mirrors.deepseek import DeepSeekMirror
+from kiro_crew.providers.mirrors.devin import DevinMirror
 from kiro_crew.providers.mirrors.goose import GooseMirror
 from kiro_crew.providers.mirrors.mimocode import MimoCodeMirror
 from kiro_crew.providers.mirrors.opencode import OpenCodeMirror
@@ -234,6 +236,7 @@ MIRRORS: dict[str, type[AgentConfigMirror]] = {
     ACP_BACKEND_COPILOT: CopilotMirror,
     ACP_BACKEND_STRANDS: StrandsMirror,
     ACP_BACKEND_MIMOCODE: MimoCodeMirror,
+    ACP_BACKEND_DEVIN: DevinMirror,
 }
 
 #: Every backend this build can spell, and how its MCP surface is reached.
@@ -401,6 +404,16 @@ PROJECTIONS: dict[str, McpProjection] = {
         "as failed (ACP_BACKENDS_PRUNE_UNSTARTABLE_MCP)",
         # No per-call deny path is verified for this harness, so a narrowed server is
         # withheld whole, the direction that cannot leave a switched-off tool reachable.
+        per_tool_deny=PerToolDeny.WHOLE_SERVER,
+    ),
+    ACP_BACKEND_DEVIN: McpProjection(
+        kind=ProjectionKind.MIRROR,
+        reason="devin.py -- the session/new mcpServers array. Measured on Devin CLI "
+        "3000.16.16 in test/fixtures/acp_frames/devin/mcp-stdio-mount-live.jsonl: the "
+        "stdio element started, was asked initialize and tools/list, and its tool was "
+        "called after a session/request_permission for the call",
+        # The permission frame names the call by id alone, so a narrowed server is
+        # withheld whole rather than refused per call on the recovered identity.
         per_tool_deny=PerToolDeny.WHOLE_SERVER,
     ),
     ACP_BACKEND_COPILOT: McpProjection(

@@ -30,6 +30,7 @@ from kiro_crew.acp.harness import antigravity as antigravity_mod
 from kiro_crew.acp.harness import claude as claude_mod
 from kiro_crew.acp.harness import codex as codex_harness_mod
 from kiro_crew.acp.harness import deepseek as deepseek_mod
+from kiro_crew.acp.harness import devin as devin_mod
 from kiro_crew.acp.harness import mimocode as mimocode_mod
 from kiro_crew.acp.harness import opencode as opencode_mod
 from kiro_crew.acp.harness import pi as pi_mod
@@ -40,6 +41,7 @@ from kiro_crew.acp.skill_projection import NativeSkillProjection
 from kiro_crew.agent_sdk.backends import (
     ACP_BACKEND_COPILOT,
     ACP_BACKEND_DEEPSEEK,
+    ACP_BACKEND_DEVIN,
     ACP_BACKEND_GOOSE,
     ACP_BACKEND_MIMOCODE,
     ACP_BACKEND_OPENCODE,
@@ -84,6 +86,10 @@ _COPILOT_BIN = "/opt/bin/copilot"
 _DEEPSEEK_BIN = "/opt/bin/dsh"
 _COPILOT_BIN = "/opt/bin/copilot"
 _STRANDS_BIN = "/opt/bin/strands"
+_DEVIN_BIN = "/opt/bin/devin"
+# Devin's sealed launch config: a real file in the masked staging directory under the
+# capture's own home, so the golden records a fixed name for it rather than that path.
+_DEVIN_CONFIG = "/opt/run/devin-config.json"
 # The Strands gate module, sealed into its project directory in the gate leaf.
 _STRANDS_PROJECT = "/opt/run/strands"
 _STRANDS_GATE = "/opt/run/strands/agent.py"
@@ -486,8 +492,10 @@ def _stub_common(stack: list, rec: _Recorder, tmp_path: Path, backend: str = "")
                     ACP_BACKEND_DEEPSEEK: (_DEEPSEEK_BIN, _SEARCH_PATH),
                     ACP_BACKEND_COPILOT: (_COPILOT_BIN, _SEARCH_PATH),
                     ACP_BACKEND_STRANDS: (_STRANDS_BIN, _SEARCH_PATH),
+                    ACP_BACKEND_DEVIN: (_DEVIN_BIN, _SEARCH_PATH),
                 }[backend],
             ),
+            patch.object(devin_mod, "write_devin_launch_config", return_value=_DEVIN_CONFIG),
             # The fork's copilot backend does not go through the table above, so it
             # needs its own stub -- see ``_COPILOT_BIN``.
             patch.object(client_mod, "_resolve_copilot_bin", return_value=_COPILOT_BIN),

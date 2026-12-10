@@ -7,9 +7,10 @@ are twelve such points, and a host that answers eleven of them is a host that
 starts and then behaves like a different one.
 
 ``AcpClient`` starts one process per session, and the hosts it launches that way
-(claude-agent-acp, OpenCode, goose, pi, the DeepSeek Harness, Copilot CLI) each answer the spawn
-half of that contract in their own file too -- binary, argv, labels, masks, gates
-and the child's environment -- so adding or fixing one is one adapter file.
+(claude-agent-acp, OpenCode, goose, pi, the DeepSeek Harness, Copilot CLI, Devin CLI)
+each answer the spawn half of that contract in their own file too -- binary, argv,
+labels, masks, gates and the child's environment -- so adding or fixing one is one
+adapter file.
 
 Start at :mod:`kiro_crew.acp.harness.base`: it names every seam and says what each
 one is for. :func:`harness_for` is how the runtime gets the right harness, and it
@@ -36,6 +37,7 @@ from kiro_crew.acp.harness.claude import ClaudeHarness, ClaudeLaunch
 from kiro_crew.acp.harness.codex import CodexHarness
 from kiro_crew.acp.harness.copilot import CopilotLaunch
 from kiro_crew.acp.harness.deepseek import DeepseekHarness, DeepseekLaunch
+from kiro_crew.acp.harness.devin import DevinLaunch
 from kiro_crew.acp.harness.goose import GooseHarness, GooseLaunch
 from kiro_crew.acp.harness.kas import KasHarness
 from kiro_crew.acp.harness.kiro import KiroHarness
@@ -49,6 +51,7 @@ from kiro_crew.acp.types import (
     ACP_BACKEND_CODEX,
     ACP_BACKEND_COPILOT,
     ACP_BACKEND_DEEPSEEK,
+    ACP_BACKEND_DEVIN,
     ACP_BACKEND_GOOSE,
     ACP_BACKEND_KAS,
     ACP_BACKEND_KIRO,
@@ -66,6 +69,7 @@ __all__ = [
     "CopilotLaunch",
     "DeepseekHarness",
     "DeepseekLaunch",
+    "DevinLaunch",
     "GooseHarness",
     "GooseLaunch",
     "HarnessAdapter",
@@ -142,7 +146,7 @@ _PROCESS_ADAPTERS: dict[str, type[ProcessAdapter]] = {
     ACP_BACKEND_GOOSE: GooseLaunch,
     ACP_BACKEND_PI: PiLaunch,
     ACP_BACKEND_DEEPSEEK: DeepseekLaunch,
-    ACP_BACKEND_COPILOT: CopilotLaunch,
+    ACP_BACKEND_DEVIN: DevinLaunch,
     ACP_BACKEND_STRANDS: StrandsLaunch,
     ACP_BACKEND_MIMOCODE: MimoCodeLaunch,
 }

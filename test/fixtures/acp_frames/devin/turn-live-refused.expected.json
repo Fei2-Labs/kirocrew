@@ -1,0 +1,181 @@
+[
+  {
+    "action": "update",
+    "events": [],
+    "frame": "session/update",
+    "session_update": "usage_update",
+    "usage": [
+      12604,
+      262000
+    ],
+    "usage_cost": null
+  },
+  {
+    "action": "update",
+    "events": [],
+    "frame": "session/update",
+    "session_update": "usage_update",
+    "usage": [
+      12604,
+      262000
+    ],
+    "usage_cost": null
+  },
+  {
+    "action": "update",
+    "events": [
+      {
+        "is_shell": true,
+        "kind": "tool_call",
+        "raw_tool_params": {
+          "command": "touch second-probe.txt .",
+          "workdir": "/work/devin-probe"
+        },
+        "title": "touch second-probe.txt .",
+        "tool_call_id": "exec:7#call-8",
+        "tool_input": "{\n  \"command\": \"touch second-probe.txt .\",\n  \"workdir\": \"/work/devin-probe\"\n}",
+        "tool_kind": "execute",
+        "wire_title": "Ran touch"
+      }
+    ],
+    "frame": "session/update",
+    "session_update": "tool_call"
+  },
+  {
+    "action": "permission",
+    "events": [
+      {
+        "is_shell": true,
+        "kind": "permission_request",
+        "mcp_identity_trusted": true,
+        "options": [
+          {
+            "id": "allow_once",
+            "label": "Allow"
+          },
+          {
+            "id": "switch_bypass",
+            "label": "Yes, switch to bypass mode"
+          },
+          {
+            "id": "reject_once",
+            "label": "Reject"
+          }
+        ],
+        "raw_params_trusted": true,
+        "raw_tool_params": {
+          "command": "touch second-probe.txt .",
+          "workdir": "/work/devin-probe"
+        },
+        "request_id": "permission-7",
+        "shell_classified": true,
+        "title": "unknown",
+        "tool_call_id": "exec:7#call-8",
+        "tool_input": "{\n  \"command\": \"touch second-probe.txt .\",\n  \"workdir\": \"/work/devin-probe\"\n}"
+      }
+    ],
+    "frame": "session/request_permission",
+    "recorded_options": {
+      "always": "switch_bypass",
+      "once": "allow_once",
+      "reject": "reject_once"
+    }
+  },
+  {
+    "action": "update",
+    "events": [
+      {
+        "kind": "tool_result",
+        "tool_call_id": "exec:7#call-8",
+        "tool_output": "Tool execution was rejected: User rejected this tool call",
+        "tool_output_bytes": 57,
+        "tool_output_digest": "238c34d345026f601654e2cab3b834a5fddefc450071f932075498a777a6791d",
+        "tool_status": "failed"
+      }
+    ],
+    "frame": "session/update",
+    "session_update": "tool_call_update"
+  },
+  {
+    "action": "update",
+    "events": [
+      {
+        "kind": "text_chunk",
+        "text": "Not allowed"
+      }
+    ],
+    "frame": "session/update",
+    "session_update": "agent_message_chunk",
+    "text_chunk": {
+      "text": "Not allowed",
+      "thinking": false
+    }
+  },
+  {
+    "action": "update",
+    "events": [
+      {
+        "kind": "text_chunk",
+        "text": "; the command"
+      }
+    ],
+    "frame": "session/update",
+    "session_update": "agent_message_chunk",
+    "text_chunk": {
+      "text": "; the command",
+      "thinking": false
+    }
+  },
+  {
+    "action": "update",
+    "events": [
+      {
+        "kind": "text_chunk",
+        "text": " was rejected."
+      }
+    ],
+    "frame": "session/update",
+    "session_update": "agent_message_chunk",
+    "text_chunk": {
+      "text": " was rejected.",
+      "thinking": false
+    }
+  },
+  {
+    "action": "update",
+    "events": [],
+    "frame": "session/update",
+    "session_update": "usage_update",
+    "usage": [
+      12696,
+      262000
+    ],
+    "usage_cost": null
+  },
+  {
+    "action": "update",
+    "events": [],
+    "frame": "session/update",
+    "session_update": "usage_update",
+    "usage": [
+      12696,
+      262000
+    ],
+    "usage_cost": null
+  },
+  {
+    "frame": "response",
+    "id": 9,
+    "prompt_tokens": [
+      12647,
+      49,
+      12544,
+      0
+    ],
+    "stop_reason": "end_turn"
+  },
+  {
+    "frame": "response",
+    "id": 10
+  }
+]

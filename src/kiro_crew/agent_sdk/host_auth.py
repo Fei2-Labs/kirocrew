@@ -71,6 +71,7 @@ from kiro_crew.agent_sdk.backends import (
     ACP_BACKEND_CODEX,
     ACP_BACKEND_COPILOT,
     ACP_BACKEND_DEEPSEEK,
+    ACP_BACKEND_DEVIN,
     ACP_BACKEND_GOOSE,
     ACP_BACKEND_KAS,
     ACP_BACKEND_KIRO,
@@ -962,6 +963,40 @@ AGENT_AUTH_DECLARATIONS: Tuple[AgentAuthDeclaration, ...] = (
             f"Google sign-in. {HOST_TERMINAL_NOTE}"
         ),
         signed_out_signature="No authentication method selected",
+        host_logout_retires_children=False,
+        entitlement_source=ENTITLEMENT_OWN_CREDENTIAL_FILE,
+    ),
+    AgentAuthDeclaration(
+        backend=ACP_BACKEND_DEVIN,
+        # ``devin auth login`` stores its token in this file, under ``XDG_DATA_HOME``
+        # when that is set (Devin's own authentication reference, and the file the
+        # signed-in captures were taken with); on Windows it is under ``%APPDATA%``.
+        credential_leaves=(
+            ".local/share/devin/credentials.toml",
+            "AppData/Roaming/devin/credentials.toml",
+        ),
+        home_override_env_vars=("XDG_DATA_HOME", "APPDATA"),
+        # Each root replaces the prefix, not the file's parent, so the relocated file
+        # keeps two segments under it.
+        override_relative_leaves=("devin/credentials.toml", "devin/credentials.toml"),
+        # The harness authenticates itself from this file, so the mask spares it to its
+        # own child, as for codex and OpenCode. The read gate still refuses the leaf to
+        # the AGENT's file tools. The Windows leaf is not spared: an enforced harness is
+        # refused on native Windows, where no OS sandbox applies the mask.
+        adapter_own_leaves=(".local/share/devin/credentials.toml",),
+        sign_in_remedy=(
+            "Devin signs in on its own — run devin auth login in a terminal on the gateway "
+            f"host and complete its sign-in. {HOST_TERMINAL_NOTE} It is not checked here: "
+            "the harness reads it."
+        ),
+        signed_out_message=(
+            "Devin is not signed in. Run `devin auth login` in a terminal on the gateway "
+            f"host and complete its sign-in, then start a new chat. {HOST_TERMINAL_NOTE}"
+        ),
+        # Devin CLI 3000.16.16, driven with no stored credential, opens the session and
+        # answers the first ``session/prompt`` with -32000 ``Please log in to use Devin.
+        # Use `/login` to authenticate again.``
+        signed_out_signature="Please log in to use Devin",
         host_logout_retires_children=False,
         entitlement_source=ENTITLEMENT_OWN_CREDENTIAL_FILE,
     ),

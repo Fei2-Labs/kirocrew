@@ -1,0 +1,261 @@
+[
+  {
+    "action": "update",
+    "events": [],
+    "frame": "session/update",
+    "session_update": "usage_update",
+    "usage": [
+      11752,
+      262000
+    ],
+    "usage_cost": null
+  },
+  {
+    "action": "update",
+    "events": [],
+    "frame": "session/update",
+    "session_update": "usage_update",
+    "usage": [
+      11752,
+      262000
+    ],
+    "usage_cost": null
+  },
+  {
+    "action": "update",
+    "events": [
+      {
+        "kind": "tool_call",
+        "raw_tool_params": {
+          "command": "list",
+          "path": "/work/devin-probe"
+        },
+        "title": "Listed skills in /work/devin-probe",
+        "tool_call_id": "skill:1#call-1",
+        "tool_input": "{\n  \"command\": \"list\",\n  \"path\": \"/work/devin-probe\"\n}",
+        "tool_kind": "unknown",
+        "wire_title": "Listed skills in /work/devin-probe"
+      }
+    ],
+    "frame": "session/update",
+    "session_update": "tool_call"
+  },
+  {
+    "action": "update",
+    "events": [],
+    "frame": "session/update",
+    "session_update": "tool_call_update"
+  },
+  {
+    "action": "update",
+    "events": [
+      {
+        "kind": "tool_result",
+        "tool_call_id": "skill:1#call-1",
+        "tool_final": true,
+        "tool_status": "completed"
+      }
+    ],
+    "frame": "session/update",
+    "session_update": "tool_call_update"
+  },
+  {
+    "action": "update",
+    "events": [],
+    "frame": "session/update",
+    "session_update": "usage_update",
+    "usage": [
+      11868,
+      262000
+    ],
+    "usage_cost": null
+  },
+  {
+    "action": "update",
+    "events": [],
+    "frame": "session/update",
+    "session_update": "usage_update",
+    "usage": [
+      11868,
+      262000
+    ],
+    "usage_cost": null
+  },
+  {
+    "frame": "response",
+    "id": 5,
+    "prompt_tokens": [
+      11803,
+      65,
+      11584,
+      0
+    ],
+    "stop_reason": "end_turn"
+  },
+  {
+    "action": "update",
+    "events": [],
+    "frame": "session/update",
+    "session_update": "usage_update",
+    "usage": [
+      11971,
+      262000
+    ],
+    "usage_cost": null
+  },
+  {
+    "action": "update",
+    "events": [],
+    "frame": "session/update",
+    "session_update": "usage_update",
+    "usage": [
+      11971,
+      262000
+    ],
+    "usage_cost": null
+  },
+  {
+    "action": "update",
+    "events": [
+      {
+        "kind": "tool_call",
+        "title": "Listed MCP servers",
+        "tool_call_id": "mcp_list_servers:2#call-2",
+        "tool_kind": "unknown",
+        "wire_title": "Listed MCP servers"
+      }
+    ],
+    "frame": "session/update",
+    "session_update": "tool_call"
+  },
+  {
+    "action": "update",
+    "events": [],
+    "frame": "session/update",
+    "session_update": "tool_call_update"
+  },
+  {
+    "action": "update",
+    "events": [
+      {
+        "kind": "tool_result",
+        "tool_call_id": "mcp_list_servers:2#call-2",
+        "tool_final": true,
+        "tool_output": "- `live-probe`",
+        "tool_output_bytes": 14,
+        "tool_output_digest": "30bb2c063b05bcebaf306cd2c46b30a0e609734da72d9d7a0f321cfd42928ce5",
+        "tool_status": "completed"
+      }
+    ],
+    "frame": "session/update",
+    "session_update": "tool_call_update"
+  },
+  {
+    "action": "update",
+    "events": [],
+    "frame": "session/update",
+    "session_update": "usage_update",
+    "usage": [
+      12072,
+      262000
+    ],
+    "usage_cost": null
+  },
+  {
+    "action": "update",
+    "events": [],
+    "frame": "session/update",
+    "session_update": "usage_update",
+    "usage": [
+      12072,
+      262000
+    ],
+    "usage_cost": null
+  },
+  {
+    "action": "update",
+    "events": [
+      {
+        "kind": "tool_call",
+        "raw_tool_params": {
+          "server_name": "live-probe"
+        },
+        "title": "Listed MCP tools for live-probe",
+        "tool_call_id": "mcp_list_tools:3#call-3",
+        "tool_input": "{\n  \"server_name\": \"live-probe\"\n}",
+        "tool_kind": "unknown",
+        "wire_title": "Listed MCP tools for live-probe"
+      }
+    ],
+    "frame": "session/update",
+    "session_update": "tool_call"
+  },
+  {
+    "action": "update",
+    "events": [],
+    "frame": "session/update",
+    "session_update": "tool_call_update"
+  },
+  {
+    "action": "update",
+    "events": [
+      {
+        "kind": "tool_call_update",
+        "title": "Listed MCP tools for live-probe",
+        "tool_call_id": "mcp_list_tools:3#call-3",
+        "wire_title": "Listed MCP tools for live-probe"
+      }
+    ],
+    "frame": "session/update",
+    "session_update": "tool_call_update"
+  },
+  {
+    "action": "update",
+    "events": [
+      {
+        "kind": "tool_result",
+        "tool_call_id": "mcp_list_tools:3#call-3",
+        "tool_final": true,
+        "tool_output": "\n- `live_probe_ok`",
+        "tool_output_bytes": 18,
+        "tool_output_digest": "3535951541a89490983ed94f9fe7b0723b8d17dc2bb46470ae532b3ee4b91158",
+        "tool_status": "completed"
+      }
+    ],
+    "frame": "session/update",
+    "session_update": "tool_call_update"
+  },
+  {
+    "action": "update",
+    "events": [],
+    "frame": "session/update",
+    "session_update": "usage_update",
+    "usage": [
+      12852,
+      262000
+    ],
+    "usage_cost": null
+  },
+  {
+    "action": "update",
+    "events": [],
+    "frame": "session/update",
+    "session_update": "usage_update",
+    "usage": [
+      12852,
+      262000
+    ],
+    "usage_cost": null
+  },
+  {
+    "frame": "response",
+    "id": 6,
+    "prompt_tokens": [
+      12791,
+      61,
+      12032,
+      0
+    ],
+    "stop_reason": "end_turn"
+  }
+]

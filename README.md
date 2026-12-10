@@ -20,6 +20,7 @@
 | Feature | What it does | Why it requires a fork |
 |---|---|---|
 | **GitHub Copilot as an ACP backend** | `agent.acp_backend: "copilot"` — run agent sessions through Copilot's native ACP, with its own permission request flow | Harness registration, routing table row, and tool gate branch are compile-time bindings in upstream |
+| **Devin CLI as an ACP backend** | `agent.acp_backend: "devin"` — run agent sessions through Devin CLI's native ACP (`devin acp --process-model in-process`), with a read-only launch config that makes every edit, read, command and MCP call ask Kiro Crew first | Harness registration, routing table row, and tool gate branch are compile-time bindings in upstream |
 | **Durable run coordinator & task queue** | Persistent, checkpointed task execution that survives gateway restarts; SQLite-backed work ledger | Deep integration with subagent admission, session lifecycle, and sandbox |
 | **Workflow policy panel** | Dashboard UI for git publication mode, SSH agent forwarding, and external handoff opt-ins; stored outside `config.json` as a security keystone | Requires security layer hooks and dashboard route additions |
 | **Multi-repo Git panel** | Git status, branch, and diff across multiple repositories from the dashboard | Dashboard API and i18n additions |

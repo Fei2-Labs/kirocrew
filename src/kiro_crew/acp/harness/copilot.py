@@ -40,7 +40,6 @@ import asyncio
 import functools
 import json
 import os
-import stat
 import tempfile
 import time
 from contextlib import suppress
@@ -51,12 +50,12 @@ from kiro_crew import acp_tool_gate, platform_compat
 from kiro_crew.acp import launch as launch_mod
 from kiro_crew.acp._dispatch_parts.tool_call_provenance import TOOL_CALL_CACHE_MAX_KEY_CHARS
 from kiro_crew.acp.harness.base import ProcessAdapter, ProcessSession, SpawnContext, SpawnPlan
+from kiro_crew.acp.harness.project_scan import ancestors_to_git_root as _ancestors
 from kiro_crew.acp.mcp_startable import prune_unstartable
 from kiro_crew.acp.transport_errors import AcpError, AcpToolGateUnroutable
 from kiro_crew.agent_sdk.backends import ACP_BACKEND_COPILOT
 from kiro_crew.config.paths import config_dir
 from kiro_crew.hidden_leaf_staging import auth_store_staging_dir
-from kiro_crew.security.paths import is_sensitive_path
 
 __all__ = [
     "COPILOT_DROPPED_ENV",
@@ -335,84 +334,6 @@ def note_copilot_identity_record(records: set[str], ambiguous: set[str], key: st
         ambiguous.add(COPILOT_IDENTITY_OVERFLOW)
     else:
         records.add(key)
-
-
-#: A ``gitdir:`` pointer is one short line; anything longer is not one.
-_GIT_POINTER_MAX_BYTES = 4096
-
-
-def _is_git_root(directory: str) -> bool:
-    """Whether *directory* holds a ``.git`` git itself would stop at.
-
-    A directory, or a ``gitdir:`` pointer file whose target exists. A pointer git
-    rejects does not end the harness's own upward search, so it does not end this one.
-
-    The pointer is read from the unsandboxed gateway, so the read is fenced: a
-    ``.git`` that is a symbolic link, a hard link, a FIFO or any other non-regular
-    file is never opened (a workspace could point it at a credential file, or wedge
-    the spawn on a FIFO), the file must be of pointer size, a path the sensitive-path
-    keystone protects is not opened at all, and the file opened must be the one
-    inspected. A refused read answers
-    "not a root", which only walks the search further up, so it refuses more, never
-    less.
-    """
-    marker = os.path.join(directory, ".git")
-    if os.path.isdir(marker):
-        return True
-    try:
-        seen = os.lstat(marker)
-    except OSError:
-        return False
-    # A link, a FIFO (whose open would block), a device, a hard-linked file, or one
-    # too big to be a pointer is never opened.
-    if (
-        not stat.S_ISREG(seen.st_mode)
-        or seen.st_nlink != 1
-        or seen.st_size > _GIT_POINTER_MAX_BYTES
-        or is_sensitive_path(os.path.realpath(marker))
-    ):
-        return False
-    flags = (
-        os.O_RDONLY
-        | getattr(os, "O_NOFOLLOW", 0)
-        | getattr(os, "O_NONBLOCK", 0)
-        | getattr(os, "O_NOCTTY", 0)
-    )
-    try:
-        fd = os.open(marker, flags)
-    except OSError:
-        return False
-    try:
-        info = os.fstat(fd)
-        # The file opened must be the one inspected: a swap between the two (the
-        # only race left where O_NOFOLLOW is missing, as on Windows) is refused.
-        if (info.st_dev, info.st_ino) != (seen.st_dev, seen.st_ino) or not stat.S_ISREG(
-            info.st_mode
-        ):
-            return False
-        first = os.read(fd, _GIT_POINTER_MAX_BYTES).decode("utf-8").splitlines()[0].strip()
-    except (OSError, UnicodeDecodeError, IndexError):
-        return False
-    finally:
-        os.close(fd)
-    if not first.startswith("gitdir:"):
-        return False
-    target = first[len("gitdir:") :].strip()
-    return bool(target) and os.path.isdir(os.path.join(directory, target))
-
-
-def _ancestors(start: str) -> list[str]:
-    """*start* and its parents up to its git root, or to the filesystem root."""
-    out: list[str] = []
-    current = start
-    while True:
-        out.append(current)
-        if _is_git_root(current):
-            return out
-        parent = os.path.dirname(current)
-        if parent == current:
-            return out
-        current = parent
 
 
 def copilot_repo_config_issue(work_dir: object) -> str:

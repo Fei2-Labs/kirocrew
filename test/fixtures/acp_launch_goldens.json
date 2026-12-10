@@ -107,6 +107,27 @@
     "spawn_label": "/opt/bin/dsh --profile acp --patch /opt/run/kiro_crew_dsh_gate.patch.yml",
     "stderr_label": "/opt/bin/dsh --profile acp --patch /opt/run/kiro_crew_dsh_gate.patch.yml"
   },
+  "devin": {
+    "argv": [
+      "/opt/bin/devin",
+      "--config",
+      "/opt/run/devin-config.json",
+      "acp",
+      "--process-model",
+      "in-process"
+    ],
+    "env_added": {
+      "KIROCREW_RUNTIME_PYTHON": "<interpreter>",
+      "KIROCREW_SESSION_KEY": "golden-session",
+      "KIROCREW_SPAWNED": "1",
+      "KIROCREW_SPAWN_HOME": "<data-home>",
+      "KIROCREW_SPAWN_INSTANCE": "<spawn-instance>",
+      "KIROCREW_STUB_SESSION_TOKEN": "<session-token>",
+      "PATH": "<augmented-path>"
+    },
+    "spawn_label": "devin acp --process-model in-process",
+    "stderr_label": "devin"
+  },
   "goose": {
     "argv": [
       "/opt/bin/goose",

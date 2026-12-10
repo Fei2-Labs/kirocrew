@@ -21,7 +21,12 @@ from kiro_crew.acp.harness_tool_names import (
     CODEX_TOOL_IDS_BY_KIRO_TOOL,
     MAX_HARNESS_TOOL_NAME_LEN,
 )
-from kiro_crew.acp_backends import ACP_BACKEND_ANTIGRAVITY, ACP_BACKEND_CLAUDE, ACP_BACKEND_CODEX
+from kiro_crew.acp_backends import (
+    ACP_BACKEND_ANTIGRAVITY,
+    ACP_BACKEND_CLAUDE,
+    ACP_BACKEND_CODEX,
+    ACP_BACKEND_DEVIN,
+)
 from kiro_crew.mcp_gateway.tool_surface import mcp_identity_name, mcp_identity_unreadable
 from kiro_crew.platform.tool_paths import _TARGET_PATH_MAX_NODES
 
@@ -255,11 +260,18 @@ def _permission_tool_id(params: dict[str, Any]) -> str:
     return _harness_identifier(tool_id)
 
 
+#: The ``_meta`` key Devin stamps every ``tool_call`` and ``tool_call_update`` with:
+#: the tool's own name (``exec``, ``write``), or an MCP tool's ``mcp__<server>__<tool>``.
+DEVIN_TOOL_NAME_META = "cognition.ai/inferenceToolName"
+
+
 def harness_tool_name(update: dict[str, Any], *, backend: str = "") -> str:
     """The tool's own name as a ``tool_call`` frame states it, or "".
 
     goose writes it in ``_meta.goose.toolCall.toolName`` and claude-agent-acp in
-    ``_meta.claudeCode.toolName``; opencode writes it as the first frame's
+    ``_meta.claudeCode.toolName``; on *backend* Devin it is
+    ``_meta["cognition.ai/inferenceToolName"]`` (Devin's titles are prose, ``Ran
+    touch``, and never name a tool); opencode writes it as the first frame's
     ``title`` (``bash``), where later updates carry the command. On *backend*
     Antigravity, a native non-execution tool name is wrapped as ``Run <name>?`` on
     a call that asks and as ``Running <name>`` on one that runs unasked (every
@@ -280,6 +292,10 @@ def harness_tool_name(update: dict[str, Any], *, backend: str = "") -> str:
         # claude-agent-acp builds its title from the call's arguments (a search
         # query, a path), so only its own stamp may name the tool.
         name = claude.get("toolName") or ""
+    if name is None and backend == ACP_BACKEND_DEVIN:
+        # The same on Devin: only its own stamp names the tool, never the title.
+        name = meta.get(DEVIN_TOOL_NAME_META) if isinstance(meta, dict) else None
+        name = name if isinstance(name, str) else ""
     if name is None:
         name = update.get("title")
         if backend == ACP_BACKEND_ANTIGRAVITY and isinstance(name, str):

@@ -229,6 +229,7 @@ provider.
 | `deepseek` | DeepSeek Harness | Runs `dsh --profile acp` with Kiro Crew's gate plugin; provider keys come from `agent.deepseek_env`. |
 | `copilot` | GitHub Copilot CLI | Runs `copilot --acp --stdio`; signs in with its own login. A project carrying Copilot CLI's own hooks, settings or MCP config is refused. |
 | `antigravity` | Google Antigravity | Runs the standalone ACP Registry runtime (`agy_acp_server` plus `localharness_external`). Signs in with its own Google/API-key configuration and runs in `default` permission mode; `auto_edit` and `yolo` are refused. Kiro Crew verifies Antigravity ACP 1.4.4 only and refuses other versions, including the newer release the ACP Registry serves; install the 1.4.4 archive the backend card names. |
+| `devin` | Devin CLI | Runs `devin --config <Kiro Crew's settings> acp --process-model in-process`, one process per chat; signs in with its own login (`devin auth login`). Kiro Crew's settings file replaces your Devin user config for these sessions: every edit, read, search, command and MCP call asks Kiro Crew first, imported Claude/Cursor/other configs are off, and web search, notebook reads, adding workspace folders and Devin's own subagents are switched off. The `smart` and `bypass` modes are refused. A project carrying Devin's own hooks or MCP config, or a `.devin/config.json` that adds `allow` rules or other settings, is refused. Kiro Crew verifies Devin CLI 3000.16.16 only and refuses other versions; install it with the command the backend card names. Requires a working sandbox backend. |
 
 Codex runs with the credential stores Kiro Crew's agent may never read hidden
 on purpose, apart from Codex's own sign-in file. They include `~/.aws`,
@@ -356,6 +357,24 @@ If you have a Gemini API key instead, Antigravity reads `GEMINI_API_KEY` from it
 launch environment. The `strands` backend's `google` provider is the other
 key-based route: see the `agent.strands_provider`, `agent.strands_model` and
 `agent.strands_env` rows under [Key Settings](#key-settings).
+
+### Devin CLI
+
+To run chats on Devin CLI with your own Devin account:
+
+1. Install Devin CLI 3000.16.16, the release the backend card names:
+   `curl -fsSL https://static.devin.ai/cli/3000.16.16/setup.sh | bash`. Kiro Crew
+   refuses other versions until they are verified, because a new release can add a
+   tool or a project file that acts without asking.
+2. In a terminal on the gateway host, run `devin auth login` and finish the sign-in.
+3. Set `agent.acp_backend` to `devin` and start a new chat.
+
+Devin keeps its sign-in in `~/.local/share/devin/credentials.toml` (under
+`$XDG_DATA_HOME` when that is set), and Kiro Crew never stores it. The sandbox
+leaves that file readable to Devin, so a shell the model spawns inside it can read
+the token too. Devin's own user MCP servers (`~/.config/devin/mcp_config.json`) and
+installed plugins still load in these sessions; a call to a server Kiro Crew did not
+place is refused. A `WINDSURF_API_KEY` or `DEVIN_*` variable is not passed to Devin.
 
 ## Key Settings
 
@@ -836,14 +855,14 @@ run.
 
 The profile is set on the agent's harness process itself, not only on the commands
 the agent runs: kiro-cli, KAS, Claude Code, Codex, OpenCode, Pi, Goose, DeepSeek,
-Copilot and Antigravity all start with it. A harness that signs its own model calls through the AWS credential chain
+Copilot, Antigravity and Devin all start with it. A harness that signs its own model calls through the AWS credential chain
 signs them with the bound profile too. Claude Code set up for Amazon Bedrock
 (`CLAUDE_CODE_USE_BEDROCK=1`) is one, and the bound account then needs access to the
 Bedrock model. Under the `strict` and `cc` sandbox modes `~/.aws` is hidden from
 the agent (`cc` keeps a read-only `~/.aws/config`), so there a profile that needs
 `~/.aws/credentials` or the SSO cache does not resolve for the harness either.
 kiro-cli and KAS sign in with Kiro's own login, and Codex,
-OpenCode, Pi, Goose, DeepSeek, Copilot and Antigravity call whichever provider their own configuration names. Kiro
+OpenCode, Pi, Goose, DeepSeek, Copilot, Antigravity and Devin call whichever provider their own configuration names. Kiro
 Crew does not check whether any of them also reads `AWS_PROFILE` for its model calls.
 
 A profile name must be 1 to 128 letters, digits, `_`, `.`, `+` or `-`, and must not

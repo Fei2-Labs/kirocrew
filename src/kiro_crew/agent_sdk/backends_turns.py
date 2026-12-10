@@ -25,6 +25,7 @@ from kiro_crew.agent_sdk.backends import (
     ACP_BACKEND_CODEX,
     ACP_BACKEND_COPILOT,
     ACP_BACKEND_DEEPSEEK,
+    ACP_BACKEND_DEVIN,
     ACP_BACKEND_GOOSE,
     ACP_BACKEND_KAS,
     ACP_BACKEND_KIRO,
@@ -856,6 +857,11 @@ ACP_BACKENDS_LOCAL_CLEAR = frozenset(
         # included, so the dashboard answers it.
         ACP_BACKEND_STRANDS,
         ACP_BACKEND_ANTIGRAVITY,
+        # Devin's own ``/clear`` is not on its prompt allowlist
+        # (``ACP_BACKEND_PROMPT_COMMAND_ALLOWLIST``), so a prompt carrying it is refused
+        # before the wire; the dashboard answers it instead, dropping the one adapter
+        # process the session runs.
+        ACP_BACKEND_DEVIN,
     }
 )
 
@@ -879,7 +885,7 @@ ACP_BACKENDS_LOCAL_CLEAR = frozenset(
 #
 # kiro is not a member: it runs its commands over ``_kiro.dev/commands/execute``.
 # claude is not a member: its harness owns its own command set. codex, opencode,
-# mimocode, pi, deepseek, goose, copilot and antigravity are not members: each runs
+# mimocode, pi, deepseek, goose, copilot, antigravity and devin are not members: each runs
 # some commands from its own prompt handler, so each has an
 # ``ACP_BACKEND_PROMPT_HANDLER_COMMANDS`` row and the dashboard answers its other
 # commands. A harness added later stays out until its command handling is checked.
@@ -918,6 +924,10 @@ ACP_BACKENDS_LOCAL_HARNESS_COMMANDS = frozenset({ACP_BACKEND_KAS, ACP_BACKEND_ST
 #   Crew's harness commands ``/compact``, ``/context`` and ``/usage`` are in it.
 # - antigravity: the same allowlist admits only ``plan`` and ``usage``, and of Crew's
 #   harness commands only ``/usage`` is in it.
+# - devin: the same allowlist admits ``context``, ``help``, ``session-stats``, ``stats``
+#   and ``workspace``. Of Crew's harness commands ``/context`` and ``/help`` are in it,
+#   and Devin CLI 3000.16.16 answers each inside the turn with no model call
+#   (measured: no ``usage_update``, its own command list and context report).
 #
 # kiro-cli has no row, because it runs every command over its own command channel.
 # claude has no row, because it owns its command set
@@ -934,6 +944,7 @@ ACP_BACKEND_PROMPT_HANDLER_COMMANDS: Mapping[str, frozenset[str]] = MappingProxy
         ACP_BACKEND_GOOSE: frozenset({"/clear", "/compact"}),
         ACP_BACKEND_COPILOT: frozenset({"/compact", "/context", "/usage"}),
         ACP_BACKEND_ANTIGRAVITY: frozenset({"/usage"}),
+        ACP_BACKEND_DEVIN: frozenset({"/context", "/help"}),
     }
 )
 

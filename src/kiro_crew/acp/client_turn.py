@@ -21,7 +21,8 @@ Instance fields written: ``_active_run_id``, ``_active_tool_calls``,
 ``last_prompt_stats``.
 
 Instance fields read: ``_agent_accepts_image``, ``_batch_window``, ``_buffer``,
-``_copilot_ambiguous_mcp_calls``, ``_copilot_unmatched_titles``, ``_engine_fallback``,
+``_copilot_ambiguous_mcp_calls``, ``_copilot_unmatched_titles``, ``_devin_call_titles``,
+``_engine_fallback``,
 ``_last_activity``, ``_liveness_oracle``, ``_permission_gate_events``, ``_pid``,
 ``_process``, ``_registered_session``, ``_sel_settled_tool_calls``, ``_sent_images``, ``_session_id``,
 ``_session_key``, ``_steer_turn``, ``_tool_call_mcp_ambiguous``,
@@ -1076,6 +1077,7 @@ async def _dispatch_events(
     self._tool_call_diff_path.clear()
     getattr(self, "_copilot_ambiguous_mcp_calls", set()).clear()
     getattr(self, "_copilot_unmatched_titles", {}).clear()
+    getattr(self, "_devin_call_titles", {}).clear()
     # Reset the per-turn observed-tool-call bookkeeping (see __init__).
     self._observed_tool_calls.clear()
     getattr(self, "_sel_settled_tool_calls", set()).clear()

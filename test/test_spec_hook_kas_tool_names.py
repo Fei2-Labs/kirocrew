@@ -215,10 +215,11 @@ def test_a_matcher_naming_only_a_claude_or_codex_id_is_not_warned(matcher):
     assert spec_hooks._matcher_names_a_kas_tool(matcher)
 
 
-@pytest.mark.parametrize("matcher", ["actor", "notebook_edit", "view_image"])
+@pytest.mark.parametrize("matcher", ["actor", "view_image"])
 def test_a_matcher_naming_only_a_mimocode_id_is_still_warned(matcher, caplog):
     # mimocode has a table but no fired spec hooks, so its ids must not quiet the
-    # warning a KAS, goose or opencode spec would otherwise get.
+    # warning a KAS, goose or opencode spec would otherwise get. ``notebook_edit`` is
+    # also Devin's, whose observer hooks Crew fires, so it names a tool after all.
     with caplog.at_level("WARNING", logger="kiro_crew.agent_sdk.spec_hooks"):
         hooks = _pre_tool_hooks(matcher)
     assert [h.matcher for h in hooks] == [matcher]

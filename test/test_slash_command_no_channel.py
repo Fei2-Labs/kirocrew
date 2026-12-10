@@ -29,6 +29,7 @@ from kiro_crew.acp_backends import (
     ACP_BACKEND_CODEX,
     ACP_BACKEND_COPILOT,
     ACP_BACKEND_DEEPSEEK,
+    ACP_BACKEND_DEVIN,
     ACP_BACKEND_GOOSE,
     ACP_BACKEND_KAS,
     ACP_BACKEND_KIRO,
@@ -201,6 +202,8 @@ _NO_NATIVE_CLEAR = (
     ACP_BACKEND_DEEPSEEK,
     ACP_BACKEND_COPILOT,
     ACP_BACKEND_ANTIGRAVITY,
+    # Devin's /clear is off its prompt allowlist, so the dashboard answers it.
+    ACP_BACKEND_DEVIN,
 )
 
 # claude-agent-acp reports nothing back for a ``/clear`` handed to it as prompt
@@ -246,8 +249,11 @@ class TestOtherHarnessesClear:
         went to the session as prompt text (pi's model read it; opencode ended the
         turn empty). claude runs its own commands, so it keeps the prompt path."""
         state, slot, dispatched = _live(tmp_path, backend)
+        # Devin answers its own ``/help`` (its prompt-handler row), so another of
+        # Crew's harness commands stands in for it there.
+        command = "/tools" if backend == ACP_BACKEND_DEVIN else "/help"
 
-        await _run_chat(state, slot, "/help")
+        await _run_chat(state, slot, command)
 
         state.sessions.discard_conversation.assert_not_awaited()
         if backend == ACP_BACKEND_CLAUDE:
@@ -255,7 +261,9 @@ class TestOtherHarnessesClear:
             assert not any("doesn't work with" in t for t in _texts(slot)), _texts(slot)
             return
         dispatched.assert_not_called()
-        notice = f"`/help` doesn't work with {label_for(backend)}. It was not sent to the agent."
+        notice = (
+            f"`{command}` doesn't work with {label_for(backend)}. It was not sent to the agent."
+        )
         assert any(notice in t for t in _texts(slot)), _texts(slot)
 
     @pytest.mark.asyncio
@@ -496,6 +504,7 @@ class TestCodexCommands:
             ACP_BACKEND_GOOSE: frozenset({"/clear", "/compact"}),
             ACP_BACKEND_COPILOT: frozenset({"/compact", "/context", "/usage"}),
             ACP_BACKEND_ANTIGRAVITY: frozenset({"/usage"}),
+            ACP_BACKEND_DEVIN: frozenset({"/context", "/help"}),
         }
 
     @pytest.mark.asyncio

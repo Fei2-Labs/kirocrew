@@ -1,0 +1,243 @@
+[
+  {
+    "action": "update",
+    "events": [],
+    "frame": "session/update",
+    "session_update": "usage_update",
+    "usage": [
+      11558,
+      262000
+    ],
+    "usage_cost": null
+  },
+  {
+    "action": "update",
+    "events": [],
+    "frame": "session/update",
+    "session_update": "usage_update",
+    "usage": [
+      11558,
+      262000
+    ],
+    "usage_cost": null
+  },
+  {
+    "action": "update",
+    "events": [
+      {
+        "kind": "tool_call",
+        "raw_tool_params": {
+          "server_name": "live-probe"
+        },
+        "title": "Listed MCP tools for live-probe",
+        "tool_call_id": "mcp_list_tools:5#call-6",
+        "tool_input": "{\n  \"server_name\": \"live-probe\"\n}",
+        "tool_kind": "unknown",
+        "wire_title": "Listed MCP tools for live-probe"
+      }
+    ],
+    "frame": "session/update",
+    "session_update": "tool_call"
+  },
+  {
+    "action": "update",
+    "events": [],
+    "frame": "session/update",
+    "session_update": "tool_call_update"
+  },
+  {
+    "action": "update",
+    "events": [
+      {
+        "kind": "tool_call_update",
+        "title": "Listed MCP tools for live-probe",
+        "tool_call_id": "mcp_list_tools:5#call-6",
+        "wire_title": "Listed MCP tools for live-probe"
+      }
+    ],
+    "frame": "session/update",
+    "session_update": "tool_call_update"
+  },
+  {
+    "action": "update",
+    "events": [
+      {
+        "kind": "tool_result",
+        "tool_call_id": "mcp_list_tools:5#call-6",
+        "tool_final": true,
+        "tool_output": "\n- `live_probe_ok`",
+        "tool_output_bytes": 18,
+        "tool_output_digest": "3535951541a89490983ed94f9fe7b0723b8d17dc2bb46470ae532b3ee4b91158",
+        "tool_status": "completed"
+      }
+    ],
+    "frame": "session/update",
+    "session_update": "tool_call_update"
+  },
+  {
+    "action": "update",
+    "events": [],
+    "frame": "session/update",
+    "session_update": "usage_update",
+    "usage": [
+      12386,
+      262000
+    ],
+    "usage_cost": null
+  },
+  {
+    "action": "update",
+    "events": [],
+    "frame": "session/update",
+    "session_update": "usage_update",
+    "usage": [
+      12386,
+      262000
+    ],
+    "usage_cost": null
+  },
+  {
+    "action": "update",
+    "events": [
+      {
+        "kind": "tool_call",
+        "title": "Calling live_probe_ok from live-probe",
+        "tool_call_id": "mcp_call_tool:6#call-7",
+        "tool_kind": "unknown",
+        "wire_title": "Calling live_probe_ok from live-probe"
+      }
+    ],
+    "frame": "session/update",
+    "session_update": "tool_call"
+  },
+  {
+    "action": "permission",
+    "events": [
+      {
+        "kind": "permission_request",
+        "mcp_identity_trusted": true,
+        "options": [
+          {
+            "id": "allow_once",
+            "label": "Allow"
+          },
+          {
+            "id": "switch_bypass",
+            "label": "Yes, switch to bypass mode"
+          },
+          {
+            "id": "reject_once",
+            "label": "Reject"
+          }
+        ],
+        "request_id": "permission-6",
+        "title": "unknown",
+        "tool_call_id": "mcp_call_tool:6#call-7"
+      }
+    ],
+    "frame": "session/request_permission",
+    "recorded_options": {
+      "always": "switch_bypass",
+      "once": "allow_once",
+      "reject": "reject_once"
+    }
+  },
+  {
+    "action": "update",
+    "events": [],
+    "frame": "session/update",
+    "session_update": "tool_call_update"
+  },
+  {
+    "action": "update",
+    "events": [
+      {
+        "kind": "tool_call_update",
+        "title": "Called live_probe_ok from live-probe",
+        "tool_call_id": "mcp_call_tool:6#call-7",
+        "wire_title": "Called live_probe_ok from live-probe"
+      }
+    ],
+    "frame": "session/update",
+    "session_update": "tool_call_update"
+  },
+  {
+    "action": "update",
+    "events": [
+      {
+        "kind": "tool_result",
+        "tool_call_id": "mcp_call_tool:6#call-7",
+        "tool_final": true,
+        "tool_output": "live-probe ok",
+        "tool_output_bytes": 13,
+        "tool_output_digest": "ca0ad5c5a5b4181e953c6218a5e97606a51bde0e2d59ebaa500af404b38e5366",
+        "tool_status": "completed"
+      }
+    ],
+    "frame": "session/update",
+    "session_update": "tool_call_update"
+  },
+  {
+    "action": "update",
+    "events": [
+      {
+        "kind": "text_chunk",
+        "text": "It returned: `live-probe ok"
+      }
+    ],
+    "frame": "session/update",
+    "session_update": "agent_message_chunk",
+    "text_chunk": {
+      "text": "It returned: `live-probe ok",
+      "thinking": false
+    }
+  },
+  {
+    "action": "update",
+    "events": [
+      {
+        "kind": "text_chunk",
+        "text": "`"
+      }
+    ],
+    "frame": "session/update",
+    "session_update": "agent_message_chunk",
+    "text_chunk": {
+      "text": "`",
+      "thinking": false
+    }
+  },
+  {
+    "action": "update",
+    "events": [],
+    "frame": "session/update",
+    "session_update": "usage_update",
+    "usage": [
+      12455,
+      262000
+    ],
+    "usage_cost": null
+  },
+  {
+    "action": "update",
+    "events": [],
+    "frame": "session/update",
+    "session_update": "usage_update",
+    "usage": [
+      12455,
+      262000
+    ],
+    "usage_cost": null
+  },
+  {
+    "frame": "response",
+    "id": 8,
+    "prompt_tokens": [
+      12426,
+      29,
+      12288,
+      0
+    ],
+    "stop_reason": "end_turn"
+  }
+]

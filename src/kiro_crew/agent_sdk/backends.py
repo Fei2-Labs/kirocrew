@@ -554,6 +554,16 @@ ACP_BACKEND_MIMOCODE = "mimocode"
 # launcher and its sibling ``localharness_external`` helper, so its probe and spawn
 # resolution live beside the adapter rather than in the one-binary launch table.
 ACP_BACKEND_ANTIGRAVITY = "antigravity"
+# Devin CLI: a single binary that serves ACP itself (``devin acp --process-model
+# in-process``), one process per Crew session. Its ACP mode list is a merged one
+# (``accept-edits``, ``smart``, ``ask``, ``plan``, ``bypass``), and ``accept-edits``
+# runs workspace edits and reads without asking, so the launch also names a read-only
+# Devin config (``--config``) whose ``ask`` rules make every tool ask -- see
+# :data:`Routing.SESSION_CONFIG` and ``acp.harness.devin``.
+#
+# VERIFIED RANGE: Devin CLI 3000.16.16, the release the captures
+# (``test/fixtures/acp_frames/devin/``) were taken on.
+ACP_BACKEND_DEVIN = "devin"
 # The kiro-cli backend is spelled as the empty string throughout, so name it
 # rather than leaving every call site to infer it from "not claude".
 ACP_BACKEND_KIRO = ""
@@ -603,6 +613,7 @@ ACP_BACKENDS_KNOWN: FrozenSet[str] = frozenset(
         ACP_BACKEND_COPILOT,
         ACP_BACKEND_MIMOCODE,
         ACP_BACKEND_ANTIGRAVITY,
+        ACP_BACKEND_DEVIN,
     }
 )
 
@@ -628,6 +639,7 @@ ACP_BACKENDS_INDEPENDENT_SETUP: FrozenSet[str] = frozenset(
         ACP_BACKEND_COPILOT,
         ACP_BACKEND_MIMOCODE,
         ACP_BACKEND_ANTIGRAVITY,
+        ACP_BACKEND_DEVIN,
     }
 )
 
@@ -759,6 +771,18 @@ ACP_BACKENDS_INDEPENDENT_SETUP: FrozenSet[str] = frozenset(
 #:   the ACP server's own loopback HTTP listener can switch the session to
 #:   auto-allow mid-session, a shell call that completes without having asked
 #:   stops the harness (``acp.harness.mimocode``).
+#:
+#: ``ACP_BACKEND_DEVIN`` is included on the same two conditions, met by Codex's
+#: mechanism plus a seeded config:
+#:
+#: * ``backend_install`` probes for the ``devin`` binary, one component, because
+#:   the harness's own release ships the executable that serves ACP.
+#: * its tool calls are ROUTED. Crew writes ``mode=accept-edits`` before the first
+#:   prompt and reads it back, refuses ``smart`` and ``bypass`` mid-session, and
+#:   names a read-only Devin config carrying ``ask`` rules, under which every edit,
+#:   read, command and MCP call raised ``session/request_permission`` (measured). Any
+#:   other call that completes without asking stops the harness
+#:   (``acp.harness.devin``).
 BASELINE_SELECTABLE_BACKENDS: FrozenSet[str] = frozenset(
     {
         ACP_BACKEND_KIRO,
@@ -773,6 +797,7 @@ BASELINE_SELECTABLE_BACKENDS: FrozenSet[str] = frozenset(
         ACP_BACKEND_COPILOT,
         ACP_BACKEND_MIMOCODE,
         ACP_BACKEND_ANTIGRAVITY,
+        ACP_BACKEND_DEVIN,
     }
 )
 
@@ -810,6 +835,7 @@ POLICY_ID_BY_BACKEND: dict = {
     ACP_BACKEND_COPILOT: ACP_BACKEND_COPILOT,
     ACP_BACKEND_MIMOCODE: ACP_BACKEND_MIMOCODE,
     ACP_BACKEND_ANTIGRAVITY: ACP_BACKEND_ANTIGRAVITY,
+    ACP_BACKEND_DEVIN: ACP_BACKEND_DEVIN,
 }
 
 #: The backend a deployment policy may never deny.
@@ -1461,6 +1487,7 @@ from kiro_crew.agent_sdk.backends_launch import (  # noqa: E402,F401 - re-export
     CODEX_CLI_OVERRIDE_UNUSABLE,
     CODEX_CLI_UNRESOLVED,
     COPILOT_VERIFIED_VERSION,
+    DEVIN_VERIFIED_VERSION,
     NODE_ADAPTER_ENTRY_SEGMENTS,
     STRANDS_NODE_FLOOR,
     STRANDS_PYTHON_CRT_REQUIREMENT,
