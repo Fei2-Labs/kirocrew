@@ -78,6 +78,32 @@ def test_a_strict_read_refuses_a_store_that_is_not_json(store: Path) -> None:
         byok.load_byok_keys(for_update=True)
 
 
+def test_a_store_that_is_not_utf8_loads_as_empty_and_logs_without_the_value(
+    store: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    store.parent.mkdir(parents=True)
+    store.write_bytes(b"\xff\xfe" + OPENAI_VALUE.encode("utf-8"))
+    with caplog.at_level(logging.WARNING, logger=byok.logger.name):
+        assert byok.load_byok_keys() == {}
+    assert "not valid UTF-8" in caplog.text
+    assert OPENAI_VALUE not in caplog.text
+
+
+def test_a_strict_read_refuses_a_store_that_is_not_utf8(store: Path) -> None:
+    store.parent.mkdir(parents=True)
+    store.write_bytes(b"\xff\xfe\x00bad")
+    with pytest.raises(UnicodeDecodeError):
+        byok.load_byok_keys(for_update=True)
+
+
+def test_a_spawn_with_a_store_that_is_not_utf8_injects_no_key(store: Path) -> None:
+    store.parent.mkdir(parents=True)
+    store.write_bytes(b"\xff\xfe\x00bad")
+    env: dict[str, str] = {}
+    byok.inject_byok_env(env)
+    assert env == {}
+
+
 def test_an_unreadable_store_loads_as_empty_but_a_strict_read_raises(
     store: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
