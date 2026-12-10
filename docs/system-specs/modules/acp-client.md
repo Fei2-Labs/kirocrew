@@ -1357,7 +1357,7 @@ Claude, Antigravity and Devin launches need additional detail here:
   `CHISEL_*`, `CODEIUM_*` and `COGNITION_*` variable and git's discovery variables
   from the child, and arms the completed-unasked tripwire, whose
   `HARNESS_UNASKED_TOOL_IDS` row is the listing and shell-output tools measured to
-  complete unasked. The handshake refuses any release but `3000.16.16`
+  complete unasked. The handshake refuses any release but `3000.17.16`
   (`_refuse_unverified_devin_version`). Crew writes `mode=accept-edits` and stops a
   session reporting `smart` or `bypass`; a prompt may start only with `/context`,
   `/help`, `/session-stats`, `/stats` or `/workspace`. Devin's permission frame names

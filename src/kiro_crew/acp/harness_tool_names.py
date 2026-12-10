@@ -259,7 +259,7 @@ ANTIGRAVITY_TOOL_IDS_BY_KIRO_TOOL: dict[str, tuple[str, ...]] = {
 
 #: kiro-cli tool name -> Devin CLI's built-in tools, by the name each ``tool_call``
 #: frame stamps in ``_meta["cognition.ai/inferenceToolName"]``. The names are Devin
-#: 3000.16.16's own tool list, as a signed-in session stated it and as its captured
+#: 3000.17.16's own tool list, as a signed-in session stated it and as its captured
 #: frames named the calls (``test/fixtures/acp_frames/devin/``). ``web_search``,
 #: ``notebook_read`` and ``run_subagent`` are switched off at launch
 #: (``acp.harness.devin``); their rows still name them, because a row for a name that
@@ -369,7 +369,7 @@ HARNESS_UNASKED_TOOL_IDS: dict[str, frozenset[str]] = {
             *ANTIGRAVITY_TOOL_IDS_BY_KIRO_TOOL["glob"],
         }
     ),
-    # Devin 3000.16.16 under Crew's launch config, measured on a signed-in session
+    # Devin 3000.17.16 under Crew's launch config, measured on a signed-in session
     # with every call allowed: these completed with no permission request. None
     # reads a workspace file, writes, runs a command or reaches a server's tool:
     # ``skill`` lists or loads a skill, ``mcp_list_servers`` and ``mcp_list_tools``

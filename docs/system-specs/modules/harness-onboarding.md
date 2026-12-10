@@ -1229,7 +1229,8 @@ contribution must not describe them as accepted.
 The run to read for a harness whose ACP modes all auto-approve something, so that
 no mode write alone makes it ask, and whose permission frame names the call by
 `toolCallId` alone. It is in `ACP_BACKENDS_KNOWN` and it IS selectable. Every
-measurement below is on Devin CLI 3000.16.16 (Ubuntu 24.04, x86-64); the signed-in
+measurement below was taken on Devin CLI 3000.16.16 and the launch, tool and session
+behaviour again on 3000.17.16 (Ubuntu 24.04, x86-64); the signed-in
 captures are in `test/fixtures/acp_frames/devin/`, and the signed-out ones come from
 `python3 -I scripts/probe_devin_acp.py "$(command -v devin)"`, which runs the binary
 in a throwaway home with socket creation blocked.
@@ -1240,12 +1241,12 @@ in a throwaway home with socket creation blocked.
 | 2 capability sets | Every set has an explicit decision. Member of `ACP_BACKENDS_SESSION_MCP_ARRAY`, `ACP_BACKENDS_PRUNE_UNSTARTABLE_MCP`, `ACP_BACKENDS_HARNESS_OWNED_SESSIONS`, `ACP_BACKENDS_ACP_CLIENT_SPAWNABLE`, `ACP_BACKENDS_ADVERTISED_MODEL_SELECTION`, `ACP_BACKENDS_MODEL_VIA_CONFIG_OPTION`, `ACP_BACKENDS_EFFORT_VIA_CONFIG_OPTION` (`thought_level`), `ACP_BACKENDS_EFFORT_FROM_ADVERTISED_OPTION`, `ACP_BACKENDS_CREW_FIRES_SPEC_OBSERVER_HOOKS`, `ACP_BACKENDS_UNASKED_NATIVE_TOOLS`, `ACP_BACKENDS_LOCAL_CLEAR` and `ACP_BACKENDS_INDEPENDENT_SETUP`, with an `ACP_BACKEND_PROMPT_HANDLER_COMMANDS` row of `/context` and `/help`. Out of `ACP_BACKENDS_CREW_FIRES_SPEC_HOOKS` and `ACP_BACKENDS_HONOR_ZERO_TOOL_BAN`: its listing and shell-output tools complete without a permission request. Out of `ACP_BACKENDS_LOAD_WITHOUT_MODES` (its load answer carries `modes`), `ACP_BACKENDS_CONFIG_MODEL_SELECT_IS_CANONICAL` (it sends no `models` block), `ACP_BACKENDS_REPORT_USAGE` (each prompt result carries token `usage`, not read yet), `ACP_BACKENDS_META_IDENTITY`, session sharing and the shared runtime, steer (it advertises `cognition.ai/midTurnPrompts`, unmeasured), compaction, Side Chat read-only execution, member capability loading and the four launch-and-reload sets. |
 | native Windows | Refused, as for every enforced harness the Windows harness mask does not list (`tool_gate.WINDOWS_MASK_STATE_FOLDERS`). |
 | 3 spawn path | Done — `devin --config <file> acp --process-model in-process` off the self-served ladder (`acp/harness/devin.py`). `in-process` keeps the agent inside the child Crew started; the default `daemon` model hands it to a background process no Crew sandbox wraps. |
-| 4 handshake | Done — integer `1`; `agentInfo` `affogato` `3000.16.16`. The client refuses any other reported release (`acp/client_devin.py`). |
+| 4 handshake | Done — integer `1`; `agentInfo` `affogato` `3000.17.16`. The client refuses any other reported release (`acp/client_devin.py`). |
 | 5 auth declaration | Done — `own_credential_file`, `~/.local/share/devin/credentials.toml` (`XDG_DATA_HOME` re-anchored; the `%APPDATA%` spelling on Windows), adapter-owned because Devin refreshes its token there. `WINDSURF_API_KEY`, which also authenticates it, is removed from the child. A signed-out session opens and answers the first prompt -32000 `Please log in to use Devin`, which is its `signed_out_signature`. |
 | 6 install probe | Done — the self-served ladder (`DEVIN_BIN`, mise, the augmented PATH with `~/.local/bin`); the install command is the versioned `setup.sh` of the verified release. |
 | 7 selectability | **Selectable**, on `Routing.SESSION_CONFIG`. Crew writes `mode=accept-edits`, reads it back, and stops a live session reporting `smart` or `bypass`; the asking itself comes from the launch config below. |
 | 8 live spill | Done. Signed-in captures of shell, write, edit, read, a refused shell call, a stdio MCP round trip, the unasked listing and shell-output tools, and `session/load` in a second process; an end-to-end run through `AcpClient` under the real Linux sandbox. |
-| verified range | Devin CLI **3000.16.16** exactly, refused on any other release: the tool list, the project files Devin reads and the variables it honours are lists that a release can grow. |
+| verified range | Devin CLI **3000.17.16** exactly, refused on any other release (3000.16.16 was the first; moving the pin re-takes the seven captures and re-runs the `--config` replacement, slash-command, signed-out and end-to-end checks): the tool list, the project files Devin reads and the variables it honours are lists that a release can grow. |
 
 Three things this run produced that the checklist did not ask for.
 

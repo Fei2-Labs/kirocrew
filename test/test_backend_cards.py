@@ -366,7 +366,7 @@ def test_core_counts_per_harness_are_pinned() -> None:
         "copilot": 4,
         "deepseek": 5,
         # Devin: Crew tools, effort (thought_level) and the model switch, both written
-        # and read back as config options on 3000.16.16. No member dispatch, no side
+        # and read back as config options on 3000.17.16. No member dispatch, no side
         # chat, no steer, and /compact is not on its prompt allowlist.
         "devin": 3,
         "goose": 7,

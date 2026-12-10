@@ -5,7 +5,7 @@
     "frame": "session/update",
     "session_update": "usage_update",
     "usage": [
-      12036,
+      10784,
       262000
     ],
     "usage_cost": null
@@ -16,7 +16,7 @@
     "frame": "session/update",
     "session_update": "usage_update",
     "usage": [
-      12036,
+      10784,
       262000
     ],
     "usage_cost": null
@@ -32,7 +32,7 @@
           "timeout": 0
         },
         "title": "sleep 30",
-        "tool_call_id": "exec:2#call-1",
+        "tool_call_id": "exec:1#call-1",
         "tool_input": "{\n  \"command\": \"sleep 30\",\n  \"timeout\": 0\n}",
         "tool_kind": "execute",
         "wire_title": "Ran sleep"
@@ -70,7 +70,7 @@
         "request_id": "permission-1",
         "shell_classified": true,
         "title": "unknown",
-        "tool_call_id": "exec:2#call-1",
+        "tool_call_id": "exec:1#call-1",
         "tool_input": "{\n  \"command\": \"sleep 30\",\n  \"timeout\": 0\n}"
       }
     ],
@@ -105,7 +105,7 @@
     "frame": "session/update",
     "session_update": "usage_update",
     "usage": [
-      12143,
+      11002,
       262000
     ],
     "usage_cost": null
@@ -116,7 +116,7 @@
     "frame": "session/update",
     "session_update": "usage_update",
     "usage": [
-      12143,
+      11002,
       262000
     ],
     "usage_cost": null
@@ -127,11 +127,11 @@
       {
         "kind": "tool_call",
         "raw_tool_params": {
-          "shell_id": "5a7831"
+          "shell_id": "3278a1"
         },
         "title": "Read shell",
-        "tool_call_id": "get_output:3#call-2",
-        "tool_input": "{\n  \"shell_id\": \"5a7831\"\n}",
+        "tool_call_id": "get_output:2#call-2",
+        "tool_input": "{\n  \"shell_id\": \"3278a1\"\n}",
         "tool_kind": "unknown",
         "wire_title": "Read shell"
       }
@@ -150,7 +150,7 @@
     "events": [
       {
         "kind": "tool_result",
-        "tool_call_id": "get_output:3#call-2",
+        "tool_call_id": "get_output:2#call-2",
         "tool_final": true,
         "tool_status": "completed"
       }
@@ -163,7 +163,7 @@
     "events": [
       {
         "kind": "tool_result",
-        "tool_call_id": "exec:2#call-1",
+        "tool_call_id": "exec:1#call-1",
         "tool_output": "No output yet (still running)",
         "tool_output_bytes": 29,
         "tool_output_digest": "9633ab8ba99820c971f85c37a4ee0bad8b67ee988f92265a35811eaa975eb731",
@@ -179,7 +179,7 @@
     "frame": "session/update",
     "session_update": "usage_update",
     "usage": [
-      12238,
+      11097,
       262000
     ],
     "usage_cost": null
@@ -190,7 +190,7 @@
     "frame": "session/update",
     "session_update": "usage_update",
     "usage": [
-      12238,
+      11097,
       262000
     ],
     "usage_cost": null
@@ -201,11 +201,11 @@
       {
         "kind": "tool_call",
         "raw_tool_params": {
-          "shell_id": "5a7831"
+          "shell_id": "3278a1"
         },
         "title": "Kill shell",
-        "tool_call_id": "kill_shell:4#call-3",
-        "tool_input": "{\n  \"shell_id\": \"5a7831\"\n}",
+        "tool_call_id": "kill_shell:3#call-3",
+        "tool_input": "{\n  \"shell_id\": \"3278a1\"\n}",
         "tool_kind": "unknown",
         "wire_title": "Kill shell"
       }
@@ -224,7 +224,7 @@
     "events": [
       {
         "kind": "tool_result",
-        "tool_call_id": "kill_shell:4#call-3",
+        "tool_call_id": "kill_shell:3#call-3",
         "tool_final": true,
         "tool_status": "completed"
       }
@@ -237,7 +237,7 @@
     "events": [
       {
         "kind": "tool_result",
-        "tool_call_id": "exec:2#call-1",
+        "tool_call_id": "exec:1#call-1",
         "tool_final": true,
         "tool_status": "completed"
       }
@@ -251,7 +251,7 @@
     "frame": "session/update",
     "session_update": "usage_update",
     "usage": [
-      12332,
+      11171,
       262000
     ],
     "usage_cost": null
@@ -262,7 +262,7 @@
     "frame": "session/update",
     "session_update": "usage_update",
     "usage": [
-      12332,
+      11171,
       262000
     ],
     "usage_cost": null
@@ -271,9 +271,9 @@
     "frame": "response",
     "id": 6,
     "prompt_tokens": [
-      12280,
-      52,
-      12160,
+      11139,
+      32,
+      11008,
       0
     ],
     "stop_reason": "end_turn"

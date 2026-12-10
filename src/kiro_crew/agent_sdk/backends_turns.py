@@ -926,7 +926,7 @@ ACP_BACKENDS_LOCAL_HARNESS_COMMANDS = frozenset({ACP_BACKEND_KAS, ACP_BACKEND_ST
 #   harness commands only ``/usage`` is in it.
 # - devin: the same allowlist admits ``context``, ``help``, ``session-stats``, ``stats``
 #   and ``workspace``. Of Crew's harness commands ``/context`` and ``/help`` are in it,
-#   and Devin CLI 3000.16.16 answers each inside the turn with no model call
+#   and Devin CLI 3000.17.16 answers each inside the turn with no model call
 #   (measured: no ``usage_update``, its own command list and context report).
 #
 # kiro-cli has no row, because it runs every command over its own command channel.

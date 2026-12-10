@@ -564,7 +564,7 @@ ACP_BACKEND_ROUTING: dict = {
     # Devin CLI's ``mode`` session option, written ``accept-edits`` and read back, the
     # way codex and Copilot CLI are routed. That mode alone still runs workspace edits
     # and reads unasked, so the launch also seeds ``ask`` rules into a private Devin
-    # config (``acp.harness.devin``); measured on 3000.16.16, every edit, read,
+    # config (``acp.harness.devin``); measured on 3000.17.16, every edit, read,
     # command and MCP call then sent ``session/request_permission``
     # (``test/fixtures/acp_frames/devin/``). A call that completes unasked stops it.
     ACP_BACKEND_DEVIN: Routing.SESSION_CONFIG,

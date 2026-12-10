@@ -5,7 +5,7 @@
     "frame": "session/update",
     "session_update": "usage_update",
     "usage": [
-      11752,
+      10708,
       262000
     ],
     "usage_cost": null
@@ -16,7 +16,7 @@
     "frame": "session/update",
     "session_update": "usage_update",
     "usage": [
-      11752,
+      10708,
       262000
     ],
     "usage_cost": null
@@ -28,13 +28,13 @@
         "kind": "tool_call",
         "raw_tool_params": {
           "command": "list",
-          "path": "/work/devin-probe"
+          "source": "plugins"
         },
-        "title": "Listed skills in /work/devin-probe",
+        "title": "Listed plugin skills",
         "tool_call_id": "skill:1#call-1",
-        "tool_input": "{\n  \"command\": \"list\",\n  \"path\": \"/work/devin-probe\"\n}",
+        "tool_input": "{\n  \"command\": \"list\",\n  \"source\": \"plugins\"\n}",
         "tool_kind": "unknown",
-        "wire_title": "Listed skills in /work/devin-probe"
+        "wire_title": "Listed plugin skills"
       }
     ],
     "frame": "session/update",
@@ -65,7 +65,7 @@
     "frame": "session/update",
     "session_update": "usage_update",
     "usage": [
-      11868,
+      10835,
       262000
     ],
     "usage_cost": null
@@ -76,7 +76,7 @@
     "frame": "session/update",
     "session_update": "usage_update",
     "usage": [
-      11868,
+      10835,
       262000
     ],
     "usage_cost": null
@@ -85,9 +85,9 @@
     "frame": "response",
     "id": 5,
     "prompt_tokens": [
-      11803,
-      65,
-      11584,
+      10747,
+      88,
+      10048,
       0
     ],
     "stop_reason": "end_turn"
@@ -98,7 +98,7 @@
     "frame": "session/update",
     "session_update": "usage_update",
     "usage": [
-      11971,
+      10931,
       262000
     ],
     "usage_cost": null
@@ -109,7 +109,7 @@
     "frame": "session/update",
     "session_update": "usage_update",
     "usage": [
-      11971,
+      10931,
       262000
     ],
     "usage_cost": null
@@ -156,7 +156,7 @@
     "frame": "session/update",
     "session_update": "usage_update",
     "usage": [
-      12072,
+      11036,
       262000
     ],
     "usage_cost": null
@@ -167,7 +167,7 @@
     "frame": "session/update",
     "session_update": "usage_update",
     "usage": [
-      12072,
+      11036,
       262000
     ],
     "usage_cost": null
@@ -231,7 +231,7 @@
     "frame": "session/update",
     "session_update": "usage_update",
     "usage": [
-      12852,
+      11773,
       262000
     ],
     "usage_cost": null
@@ -242,7 +242,7 @@
     "frame": "session/update",
     "session_update": "usage_update",
     "usage": [
-      12852,
+      11773,
       262000
     ],
     "usage_cost": null
@@ -251,9 +251,9 @@
     "frame": "response",
     "id": 6,
     "prompt_tokens": [
-      12791,
-      61,
-      12032,
+      11755,
+      18,
+      10496,
       0
     ],
     "stop_reason": "end_turn"

@@ -4,7 +4,7 @@ Devin reads the ACP ``mcpServers`` array and no Kiro agent file. Its single-bina
 array mechanics match goose, Copilot and Antigravity, so this mirror delegates to
 the same placement function and keeps Devin's own rulings beside it.
 
-Measured on Devin CLI 3000.16.16 with a signed-in account: a stdio server on
+Measured on Devin CLI 3000.17.16 with a signed-in account: a stdio server on
 ``session/new`` was started, asked ``initialize`` and ``tools/list``, and its tool
 was called after a ``session/request_permission`` naming the call
 (``test/fixtures/acp_frames/devin/mcp-stdio-mount-live.jsonl``).
@@ -81,7 +81,7 @@ class DevinMirror(AgentConfigMirror):
                 _D.DELIVERED,
                 "the session/new and session/load mcpServers array, translated by the "
                 "shared session-MCP projection and placed by the same function used "
-                "for goose, Copilot and Antigravity. Driven on Devin CLI 3000.16.16: a "
+                "for goose, Copilot and Antigravity. Driven on Devin CLI 3000.17.16: a "
                 "stdio server on the array was started, listed and called, the call "
                 "asked first",
             ),
@@ -141,7 +141,7 @@ class DevinMirror(AgentConfigMirror):
                 "those, and a new session whose spec has one gets a notice. Crew's OWN "
                 "hooks (hooks.py, fired on ACP tool events) are unaffected",
                 channel="a permission request for every Devin tool call, which "
-                "3000.16.16 does not send for its read-only listing tools",
+                "3000.17.16 does not send for its read-only listing tools",
             ),
             Concern.TOOLS_SETTINGS: Ruling(
                 _D.NO_CHANNEL,

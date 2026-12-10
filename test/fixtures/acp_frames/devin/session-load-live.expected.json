@@ -48,6 +48,7 @@
         "cognition.ai/multiRootWorkspace": true,
         "cognition.ai/persistOnCreate": true,
         "cognition.ai/pickup": true,
+        "cognition.ai/pickupWithoutPullRequest": true,
         "cognition.ai/ruleMentions": true,
         "cognition.ai/sessionDefaultConfigOptions": true,
         "cognition.ai/sessionListContentSearch": true,
@@ -89,7 +90,7 @@
         "list": {}
       }
     },
-    "agent_version": "3000.16.16",
+    "agent_version": "3000.17.16",
     "frame": "response",
     "id": 1,
     "protocol_version": 1
@@ -119,12 +120,11 @@
         "is_shell": true,
         "kind": "tool_call",
         "raw_tool_params": {
-          "command": "touch shell-probe.txt",
-          "workdir": "/work/devin-probe"
+          "command": "touch shell-probe.txt"
         },
         "title": "touch shell-probe.txt",
         "tool_call_id": "exec:0#call-1",
-        "tool_input": "{\n  \"command\": \"touch shell-probe.txt\",\n  \"workdir\": \"/work/devin-probe\"\n}",
+        "tool_input": "{\n  \"command\": \"touch shell-probe.txt\"\n}",
         "tool_kind": "execute",
         "wire_title": "Ran touch"
       }
@@ -150,13 +150,13 @@
     "events": [
       {
         "kind": "text_chunk",
-        "text": "Done."
+        "text": "Done — `touch shell-probe.txt` ran successfully in `/work/devin-probe`."
       }
     ],
     "frame": "session/update",
     "session_update": "agent_message_chunk",
     "text_chunk": {
-      "text": "Done.",
+      "text": "Done — `touch shell-probe.txt` ran successfully in `/work/devin-probe`.",
       "thinking": false
     }
   },
@@ -166,7 +166,7 @@
     "frame": "session/update",
     "session_update": "usage_update",
     "usage": [
-      10258,
+      10047,
       262000
     ],
     "usage_cost": null
@@ -177,7 +177,7 @@
     "frame": "session/update",
     "session_update": "usage_update",
     "usage": [
-      10258,
+      10047,
       262000
     ],
     "usage_cost": null
@@ -430,28 +430,13 @@
     "events": [
       {
         "kind": "text_chunk",
-        "text": "shell"
+        "text": "shell-probe.txt"
       }
     ],
     "frame": "session/update",
     "session_update": "agent_message_chunk",
     "text_chunk": {
-      "text": "shell",
-      "thinking": false
-    }
-  },
-  {
-    "action": "update",
-    "events": [
-      {
-        "kind": "text_chunk",
-        "text": "-probe.txt"
-      }
-    ],
-    "frame": "session/update",
-    "session_update": "agent_message_chunk",
-    "text_chunk": {
-      "text": "-probe.txt",
+      "text": "shell-probe.txt",
       "thinking": false
     }
   },
@@ -461,7 +446,7 @@
     "frame": "session/update",
     "session_update": "usage_update",
     "usage": [
-      10357,
+      10121,
       262000
     ],
     "usage_cost": null
@@ -472,7 +457,7 @@
     "frame": "session/update",
     "session_update": "usage_update",
     "usage": [
-      10357,
+      10121,
       262000
     ],
     "usage_cost": null
@@ -481,8 +466,8 @@
     "frame": "response",
     "id": 4,
     "prompt_tokens": [
-      10306,
-      51,
+      10095,
+      26,
       0,
       0
     ],

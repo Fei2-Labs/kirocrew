@@ -561,7 +561,7 @@ ACP_BACKEND_ANTIGRAVITY = "antigravity"
 # Devin config (``--config``) whose ``ask`` rules make every tool ask -- see
 # :data:`Routing.SESSION_CONFIG` and ``acp.harness.devin``.
 #
-# VERIFIED RANGE: Devin CLI 3000.16.16, the release the captures
+# VERIFIED RANGE: Devin CLI 3000.17.16, the release the captures
 # (``test/fixtures/acp_frames/devin/``) were taken on.
 ACP_BACKEND_DEVIN = "devin"
 # The kiro-cli backend is spelled as the empty string throughout, so name it

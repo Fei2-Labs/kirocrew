@@ -993,7 +993,7 @@ AGENT_AUTH_DECLARATIONS: Tuple[AgentAuthDeclaration, ...] = (
             "Devin is not signed in. Run `devin auth login` in a terminal on the gateway "
             f"host and complete its sign-in, then start a new chat. {HOST_TERMINAL_NOTE}"
         ),
-        # Devin CLI 3000.16.16, driven with no stored credential, opens the session and
+        # Devin CLI 3000.17.16, driven with no stored credential, opens the session and
         # answers the first ``session/prompt`` with -32000 ``Please log in to use Devin.
         # Use `/login` to authenticate again.``
         signed_out_signature="Please log in to use Devin",

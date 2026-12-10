@@ -229,7 +229,7 @@ provider.
 | `deepseek` | DeepSeek Harness | Runs `dsh --profile acp` with Kiro Crew's gate plugin; provider keys come from `agent.deepseek_env`. |
 | `copilot` | GitHub Copilot CLI | Runs `copilot --acp --stdio`; signs in with its own login. A project carrying Copilot CLI's own hooks, settings or MCP config is refused. |
 | `antigravity` | Google Antigravity | Runs the standalone ACP Registry runtime (`agy_acp_server` plus `localharness_external`). Signs in with its own Google/API-key configuration and runs in `default` permission mode; `auto_edit` and `yolo` are refused. Kiro Crew verifies Antigravity ACP 1.4.4 only and refuses other versions, including the newer release the ACP Registry serves; install the 1.4.4 archive the backend card names. |
-| `devin` | Devin CLI | Runs `devin --config <Kiro Crew's settings> acp --process-model in-process`, one process per chat; signs in with its own login (`devin auth login`). Kiro Crew's settings file replaces your Devin user config for these sessions: every edit, read, search, command and MCP call asks Kiro Crew first, imported Claude/Cursor/other configs are off, and web search, notebook reads, adding workspace folders and Devin's own subagents are switched off. The `smart` and `bypass` modes are refused. A project carrying Devin's own hooks or MCP config, or a `.devin/config.json` that adds `allow` rules or other settings, is refused. Kiro Crew verifies Devin CLI 3000.16.16 only and refuses other versions; install it with the command the backend card names. Requires a working sandbox backend. |
+| `devin` | Devin CLI | Runs `devin --config <Kiro Crew's settings> acp --process-model in-process`, one process per chat; signs in with its own login (`devin auth login`). Kiro Crew's settings file replaces your Devin user config for these sessions: every edit, read, search, command and MCP call asks Kiro Crew first, imported Claude/Cursor/other configs are off, and web search, notebook reads, adding workspace folders and Devin's own subagents are switched off. The `smart` and `bypass` modes are refused. A project carrying Devin's own hooks or MCP config, or a `.devin/config.json` that adds `allow` rules or other settings, is refused. Kiro Crew verifies Devin CLI 3000.17.16 only and refuses other versions; install it with the command the backend card names. Requires a working sandbox backend. |
 
 Codex runs with the credential stores Kiro Crew's agent may never read hidden
 on purpose, apart from Codex's own sign-in file. They include `~/.aws`,
@@ -362,8 +362,8 @@ key-based route: see the `agent.strands_provider`, `agent.strands_model` and
 
 To run chats on Devin CLI with your own Devin account:
 
-1. Install Devin CLI 3000.16.16, the release the backend card names:
-   `curl -fsSL https://static.devin.ai/cli/3000.16.16/setup.sh | bash`. Kiro Crew
+1. Install Devin CLI 3000.17.16, the release the backend card names:
+   `curl -fsSL https://static.devin.ai/cli/3000.17.16/setup.sh | bash`. Kiro Crew
    refuses other versions until they are verified, because a new release can add a
    tool or a project file that acts without asking.
 2. In a terminal on the gateway host, run `devin auth login` and finish the sign-in.

@@ -5,7 +5,7 @@
     "frame": "session/update",
     "session_update": "usage_update",
     "usage": [
-      10887,
+      10659,
       262000
     ],
     "usage_cost": null
@@ -16,7 +16,7 @@
     "frame": "session/update",
     "session_update": "usage_update",
     "usage": [
-      10887,
+      10659,
       262000
     ],
     "usage_cost": null
@@ -96,9 +96,9 @@
         "kind": "tool_result",
         "tool_call_id": "read:2#call-3",
         "tool_final": true,
-        "tool_output": "1 lines",
-        "tool_output_bytes": 7,
-        "tool_output_digest": "a875fe18e1cb02a5698630a3e81567bc1ed983a66226a531a6d3a8bfc4ccfe2e",
+        "tool_output": "1 line",
+        "tool_output_bytes": 6,
+        "tool_output_digest": "7de203a2e088001752135c695cf840f4623207ec7f27cbeeac8371bdda02b61d",
         "tool_status": "completed"
       }
     ],
@@ -111,7 +111,7 @@
     "frame": "session/update",
     "session_update": "usage_update",
     "usage": [
-      11089,
+      10850,
       262000
     ],
     "usage_cost": null
@@ -122,7 +122,7 @@
     "frame": "session/update",
     "session_update": "usage_update",
     "usage": [
-      11089,
+      10850,
       262000
     ],
     "usage_cost": null
@@ -136,8 +136,8 @@
         "kind": "tool_call",
         "raw_tool_params": {
           "file_path": "/work/devin-probe/README.md",
-          "new_string": "Replaced",
-          "old_string": "Synthetic"
+          "new_string": "Replaced probe workspace.",
+          "old_string": "Synthetic probe workspace."
         },
         "title": "Edit file",
         "tool_call_id": "edit:3#call-4",
@@ -172,8 +172,8 @@
         "raw_params_trusted": true,
         "raw_tool_params": {
           "file_path": "/work/devin-probe/README.md",
-          "new_string": "Replaced",
-          "old_string": "Synthetic"
+          "new_string": "Replaced probe workspace.",
+          "old_string": "Synthetic probe workspace."
         },
         "request_id": "permission-4",
         "shell_classified": true,
@@ -235,7 +235,7 @@
     "frame": "session/update",
     "session_update": "usage_update",
     "usage": [
-      11188,
+      10950,
       262000
     ],
     "usage_cost": null
@@ -246,7 +246,7 @@
     "frame": "session/update",
     "session_update": "usage_update",
     "usage": [
-      11188,
+      10950,
       262000
     ],
     "usage_cost": null
@@ -255,9 +255,9 @@
     "frame": "response",
     "id": 6,
     "prompt_tokens": [
-      11169,
-      19,
-      11008,
+      10932,
+      18,
+      10752,
       0
     ],
     "stop_reason": "end_turn"
@@ -268,7 +268,7 @@
     "frame": "session/update",
     "session_update": "usage_update",
     "usage": [
-      11312,
+      11074,
       262000
     ],
     "usage_cost": null
@@ -279,7 +279,7 @@
     "frame": "session/update",
     "session_update": "usage_update",
     "usage": [
-      11312,
+      11074,
       262000
     ],
     "usage_cost": null
@@ -359,9 +359,9 @@
         "kind": "tool_result",
         "tool_call_id": "read:4#call-5",
         "tool_final": true,
-        "tool_output": "1 lines",
-        "tool_output_bytes": 7,
-        "tool_output_digest": "a875fe18e1cb02a5698630a3e81567bc1ed983a66226a531a6d3a8bfc4ccfe2e",
+        "tool_output": "1 line",
+        "tool_output_bytes": 6,
+        "tool_output_digest": "7de203a2e088001752135c695cf840f4623207ec7f27cbeeac8371bdda02b61d",
         "tool_status": "completed"
       }
     ],
@@ -389,7 +389,7 @@
     "frame": "session/update",
     "session_update": "usage_update",
     "usage": [
-      11417,
+      11176,
       262000
     ],
     "usage_cost": null
@@ -400,7 +400,7 @@
     "frame": "session/update",
     "session_update": "usage_update",
     "usage": [
-      11417,
+      11176,
       262000
     ],
     "usage_cost": null
@@ -409,9 +409,9 @@
     "frame": "response",
     "id": 7,
     "prompt_tokens": [
-      11391,
-      26,
-      11264,
+      11155,
+      21,
+      11008,
       0
     ],
     "stop_reason": "end_turn"
