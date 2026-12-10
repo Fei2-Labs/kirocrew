@@ -48,10 +48,8 @@ concurrency:
 
 env:
   PYTHON_NEXT: "3.14"
-
-# Same skip as ci.yml: the scan's enforced home is fast-gate.yml,
-# which wires the upstream sync point; a shard checkout cannot.
-env:
+  # Same skip as ci.yml: the scan's enforced home is fast-gate.yml,
+  # which wires the upstream sync point; a shard checkout cannot.
   KIROCREW_FLAKE_RATCHET_COVERED_BY_FAST_GATE: "1"
 
 jobs:
