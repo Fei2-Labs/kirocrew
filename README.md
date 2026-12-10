@@ -556,6 +556,7 @@ make this tool possible:
 <a href="https://github.com/asaifuddin18" title="Aziz Saifuddin"><img src="https://github.com/asaifuddin18.png?size=64" width="64" height="64" alt="Aziz Saifuddin" /></a>
 <a href="https://github.com/asedarski" title="Alicia Sedarski"><img src="https://github.com/asedarski.png?size=64" width="64" height="64" alt="Alicia Sedarski" /></a>
 <a href="https://github.com/ash663" title="Ashish Patil"><img src="https://github.com/ash663.png?size=64" width="64" height="64" alt="Ashish Patil" /></a>
+<a href="https://github.com/ashishdhillon" title="ashishdhillon"><img src="https://github.com/ashishdhillon.png?size=64" width="64" height="64" alt="ashishdhillon" /></a>
 <a href="https://github.com/ashishladdha" title="ashishladdha"><img src="https://github.com/ashishladdha.png?size=64" width="64" height="64" alt="ashishladdha" /></a>
 <a href="https://github.com/ashryanbeats" title="Ash Ryan Arnwine"><img src="https://github.com/ashryanbeats.png?size=64" width="64" height="64" alt="Ash Ryan Arnwine" /></a>
 <a href="https://github.com/ashtnemi448" title="ashtnemi448"><img src="https://github.com/ashtnemi448.png?size=64" width="64" height="64" alt="ashtnemi448" /></a>
@@ -1010,11 +1011,13 @@ make this tool possible:
 <a href="https://github.com/jeeshofone" title="Will Laws"><img src="https://github.com/jeeshofone.png?size=64" width="64" height="64" alt="Will Laws" /></a>
 <a href="https://github.com/jeffn12" title="Jeff Neuberger"><img src="https://github.com/jeffn12.png?size=64" width="64" height="64" alt="Jeff Neuberger" /></a>
 <a href="https://github.com/jenndox" title="Jenn Lin"><img src="https://github.com/jenndox.png?size=64" width="64" height="64" alt="Jenn Lin" /></a>
+<a href="https://github.com/jeremyLabrado" title="Jeremy Labrado"><img src="https://github.com/jeremyLabrado.png?size=64" width="64" height="64" alt="Jeremy Labrado" /></a>
 <a href="https://github.com/JeromeGuyon" title="Jérôme GUYON"><img src="https://github.com/JeromeGuyon.png?size=64" width="64" height="64" alt="Jérôme GUYON" /></a>
 <a href="https://github.com/jfbert1972" title="jfbert1972"><img src="https://github.com/jfbert1972.png?size=64" width="64" height="64" alt="jfbert1972" /></a>
 <a href="https://github.com/jfnlewis-aws" title="Jeffrey Lewis"><img src="https://github.com/jfnlewis-aws.png?size=64" width="64" height="64" alt="Jeffrey Lewis" /></a>
 <a href="https://github.com/jfuechsl" title="Johann Fuechsl"><img src="https://github.com/jfuechsl.png?size=64" width="64" height="64" alt="Johann Fuechsl" /></a>
 <a href="https://github.com/jgericke" title="Julian Gericke"><img src="https://github.com/jgericke.png?size=64" width="64" height="64" alt="Julian Gericke" /></a>
+<a href="https://github.com/jguoamz" title="Jason Guo"><img src="https://github.com/jguoamz.png?size=64" width="64" height="64" alt="Jason Guo" /></a>
 <a href="https://github.com/jhua-labs" title="jhua-labs"><img src="https://github.com/jhua-labs.png?size=64" width="64" height="64" alt="jhua-labs" /></a>
 <a href="https://github.com/jiabug" title="jiabug"><img src="https://github.com/jiabug.png?size=64" width="64" height="64" alt="jiabug" /></a>
 <a href="https://github.com/JiaDe-Wu" title="JiaDe WU"><img src="https://github.com/JiaDe-Wu.png?size=64" width="64" height="64" alt="JiaDe WU" /></a>
@@ -1596,6 +1599,7 @@ make this tool possible:
 <a href="https://github.com/sourjya" title="Sourjya Sankar Sen"><img src="https://github.com/sourjya.png?size=64" width="64" height="64" alt="Sourjya Sankar Sen" /></a>
 <a href="https://github.com/spajjur-aws" title="spajjur-aws"><img src="https://github.com/spajjur-aws.png?size=64" width="64" height="64" alt="spajjur-aws" /></a>
 <a href="https://github.com/spandanagrawal" title="Spandan Gopal Agrawal"><img src="https://github.com/spandanagrawal.png?size=64" width="64" height="64" alt="Spandan Gopal Agrawal" /></a>
+<a href="https://github.com/spfink" title="Sam Fink"><img src="https://github.com/spfink.png?size=64" width="64" height="64" alt="Sam Fink" /></a>
 <a href="https://github.com/srbhgjr" title="saurabh gajjar"><img src="https://github.com/srbhgjr.png?size=64" width="64" height="64" alt="saurabh gajjar" /></a>
 <a href="https://github.com/srinivasrk" title="Srini Kulkarni"><img src="https://github.com/srinivasrk.png?size=64" width="64" height="64" alt="Srini Kulkarni" /></a>
 <a href="https://github.com/sstosh" title="Toshiki Sonoda"><img src="https://github.com/sstosh.png?size=64" width="64" height="64" alt="Toshiki Sonoda" /></a>
