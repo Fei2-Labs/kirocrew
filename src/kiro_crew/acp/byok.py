@@ -104,9 +104,16 @@ def load_byok_keys(*, for_update: bool = False) -> dict[str, str]:
             raise
         logger.warning("BYOK store unreadable at %s", path, exc_info=True)
         return {}
+    except UnicodeDecodeError:
+        # The decode happens in the read, so a store that is not UTF-8 fails here,
+        # not in ``json.loads``. Logged without the error, which quotes a byte.
+        if for_update:
+            raise
+        logger.warning("BYOK store at %s is not valid UTF-8; ignoring", path)
+        return {}
     try:
         data = json.loads(raw)
-    except (json.JSONDecodeError, UnicodeDecodeError):
+    except json.JSONDecodeError:
         if for_update:
             raise
         logger.warning("BYOK store at %s is not valid JSON; ignoring", path)
