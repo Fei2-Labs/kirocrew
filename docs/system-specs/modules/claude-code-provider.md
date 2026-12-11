@@ -601,6 +601,14 @@ user-configured server absent, while the harness itself (prompts, streaming, mod
 and effort selection, the full `session/request_permission` flow) works. So
 `_session_mcp_servers()` fills it, from `acp/session_mcp.py`:
 
+
+For tool identity on the per-session Claude client, the final wire array is
+authoritative only when the adapter receives `strictMcpConfig`. The client
+records its server names after composing the array for a new, resumed, or
+retried session. Duplicate names remain duplicate, so ambiguous identities are
+still denied. Non-strict sessions retain no title-based roster because Claude
+can mount additional servers outside the wire array.
+
 - **The materialized kiro agent spec is the source.** `~/.kiro/agents/<name>.json`
   is already the merge point for the dashboard's Kiro Crew scope
   (`~/.kiro/crew/mcp.json`) and kiro's global `mcp.json`, so a user-installed

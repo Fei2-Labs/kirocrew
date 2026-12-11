@@ -638,7 +638,7 @@ class AcpClient:
         # event (which carries no _meta) can inherit it — the signal the
         # app-own-server auto-approve keys on. Mirrors _tool_call_is_shell.
         self._tool_call_mcp_server: dict[str, str] = {}
-        self._spec_mcp_server_names: frozenset[str] = frozenset()
+        self._spec_mcp_server_names: frozenset[str] | tuple[str, ...] = frozenset()
         self._tool_call_mcp_ambiguous: dict[str, bool] = {}
         # Map toolCallId → trusted tool name (_meta.kiro.toolName), cached like
         # _tool_call_mcp_server so the permission_request event can rebuild the

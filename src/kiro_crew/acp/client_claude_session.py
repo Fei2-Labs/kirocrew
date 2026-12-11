@@ -14,7 +14,8 @@ Instance fields written: ``_claude_held_asks``, ``_claude_held_mcp``,
 ``_claude_project_memory_loaded``, ``_claude_local_settings_excluded``, ``_claude_side_read_denies``,
 ``_claude_start_response``, ``_claude_tools_withheld_reason``,
 ``_claude_worker_builtin_tools``, ``_last_substitution_model``, ``_model``,
-``_resolved_model_id``, ``_session_mcp_cache``, ``claude_mode_pinned_notice``.
+``_resolved_model_id``, ``_session_mcp_cache``, ``_spec_mcp_server_names``,
+``claude_mode_pinned_notice``.
 
 Instance fields read: ``_agent``, ``_agent_version``, ``_agent_version_read``,
 ``_claude_credential_asks``, ``_include_memory``, ``_launch_mcp_servers``,
@@ -1359,7 +1360,21 @@ def _harness_session_meta(self: ClaudeAcpClient, mcp_servers: Any) -> dict[str, 
     server is refused here (:func:`refuse_claude_zero_tool_mounts`).
     """
     refuse_claude_zero_tool_mounts(getattr(self, "_spec_zero_tools", False), mcp_servers)
-    return self._claude_session_meta()
+    meta = self._claude_session_meta()
+    # Only the strict adapter contract makes the final wire array authoritative.
+    # Preserve duplicate names so the resolver rejects them rather than collapsing
+    # multiple candidates into a trusted identity.
+    options = meta.get("claudeCode", {}).get("options", {})
+    self._spec_mcp_server_names = (
+        tuple(
+            server["name"]
+            for server in mcp_servers
+            if isinstance(server, dict) and isinstance(server.get("name"), str) and server["name"]
+        )
+        if options.get("strictMcpConfig") is True
+        else ()
+    )
+    return meta
 
 
 async def _retry_after_model_substitution(
