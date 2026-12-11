@@ -408,7 +408,7 @@ ACP_BACKENDS_HARNESS_OWNED_SESSIONS = frozenset(
         # ``test/fixtures/acp_frames/strands/session-load-live.jsonl``.
         ACP_BACKEND_STRANDS,
         ACP_BACKEND_ANTIGRAVITY,
-        # devin is a member on a capture: Devin CLI 3000.16.16 advertises
+        # devin is a member on a capture: Devin CLI 3000.17.16 advertises
         # ``loadSession`` and, in a SECOND process under the same data home, answered
         # ``session/load`` for the first one's id, replaying the conversation (its
         # completed ``tool_call`` included, which the start drain consumes before any

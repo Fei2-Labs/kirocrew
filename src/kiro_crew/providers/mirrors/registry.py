@@ -409,7 +409,7 @@ PROJECTIONS: dict[str, McpProjection] = {
     ACP_BACKEND_DEVIN: McpProjection(
         kind=ProjectionKind.MIRROR,
         reason="devin.py -- the session/new mcpServers array. Measured on Devin CLI "
-        "3000.16.16 in test/fixtures/acp_frames/devin/mcp-stdio-mount-live.jsonl: the "
+        "3000.17.16 in test/fixtures/acp_frames/devin/mcp-stdio-mount-live.jsonl: the "
         "stdio element started, was asked initialize and tools/list, and its tool was "
         "called after a session/request_permission for the call",
         # The permission frame names the call by id alone, so a narrowed server is

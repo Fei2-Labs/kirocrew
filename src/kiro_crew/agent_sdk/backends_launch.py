@@ -226,7 +226,7 @@ STRANDS_NODE_FLOOR = (22, 12, 0)
 #: install lands on it; a session on another release is named at the handshake
 #: (``acp.harness.devin``). Re-measure with ``scripts/probe_devin_acp.py`` and a
 #: signed-in capture before raising it.
-DEVIN_VERIFIED_VERSION = "3000.16.16"
+DEVIN_VERIFIED_VERSION = "3000.17.16"
 
 #: Harness id -> the fixed facts of LAUNCHING it, for the harnesses whose own binary
 #: serves ACP.

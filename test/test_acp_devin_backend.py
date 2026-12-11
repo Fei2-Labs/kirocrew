@@ -1,6 +1,6 @@
 """Contract tests for the Devin CLI harness (``agent.acp_backend: "devin"``).
 
-The frames are the live Devin CLI 3000.16.16 captures under
+The frames are the live Devin CLI 3000.17.16 captures under
 ``test/fixtures/acp_frames/devin/``. What each one shows is in its ``_meta.note``.
 """
 

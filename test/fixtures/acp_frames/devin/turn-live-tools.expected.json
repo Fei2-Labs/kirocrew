@@ -48,6 +48,7 @@
         "cognition.ai/multiRootWorkspace": true,
         "cognition.ai/persistOnCreate": true,
         "cognition.ai/pickup": true,
+        "cognition.ai/pickupWithoutPullRequest": true,
         "cognition.ai/ruleMentions": true,
         "cognition.ai/sessionDefaultConfigOptions": true,
         "cognition.ai/sessionListContentSearch": true,
@@ -89,7 +90,7 @@
         "list": {}
       }
     },
-    "agent_version": "3000.16.16",
+    "agent_version": "3000.17.16",
     "frame": "response",
     "id": 1,
     "protocol_version": 1
@@ -356,7 +357,7 @@
     "frame": "session/update",
     "session_update": "usage_update",
     "usage": [
-      10289,
+      10013,
       262000
     ],
     "usage_cost": null
@@ -367,7 +368,7 @@
     "frame": "session/update",
     "session_update": "usage_update",
     "usage": [
-      10289,
+      10013,
       262000
     ],
     "usage_cost": null
@@ -379,12 +380,11 @@
         "is_shell": true,
         "kind": "tool_call",
         "raw_tool_params": {
-          "command": "touch shell-probe.txt .",
-          "workdir": "/work/devin-probe"
+          "command": "touch shell-probe.txt"
         },
-        "title": "touch shell-probe.txt .",
+        "title": "touch shell-probe.txt",
         "tool_call_id": "exec:0#call-1",
-        "tool_input": "{\n  \"command\": \"touch shell-probe.txt .\",\n  \"workdir\": \"/work/devin-probe\"\n}",
+        "tool_input": "{\n  \"command\": \"touch shell-probe.txt\"\n}",
         "tool_kind": "execute",
         "wire_title": "Ran touch"
       }
@@ -415,14 +415,13 @@
         ],
         "raw_params_trusted": true,
         "raw_tool_params": {
-          "command": "touch shell-probe.txt .",
-          "workdir": "/work/devin-probe"
+          "command": "touch shell-probe.txt"
         },
         "request_id": "permission-1",
         "shell_classified": true,
         "title": "unknown",
         "tool_call_id": "exec:0#call-1",
-        "tool_input": "{\n  \"command\": \"touch shell-probe.txt .\",\n  \"workdir\": \"/work/devin-probe\"\n}"
+        "tool_input": "{\n  \"command\": \"touch shell-probe.txt\"\n}"
       }
     ],
     "frame": "session/request_permission",
@@ -471,28 +470,13 @@
     "events": [
       {
         "kind": "text_chunk",
-        "text": "Ran"
+        "text": "Done"
       }
     ],
     "frame": "session/update",
     "session_update": "agent_message_chunk",
     "text_chunk": {
-      "text": "Ran",
-      "thinking": false
-    }
-  },
-  {
-    "action": "update",
-    "events": [
-      {
-        "kind": "text_chunk",
-        "text": " successfully"
-      }
-    ],
-    "frame": "session/update",
-    "session_update": "agent_message_chunk",
-    "text_chunk": {
-      "text": " successfully",
+      "text": "Done",
       "thinking": false
     }
   },
@@ -517,7 +501,7 @@
     "frame": "session/update",
     "session_update": "usage_update",
     "usage": [
-      10365,
+      10094,
       262000
     ],
     "usage_cost": null
@@ -528,7 +512,7 @@
     "frame": "session/update",
     "session_update": "usage_update",
     "usage": [
-      10365,
+      10094,
       262000
     ],
     "usage_cost": null
@@ -537,9 +521,9 @@
     "frame": "response",
     "id": 4,
     "prompt_tokens": [
-      10337,
-      28,
-      10240,
+      10062,
+      32,
+      9984,
       0
     ],
     "stop_reason": "end_turn"
@@ -550,7 +534,7 @@
     "frame": "session/update",
     "session_update": "usage_update",
     "usage": [
-      10666,
+      10420,
       262000
     ],
     "usage_cost": null
@@ -561,7 +545,7 @@
     "frame": "session/update",
     "session_update": "usage_update",
     "usage": [
-      10666,
+      10420,
       262000
     ],
     "usage_cost": null
@@ -671,7 +655,7 @@
     "frame": "session/update",
     "session_update": "usage_update",
     "usage": [
-      10739,
+      10495,
       262000
     ],
     "usage_cost": null
@@ -682,7 +666,7 @@
     "frame": "session/update",
     "session_update": "usage_update",
     "usage": [
-      10739,
+      10495,
       262000
     ],
     "usage_cost": null
@@ -691,9 +675,9 @@
     "frame": "response",
     "id": 5,
     "prompt_tokens": [
-      10720,
+      10476,
       19,
-      10496,
+      0,
       0
     ],
     "stop_reason": "end_turn"

@@ -5,7 +5,7 @@
     "frame": "session/update",
     "session_update": "usage_update",
     "usage": [
-      11558,
+      11320,
       262000
     ],
     "usage_cost": null
@@ -16,7 +16,7 @@
     "frame": "session/update",
     "session_update": "usage_update",
     "usage": [
-      11558,
+      11320,
       262000
     ],
     "usage_cost": null
@@ -80,7 +80,7 @@
     "frame": "session/update",
     "session_update": "usage_update",
     "usage": [
-      12386,
+      12141,
       262000
     ],
     "usage_cost": null
@@ -91,7 +91,7 @@
     "frame": "session/update",
     "session_update": "usage_update",
     "usage": [
-      12386,
+      12141,
       262000
     ],
     "usage_cost": null
@@ -182,13 +182,13 @@
     "events": [
       {
         "kind": "text_chunk",
-        "text": "It returned: `live-probe ok"
+        "text": "It"
       }
     ],
     "frame": "session/update",
     "session_update": "agent_message_chunk",
     "text_chunk": {
-      "text": "It returned: `live-probe ok",
+      "text": "It",
       "thinking": false
     }
   },
@@ -197,13 +197,28 @@
     "events": [
       {
         "kind": "text_chunk",
-        "text": "`"
+        "text": " returned:"
       }
     ],
     "frame": "session/update",
     "session_update": "agent_message_chunk",
     "text_chunk": {
-      "text": "`",
+      "text": " returned:",
+      "thinking": false
+    }
+  },
+  {
+    "action": "update",
+    "events": [
+      {
+        "kind": "text_chunk",
+        "text": " `live-probe ok`"
+      }
+    ],
+    "frame": "session/update",
+    "session_update": "agent_message_chunk",
+    "text_chunk": {
+      "text": " `live-probe ok`",
       "thinking": false
     }
   },
@@ -213,7 +228,7 @@
     "frame": "session/update",
     "session_update": "usage_update",
     "usage": [
-      12455,
+      12210,
       262000
     ],
     "usage_cost": null
@@ -224,7 +239,7 @@
     "frame": "session/update",
     "session_update": "usage_update",
     "usage": [
-      12455,
+      12210,
       262000
     ],
     "usage_cost": null
@@ -233,9 +248,9 @@
     "frame": "response",
     "id": 8,
     "prompt_tokens": [
-      12426,
+      12181,
       29,
-      12288,
+      12032,
       0
     ],
     "stop_reason": "end_turn"

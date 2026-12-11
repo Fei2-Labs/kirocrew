@@ -6,7 +6,8 @@ package. ``in-process`` keeps the agent inside the child Crew started: the defau
 ``daemon`` model hands the session to a background process that outlives it and
 that no Crew sandbox wraps.
 
-Measured on Devin CLI 3000.16.16, three things are its own:
+Measured on Devin CLI 3000.16.16, and the launch, tool and session behaviour again on
+3000.17.16, three things are its own:
 
 * **Its asking comes from a sealed launch config, not from a mode.** Every ACP
   mode Devin advertises (``accept-edits``, ``smart``, ``ask``, ``plan``,
@@ -89,7 +90,7 @@ DEVIN_ASK_RULES: tuple[str, ...] = (
     "Exec(**)",
 )
 
-#: Native tools Devin 3000.16.16 runs with no permission request under the ask rules
+#: Native tools Devin 3000.17.16 runs with no permission request under the ask rules
 #: above, switched off: ``web_search`` sends its query out, ``notebook_read`` reads a
 #: notebook file whatever the ``read`` rule says, and ``add_workspace_directory``
 #: widens the folders the session works in. ``read`` still reads a notebook, asking.

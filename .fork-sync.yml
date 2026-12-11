@@ -403,7 +403,7 @@ conflict_policy:
 divergences:
   - id: devin-acp-harness
     what: |
-      The `devin` ACP backend (Devin CLI 3000.16.16): its vocabulary row and
+      The `devin` ACP backend (Devin CLI 3000.17.16): its vocabulary row and
       capability memberships in `agent_sdk/backends*.py`, the process adapter
       `acp/harness/devin.py` (sealed `--config` launch file, project-config
       refusal, environment drops), `acp/client_devin.py` (version pin, MCP

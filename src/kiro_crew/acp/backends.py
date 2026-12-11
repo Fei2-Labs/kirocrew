@@ -45,7 +45,7 @@ from kiro_crew.acp.types import (
     ACP_BACKEND_PI,
     ACP_BACKEND_STRANDS,
 )
-from kiro_crew.agent_sdk.backends import ACP_BACKENDS_KIRO_CREDITS
+from kiro_crew.agent_sdk.backends import ACP_BACKENDS_KIRO_CREDITS, DEVIN_VERIFIED_VERSION
 
 
 class Dialect(str, Enum):
@@ -674,12 +674,12 @@ _DEVIN = BackendDescriptor(
     dialect=Dialect.SPEC,
     # The ask itself comes from the read-only launch config ``acp.harness.devin``
     # names: under its ask rules every edit, read, search, command and MCP call
-    # sends ``session/request_permission`` (measured on 3000.16.16). The mode write
+    # sends ``session/request_permission`` (measured on 3000.16.16 and 3000.17.16). The mode write
     # and its read-back live in the routing table (``agent_sdk/backends_routing.py``,
     # SESSION_CONFIG), as Copilot CLI's do, so this descriptor names no option.
     routing=Routing.PERMISSION_REQUEST,
     signin_command="devin auth login",
-    install_command="curl -fsSL https://static.devin.ai/cli/3000.16.16/setup.sh | bash",
+    install_command=f"curl -fsSL https://static.devin.ai/cli/{DEVIN_VERIFIED_VERSION}/setup.sh | bash",
     # The ACP Registry lists this harness under the same id.
     registry_id="devin",
     credential_leaves=(".local/share/devin/credentials.toml",),

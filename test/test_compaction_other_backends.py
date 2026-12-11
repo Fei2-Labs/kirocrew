@@ -277,7 +277,7 @@ class TestEveryKnownBackendIsClassified:
     #: ``antigravity``: Antigravity 1.4.4 has no verified manual-compaction command
     #: or status frame; declining is safer than claiming Crew can compact it.
     #:
-    #: ``devin``: Devin CLI 3000.16.16's ``/compact`` is not on its prompt allowlist and
+    #: ``devin``: Devin CLI 3000.17.16's ``/compact`` is not on its prompt allowlist and
     #: no compaction status was captured, so it declines the same way.
     UNCLASSIFIED: frozenset = frozenset({"strands", ACP_BACKEND_ANTIGRAVITY, ACP_BACKEND_DEVIN})
 
