@@ -14,7 +14,8 @@ Instance fields written: ``_claude_held_asks``, ``_claude_held_mcp``,
 ``_claude_project_memory_loaded``, ``_claude_local_settings_excluded``, ``_claude_side_read_denies``,
 ``_claude_start_response``, ``_claude_tools_withheld_reason``,
 ``_claude_worker_builtin_tools``, ``_last_substitution_model``, ``_model``,
-``_resolved_model_id``, ``_session_mcp_cache``, ``claude_mode_pinned_notice``.
+``_resolved_model_id``, ``_session_mcp_cache``, ``_spec_mcp_server_names``,
+``claude_mode_pinned_notice``.
 
 Instance fields read: ``_agent``, ``_agent_version``, ``_agent_version_read``,
 ``_claude_credential_asks``, ``_include_memory``, ``_launch_mcp_servers``,
