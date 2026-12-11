@@ -29,6 +29,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from e2e.process_inventory import (  # noqa: E402  (path set above)
     AGENTS_SLICE,
     PID_FILE,
+    REGISTRY_DIR,
     SESSION_PID_FILE,
     STUB_ARGV_TOKEN,
     crew_log_write_handles,
@@ -96,7 +97,7 @@ def _scope(slice_dir: Path, name: str, pids: list[int]) -> Path:
 def machine(tmp_path: Path) -> tuple[Path, Path, Path]:
     """``(home, proc_root, cgroup_base)`` for one synthetic machine."""
     home = tmp_path / "home"
-    home.mkdir()
+    (home / REGISTRY_DIR).mkdir(parents=True)
     proc_root = tmp_path / "proc"
     proc_root.mkdir()
     cgroup_base = tmp_path / "cgroup"
@@ -122,7 +123,7 @@ def test_a_tracked_live_pid_is_owned_alive(machine) -> None:
     slice_dir = _slice_for(cgroup_base, home)
     _write_proc(proc_root, 100, ppid=1, starttime="500", argv="kiro-cli acp")
     _scope(slice_dir, "run-a.scope", [100])
-    (home / SESSION_PID_FILE).write_text("7:100:500\n", encoding="utf-8")
+    (home / REGISTRY_DIR / SESSION_PID_FILE).write_text("7:100:500\n", encoding="utf-8")
 
     inv = inventory(home, proc_root=proc_root, cgroup_base=str(cgroup_base))
     assert [fact.pid for fact in inv.owned_alive] == [100]
@@ -135,7 +136,7 @@ def test_a_tracked_pid_that_is_gone_is_owned_dead(machine) -> None:
     """A registry entry naming a vanished process is a stale entry, not a leak."""
     home, proc_root, cgroup_base = machine
     _slice_for(cgroup_base, home)
-    (home / SESSION_PID_FILE).write_text("7:404:500\n", encoding="utf-8")
+    (home / REGISTRY_DIR / SESSION_PID_FILE).write_text("7:404:500\n", encoding="utf-8")
 
     inv = inventory(home, proc_root=proc_root, cgroup_base=str(cgroup_base))
     assert [fact.pid for fact in inv.owned_dead] == [404]
@@ -152,7 +153,7 @@ def test_a_recycled_pid_counts_as_dead_not_alive(machine) -> None:
     slice_dir = _slice_for(cgroup_base, home)
     _write_proc(proc_root, 200, ppid=1, starttime="999", argv="someone else entirely")
     _scope(slice_dir, "run-b.scope", [200])
-    (home / SESSION_PID_FILE).write_text("7:200:500\n", encoding="utf-8")
+    (home / REGISTRY_DIR / SESSION_PID_FILE).write_text("7:200:500\n", encoding="utf-8")
 
     inv = inventory(home, proc_root=proc_root, cgroup_base=str(cgroup_base))
     assert [fact.pid for fact in inv.owned_dead] == [200]
@@ -197,7 +198,7 @@ def test_ignored_pids_are_in_no_population(machine) -> None:
     _write_proc(proc_root, 400, ppid=1, starttime="500", argv="the gateway itself")
     _write_proc(proc_root, 401, ppid=1, starttime="500", argv="real agent work")
     _scope(slice_dir, "run-d.scope", [400, 401])
-    (home / SESSION_PID_FILE).write_text("7:400:500\n", encoding="utf-8")
+    (home / REGISTRY_DIR / SESSION_PID_FILE).write_text("7:400:500\n", encoding="utf-8")
 
     inv = inventory(
         home,
@@ -229,7 +230,7 @@ def test_stubs_are_counted_whoever_owns_them(machine) -> None:
     )
     _write_proc(proc_root, 502, ppid=1, starttime="500", argv="not a stub at all")
     _scope(slice_dir, "run-e.scope", [500, 501, 502])
-    (home / SESSION_PID_FILE).write_text("7:500:500\n", encoding="utf-8")
+    (home / REGISTRY_DIR / SESSION_PID_FILE).write_text("7:500:500\n", encoding="utf-8")
 
     inv = inventory(home, proc_root=proc_root, cgroup_base=str(cgroup_base))
     assert set(inv.stub_pids) == {500, 501}
@@ -248,9 +249,9 @@ def test_both_registry_files_are_read(machine) -> None:
     _write_proc(proc_root, 601, ppid=600, starttime="501", argv="child")
     _write_proc(proc_root, 602, ppid=600, starttime="502", argv="bare-tracked child")
     _scope(slice_dir, "run-f.scope", [600, 601, 602])
-    (home / SESSION_PID_FILE).write_text("7:600:500\n", encoding="utf-8")
+    (home / REGISTRY_DIR / SESSION_PID_FILE).write_text("7:600:500\n", encoding="utf-8")
     # The descendant form, plus the legacy bare-pid form.
-    (home / PID_FILE).write_text("601:600:501\n602\n", encoding="utf-8")
+    (home / REGISTRY_DIR / PID_FILE).write_text("601:600:501\n602\n", encoding="utf-8")
 
     inv = inventory(home, proc_root=proc_root, cgroup_base=str(cgroup_base))
     assert {fact.pid for fact in inv.owned_alive} == {600, 601, 602}
@@ -261,7 +262,9 @@ def test_a_torn_registry_line_is_skipped_not_raised(machine) -> None:
     """A live gateway appends while this reads, so a half-written line is normal."""
     home, proc_root, cgroup_base = machine
     _slice_for(cgroup_base, home)
-    (home / SESSION_PID_FILE).write_text("7:700:500\nnot-a-line\n7:\n:::\n", encoding="utf-8")
+    (home / REGISTRY_DIR / SESSION_PID_FILE).write_text(
+        "7:700:500\nnot-a-line\n7:\n:::\n", encoding="utf-8"
+    )
     _write_proc(proc_root, 700, ppid=1, starttime="500", argv="fine")
 
     entries = read_registry(home)
@@ -373,7 +376,7 @@ def test_a_failed_slice_stop_raises_rather_than_returning_a_note(
     import e2e.process_inventory as inv_mod
 
     home = tmp_path / "home"
-    home.mkdir()
+    (home / REGISTRY_DIR).mkdir(parents=True)
 
     monkeypatch.setattr(inv_mod.os, "posix_spawn", lambda *a, **k: 4321, raising=False)
     monkeypatch.setattr(inv_mod.shutil, "which", lambda _name: None)
@@ -403,7 +406,7 @@ def test_cleanup_refuses_where_posix_spawn_is_absent(
     import e2e.process_inventory as inv_mod
 
     home = tmp_path / "home"
-    home.mkdir()
+    (home / REGISTRY_DIR).mkdir(parents=True)
     monkeypatch.delattr(inv_mod.os, "posix_spawn", raising=False)
     with pytest.raises(inv_mod.SliceCleanupError, match="posix_spawn is unavailable"):
         inv_mod.stop_instance_slice(home)
@@ -415,7 +418,7 @@ def test_a_spawn_failure_during_cleanup_raises(
     import e2e.process_inventory as inv_mod
 
     home = tmp_path / "home"
-    home.mkdir()
+    (home / REGISTRY_DIR).mkdir(parents=True)
     monkeypatch.setattr(inv_mod.shutil, "which", lambda _name: "/bin/systemctl")
 
     def _boom(*_a, **_k):
@@ -532,7 +535,9 @@ def test_stub_and_live_counts_exclude_a_tracked_pid_outside_the_slice(machine) -
     )
     # Only the first is placed in the slice; both are tracked.
     _scope(slice_dir, "run-i.scope", [1100])
-    (home / SESSION_PID_FILE).write_text("7:1100:500\n7:1101:500\n", encoding="utf-8")
+    (home / REGISTRY_DIR / SESSION_PID_FILE).write_text(
+        "7:1100:500\n7:1101:500\n", encoding="utf-8"
+    )
 
     inv = inventory(home, proc_root=proc_root, cgroup_base=str(cgroup_base))
     assert {fact.pid for fact in inv.owned_alive} == {1100, 1101}
@@ -598,7 +603,9 @@ def test_the_sampler_does_not_count_a_recycled_runtime_root(
     home, proc_root, _ = machine
     _write_proc(proc_root, 1200, ppid=1, starttime="500", argv="the real runtime")
     _write_proc(proc_root, 1201, ppid=1, starttime="999", argv="a stranger")
-    (home / SESSION_PID_FILE).write_text("7:1200:500\n7:1201:500\n", encoding="utf-8")
+    (home / REGISTRY_DIR / SESSION_PID_FILE).write_text(
+        "7:1200:500\n7:1201:500\n", encoding="utf-8"
+    )
 
     # Both helpers read /proc through the module's defaults, so point those at
     # the synthetic tree for the duration.
@@ -621,3 +628,17 @@ def _synthetic_token(proc_root: Path, pid: int) -> str | None:
     except OSError:
         return None
     return raw[raw.rindex(")") + 1 :].split()[19]
+
+
+def test_the_registry_location_is_the_one_the_product_writes(tmp_path: Path, monkeypatch) -> None:
+    """The reader looks where the tracker writes, so it cannot read an empty registry.
+
+    The fork keeps both pid files under ``run/``; a reader pointed at the data
+    home itself finds nothing, reports zero entries, and the leak invariant
+    then fails with "no live tracked process" while every runtime is healthy.
+    """
+    from kiro_crew import session_pid_tracking as tracking
+
+    monkeypatch.setenv("KIROCREW_HOME", str(tmp_path))
+    assert tracking._session_pid_file_path() == tmp_path.resolve() / REGISTRY_DIR / SESSION_PID_FILE
+    assert tracking._pid_file_path() == tmp_path.resolve() / REGISTRY_DIR / PID_FILE

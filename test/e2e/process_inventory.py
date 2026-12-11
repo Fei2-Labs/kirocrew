@@ -9,7 +9,7 @@ disagree.
   ``cgroup.procs`` files. A process cannot lie about this and nothing in the
   product has to remember to write it.
 * **The registry** -- the pid tracking files the product maintains under the
-  instance's data home (``kiro_session_pids.txt`` for runtime roots,
+  instance's ``run/`` directory (``kiro_session_pids.txt`` for runtime roots,
   ``kiro_pids.txt`` for roots and descendants).
 
 Three populations come out of that reconciliation, and each one names a
@@ -68,6 +68,13 @@ _USER_CGROUP_BASE = "/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.servi
 #: named mismatch in :func:`assert_slice_contract` rather than silently
 #: pointing this module at a directory nothing creates.
 AGENTS_SLICE = "kirocrew-agents.slice"
+
+#: The subdirectory of the data home the registry files live in. This fork keeps
+#: them under ``run/`` (``session_pid_tracking._pid_file_path``, fork-sync row
+#: ``session-pid-files-under-run``); upstream keeps them directly in the home. A
+#: reader looking at the home itself finds no file, reads zero entries, and
+#: reports every live runtime as unowned.
+REGISTRY_DIR = "run"
 
 #: Registry file holding one line per runtime ROOT, as
 #: ``<gateway_pid>:<child_pid>:<start_token>``.
@@ -317,7 +324,7 @@ def read_registry(home: Path) -> list[RegistryEntry]:
     is an ordinary sight and must not turn a measurement into an error.
     """
     entries: list[RegistryEntry] = []
-    session_file = Path(home) / SESSION_PID_FILE
+    session_file = Path(home) / REGISTRY_DIR / SESSION_PID_FILE
     for line in _lines(session_file):
         parts = line.split(":")
         # <gateway_pid>:<child_pid>[:<start_token>]
@@ -326,7 +333,7 @@ def read_registry(home: Path) -> list[RegistryEntry]:
         owner = int(parts[0]) if parts[0].isdigit() else None
         token = parts[2] if len(parts) > 2 and parts[2] else None
         entries.append(RegistryEntry(int(parts[1]), token, SESSION_PID_FILE, owner))
-    for line in _lines(Path(home) / PID_FILE):
+    for line in _lines(Path(home) / REGISTRY_DIR / PID_FILE):
         parts = line.split(":")
         if parts[0].isdigit() and len(parts) == 1:
             # A bare root pid, tracked with no parent and no identity.
