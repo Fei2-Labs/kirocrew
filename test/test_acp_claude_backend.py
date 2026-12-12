@@ -25,9 +25,9 @@ from kiro_crew.agent_sdk.backends import CC_PIN_INHERITED_MODE_ENV
 
 
 @pytest.fixture(autouse=True)
-def _pin_off(monkeypatch: pytest.MonkeyPatch) -> None:
+def _pin_off(_floor_monkeypatch: pytest.MonkeyPatch) -> None:
     """The probe's file verdicts are read with the starting-mode pin off."""
-    monkeypatch.delenv(CC_PIN_INHERITED_MODE_ENV, raising=False)
+    _floor_monkeypatch.delenv(CC_PIN_INHERITED_MODE_ENV, raising=False)
 
 
 class TestDescriptor:
