@@ -207,10 +207,9 @@ class TestOpenCodeSeededSettings:
         assert json.loads(global_cfg.read_text())["permission"] == "allow"
         assert json.loads((work / "opencode.json").read_text())["permission"] == "ask"
 
-    def test_dispatch_does_not_call_claude_seed(self, tmp_path: Path) -> None:
-        with patch.object(claude, "ensure_routed_settings") as claude_seed:
-            tool_gate.enforce(ACP_BACKEND_OPENCODE, tmp_path)
-        claude_seed.assert_not_called()
+    def test_dispatch_writes_no_claude_settings(self, tmp_path: Path) -> None:
+        tool_gate.enforce(ACP_BACKEND_OPENCODE, tmp_path)
+        assert not claude.local_settings_path(tmp_path).exists()
         assert (tmp_path / "opencode.json").is_file()
 
     def test_claude_dispatch_does_not_call_opencode_seed(self, tmp_path: Path) -> None:

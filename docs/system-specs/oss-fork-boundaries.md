@@ -49,8 +49,13 @@ Kiro Crew is an ACP *client*, so a second harness arrives as an adapter selected
   see does not reach its deny rules or its audit log, so the session refuses to start
   whenever its route to the PreToolUse gate cannot be established. There is no local
   setting that opts an adapter out of this check. `ACP_BACKEND_CLAUDE` is selectable *because*
-  the seeded routed mode makes `tool_gate.enforce` resolve ROUTED — not because being
-  in the baseline waives the check. `test/test_acp_claude_backend.py::
+  the session's own seed (the Claude client's `settings.local.json`, recorded in
+  `seed_provenance`) plus upstream's starting-mode pin
+  (`KIROCREW_CC_PIN_INHERITED_MODE` on) make the routing verdict resolve ROUTED —
+  not because being in the baseline waives the check. With the pin off, a seed that
+  names no mode resolves INDETERMINATE. The fork writes no Claude settings file:
+  a second, unrecorded writer made the client read Crew's own file as the
+  project's and withhold Crew's MCP tools. `test/test_acp_claude_backend.py::
   TestRoutingRestsOnTheAdapterReadPath::test_claude_is_selectable_only_because_its_tool_calls_are_gated`
   pins that direction; an INDETERMINATE verdict must keep failing closed.
 

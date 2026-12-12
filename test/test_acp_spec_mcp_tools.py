@@ -54,13 +54,19 @@ class TestRoutedAdaptersReceiveCoreTools:
         """SESSION_CONFIG routing is not established before session/new."""
         assert _client(ACP_BACKEND_CODEX, tmp_path)._spec_session_mcp_servers() == []
 
-    def test_claude_seeded_settings_deliver_core(self, tmp_path) -> None:
+    def test_claude_seeded_settings_deliver_core(self, tmp_path, monkeypatch) -> None:
+        """The session's own seed and the starting-mode pin govern a Claude session."""
         from kiro_crew.acp import tool_gate
+        from kiro_crew.acp.client_spec_adapter import client_type_for_backend
+        from kiro_crew.agent_sdk.backends import CC_PIN_INHERITED_MODE_ENV
 
+        monkeypatch.setenv(CC_PIN_INHERITED_MODE_ENV, "1")
         tool_gate.enforce(ACP_BACKEND_CLAUDE, tmp_path)
-        names = {
-            e["name"] for e in _client(ACP_BACKEND_CLAUDE, tmp_path)._spec_session_mcp_servers()
-        }
+        client = client_type_for_backend(ACP_BACKEND_CLAUDE)(
+            work_dir=tmp_path, acp_backend=ACP_BACKEND_CLAUDE
+        )
+        client._write_claude_local_settings()
+        names = {e["name"] for e in client._spec_session_mcp_servers()}
         assert "kirocrew-core" in names
 
     def test_goose_withholds_core_until_permission_routing_is_acknowledged(self, tmp_path) -> None:

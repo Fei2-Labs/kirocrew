@@ -153,23 +153,26 @@ def test_opencode_ask_is_routed_and_allow_is_bypassed(tmp_path: Path) -> None:
     assert gate.routing_verdict(ACP_BACKEND_OPENCODE, tmp_path)[0] is Verdict.BYPASSED
 
 
-def test_seeding_writes_the_conservative_mode_only_for_seeded_settings_backends(
+def test_seeding_writes_only_for_seeded_backends_whose_client_does_not_seed(
     tmp_path: Path,
 ) -> None:
     gate._seed_routed_settings(ACP_BACKEND_CODEX, tmp_path)
     gate._seed_routed_settings(ACP_BACKEND_KIRO, tmp_path)
     assert list(tmp_path.iterdir()) == []
     gate._seed_routed_settings(ACP_BACKEND_CLAUDE, tmp_path)
-    assert claude_backend.configured_permission_mode(tmp_path) == "default"
+    assert list(tmp_path.iterdir()) == []
+    gate._seed_routed_settings(ACP_BACKEND_OPENCODE, tmp_path)
+    assert opencode_backend.project_config_path(tmp_path).is_file()
 
 
 # -- remediation ------------------------------------------------------------
 
 
-def test_remediation_for_seeded_backends_names_the_settings_file(tmp_path: Path) -> None:
-    assert str(claude_backend.local_settings_path(tmp_path)) in gate.remediation_for(
-        ACP_BACKEND_CLAUDE, tmp_path
-    )
+def test_remediation_for_seeded_backends_names_what_the_operator_can_change(
+    tmp_path: Path,
+) -> None:
+    # Claude's seed is per session and the client's own, so the remedy is the pin.
+    assert "KIROCREW_CC_PIN_INHERITED_MODE=1" in gate.remediation_for(ACP_BACKEND_CLAUDE, tmp_path)
     assert str(opencode_backend.project_config_path(tmp_path)) in gate.remediation_for(
         ACP_BACKEND_OPENCODE, tmp_path
     )

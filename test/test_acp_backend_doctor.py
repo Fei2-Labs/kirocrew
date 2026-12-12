@@ -26,6 +26,13 @@ from kiro_crew.acp.types import (
 )
 
 
+def _routed(work_dir: Path) -> None:
+    """A settings file whose mode routes every tool decision back to Crew."""
+    path = claude.local_settings_path(work_dir)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"permissions": {"defaultMode": "default"}}))
+
+
 @pytest.fixture()
 def codex_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     home = tmp_path / "codexhome"
@@ -131,7 +138,7 @@ class TestToolGateRow:
         assert any("bypass the PreToolUse gate" in i for i in issues)
 
     def test_a_routed_policy_is_not_an_issue(self, tmp_path: Path) -> None:
-        claude.ensure_routed_settings(tmp_path)
+        _routed(tmp_path)
         text, issues = _run(ACP_BACKEND_CLAUDE, tmp_path)
         assert "tool gate:   ✅" in text
         assert not any("bypass" in i for i in issues)
@@ -140,9 +147,8 @@ class TestToolGateRow:
         """Cannot establish is treated exactly like cannot enforce.
 
         An unrecognized mode is the reachable indeterminate case: it is somebody's
-        configured value, so the seed leaves it, and Kiro Crew cannot know whether
-        a mode the adapter added asks or self-approves. A malformed file is NOT
-        this case — the seed replaces it and the readback then routes.
+        configured value, and Kiro Crew cannot know whether a mode the adapter
+        added asks or self-approves.
         """
         path = claude.local_settings_path(tmp_path)
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -237,7 +243,7 @@ class TestClaudeRows:
             "kiro_crew.acp.client._resolve_claude_acp_bin",
             lambda: (["/usr/bin/node", "/opt/claude-agent-acp/dist/index.js"], "/usr/bin"),
         )
-        claude.ensure_routed_settings(tmp_path)
+        _routed(tmp_path)
         text, issues = _run(ACP_BACKEND_CLAUDE, tmp_path)
         assert "tool gate:   ✅" in text
         assert issues == []

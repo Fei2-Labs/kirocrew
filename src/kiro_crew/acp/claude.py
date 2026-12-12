@@ -1,4 +1,4 @@
-"""Claude-backend paths and the tool-gate routing seed.
+"""Claude-backend paths and the tool-gate routing probe.
 
 The claude-agent-acp adapter decides per tool call whether to ask the client for
 permission, and it takes that from ``permissions.defaultMode`` in a per-session
@@ -7,11 +7,14 @@ back over ACP as ``session/request_permission``, which is the only path that
 reaches Kiro Crew's PreToolUse gate. ``auto`` is the SDK's auto-accept mode: the
 adapter approves on its own and the gate is never consulted.
 
-``ensure_routed_settings`` writes that file when no mode is configured, which
-is what makes the backend ROUTED by construction. It never overwrites an
-explicit mode: a configured bypass stays and the verdict stays BYPASSED. The adapter is not
-selectable through the enforced routing set. The routing probe always reads
-the file back rather than trusting that a write happened.
+This module writes nothing. The served Claude client owns that file: it writes
+the per-session seed, records it in :mod:`kiro_crew.acp.seed_provenance` and
+removes it on reset. With no mode requested the seed names no ``defaultMode``,
+so the session starts in the user's own mode; with
+``KIROCREW_CC_PIN_INHERITED_MODE`` on, the client moves an approving start to
+``default`` before the first prompt. The routing probe reads
+the file back and reports that pin when the file names no mode. The adapter is
+not selectable through the enforced routing set.
 """
 
 from __future__ import annotations
@@ -22,8 +25,8 @@ from pathlib import Path
 
 from kiro_crew.acp.codex import Verdict
 from kiro_crew.acp.settings_io import read_text as read_settings_text
-from kiro_crew.acp.settings_io import write_text as write_settings_text
 from kiro_crew.acp.types import CC_PERMISSION_MODE_AUTO, CC_PERMISSION_MODE_DEFAULT
+from kiro_crew.agent_sdk.backends import CC_PIN_INHERITED_MODE_ENV, resolve_cc_pin_inherited_mode
 
 logger = logging.getLogger(__name__)
 
@@ -79,6 +82,12 @@ def routing_verdict(work_dir: Path | str) -> tuple[Verdict, str]:
     path = local_settings_path(work_dir)
     mode = configured_permission_mode(work_dir)
 
+    if not mode and resolve_cc_pin_inherited_mode():
+        return (
+            Verdict.ROUTED,
+            f"no permissions.defaultMode in {path}; {CC_PIN_INHERITED_MODE_ENV} moves an "
+            "approving starting mode to default before the first prompt",
+        )
     if not mode:
         return (
             Verdict.INDETERMINATE,
@@ -100,78 +109,12 @@ def routing_verdict(work_dir: Path | str) -> tuple[Verdict, str]:
     )
 
 
-def ensure_routed_settings(work_dir: Path | str) -> bool:
-    """Write ``permissions.defaultMode = "default"`` when nothing is configured.
-
-    This is what makes the claude backend ROUTED by construction rather than by
-    assumption: without it the adapter falls back to its own default mode, which
-    Kiro Crew does not set, and the routing verdict is correctly INDETERMINATE.
-
-    Two deliberate restraints:
-
-    - **Writes only when no mode is configured.** An explicitly configured mode is
-      somebody's decision — an operator's, or a companion edition's — and
-      silently rewriting it would be Kiro Crew overruling a choice it can see. A
-      configured bypass mode therefore stays and the verdict stays BYPASSED. The
-      session cannot claim a permission route in that state.
-    - **Merges rather than replaces.** Other keys in the file (a companion's
-      model allowlist, for instance) are preserved, because this function's
-      concern is one key.
-
-    Returns True when it wrote. Failures are reported, never swallowed: the
-    caller's routing probe reads the file back, so a failed write surfaces as
-    INDETERMINATE and the route cannot be treated as established.
-    """
-    path = local_settings_path(work_dir)
-    try:
-        raw = read_settings_text(path)
-    except FileNotFoundError:
-        data: dict = {}
-    except OSError as exc:
-        logger.warning("Could not read %s before seeding: %s", path, exc)
-        return False
-    else:
-        try:
-            loaded = json.loads(raw)
-        except ValueError as exc:
-            logger.warning("Could not parse %s before seeding: %s", path, exc)
-            return False
-        if not isinstance(loaded, dict):
-            logger.warning("Could not seed non-object settings file %s", path)
-            return False
-        data = loaded
-
-    permissions = data.get("permissions")
-    if permissions is None and "permissions" not in data:
-        permissions = {}
-    elif not isinstance(permissions, dict):
-        logger.warning("Could not seed non-object permissions in %s", path)
-        return False
-    elif "defaultMode" in permissions:
-        logger.debug(
-            "claude permission mode already configured as %r in %s; leaving it",
-            permissions.get("defaultMode"),
-            path,
-        )
-        return False
-    permissions["defaultMode"] = CC_PERMISSION_MODE_DEFAULT
-    data["permissions"] = permissions
-
-    try:
-        write_settings_text(path, json.dumps(data, indent=2) + "\n")
-    except OSError as exc:
-        logger.warning("Could not seed %s: %s", path, exc)
-        return False
-    logger.info("Seeded %s with permissions.defaultMode=%s", path, CC_PERMISSION_MODE_DEFAULT)
-    return True
-
-
 def remediation_hint(work_dir: Path | str) -> str:
     """What an operator must do to make the gate reachable."""
-    path = local_settings_path(work_dir)
+    del work_dir  # the per-session seed is the client's; there is no file to edit
     return (
-        f'Write {{"permissions": {{"defaultMode": "{CC_PERMISSION_MODE_DEFAULT}"}}}} '
-        f"to {path} so the adapter asks Kiro Crew before each tool call."
+        f"Set {CC_PIN_INHERITED_MODE_ENV}=1 so a session that "
+        "inherits an approving mode is moved to default before the first prompt."
     )
 
 
@@ -186,7 +129,6 @@ __all__ = [
     "PERMISSION_BYPASS_MODES",
     "PERMISSION_ROUTED_MODES",
     "configured_permission_mode",
-    "ensure_routed_settings",
     "local_settings_path",
     "remediation_hint",
     "routing_verdict",

@@ -1566,6 +1566,31 @@ divergences:
       construction (seeds-settings / reads-back-mode / defers-shell-permission).
     pinned_by: "test/test_spec_adapter_client_dispatch.py"
 
+  - id: spec-adapter-leaves-claude-seed-to-the-client
+    what: |
+      The fork writes no Claude settings file. `acp/claude.py` lost its writer
+      (`ensure_routed_settings`) and `tool_gate._seed_routed_settings` seeds
+      only OpenCode, so upstream's Claude client is the one writer of
+      `<work_dir>/.claude/settings.local.json` (its seed, recorded in
+      `seed_provenance`, removed on reset). Governance rides upstream's own
+      starting-mode pin: `acp/claude.routing_verdict` reports ROUTED for a seed
+      with no `defaultMode` only while `KIROCREW_CC_PIN_INHERITED_MODE` is on,
+      and its remedy names that switch. Upstream's default for the switch is
+      kept (off); the operator turns it on in the gateway environment.
+    why: |
+      The fork's admission used to write `{"permissions": {"defaultMode":
+      "default"}}` itself, before the client's seed and with no provenance
+      record. The client then read Crew's own file as the project's: a folder
+      whose `.claude/settings.json` sets hooks got no Crew MCP tools at all, any
+      other folder lost its project tiers (env, plugins, CLAUDE.md), and the file
+      stayed in the folder after every session. Claude is an upstream-owned
+      harness (divergences/upstream-owned-harnesses), so the fix removes the
+      fork writer instead of adding a fork-side mode request. Flipping the pin's
+      default in code was rejected: upstream's tests express "off" as unset, so
+      every sync would re-break them.
+    pinned_by: "test/test_spec_adapter_claude_seed_owner.py, test/test_acp_tool_gate_routing.py::test_seeding_writes_only_for_seeded_backends_whose_client_does_not_seed, test/test_acp_claude_backend.py::TestRoutingRestsOnTheAdapterReadPath"
+    decided: 2026-12-11
+
   - id: opencode-backend-hooks-not-identity
     what: |
       OpenCode-specific behaviour NEVER rides a shared `self._is_opencode`
