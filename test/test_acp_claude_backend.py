@@ -1,4 +1,4 @@
-"""Claude Code backend: descriptor, permission-mode probe, and seeding.
+"""Claude Code backend: descriptor and permission-mode probe.
 
 The adapter machinery itself (binary resolution, the vendored-copy completeness
 check, CLAUDE_CONFIG_DIR isolation, CLAUDE_CODE_EXECUTABLE resolution) predates
@@ -14,7 +14,6 @@ from pathlib import Path
 
 import pytest
 
-from conftest import requires_symlinks
 from kiro_crew.acp import backends, claude, settings_io
 from kiro_crew.acp.codex import Verdict
 from kiro_crew.acp.types import (
@@ -22,6 +21,13 @@ from kiro_crew.acp.types import (
     CC_PERMISSION_MODE_AUTO,
     CC_PERMISSION_MODE_DEFAULT,
 )
+from kiro_crew.agent_sdk.backends import CC_PIN_INHERITED_MODE_ENV
+
+
+@pytest.fixture(autouse=True)
+def _pin_off(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The probe's file verdicts are read with the starting-mode pin off."""
+    monkeypatch.delenv(CC_PIN_INHERITED_MODE_ENV, raising=False)
 
 
 class TestDescriptor:
@@ -156,155 +162,48 @@ class TestRoutingRestsOnTheAdapterReadPath:
         assert CC_PERMISSION_MODE_DEFAULT in claude.PERMISSION_ROUTED_MODES
         assert not (claude.PERMISSION_ROUTED_MODES & claude.PERMISSION_BYPASS_MODES)
 
+    @pytest.mark.parametrize(
+        ("pin", "expected"), [("1", Verdict.ROUTED), ("", Verdict.INDETERMINATE)]
+    )
     def test_claude_is_selectable_only_because_its_tool_calls_are_gated(
-        self, tmp_path: Path
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pin: str, expected: Verdict
     ) -> None:
         """Governability is what selectability rests on, and it still binds.
 
         Claude is in the baseline:
         ``acp/client.py`` owns its whole spawn path and ``backend_install.py``
         probes for both of its components, so the switch has something to say when
-        a session fails to start. What makes offering it safe is this file's own
-        subject — the seed establishes routing, so ``tool_gate.enforce`` starts the
-        session through a permission route. If the seed ever stopped establishing
-        it, the verdict would resolve INDETERMINATE and Claude would not
+        a session fails to start. The seed is the served Claude client's
+        (``_write_claude_local_settings``); the spec-adapter admission's
+        ``tool_gate.enforce`` writes nothing for Claude. A seed with no requested
+        mode names no ``defaultMode``, so the route rests on the client's
+        starting-mode pin: with ``KIROCREW_CC_PIN_INHERITED_MODE`` on the verdict
+        is ROUTED, and with it off it stays INDETERMINATE, so Claude does not
         qualify for the enforced routing set. Being selectable does not weaken
         that requirement.
         """
         from kiro_crew.acp import tool_gate
+        from kiro_crew.acp.client_spec_adapter import client_type_for_backend
         from kiro_crew.acp_backends import selectable_backends
 
+        monkeypatch.setenv(CC_PIN_INHERITED_MODE_ENV, pin)
         assert ACP_BACKEND_CLAUDE in selectable_backends()
-        # Refuses by raising if the seed did not make the adapter ROUTED.
-        tool_gate.enforce(ACP_BACKEND_CLAUDE, tmp_path)
-        verdict, _ = tool_gate.resolve_verdict(ACP_BACKEND_CLAUDE, tmp_path)
-        assert verdict is Verdict.ROUTED
-
-
-class TestSeeding:
-    def test_seeds_when_nothing_is_configured(self, tmp_path: Path) -> None:
-        assert claude.ensure_routed_settings(tmp_path)
-        assert claude.configured_permission_mode(tmp_path) == CC_PERMISSION_MODE_DEFAULT
-
-    def test_does_not_touch_a_configured_mode(self, tmp_path: Path) -> None:
-        """Even to strengthen it.
-
-        An explicitly configured mode is somebody's decision — an operator's or a
-        companion edition's. Rewriting it would be Kiro Crew overruling a choice
-        it can see, so the session refuses instead.
-        """
-        path = claude.local_settings_path(tmp_path)
-        path.parent.mkdir(parents=True)
-        path.write_text(json.dumps({"permissions": {"defaultMode": "auto"}}))
-
-        assert not claude.ensure_routed_settings(tmp_path)
-        assert claude.configured_permission_mode(tmp_path) == "auto"
-
-    def test_merges_rather_than_replaces(self, tmp_path: Path) -> None:
-        """A companion's model allowlist must survive the seed."""
-        path = claude.local_settings_path(tmp_path)
-        path.parent.mkdir(parents=True)
-        path.write_text(json.dumps({"availableModels": ["opus"], "other": {"a": 1}}))
-
-        claude.ensure_routed_settings(tmp_path)
-
-        after = json.loads(path.read_text())
-        assert after["permissions"]["defaultMode"] == CC_PERMISSION_MODE_DEFAULT
-        assert after["availableModels"] == ["opus"]
-        assert after["other"] == {"a": 1}
-
-    def test_preserves_sibling_permission_keys(self, tmp_path: Path) -> None:
-        path = claude.local_settings_path(tmp_path)
-        path.parent.mkdir(parents=True)
-        path.write_text(json.dumps({"permissions": {"allow": ["Read"]}}))
-
-        claude.ensure_routed_settings(tmp_path)
-
-        after = json.loads(path.read_text())
-        assert after["permissions"]["allow"] == ["Read"]
-        assert after["permissions"]["defaultMode"] == CC_PERMISSION_MODE_DEFAULT
-
-    def test_creates_the_directory_when_absent(self, tmp_path: Path) -> None:
-        work_dir = tmp_path / "fresh"
-        claude.ensure_routed_settings(work_dir)
-        assert claude.local_settings_path(work_dir).is_file()
-
-    @pytest.mark.parametrize("raw", ["{not json", "[]", ""])
-    def test_invalid_existing_file_is_preserved(self, tmp_path: Path, raw: str) -> None:
-        path = claude.local_settings_path(tmp_path)
-        path.parent.mkdir(parents=True)
-        path.write_text(raw)
-
-        assert not claude.ensure_routed_settings(tmp_path)
-        assert path.read_text() == raw
-
-    def test_unreadable_existing_file_is_not_replaced(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        path = claude.local_settings_path(tmp_path)
-        path.parent.mkdir(parents=True)
-        path.write_text("operator-owned")
-        original_read = Path.read_text
-
-        def unreadable(candidate: Path, *args: object, **kwargs: object) -> str:
-            if candidate == path:
-                raise OSError("denied")
-            return original_read(candidate, *args, **kwargs)
-
-        with monkeypatch.context() as patcher:
-            patcher.setattr(Path, "read_text", unreadable)
-            assert not claude.ensure_routed_settings(tmp_path)
-        assert path.read_text() == "operator-owned"
-
-    @requires_symlinks
-    def test_linked_file_is_neither_read_nor_replaced(self, tmp_path: Path) -> None:
-        external = tmp_path / "external.json"
-        original = json.dumps({"operator": True})
-        external.write_text(original)
-        project = tmp_path / "project"
-        path = claude.local_settings_path(project)
-        path.parent.mkdir(parents=True)
-        path.symlink_to(external)
-
-        assert not claude.ensure_routed_settings(project)
-        assert external.read_text() == original
-        assert path.is_symlink()
-
-    @requires_symlinks
-    def test_linked_settings_directory_is_not_followed(self, tmp_path: Path) -> None:
-        external = tmp_path / "external"
-        external.mkdir()
-        project = tmp_path / "project"
-        project.mkdir()
-        (project / ".claude").symlink_to(external, target_is_directory=True)
-
-        assert not claude.ensure_routed_settings(project)
-        assert not (external / "settings.local.json").exists()
-
-    def test_a_failed_write_leaves_the_verdict_unroutable(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """A swallowed write failure must not read as success.
-
-        The probe reads the file BACK, so a seed that silently failed surfaces as
-        indeterminate and refuses the session rather than passing.
-        """
-        monkeypatch.setattr(
-            claude,
-            "write_settings_text",
-            lambda *a, **k: (_ for _ in ()).throw(OSError("nope")),
+        client = client_type_for_backend(ACP_BACKEND_CLAUDE)(
+            work_dir=tmp_path, acp_backend=ACP_BACKEND_CLAUDE
         )
-        assert not claude.ensure_routed_settings(tmp_path)
-        verdict, _ = claude.routing_verdict(tmp_path)
-        assert verdict is Verdict.INDETERMINATE
+        tool_gate.enforce(ACP_BACKEND_CLAUDE, tmp_path)
+        assert not claude.local_settings_path(tmp_path).exists()
+        client._write_claude_local_settings()
+        verdict, _ = tool_gate.resolve_verdict(ACP_BACKEND_CLAUDE, tmp_path)
+        assert verdict is expected
 
 
 class TestRemediation:
-    def test_hint_quotes_the_exact_json(self, tmp_path: Path) -> None:
+    def test_hint_names_the_pin_not_a_file_to_edit(self, tmp_path: Path) -> None:
+        """The per-session seed is the client's, so editing it cannot help."""
         hint = claude.remediation_hint(tmp_path)
-        assert "defaultMode" in hint
-        assert CC_PERMISSION_MODE_DEFAULT in hint
-        assert str(claude.local_settings_path(tmp_path)) in hint
+        assert f"{CC_PIN_INHERITED_MODE_ENV}=1" in hint
+        assert str(claude.local_settings_path(tmp_path)) not in hint
 
     def test_signin_hint_states_no_credential_is_stored(self) -> None:
         assert "stores no credential" in claude.signin_hint()

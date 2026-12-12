@@ -27,8 +27,6 @@ from kiro_crew.agent_sdk.tool_gate import is_enforced
 class _SeededSettings(Protocol):
     """Claude / OpenCode module surface used by the SEEDED_SETTINGS dispatch."""
 
-    def ensure_routed_settings(self, work_dir: Path | str) -> bool: ...  # noqa: E704
-
     def routing_verdict(self, work_dir: Path | str) -> tuple[Verdict, str]: ...  # noqa: E704
 
     def remediation_hint(self, work_dir: Path | str) -> str: ...  # noqa: E704
@@ -72,15 +70,21 @@ def _seed_routed_settings(backend: str, work_dir: Path | str) -> None:
     """Write the conservative permission seed for ``SEEDED_SETTINGS`` backends.
 
     Spawn / ``enforce`` only. A dashboard GET or doctor probe must not call this:
-    OpenCode and Claude become ROUTED by this write, and doing it on every
-    Settings load creates files under ``config_dir()/workspace``.
+    OpenCode becomes ROUTED by this write, and doing it on every Settings load
+    creates files under ``config_dir()/workspace``.
+
+    Claude is not seeded here: its served client writes that file itself,
+    records it in ``seed_provenance`` and removes it on reset. A write here
+    would land first, with no record, so the client would read Crew's own file
+    as the project's and withhold Crew's MCP tools from the session.
     """
     descriptor = acp_backends.descriptor_for(backend)
     if descriptor.routing is not acp_backends.Routing.SEEDED_SETTINGS:
         return
-    seeded = _seeded_settings_module(backend)
-    if seeded is not None:
-        seeded.ensure_routed_settings(work_dir)
+    if backend == ACP_BACKEND_OPENCODE:
+        from kiro_crew.acp import opencode as opencode_backend
+
+        opencode_backend.ensure_routed_settings(work_dir)
 
 
 def routing_verdict(
