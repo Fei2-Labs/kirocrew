@@ -319,7 +319,6 @@ class _AllocationOwner(Protocol):
 
     # FORK: the crossover factory for a caller-named backend that is NOT the
     # configured one -- restored with the crossover block in _get_or_create_impl.
-    def _provider_factory_for_backend(self, backend: str) -> ProviderFactory: ...
 
     def _fold_key(self, key: str) -> str: ...
 

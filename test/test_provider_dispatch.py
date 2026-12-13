@@ -65,18 +65,6 @@ class TestAcpPerAgentModel:
             )
         assert provider.client._model == "claude-sonnet-4.6"
 
-    def test_adapter_only_inheritance_hint_does_not_clear_the_kiro_model(self):
-        """H13: adapter dispatch kwargs cannot change the direct Kiro factory."""
-        cfg = self._acp_cfg()
-        cfg.agent.model = "kiro-global"
-
-        provider = cfg.create_provider_factory()(
-            session_key="subagent:child",
-            inherit_config_model=False,
-        )
-
-        assert provider.client._model == "kiro-global"
-
     def test_unresolved_agent_and_unset_global_leaves_the_backend_to_pick(self):
         # Nothing pinned anywhere: the global is the "auto" sentinel and the
         # installed agent file declares nothing either, so no session/set_model
@@ -149,14 +137,14 @@ class TestKiroDialectSet:
         assert set(ACP_BACKENDS_KIRO_FAMILY) <= set(ACP_BACKENDS_KNOWN)
 
     def test_kiro_itself_is_a_member(self) -> None:
-        """The floor. Kiro's own id must never be routed to the dispatcher."""
+        """The floor. Kiro's own id must never get the spec-adapter admission class."""
         from kiro_crew.acp_backends import ACP_BACKEND_KIRO, ACP_BACKENDS_KIRO_FAMILY
 
         assert ACP_BACKEND_KIRO in ACP_BACKENDS_KIRO_FAMILY
 
 
 class TestAcpBackendOverride:
-    """Dedicated children pin the live parent harness on the factory call."""
+    """Dedicated children pin the live parent harness with ``backend_override``."""
 
     def test_override_wins_over_the_factory_snapshot(self) -> None:
         from kiro_crew.acp.types import ACP_BACKEND_CODEX, ACP_BACKEND_GOOSE
@@ -164,7 +152,7 @@ class TestAcpBackendOverride:
         cfg = KiroCrewConfig()
         cfg.agent.acp_backend = ACP_BACKEND_CODEX
         provider = build_provider_factory(cfg)(
-            session_key="subagent:child", acp_backend=ACP_BACKEND_GOOSE
+            session_key="subagent:child", backend_override=ACP_BACKEND_GOOSE
         )
         assert provider.client.backend == ACP_BACKEND_GOOSE
 
@@ -182,7 +170,7 @@ class TestAcpBackendOverride:
         cfg = KiroCrewConfig()
         cfg.agent.acp_backend = ACP_BACKEND_GOOSE
         provider = build_provider_factory(cfg)(
-            session_key="subagent:child", acp_backend=ACP_BACKEND_KIRO
+            session_key="subagent:child", backend_override=ACP_BACKEND_KIRO
         )
         assert provider.client.backend == ACP_BACKEND_KIRO
 
@@ -201,16 +189,17 @@ class TestAcpBackendOverride:
 
         provider = build_provider_factory(cfg)(
             session_key="subagent:child",
-            acp_backend=ACP_BACKEND_KAS,
+            backend_override=ACP_BACKEND_KAS,
         )
 
         assert provider.client.backend == ACP_BACKEND_KAS
         # The Kiro provider class, not the spec adapter -- KAS speaks the Kiro
         # dialect, so this is the closed mapping's correct arm.
-        from kiro_crew.providers.acp import AcpProvider, SpecAdapterAcpProvider
+        from kiro_crew.acp.client import SpecAdapterAcpClient
+        from kiro_crew.providers.acp import AcpProvider
 
         assert isinstance(provider, AcpProvider)
-        assert not isinstance(provider, SpecAdapterAcpProvider)
+        assert not isinstance(provider.client, SpecAdapterAcpClient)
 
     def test_adapter_snapshot_model_is_withheld_from_an_adapter_override(self) -> None:
         from kiro_crew.acp.types import ACP_BACKEND_CLAUDE, ACP_BACKEND_GOOSE
@@ -220,7 +209,7 @@ class TestAcpBackendOverride:
         cfg.agent.model = "adapter-global"
         provider = build_provider_factory(cfg)(
             session_key="subagent:child",
-            acp_backend=ACP_BACKEND_GOOSE,
+            backend_override=ACP_BACKEND_GOOSE,
             inherit_config_model=False,
         )
         assert provider.client._model == DEFAULT_MODEL
@@ -233,7 +222,7 @@ class TestAcpBackendOverride:
         cfg.agent.acp_backend = ACP_BACKEND_CODEX
         provider = build_provider_factory(cfg)(
             session_key="subagent:child",
-            acp_backend=ACP_BACKEND_GOOSE,
+            backend_override=ACP_BACKEND_GOOSE,
             model_override="opus-4.8-1m",
         )
         assert provider.client._model == "opus-4.8-1m"
@@ -282,59 +271,29 @@ class TestAcpBackendOverride:
 
         assert provider.client._model == "backend-owned-model"
 
-    def test_spec_adapter_uses_admission_provider_at_registry_seam(self) -> None:
+    def test_spec_adapter_gets_the_admitting_client_on_the_direct_factory(self) -> None:
         from kiro_crew.acp.client import SpecAdapterAcpClient
         from kiro_crew.acp.types import ACP_BACKEND_GOOSE
-        from kiro_crew.providers.acp import SpecAdapterAcpProvider
 
         cfg = KiroCrewConfig()
         cfg.agent.acp_backend = ACP_BACKEND_GOOSE
 
         provider = build_provider_factory(cfg)(session_key="subagent:child")
 
-        assert isinstance(provider, SpecAdapterAcpProvider)
         assert isinstance(provider.client, SpecAdapterAcpClient)
 
-    def test_direct_config_factory_isolated_from_adapter_factory(self) -> None:
-        """An adapter-factory failure must not enter the first-class Kiro path."""
-
-        class AdapterFactoryFailureConfig(KiroCrewConfig):
-            def _create_adapter_provider_factory(self, **_kwargs):
-                raise RuntimeError("adapter factory reached")
-
-        cfg = AdapterFactoryFailureConfig()
-        cfg.agent.acp_backend = ""
-
-        provider = cfg.create_provider_factory()(session_key="chat:kiro")
-
-        assert provider.backend == ""
-
-    def test_default_registry_delegates_ordinary_kiro_to_the_direct_factory(self) -> None:
-        """H13: adapter admission never enters ordinary Kiro construction."""
+    @pytest.mark.parametrize("configured", ["", "claude"])
+    def test_default_registry_is_the_direct_factory_for_every_backend(self, configured) -> None:
+        """Upstream's registry: one direct factory, no dispatcher, whatever the backend."""
         from kiro_crew.platform.defaults import DefaultProviderRegistry
 
         cfg = KiroCrewConfig()
-        cfg.agent.acp_backend = ""
+        cfg.agent.acp_backend = configured
         direct_factory = cfg.create_provider_factory()
         with patch.object(cfg, "create_provider_factory", return_value=direct_factory):
             resolved = DefaultProviderRegistry().create_factory(cfg)
 
         assert resolved is direct_factory
-        provider = resolved(session_key="chat:kiro")
-
-        assert provider.backend == ""
-
-    def test_registry_refuses_an_unmapped_adapter_dialect(self) -> None:
-        """A new dialect cannot silently inherit the Kiro provider contract."""
-        from kiro_crew.acp import backends
-        from kiro_crew.acp.types import ACP_BACKEND_GOOSE
-
-        cfg = KiroCrewConfig()
-        cfg.agent.acp_backend = ACP_BACKEND_GOOSE
-
-        with patch.object(backends, "dialect_of", return_value=object()):
-            with pytest.raises(RuntimeError, match="Unsupported ACP dialect"):
-                build_provider_factory(cfg)(session_key="chat:unmapped-dialect")
 
     def test_kiro_path_still_translates_registry_keys(self) -> None:
         from kiro_crew import model_registry
@@ -343,7 +302,7 @@ class TestAcpBackendOverride:
         cfg = KiroCrewConfig()
         provider = build_provider_factory(cfg)(
             session_key="subagent:child",
-            acp_backend=ACP_BACKEND_KIRO,
+            backend_override=ACP_BACKEND_KIRO,
             model_override="opus-4.8-1m",
         )
         assert provider.client._model == model_registry.to_acp_id("opus-4.8-1m")

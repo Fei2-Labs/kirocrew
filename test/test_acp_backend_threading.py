@@ -13,7 +13,6 @@ from typing import Any
 
 import pytest
 
-from kiro_crew.acp import backends
 from kiro_crew.acp.types import (
     ACP_BACKEND_CODEX,
     ACP_BACKEND_GOOSE,
@@ -43,7 +42,6 @@ def captured(monkeypatch: pytest.MonkeyPatch) -> _Captured:
             box.kwargs = kwargs
 
     monkeypatch.setattr(providers_acp, "AcpProvider", _FakeProvider)
-    monkeypatch.setattr(providers_acp, "SpecAdapterAcpProvider", _FakeProvider)
     return box
 
 
@@ -79,22 +77,6 @@ def test_default_backend_honours_a_disabled_tool_search(captured: _Captured) -> 
     kwargs = _build(cfg, captured)
 
     assert kwargs["tool_search"] is False
-
-
-def test_backend_without_tool_search_gets_none_not_false(captured: _Captured) -> None:
-    """A backend that reads no cli.json must get "do not write", not "disable".
-
-    None and False are different requests: False writes an explicit disable to a
-    file the backend never reads, which is a pointless write into the work dir.
-    """
-    cfg = KiroCrewConfig.load()
-    cfg.agent.acp_backend = ACP_BACKEND_CODEX
-    cfg.agent.tool_search = True
-
-    kwargs = _build(cfg, captured)
-
-    assert not backends.supports(ACP_BACKEND_CODEX, backends.CAP_TOOL_SEARCH)
-    assert kwargs["tool_search"] is None
 
 
 def test_registry_model_translation_skipped_when_ids_are_foreign(
@@ -161,20 +143,6 @@ def test_registry_model_translation_still_runs_for_kiro(
     _build(cfg, captured)
 
     assert calls, "to_acp_id must still run on the kiro backend"
-
-
-def test_unknown_backend_fails_at_factory_build_not_session_start() -> None:
-    """An id with no descriptor must be refused while a human is still looking.
-
-    Deferring it to session start turns a config typo into a failed first
-    message, which is the failure mode _normalize_acp_backend already avoids for
-    persisted values.
-    """
-    cfg = KiroCrewConfig.load()
-    cfg.agent.acp_backend = "not-a-backend"
-
-    with pytest.raises(backends.UnknownAcpBackend):
-        build_provider_factory(cfg)
 
 
 class TestPoolBackendReader:

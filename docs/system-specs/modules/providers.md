@@ -2,8 +2,8 @@
 
 Kiro Crew drives every LLM through one seam: the `LLMProvider` ABC in
 `providers/base.py`. The ACP provider family includes `AcpProvider`
-(`providers/acp.py`) for Kiro-dialect backends and `SpecAdapterAcpProvider` for
-spec-dialect backends; `AcpSessionProvider` (`acp/session_provider.py`) is the
+(`providers/acp.py`), which builds `AcpClient` for Kiro-dialect backends and the
+admitting `SpecAdapterAcpClient` for spec-dialect ones; `AcpSessionProvider` (`acp/session_provider.py`) is the
 adapter a shared-runtime session is swapped onto once `AcpRuntime` is up.
 `agent.provider` is fixed to `"acp"` (enum `["acp"]`) — the provider is not the
 harness selector. **Which harness that one provider drives is a separate
@@ -72,9 +72,14 @@ adapted backend meets, KAS included, as a worked example. The transport itself (
 config isolation) is [acp-client.md](acp-client.md); this file owns the
 *interface*.
 
-**One provider seam, by invariant:** ACP implementations are selected inside
-`agent_sdk.drivers.acp_registry` according to the registered backend dialect,
-while `agent.provider` stays `enum=["acp"]`. There is no Bedrock or standalone
+**One provider seam, by invariant:** every backend is built by the one direct
+provider factory (`DefaultProviderRegistry.create_factory` returns
+`cfg.create_provider_factory()`, as upstream does), which always constructs
+`AcpProvider`; the provider picks its client by dialect: `SpecAdapterAcpClient`
+(the fork's pre-spawn admission) for a spec-dialect backend, `AcpClient`
+otherwise, while `agent.provider` stays `enum=["acp"]`.
+A per-call backend (a dedicated child on its live parent's harness, a slot's
+pick) reaches that factory as `backend_override`. There is no Bedrock or standalone
 provider and no `agent.provider` dispatch factory, because a second value would
 route around every harness-parity invariant. Application code that needs the
 dialect itself (the dashboard's model and effort lists) asks

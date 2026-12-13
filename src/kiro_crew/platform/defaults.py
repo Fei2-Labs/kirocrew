@@ -39,7 +39,6 @@ if TYPE_CHECKING:
 from kiro_crew import security, sso_status
 from kiro_crew.platform.interfaces import (
     BUILTIN_PROVISIONER_ID,
-    PROVIDER_BACKEND_FACTORY_ATTR,
     CapabilityResult,
     CloudInstancePolicy,
     InterceptDecision,
@@ -65,102 +64,23 @@ from kiro_crew.platform.interfaces import (
 
 
 class DefaultProviderRegistry:
-    """Public provider registry for Kiro and operator-installed ACP adapters."""
+    """Registers nothing: every KNOWN backend is already in the baseline."""
 
     def create_factory(self, cfg: Any) -> Callable[..., Any]:
-        from kiro_crew.agent_sdk.backends import ACP_BACKEND_KIRO
-
-        configured_backend = cfg.agent.acp_backend
-        factory_backend = (
-            configured_backend if isinstance(configured_backend, str) else ACP_BACKEND_KIRO
-        )
-        from kiro_crew.agent_sdk.drivers.acp_registry import backend_speaks_kiro_dialect
-
-        if backend_speaks_kiro_dialect(factory_backend):
-            # H13: the ordinary Kiro path is the direct factory object, not a
-            # registry dispatcher that happens to choose Kiro at call time.
-            # KAS speaks the kiro dialect, not an adapter: it is the same
-            # dialect through the engine route the config factory already builds,
-            # so the fork's DEFAULT backend must take this arm exactly as "" does.
-            kiro_factory = cfg.create_provider_factory()
-            setattr(
-                kiro_factory,
-                PROVIDER_BACKEND_FACTORY_ATTR,
-                lambda backend: self._create_adapter_dispatch_factory(cfg, backend),
-            )
-            return kiro_factory
-
-        dispatcher = self._create_adapter_dispatch_factory(cfg, factory_backend)
-        # The crossover seam rides on the dispatcher too: a dedicated child
-        # inheriting its live parent's harness asks the session store for a
-        # per-backend factory, and a configured adapter must be able to cross
-        # to a different one exactly as the Kiro path can.
-        setattr(
-            dispatcher,
-            PROVIDER_BACKEND_FACTORY_ATTR,
-            lambda backend: self._create_adapter_dispatch_factory(cfg, backend),
-        )
-        return dispatcher
-
-    def _create_adapter_dispatch_factory(
-        self,
-        cfg: Any,
-        factory_backend: str,
-    ) -> Callable[..., Any]:
-        """Build the registry dispatcher used only by an opted-in adapter."""
-
-        from kiro_crew.agent_sdk.backends import ACP_BACKEND_KIRO
-        from kiro_crew.agent_sdk.drivers.acp_registry import (
-            adapter_factory_capabilities,
-            adapter_provider_builder,
-            validate_backend,
-        )
-
-        # Programmatic mutation can bypass persisted-value normalization.
-        # Validate a configured adapter while the factory is built so a typo
-        # fails before the first session tries to start.
-        validate_backend(factory_backend)
-        factories: dict[str, Callable[..., Any]] = {}
-        kiro_factory: Callable[..., Any] | None = None
-
-        def _registered_factory(*args: Any, **kwargs: Any) -> Any:
-            nonlocal kiro_factory
-            requested = kwargs.pop("acp_backend", None)
-            backend = factory_backend if requested is None else requested
-            if backend == ACP_BACKEND_KIRO:
-                if kiro_factory is None:
-                    kiro_factory = cfg.create_provider_factory()
-                # Thread the pick: the caller asked for Kiro explicitly, and the
-                # direct factory re-resolves from config when no override reaches
-                # it -- under a non-Kiro configured default the explicit pick
-                # would silently serve the configured backend instead.
-                kwargs.setdefault("backend_override", backend)
-                return kiro_factory(*args, **kwargs)
-
-            # Programmatic mutation can bypass persisted-value normalization.
-            # Refuse a foreign id before constructing any adapter provider.
-            validate_backend(backend)
-            factory = factories.get(backend)
-            if factory is None:
-                registry_model_ids, tool_search_supported = adapter_factory_capabilities(backend)
-                factory = cfg._create_adapter_provider_factory(
-                    factory_backend=backend,
-                    provider_builder=adapter_provider_builder(backend),
-                    registry_model_ids=registry_model_ids,
-                    tool_search_supported=tool_search_supported,
-                )
-                factories[backend] = factory
-            return factory(*args, **kwargs)
-
-        return _registered_factory
+        return cfg.create_provider_factory()
 
     def agent_runtime_policy(self, engine_identity: str) -> dict[str, Any] | None:
         return None
 
     def register_acp_backends(self) -> None:
-        # Registry adapter discovery is lazy and cached by acp.backends. The
-        # public provider class is selected in create_factory so registration
-        # never mutates the first-class Kiro provider path.
+        # Nothing to register, and nothing this seam could register: the baseline now
+        # covers every id in ``ACP_BACKENDS_KNOWN``, and
+        # ``register_selectable_backend`` rejects an id outside that set, so there is
+        # no id it accepts that is not already selectable. The seam stays because the
+        # ProviderRegistry protocol declares it and an edition overrides this method;
+        # an edition adding a genuinely new harness has to widen
+        # ``ACP_BACKENDS_KNOWN`` as well, which is a core change, not an extension
+        # point this hook opens on its own.
         return None
 
 

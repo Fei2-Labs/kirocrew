@@ -12,7 +12,6 @@ import os
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any
 
 import kiro_crew.config.resolution as _resolution
 from kiro_crew import model_registry, model_scope, platform_compat
@@ -1546,6 +1545,12 @@ class KiroCrewConfig:
             # the same reason: swallowed, the start would read back the level the
             # slot's earlier pick left in the workspace cli.json.
             clear_effort_overlay: bool = False,
+            # Fork (divergences/direct-factory-spec-admission): False on a
+            # dedicated child crossing to a harness the config does not name, so
+            # the configured harness's own model pins are not its inheritance.
+            # NAMED for the same reason as the others: swallowed, the child would
+            # carry a pin its harness never served.
+            inherit_config_model: bool = True,
             **_kwargs: object,
         ):  # return type inferred from build_acp_provider (SDK boundary: config may not name AcpProvider)
             wdir = Path(cwd) if cwd else _session_work_dir(session_key)
@@ -1620,9 +1625,9 @@ class KiroCrewConfig:
             # on the configured field judges the pin for a namespace that
             # session never reaches.
             m = self.acp_effective_model(
-                agent,
+                agent if inherit_config_model else None,
                 model_override,
-                global_model=model,
+                global_model=model if inherit_config_model else "",
                 namespace=capabilities_for(_backend).model_id_namespace,
             )
             # Thread the slot's effort into a per-model override so the kiro
@@ -1752,34 +1757,3 @@ class KiroCrewConfig:
             )
 
         return _acp
-
-    def _create_adapter_provider_factory(
-        self,
-        *,
-        factory_backend: str,
-        provider_builder: Callable[..., Any],
-        registry_model_ids: bool,
-        tool_search_supported: bool,
-    ) -> Callable:
-        """Build one registry-selected adapter provider factory."""
-        from kiro_crew.config.loader_adapter_factory import create_adapter_provider_factory
-        from kiro_crew.mcp_gateway.rewriter import default_overlay_dir, default_socket_path
-
-        return create_adapter_provider_factory(
-            self,
-            factory_backend=factory_backend,
-            provider_builder=provider_builder,
-            registry_model_ids=registry_model_ids,
-            tool_search_supported=tool_search_supported,
-            default_model=DEFAULT_MODEL,
-            session_work_dir=_session_work_dir,
-            capabilities_for=capabilities_for,
-            default_overlay_dir=default_overlay_dir,
-            default_socket_path=default_socket_path,
-            is_valid_effort=is_valid_effort,
-            logger=logger,
-            model_supports_effort=model_supports_effort,
-            resolve_cc_permission_mode=resolve_cc_permission_mode,
-            resolve_crew_identity=resolve_crew_identity,
-            acp_backends_effort_from_advertised_option=(ACP_BACKENDS_EFFORT_FROM_ADVERTISED_OPTION),
-        )

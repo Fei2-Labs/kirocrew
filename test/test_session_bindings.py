@@ -138,7 +138,6 @@ _MEMBERS: dict[str, tuple[str, object, str, str]] = {
     "_pool_sweep_pids": ("property", False, "6e67e49bb5fd", "state_views"),
     "_pool_ttl_secs": ("property", False, "fa6cfecd5574", "state_views"),
     "_provider_backed_bg_session": ("function", True, "dcb1875e1d16", "runtimes"),
-    "_provider_factory_for_backend": ("function", False, "538b7c8da07b", "claims"),
     "_reacquire_and_validate": ("function", True, "9e1370567b8e", "claims"),
     "_reap_agent_scopes_hook": ("function", True, "b60c5fea256e", "sweeps"),
     "_reap_drained_bg_runtimes_locked": ("function", True, "b60c5fea256e", "runtimes"),

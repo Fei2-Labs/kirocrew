@@ -618,20 +618,45 @@ divergences:
     decided: 2026-09-23
 
   - id: registry-adapter-effort-cold-start
+    status: retired
     what: |
-      `_create_adapter_provider_factory` keeps its registry-selected
-      `factory_backend` as the model/effort namespace and carries an advertised-
-      option effort level until `session/new` supplies that harness's vocabulary.
+      RETIRED 2026-12-13. The fork's registry dispatcher
+      (`DefaultProviderRegistry._create_adapter_dispatch_factory`) and its
+      parallel adapter factory (`config/loader_adapter_factory.py`,
+      `_create_adapter_provider_factory`) are deleted; every backend is built by
+      upstream's direct factory, which keeps the backend's own model/effort
+      namespace itself (divergences/direct-factory-spec-admission).
     why: |
-      Sending an already validated Pi/goose/copilot factory through the direct
-      Kiro selector degrades it to Kiro by design. The resulting cold start judges
-      the adapter's model and effort with Kiro's registry, silently drops valid
-      levels such as Pi's `minimal`, and leaves the dashboard showing a value the
-      session never applied. Production reaches this through
-      `DefaultProviderRegistry`, so the pin must exercise that public seam rather
-      than call the low-level direct-Kiro factory.
-    pinned_by: "test/test_acp_pi_backend.py::TestAPersistedLevelSurvivesAColdStart"
+      Upstream serves pi, goose and copilot through the direct factory, and
+      `test_acp_pi_backend.py::TestAPersistedLevelSurvivesAColdStart` pins pi's
+      per-model effort there, so the second factory only duplicated it.
     decided: 2026-09-23
+    retired: 2026-12-13
+
+  - id: direct-factory-spec-admission
+    what: |
+      `DefaultProviderRegistry.create_factory` is upstream's one line
+      (`cfg.create_provider_factory()`). Two small fork hooks replace the
+      deleted dispatcher: `AcpProvider.__init__` builds `SpecAdapterAcpClient`
+      for a backend where `requires_spec_adapter_admission` holds (spec
+      dialect) and `AcpClient` otherwise, leaving a test's substitute for the
+      module-level `AcpClient` untouched (`SpecAdapterAcpProvider` is gone);
+      and the dedicated-child crossover in
+      `session_allocation_parts/get_or_create.py` passes the parent's backend to
+      that factory as `backend_override` instead of asking for a second factory
+      (`PROVIDER_BACKEND_FACTORY_ATTR` and `_provider_factory_for_backend` are
+      gone). `_acp` takes a named `inherit_config_model` (False on that
+      crossover) so the configured harness's model pins do not follow the
+      child onto a harness that never served them.
+    why: |
+      Upstream has no pre-spawn refusal of a shell-withholding agent on a harness
+      that cannot enforce the agent's tool list (`acp/spec_agent_guard.py`), so
+      the admission stays fork code; it only needs the client class chosen where
+      the provider builds its client, not a whole dispatcher. On a sync, keep the
+      client pick in `AcpProvider.__init__`, `_acp`'s `inherit_config_model` and
+      the `backend_override` crossover.
+    pinned_by: "test/test_agent_sdk_driver_seams.py::test_the_provider_picks_the_admitting_client_by_dialect, test/test_acp_provider.py::test_a_substituted_client_class_is_constructed_unchanged, test/test_provider_dispatch.py::TestAcpBackendOverride, test/test_subagent_acp_child.py::TestLiveHarness::test_factory_crossover_keeps_a_live_adapter_parent"
+    decided: 2026-12-13
 
   - id: multi-repo-git-panel
     what: |

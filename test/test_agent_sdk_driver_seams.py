@@ -8,7 +8,7 @@ import pytest
 
 from kiro_crew.agent_sdk import create_acp_worker_client, is_text_chunk_event
 from kiro_crew.agent_sdk.backends import ACP_BACKEND_CLAUDE, ACP_BACKEND_KIRO
-from kiro_crew.agent_sdk.drivers.acp_registry import adapter_provider_builder, harness_status
+from kiro_crew.agent_sdk.drivers.acp_registry import harness_status
 
 
 @pytest.mark.parametrize(
@@ -41,26 +41,17 @@ def test_worker_client_factory_only_passes_a_selected_model(model, expected):
     "backend",
     [ACP_BACKEND_KIRO, ACP_BACKEND_CLAUDE],
 )
-def test_adapter_provider_builder_selects_the_registered_dialect(backend, monkeypatch):
-    from kiro_crew.providers import acp as providers
+def test_the_provider_picks_the_admitting_client_by_dialect(backend):
+    """One construction site: a spec harness's client runs the pre-spawn admission."""
+    from kiro_crew.acp.client import AcpClient, SpecAdapterAcpClient
+    from kiro_crew.providers.acp import AcpProvider
 
-    class KiroProvider:
-        def __init__(self, **kwargs):
-            self.kwargs = kwargs
+    provider = AcpProvider(acp_backend=backend)
 
-    class SpecProvider:
-        def __init__(self, **kwargs):
-            self.kwargs = kwargs
-
-    monkeypatch.setattr(providers, "AcpProvider", KiroProvider)
-    monkeypatch.setattr(providers, "SpecAdapterAcpProvider", SpecProvider)
-    builder = adapter_provider_builder(backend)
-
-    provider = builder(session_key="test:session")
-
-    expected_type = KiroProvider if backend == ACP_BACKEND_KIRO else SpecProvider
-    assert isinstance(provider, expected_type)
-    assert provider.kwargs == {"session_key": "test:session"}
+    if backend == ACP_BACKEND_KIRO:
+        assert type(provider.client) is AcpClient
+    else:
+        assert isinstance(provider.client, SpecAdapterAcpClient)
 
 
 def test_text_chunk_event_helper_matches_provider_vocabulary():

@@ -145,9 +145,12 @@ from kiro_crew.workspace_cli_settings import (  # noqa: F401
 
 logger = logging.getLogger(__name__)
 
+#: The real client class, so a test's substitute for the module-level name is
+#: never swapped for the spec-adapter client (see ``AcpProvider.__init__``).
+_REAL_ACP_CLIENT = AcpClient
+
 
 class AcpProvider(LLMProvider):
-    _client_type: "type[AcpClient] | None" = None
     """LLMProvider backed by ACP JSON-RPC over stdio (kiro-cli or claude-agent-acp)."""
 
     # Fields an owner member first sets, declared so the class names them.
@@ -292,11 +295,15 @@ class AcpProvider(LLMProvider):
         # The context manager retains the registry lock from the final ownership
         # decision through the filesystem reclaim, closing the successor race.
         self._work_dir_claim_probe: Callable[[], AsyncContextManager[bool]] | None = None
-        # The module-level ``AcpClient`` name is the patch seam, not the class
-        # attribute: tests substitute it to build a fake client, and a bound
-        # class attribute would already hold the real one. Subclasses override
-        # ``_client_type`` to name a different concrete client (H13).
-        self._client = (self._client_type or AcpClient)(**kwargs)
+        # Fork (divergences/direct-factory-spec-admission): a public-spec
+        # harness gets the client that runs the pre-spawn admission. Kiro and
+        # KAS keep ``AcpClient`` itself (harness-parity H13). The module-level
+        # ``AcpClient`` name stays the patch seam: a substituted fake is not the
+        # real class, so it is constructed unchanged.
+        client_type = AcpClient
+        if client_type is _REAL_ACP_CLIENT and requires_spec_adapter_admission(acp_backend):
+            client_type = SpecAdapterAcpClient
+        self._client = client_type(**kwargs)
         # Consumer opt-in for the low-fidelity child permission downgrade
         # (see child_fidelity_aware property). Set by fidelity-aware
         # consumers (dashboard chat) BEFORE startup; re-applied when
@@ -1632,12 +1639,6 @@ class AcpProvider(LLMProvider):
     steer = _acp_turns.steer
     _inline_turn_finished_cleanly = _acp_turns._inline_turn_finished_cleanly
     wait_for_compaction = _acp_turns.wait_for_compaction
-
-
-class SpecAdapterAcpProvider(AcpProvider):
-    """Provider whose client enforces public-spec adapter admission."""
-
-    _client_type = SpecAdapterAcpClient
 
 
 def is_claude_backend(provider: Any) -> bool:

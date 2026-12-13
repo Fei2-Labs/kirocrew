@@ -28,7 +28,7 @@ def _has_descriptor(backend: str) -> bool:
 
 
 def _build(backend: str, tmp_path) -> AcpClient:
-    """Build the client the way SpecAdapterAcpProvider does: direct construction."""
+    """Build the client the way AcpProvider does for a spec backend: direct construction."""
     return SpecAdapterAcpClient(
         work_dir=str(tmp_path),
         acp_backend=backend,
