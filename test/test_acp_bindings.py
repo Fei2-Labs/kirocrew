@@ -62,7 +62,6 @@ _MEMBERS: dict[str, tuple[str, object, str, str]] = {
     "_apply_initial_effort": ("function", True, "f98202aa3d70", "acp_model_effort"),
     "_apply_tool_search_overlay": ("function", False, "b60c5fea256e", "acp_cli_overlay"),
     "_bind_unbound_effort": ("function", True, "b60c5fea256e", "acp_model_effort"),
-    "_client_type": ("data", False, "", ""),
     "_effort_model": ("property", False, "bb418bb7ece8", "acp"),
     "_emit_kiro_startup_metric": ("function", False, "4c7cfd604f41", "acp_runtime_start"),
     "_inline_turn_finished_cleanly": ("function", False, "a6632a57e602", "acp_turns"),
