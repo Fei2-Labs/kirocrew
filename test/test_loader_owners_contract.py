@@ -32,7 +32,6 @@ _OWNERS = tuple(
         "snapshots",
         "agents",
         "writeback",
-        "adapter_factory",
         "config",
         "pipeline",
     )

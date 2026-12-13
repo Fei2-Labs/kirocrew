@@ -122,12 +122,16 @@ class TestLiveHarness:
         assert mgr.live_harness("dashboard:slot1")[0] is None
 
     def test_factory_crossover_keeps_a_live_adapter_parent(self) -> None:
-        """A Kiro default still constructs a child for its live adapter parent."""
-        cfg = KiroCrewConfig()
-        mgr = SessionManager(cfg, provider_factory=build_provider_factory(cfg))
+        """A Kiro default still constructs a child for its live adapter parent.
 
-        factory = mgr._provider_factory_for_backend(ACP_BACKEND_GOOSE)
-        provider = factory(session_key="subagent:child")
+        The crossover hands the configured factory the parent's backend as
+        ``backend_override``; the direct factory builds that backend itself.
+        """
+        cfg = KiroCrewConfig()
+
+        provider = build_provider_factory(cfg)(
+            session_key="subagent:child", backend_override=ACP_BACKEND_GOOSE
+        )
 
         assert provider.backend == ACP_BACKEND_GOOSE
 

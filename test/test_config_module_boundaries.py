@@ -411,7 +411,6 @@ _OWNER_CONFIG_IMPORTS = {
         "kiro_crew.config.resolution",
         "kiro_crew.config.sections",
     },
-    "kiro_crew.config.loader_adapter_factory": set(),
     "kiro_crew.config.loader_pipeline": {
         "kiro_crew.config.fields",
         "kiro_crew.config.integration_sections",

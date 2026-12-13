@@ -707,7 +707,6 @@ _OWNERS = (
     "kiro_crew.config.loader_snapshots",
     "kiro_crew.config.loader_agents",
     "kiro_crew.config.loader_writeback",
-    "kiro_crew.config.loader_adapter_factory",
     "kiro_crew.config.loader_config",
     "kiro_crew.config.loader_pipeline",
 )
@@ -744,9 +743,6 @@ if TYPE_CHECKING:  # the names ``__getattr__`` reads on first use, for type chec
         default_socket_path,
     )
 if TYPE_CHECKING:  # every owner-defined name this module forwards, for type checkers
-    from kiro_crew.config.loader_adapter_factory import (  # noqa: F401
-        create_adapter_provider_factory,
-    )
     from kiro_crew.config.loader_agents import (  # noqa: F401
         _crew_autocompact_pct,
         _crew_key_for_member_id,

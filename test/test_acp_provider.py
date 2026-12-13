@@ -50,9 +50,9 @@ async def _drain(it):
 
 
 def test_provider_keeps_kiro_spawn_path_out_of_adapter_admission() -> None:
+    """Kiro builds ``AcpClient`` itself; a spec harness gets the admitting client."""
     from kiro_crew.config.loader import KiroCrewConfig
     from kiro_crew.platform.defaults import DefaultProviderRegistry
-    from kiro_crew.providers.acp import SpecAdapterAcpProvider
 
     kiro = AcpProvider(acp_backend="")
     direct_codex = AcpProvider(acp_backend=ACP_BACKEND_CODEX)
@@ -61,9 +61,26 @@ def test_provider_keeps_kiro_spawn_path_out_of_adapter_admission() -> None:
     codex = DefaultProviderRegistry().create_factory(cfg)(session_key="test:codex")
 
     assert type(kiro.client) is AcpClient
-    assert type(direct_codex.client) is AcpClient
-    assert type(codex) is SpecAdapterAcpProvider
-    assert type(codex.client) is SpecAdapterAcpClient
+    assert isinstance(direct_codex.client, SpecAdapterAcpClient)
+    assert type(codex) is AcpProvider
+    assert isinstance(codex.client, SpecAdapterAcpClient)
+
+
+def test_a_substituted_client_class_is_constructed_unchanged(monkeypatch) -> None:
+    """The module-level ``AcpClient`` stays the patch seam for every backend."""
+    import kiro_crew.providers.acp as providers_acp
+
+    built: list[dict] = []
+
+    class _Fake:
+        def __init__(self, **kwargs):
+            built.append(kwargs)
+
+    monkeypatch.setattr(providers_acp, "AcpClient", _Fake)
+    provider = AcpProvider(acp_backend=ACP_BACKEND_CODEX)
+
+    assert isinstance(provider.client, _Fake)
+    assert built and built[0]["acp_backend"] == ACP_BACKEND_CODEX
 
 
 def _async_iter(items):
