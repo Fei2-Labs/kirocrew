@@ -3447,36 +3447,36 @@ jobs:
           # test files, and one argv carrying all of them exceeds the Windows
           # command-line limit (Argument list too long). 80 files stays far
           # below it on every runner while costing one pytest startup per chunk.
+          # TARGETS holds one chunk at a time, so pytest is still one call.
+          ALL_TARGETS=(${TARGETS[@]+"${TARGETS[@]}"})
           CHUNK=80
-          total=${#TARGETS[@]}
+          total=${#ALL_TARGETS[@]}
           for pass in $(seq 1 "$LEAF_REPEAT"); do
             collected_any=0
-            for ((start=0; start<total || (start==0 && total==0); start+=CHUNK)); do
-              [ "$total" -eq 0 ] && start=0
+            start=0
+            while :; do
+              TARGETS=(${ALL_TARGETS[@]+"${ALL_TARGETS[@]:start:CHUNK}"})
               echo "::group::stability pass $pass/$LEAF_REPEAT files $((start+1))-$((start+CHUNK<total?start+CHUNK:total))/$total"
               rc=0
-              if [ "$total" -eq 0 ]; then
-                pytest -q -n auto --timeout=${{ matrix.pytest_timeout }} --no-cov -m "not ipv6_required and not real_venv" \
-                  --max-worker-restart=0 || rc=$?
-              else
-                # pytest walks test/ once per file argument; the plugin skips
-                # that sibling walk and keeps the same node ids in the same
-                # order (scripts/explicit_file_targets.py).
-                pytest -p scripts.explicit_file_targets -q -n auto --timeout=${{ matrix.pytest_timeout }} --no-cov -m "not ipv6_required and not real_venv" \
-                  --max-worker-restart=0 \
-                  "${TARGETS[@]:start:CHUNK}" || rc=$?
-              fi
+              # pytest walks test/ once per file argument; the plugin skips that
+              # sibling walk and keeps the same node ids in the same order
+              # (scripts/explicit_file_targets.py).
+              pytest -p scripts.explicit_file_targets -q -n auto --timeout=${{ matrix.pytest_timeout }} --no-cov -m "not ipv6_required and not real_venv" \
+                --max-worker-restart=0 \
+                ${TARGETS[@]+"${TARGETS[@]}"} || rc=$?
               echo "::endgroup::"
               # Exit 5 means no tests were collected (all module-level skips);
-              # other chunks may still hold real work. A nonzero exit that is
-              # not 5 is a failure and ends the job.
-              if [ "$rc" -eq 5 ]; then [ "$total" -eq 0 ] && break; continue; fi
-              collected_any=1
-              if [ "$rc" -ne 0 ]; then exit "$rc"; fi
-              [ "$total" -eq 0 ] && break
+              # other chunks may still hold real work. Any other nonzero exit is
+              # a failure and ends the job.
+              if [ "$rc" -ne 5 ]; then
+                collected_any=1
+                if [ "$rc" -ne 0 ]; then exit "$rc"; fi
+              fi
+              start=$((start+CHUNK))
+              if [ "$start" -ge "$total" ]; then break; fi
             done
             # Nothing collected anywhere in the pass: an effectively empty
-            # scope, not a failure — same verdict as the unchunked rc-5 break.
+            # scope, not a failure.
             if [ "$collected_any" -eq 0 ]; then break; fi
           done
 

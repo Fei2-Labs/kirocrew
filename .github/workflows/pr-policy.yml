@@ -290,7 +290,26 @@ jobs:
           # The include carries `:(glob)` magic: under git's default magic `**/`
           # needs at least one directory, so no module directly under
           # src/kiro_crew/ would match.
-          added="$(git diff --unified=0 HEAD^1 HEAD -- \
+          #
+          # Fork: an upstream-sync pull request merges thousands of upstream
+          # commits, and HEAD^1..HEAD would charge every upstream line to it.
+          # The default branch's code-review-history.sh names the proven sync
+          # point; the scan then measures the fork's delta on upstream. A probe
+          # that fails or finds no sync point keeps HEAD^1, so an ordinary pull
+          # request scans exactly what it did before.
+          scan_base="HEAD^1"
+          if [ -f base/.github/scripts/code-review-history.sh ]; then
+            probe_out="$(mktemp)"
+            if BASE_TIP="$BASE_SHA" HEAD_SHA="$HEAD_SHA" GITHUB_OUTPUT="$probe_out" \
+                bash base/.github/scripts/code-review-history.sh >/dev/null 2>&1; then
+              upstream_sha="$(grep '^upstream_sha=' "$probe_out" | cut -d= -f2 || true)"
+              if [ -n "$upstream_sha" ]; then
+                echo "::notice::Upstream sync: scanning the fork's delta on upstream $upstream_sha."
+                scan_base="$upstream_sha"
+              fi
+            fi
+          fi
+          added="$(git diff --unified=0 "$scan_base" HEAD -- \
             ':(glob)src/kiro_crew/**/*.py' \
             ':(exclude)src/kiro_crew/_vendor/**' \
             ':(exclude)src/kiro_crew/platform_compat.py' \

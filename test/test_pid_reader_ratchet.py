@@ -186,7 +186,7 @@ _BASELINE: dict[str, tuple[int, int]] = {
     "dashboard/chat_turn/mcp_session.py": (2, 0),
     "dashboard/chat_utils_display.py": (2, 0),
     "kiro_prerequisite_spawn_identity.py": (1, 0),
-    "knowledge/llm_pool.py": (3, 2),
+    "knowledge/llm_pool.py": (3, 0),
     "mcp_core_parts/identity.py": (4, 0),
     "messaging/identity.py": (1, 0),
     "platform_compat_offloop_spawn.py": (0, 1),
