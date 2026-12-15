@@ -1703,6 +1703,10 @@ divergences:
     what: ci.yml's New-test stability step on Windows invokes pytest once per 80-file chunk of the changed-test target list instead of passing every target in one argv. A sync-scale diff produces more test files than fit in a Windows command line (`Argument list too long`), which read as a test failure though no test ran. Chunking preserves the exact semantics, including the rc-5 empty-scope handling per invocation.
     why: The 2026-12 sync diff touched thousands of test files; the un-chunked argv exceeded the Windows limit and the lane could never go green on a sync.
     pinned_by: ".github/workflows/ci.yml; since 0.17 the chunk loop keeps upstream's one `pytest` call with `${TARGETS[@]+\"${TARGETS[@]}\"}` (TARGETS holds one chunk, ALL_TARGETS the list), which test/test_ci_fleet_routing_expression_parity.py::test_new_test_stability_collects_its_files_without_the_sibling_walk requires"
+  - id: backend-lint-timeout-fits-a-sync
+    what: "ci.yml's backend-lint job (Backend Lint & Type Check) has a 45-minute timeout instead of upstream's 25."
+    why: "An upstream sync regenerates .github/black-baseline.txt, so the black gate checks the whole tree; on the fork's hosted runner that step alone took 18 minutes at the 0.17 sync, the job hit 25 mid-mypy twice, and every backend test shard skipped behind it. Ordinary pull requests finish well inside either cap."
+    pinned_by: .github/workflows/ci.yml
   - id: pr-hygiene-subject-check-follows-upstream-on-sync
     what: pr-hygiene.yml's "Check commit subjects against AGENTS.md" step (added upstream in 0.17) reads `steps.diffbase.outputs.upstream_sha`; when it is nonempty it logs only `HEAD ^merge-base ^upstream_sha`, the branch's own commits. Ordinary pull requests keep `merge-base..HEAD`.
     why: On a sync the merge-base range holds every merged upstream commit, whose subjects carry the squash suffix ` (#n)` added after upstream's own check ran, so dozens exceed 72 characters and the lane could never go green.

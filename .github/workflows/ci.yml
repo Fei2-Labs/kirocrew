@@ -1144,7 +1144,11 @@ jobs:
     # below as well, on hosted and fleet alike; preserve every lint/type gate.
     if: github.event_name != 'push' || vars.MERGE_QUEUE_ENABLED != 'true' || github.actor != 'github-merge-queue[bot]'
     runs-on: ${{ github.repository == 'kirodotdev/KiroCrew' && contains(fromJSON(vars.CODEBUILD_ACTOR_IDS || '[]'), github.actor_id) && (github.event_name == 'push' || github.event_name == 'merge_group' || (github.event_name == 'pull_request' && (github.event.action == 'opened' || github.event.action == 'synchronize') && github.event.pull_request.head.repo.full_name == github.repository)) && format('codebuild-kirocrew-gha-linux-{0}-{1} instance-size:large', github.run_id, github.run_attempt) || github.repository == 'kirodotdev/KiroCrew' && 'kirocrew-linux-4-core' || 'ubuntu-latest' }}
-    timeout-minutes: 25
+    # Fork: 45, not upstream's 25. A sync PR regenerates the black baseline,
+    # which makes the black gate check the whole tree (18 minutes on this
+    # fork's hosted runner) before flake8 and mypy start; at 25 the job was
+    # cancelled mid-mypy and every backend test shard skipped behind it.
+    timeout-minutes: 45
     strategy:
       max-parallel: 4
       matrix:
