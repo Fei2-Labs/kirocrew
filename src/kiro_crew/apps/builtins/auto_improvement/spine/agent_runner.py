@@ -44,7 +44,6 @@ from typing import TYPE_CHECKING, Any  # noqa: F401
 
 from kiro_crew import _facade_mirror
 from kiro_crew.config import KiroCrewConfig
-from kiro_crew.config.loader import build_provider_factory
 from kiro_crew.constants import (
     DENY_CAUSE_AUDIT_UNAVAILABLE,
     DENY_CAUSE_HOOK_ERROR,
@@ -725,7 +724,7 @@ class SessionAgentRunner:
         try:
 
             cfg = KiroCrewConfig.load()
-            return build_provider_factory(cfg) is not None
+            return cfg.create_provider_factory() is not None
         except Exception:  # noqa: BLE001 — any failure → not available, caller falls back
             # Do NOT discard this. ``create_provider_factory`` has a single method-level
             # return and cannot yield None, so False is reachable ONLY from this handler —
@@ -793,7 +792,7 @@ class SessionAgentRunner:
             return self._provider_factory
 
         cfg = KiroCrewConfig.load()
-        self._provider_factory = build_provider_factory(cfg)
+        self._provider_factory = cfg.create_provider_factory()
         return self._provider_factory
 
     def _allows_tool(self, event: object, tool: str, allowed: list[str] | None) -> bool:

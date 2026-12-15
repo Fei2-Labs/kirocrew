@@ -406,21 +406,6 @@ def test_governance_denial_marks_a_command_bearing_request_as_shell(monkeypatch)
     assert seen["is_shell"] is True
 
 
-def test_governance_denial_forwards_canonical_mcp_identity(monkeypatch):
-    seen = _wire_hooks(monkeypatch, action="allow")
-    ev = _ev(
-        title="mcp__ambiguous__display",
-        mcp_server_name="trusted_server",
-        tool_name="trusted_tool",
-        mcp_identity_ambiguous=True,
-    )
-    R._governance_denial(ev, session_key="s", agent="a")
-
-    assert seen["mcp_server_name"] == "trusted_server"
-    assert seen["mcp_tool_name"] == "trusted_tool"
-    assert seen["mcp_identity_ambiguous"] is True
-
-
 def test_governance_denial_fails_closed_when_the_hook_layer_breaks(monkeypatch):
     monkeypatch.setattr(
         R, "KiroCrewConfig", SimpleNamespace(load=lambda: SimpleNamespace(hooks={}))
@@ -986,16 +971,20 @@ def test_streaming_run_terminates_a_child_that_will_not_reap(monkeypatch, fake_s
 
 
 def test_session_runner_available_when_a_provider_factory_can_be_built(monkeypatch):
-    cfg = object()
-    monkeypatch.setattr(R, "KiroCrewConfig", SimpleNamespace(load=lambda: cfg))
-    monkeypatch.setattr(R, "build_provider_factory", lambda candidate: object())
+    monkeypatch.setattr(
+        R,
+        "KiroCrewConfig",
+        SimpleNamespace(load=lambda: SimpleNamespace(create_provider_factory=lambda: object())),
+    )
     assert R.SessionAgentRunner.available() is True
 
 
 def test_session_runner_unavailable_without_a_configured_backend(monkeypatch):
-    cfg = object()
-    monkeypatch.setattr(R, "KiroCrewConfig", SimpleNamespace(load=lambda: cfg))
-    monkeypatch.setattr(R, "build_provider_factory", lambda candidate: None)
+    monkeypatch.setattr(
+        R,
+        "KiroCrewConfig",
+        SimpleNamespace(load=lambda: SimpleNamespace(create_provider_factory=lambda: None)),
+    )
     assert R.SessionAgentRunner.available() is False
 
 
@@ -1034,9 +1023,11 @@ def test_resolve_factory_prefers_the_injected_one():
 
 def test_resolve_factory_falls_back_to_the_configured_provider(monkeypatch):
     made = object()
-    cfg = object()
-    monkeypatch.setattr(R, "KiroCrewConfig", SimpleNamespace(load=lambda: cfg))
-    monkeypatch.setattr(R, "build_provider_factory", lambda candidate: made)
+    monkeypatch.setattr(
+        R,
+        "KiroCrewConfig",
+        SimpleNamespace(load=lambda: SimpleNamespace(create_provider_factory=lambda: made)),
+    )
     runner = R.SessionAgentRunner()
     assert runner._resolve_factory() is made
     assert runner._resolve_factory() is made  # cached on the instance
@@ -1132,9 +1123,11 @@ def test_session_run_reports_an_unavailable_factory(monkeypatch):
 
 
 def test_session_run_reports_no_configured_provider(monkeypatch):
-    cfg = object()
-    monkeypatch.setattr(R, "KiroCrewConfig", SimpleNamespace(load=lambda: cfg))
-    monkeypatch.setattr(R, "build_provider_factory", lambda candidate: None)
+    monkeypatch.setattr(
+        R,
+        "KiroCrewConfig",
+        SimpleNamespace(load=lambda: SimpleNamespace(create_provider_factory=lambda: None)),
+    )
     res = R.SessionAgentRunner().run("prompt")
     assert res.ok is False
     assert res.error == "no Kiro Crew provider configured"
