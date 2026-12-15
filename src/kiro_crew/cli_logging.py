@@ -35,6 +35,7 @@ from kiro_crew.cli_log_files import (
     older_boot_logs,
 )
 from kiro_crew.config import KiroCrewConfig, config_dir
+from kiro_crew.config.migration import GATEWAY_LOG_ONLY
 from kiro_crew.log_redaction import install_log_redaction
 
 
@@ -558,19 +559,110 @@ async def drain_log_queue_before_hard_exit(timeout: float = 2.0) -> None:
         pass  # includes TimeoutError: reaching the exit is what matters
 
 
-def _chat_console_filter(record: logging.LogRecord) -> bool:
-    """Keep an internal ``kiro_crew`` record below ERROR off the ``kirocrew chat`` terminal.
+def _under_kiro_crew(name: str) -> bool:
+    """Whether logger *name* sits under the ``kiro_crew`` logger, by name or by parent.
 
-    That record is already in ``gateway.log``. Still echoed: chat's own warnings,
-    which explain a refusal its on-screen notice tells the user to fix; a
-    ``SECURITY:`` warning, which must stay loud (SEC-009); and a third-party record,
-    which reaches no file.
+    An admitted companion's top-level logger is made a child of ``kiro_crew``
+    (``platform.discovery._log_through_kiro_crew``), so its records reach every
+    ``kiro_crew`` handler although the name does not say so.
+    """
+    if name == "kiro_crew" or name.startswith("kiro_crew."):
+        return True
+    kiro_crew = logging.getLogger("kiro_crew")
+    node = logging.Logger.manager.loggerDict.get(name)
+    while isinstance(node, logging.Logger):
+        if node is kiro_crew:
+            return True
+        node = node.parent
+    return False
+
+
+def _kept_on_console(record: logging.LogRecord, own: str) -> bool:
+    """False for an internal ``kiro_crew`` record below ERROR, which is already in ``gateway.log``.
+
+    Still echoed: the command's own logger *own*; a ``SECURITY:`` warning, which
+    must stay loud (SEC-009); and a third-party record, which reaches no file.
     """
     name = record.name
-    if record.levelno >= logging.ERROR or name == "kiro_crew.cli_chat":
+    if record.levelno >= logging.ERROR or name == own:
         return True
-    internal = name == "kiro_crew" or name.startswith("kiro_crew.")
-    return not internal or str(record.msg).startswith("SECURITY")
+    return not _under_kiro_crew(name) or str(record.msg).startswith("SECURITY")
+
+
+def _not_a_terminal_notice(record: logging.LogRecord) -> bool:
+    """False for a record marked ``GATEWAY_LOG_ONLY``.
+
+    Such a notice describes the install, not the command, so a short-lived
+    command's terminal would repeat it on every run. The gateway's own log still
+    carries it, and ``-v`` still echoes it.
+    """
+    return not getattr(record, GATEWAY_LOG_ONLY, False)
+
+
+def _chat_console_filter(record: logging.LogRecord) -> bool:
+    """The ``kirocrew chat`` terminal without ``-v``: chat's own warnings explain a
+    refusal its on-screen notice tells the user to fix."""
+    return _kept_on_console(record, "kiro_crew.cli_chat")
+
+
+class _CountingConsoleFilter(logging.Filter):
+    """The ``kirocrew doctor`` or ``kirocrew cloud`` terminal without ``-v``; counts
+    what it keeps off it."""
+
+    held_back = 0
+    lowest_held = logging.CRITICAL
+
+    def __init__(self, own: str) -> None:
+        super().__init__()
+        self.own = own
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if _kept_on_console(record, self.own):
+            return True
+        self.held_back += 1
+        self.lowest_held = min(self.lowest_held, record.levelno)
+        return False
+
+    @property
+    def flag(self) -> str:
+        """The flag that shows them: -v sets INFO whatever agent.log_level says, so a
+        DEBUG record needs -vv."""
+        return "-vv" if self.lowest_held < logging.INFO else "-v"
+
+
+def _held_back_by(own: str) -> _CountingConsoleFilter | None:
+    """The console filter for logger *own*'s command, when it kept any record off."""
+    for handler in logging.getLogger().handlers:
+        for f in handler.filters:
+            if isinstance(f, _CountingConsoleFilter) and f.own == own and f.held_back:
+                return f
+    return None
+
+
+def print_doctor_held_back_line() -> None:
+    """Doctor's last line, when its console filter kept any record off the terminal."""
+    held = _held_back_by("kiro_crew.cli_doctor")
+    if held is not None:
+        print(
+            f"{held.held_back} log record(s) went only to gateway.log; "
+            f"`kirocrew {held.flag} doctor` shows them"
+        )
+
+
+def print_cloud_held_back_line() -> None:
+    """Cloud's last line, when its console filter kept any record off the terminal.
+
+    On stderr, where those records would have gone: a verb's stdout can be a document
+    (``iam-policy``). It names the file, where those records already are: rerunning a
+    verb such as ``launch`` to see them changes AWS.
+    """
+    held = _held_back_by("kiro_crew.cli_cloud")
+    if held is not None:
+        print(
+            f"{held.held_back} log record(s) went only to {config_dir() / 'gateway.log'}; "
+            f"with `kirocrew {held.flag} cloud` they also show on the terminal",
+            file=sys.stderr,
+        )
 
 
 def _setup_cli_logging(command: str | None, verbose: int) -> None:
@@ -603,7 +695,9 @@ def _setup_cli_logging(command: str | None, verbose: int) -> None:
     In every shape the ``kiro_crew`` logger is the SINGLE level gate: the file
     handler and the queue handler carry no level of their own, so a runtime
     ``agent.log_level`` change (``handlers/updates_streams.py::apply_log_level``) that
-    moves the logger reaches ``gateway.log`` with nothing else to update.
+    moves the logger reaches ``gateway.log`` with nothing else to update. An
+    admitted companion's top-level logger is made a child of ``kiro_crew``
+    (``platform.discovery._log_through_kiro_crew``), so the same gate covers it.
 
     Only the ``gateway`` command rotates ``gateway.log``. Every other process
     writes through ``_AppendOnlyLogFileHandler``, which never rotates and holds
@@ -641,6 +735,11 @@ def _setup_cli_logging(command: str | None, verbose: int) -> None:
             for handler in logging.getLogger().handlers:
                 if type(handler) is logging.StreamHandler:
                     handler.setLevel(logging.WARNING)
+        if command != "gateway" and verbose == 0:
+            # Before the config load below, which is where the notice is said.
+            for handler in logging.getLogger().handlers:
+                if type(handler) is logging.StreamHandler:
+                    handler.addFilter(_not_a_terminal_notice)
     # Kiro Crew loggers: --verbose CLI flag takes precedence, otherwise
     # fall back to the persistent log_level from config.
     if verbose == 0:
@@ -757,12 +856,17 @@ def _setup_cli_logging(command: str | None, verbose: int) -> None:
     else:
         target_logger.addHandler(fh)
 
-    # The chat terminal is the conversation: without -v it shows our errors only.
-    # After the file handler, so a log file that cannot open keeps the full echo.
-    if command == "chat" and verbose == 0:
+    # The chat terminal is the conversation, and doctor's and cloud's are their
+    # reports: without -v each shows our errors only. After the file handler, so a
+    # log file that cannot open keeps the full echo.
+    if command in ("chat", "doctor", "cloud") and verbose == 0:
         for handler in logging.getLogger().handlers:
             if type(handler) is logging.StreamHandler:
-                handler.addFilter(_chat_console_filter)
+                handler.addFilter(
+                    _chat_console_filter
+                    if command == "chat"
+                    else _CountingConsoleFilter(f"kiro_crew.cli_{command}")
+                )
 
     # Install secret redaction filter — scrubs Bearer tokens from all kiro_crew
     # log output before it reaches any handler. The filter also accepts literal

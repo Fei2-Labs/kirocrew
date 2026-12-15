@@ -173,6 +173,9 @@ the version selector (channel tags track their channel; version tags pin).
 version and GHCR confirms that version's image can be pulled, About names it
 ("Version X is available as a container image") with a Release notes link.
 Nothing is applied from there; you still pull the new image as above.
+Below a required minimum version the dashboard shows that `docker pull`
+command in a prompt that cannot be closed. Pulling alone does not end it:
+recreate the container as above, and it starts on the new image.
 
 ## Networking and security model
 
@@ -264,6 +267,18 @@ that. Check `docker exec kirocrew kiro-cli whoami`, and that the container
 reaches the provider's MCP server (for GitHub, `https://api.githubcopilot.com/mcp/`).
 When you report it, include the `kiro_crew.connections.mint` lines from
 `docker logs kirocrew`.
+
+If the card instead reports that authorization setup failed and
+`docker logs kirocrew` says kiro-cli turned MCP off for this session, kiro-cli
+started no MCP server at all: it could not read the MCP governance setting of
+the account it is signed in to, or MCP is off for that account. First check
+which account that is. **Settings → Kiro Account** says when kiro-cli is
+signed in to another account than Kiro Agent; signing kiro-cli in to the
+account Kiro Agent uses (`docker exec -it kirocrew kiro-cli logout`, then
+`docker exec -it kirocrew kiro-cli login`) is the first thing to try. Also
+check that the container reaches Kiro's management endpoint
+(`https://management.us-east-1.kiro.dev/` for an AWS Builder ID or a us-east-1
+account), then connect again.
 
 ## Sandbox troubleshooting
 

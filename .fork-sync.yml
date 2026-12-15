@@ -633,6 +633,25 @@ divergences:
     decided: 2026-09-23
     retired: 2026-12-13
 
+  - id: llm-pool-one-config-read
+    what: |
+      `knowledge/llm_pool.py` reads `config.json` once per decision and derives
+      both the backend and the sandbox tier from that one read (`AcpWorker`
+      takes a `config_snapshot`). `LLMPool.start` holds its snapshot in
+      `_start_config` while it fans out its workers, so they share one security
+      state; any later `_create_worker` (reaper scale-up, a replaced worker)
+      reads afresh, as upstream does, so a later `agent.sandbox` edit reaches the
+      next worker. The fork's `AcpWorkerClient` protocol
+      (`agent_sdk/drivers/acp_worker.py`) carries every method upstream's pool
+      helpers call on the client (`new_conversation` since 0.17).
+    why: |
+      Upstream reads each value separately per construction; a Settings save
+      between the two reads could hand a worker the backend of one save and the
+      sandbox of another. The 0.17 sync first merged this as "always reuse the
+      start snapshot", which silently undid upstream's per-construction read.
+    pinned_by: "test/test_llm_pool.py::TestLLMPoolStart::test_all_workers_use_the_pool_start_config_snapshot (one snapshot per start), test/test_llm_pool_extraction_backend.py::TestAPick::test_a_spawnable_tool_less_pick_runs_while_chats_run_kas (a later build reads afresh), mypy over knowledge/llm_pool_reset.py (the protocol)"
+    decided: 2026-12-15
+
   - id: direct-factory-spec-admission
     what: |
       `DefaultProviderRegistry.create_factory` is upstream's one line
@@ -645,7 +664,10 @@ divergences:
       `session_allocation_parts/get_or_create.py` passes the parent's backend to
       that factory as `backend_override` instead of asking for a second factory
       (`PROVIDER_BACKEND_FACTORY_ATTR` and `_provider_factory_for_backend` are
-      gone). `_acp` takes a named `inherit_config_model` (False on that
+      gone). The child's kwargs come from
+      `subagent_manager/turn_session.spawn_backend_kwargs`, which upstream's
+      `start_kwargs` must call instead of setting `model` / `backend_override`
+      inline. `_acp` takes a named `inherit_config_model` (False on that
       crossover) so the configured harness's model pins do not follow the
       child onto a harness that never served them.
     why: |
@@ -655,7 +677,7 @@ divergences:
       the provider builds its client, not a whole dispatcher. On a sync, keep the
       client pick in `AcpProvider.__init__`, `_acp`'s `inherit_config_model` and
       the `backend_override` crossover.
-    pinned_by: "test/test_agent_sdk_driver_seams.py::test_the_provider_picks_the_admitting_client_by_dialect, test/test_acp_provider.py::test_a_substituted_client_class_is_constructed_unchanged, test/test_provider_dispatch.py::TestAcpBackendOverride, test/test_subagent_acp_child.py::TestLiveHarness::test_factory_crossover_keeps_a_live_adapter_parent"
+    pinned_by: "test/test_subagent_spawn_backend_kwargs.py (start_kwargs keeps spawn_backend_kwargs; the 0.17 sync's upstream_wins pick of turn_session.py dropped it), test/test_agent_sdk_driver_seams.py::test_the_provider_picks_the_admitting_client_by_dialect, test/test_acp_provider.py::test_a_substituted_client_class_is_constructed_unchanged, test/test_provider_dispatch.py::TestAcpBackendOverride, test/test_subagent_acp_child.py::TestLiveHarness::test_factory_crossover_keeps_a_live_adapter_parent"
     decided: 2026-12-13
 
   - id: multi-repo-git-panel
@@ -1572,7 +1594,7 @@ divergences:
     decided: 2026-12-02
     note: |
       Every sync that changes `__version__`: rewrite BUILD_VERSION to
-      `<new base>.1`. 2026-12-02: 0.13.0.1 -> 0.16.0.1.
+      `<new base>.1`. 2026-12-02: 0.13.0.1 -> 0.16.0.1. 2026-12-15: 0.16.0.1 -> 0.17.0.1.
 
   - id: spec-adapter-client-composes-with-served-class
     what: |

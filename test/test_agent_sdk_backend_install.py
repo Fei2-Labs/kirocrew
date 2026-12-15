@@ -329,7 +329,9 @@ class TestCopilotReleaseProbe:
         (tmp_path / "copilot.cmd").write_text("@echo off\n")
         assert copilot_installed_version(str(tmp_path / "copilot.cmd")) == "1.0.102"
 
-    @pytest.mark.parametrize("backend", sorted(ACP_BACKENDS_SELF_SERVED_ACP - {"copilot"}))
+    @pytest.mark.parametrize(
+        "backend", sorted(ACP_BACKENDS_SELF_SERVED_ACP - {"copilot", "opencode"})
+    )
     def test_no_other_harness_reads_a_version(self, backend, monkeypatch):
         from kiro_crew.agent_sdk.drivers import acp as driver
 
@@ -1046,6 +1048,8 @@ class TestEndpointPayloadShape:
                 "installed",
                 "missing_components",
                 "install_command",
+                # Text for an install no one command performs (Antigravity); MISSING-only.
+                "install_instructions",
                 # Non-empty only on a wrong-release MISSING verdict (Copilot's pin).
                 "found_version",
                 "restart_required",
@@ -1100,6 +1104,7 @@ class TestEndpointPayloadShape:
             "installed": "installed",
             "missing_components": [],
             "install_command": "",
+            "install_instructions": "",
             "found_version": "",
             "restart_required": False,
             # Kiro CLI is not an enforced harness, so no host refuses it.

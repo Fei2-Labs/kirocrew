@@ -324,7 +324,7 @@ class _StdoutPump:
         return b"".join(self._tail).decode("utf-8", errors="replace")
 
 
-def fake_acp_backend_launcher(directory: Path) -> Path:
+def fake_acp_backend_launcher(directory: Path, *, resume: bool = False) -> Path:
     """The path to hand ``KIROCREW_KIRO_BIN`` so the gateway spawns the packaged
     fake ACP backend, on every platform.
 
@@ -346,8 +346,12 @@ def fake_acp_backend_launcher(directory: Path) -> Path:
     ``%``; a caller that needs one must not use this shim.
 
     Written in the console's OEM code page, the one cmd.exe decodes a ``.cmd`` in.
+
+    ``resume=True`` hands out ``fake_acp_backend_resume`` instead: the same
+    backend with session resume on (see its module docstring).
     """
-    backend = Path(str(fake_acp_backend.__file__))
+    module = "fake_acp_backend_resume" if resume else "fake_acp_backend"
+    backend = Path(str(fake_acp_backend.__file__)).with_name(f"{module}.py")
     if not platform_compat.IS_WINDOWS:
         return backend
     exe = str(sys.executable)
@@ -359,7 +363,7 @@ def fake_acp_backend_launcher(directory: Path) -> Path:
         )
     launcher = Path(directory) / "kiro-backend.cmd"
     launcher.write_text(
-        "@echo off\r\n" f'"{exe.replace("%", "%%")}" -m kiro_crew.testing.fake_acp_backend %*\r\n',
+        "@echo off\r\n" f'"{exe.replace("%", "%%")}" -m kiro_crew.testing.{module} %*\r\n',
         encoding=SHIM_ENCODING,
     )
     return launcher
@@ -873,7 +877,13 @@ def _end_escaped_descendants(escaped: dict[int, str]) -> bool:
 
 
 def _launch_gateway(
-    home: Path, env: dict[str, str], *, fixture: str | None, approval: str, crons: bool
+    home: Path,
+    env: dict[str, str],
+    *,
+    fixture: str | None,
+    approval: str,
+    crons: bool,
+    headless: bool = False,
 ) -> subprocess.Popen:
     """Launch only our test gateway; no caller-supplied executable or argv."""
     cmd = platform_compat.isolated_python_argv(
@@ -889,6 +899,8 @@ def _launch_gateway(
     cmd.extend(["--approval", approval])
     if not crons:
         cmd.append("--no-crons")
+    if headless:
+        cmd.append("--headless")
     return subprocess.Popen(
         cmd,
         # Seeding replaces home atomically; do not keep cwd on its old inode.
@@ -899,6 +911,23 @@ def _launch_gateway(
         start_new_session=platform_compat.IS_POSIX,
         creationflags=platform_compat.CREATE_NEW_PROCESS_GROUP,
     )
+
+
+#: What a running gateway exports to the sessions and tools it starts, each naming
+#: that gateway: its port, its checkout, its interpreter, its data home. A test run
+#: from inside such a session inherits them, and a harness gateway that kept them
+#: would take that instance's checkout and port as its own: with
+#: ``KIROCREW_PROJECT_DIR`` it runs that checkout's ``ensure-node.sh`` at boot
+#: (``cli._ensure_node``).
+_RUNNING_INSTANCE_ENV = (
+    "KIROCREW_PORT",
+    "KIROCREW_BOUND_PORT",
+    "KIROCREW_BOUND_HOST",
+    "KIROCREW_PROJECT_DIR",
+    "KIROCREW_RUNTIME_PYTHON",
+    "KIROCREW_SPAWN_HOME",
+    "KIROCREW_SPAWN_INSTANCE",
+)
 
 
 def harness_environment(
@@ -942,12 +971,21 @@ def harness_environment(
         # No KAS engine download (about 55 MB) at each fresh-home boot. Spelled
         # literally (``acp.kas_engine_startup.SKIP_ENGINE_INSTALL_ENV``).
         "KIROCREW_SKIP_KAS_ENGINE_INSTALL": "1",
+        # Nor a usearch install into the interpreter running the tests: the memory
+        # index is on by default. A probe that measures the real first start
+        # exports "0" before it spawns. Spelled literally
+        # (``dashboard.memory_index_install.SKIP_INSTALL_ENV``).
+        "KIROCREW_SKIP_MEMORY_INDEX_INSTALL": os.environ.get(
+            "KIROCREW_SKIP_MEMORY_INDEX_INSTALL", "1"
+        ),
         # The gateway imports this checkout but is not installed from it: without
         # the pin every update surface judges the checkout a git install, fetches
         # its upstream, and opens "Update available" over the dashboard once that
         # branch moves. Spelled literally (``update_capability.NO_CHECKOUT_ROOT_ENV``).
         "KIROCREW_UPDATE_NO_CHECKOUT_ROOT": "1",
     }
+    for name in _RUNNING_INSTANCE_ENV:
+        env.pop(name, None)
     if skip_model_download:
         # Embeddings are default-on; never let a harness-spawned gateway
         # kick the 610MB embedding-model download during a test run.
@@ -964,6 +1002,7 @@ def spawn_feature_gateway(
     approval: str = "reads",
     *,
     crons: bool = False,
+    headless: bool = False,
     timeout: Optional[float] = None,
     kiro_bin: Optional[str | Path] = None,
     before_spawn: Optional[Callable[[dict[str, str], Path], None]] = None,
@@ -986,6 +1025,8 @@ def spawn_feature_gateway(
         crons: ``False`` (default) passes ``--no-crons``, since stray cron
             fires pollute unrelated tests' state. ``True`` keeps the scheduler
             alive for end-to-end ``cron_add`` tests.
+        headless: ``True`` passes ``--headless``: the gateway serves its HTTP
+            API with no dashboard and binds 127.0.0.1.
         timeout: Override the ready-line timeout in seconds. Falls back to
             ``KIROCREW_HARNESS_READY_TIMEOUT`` env var, then to
             ``DEFAULT_READY_TIMEOUT``.
@@ -1075,6 +1116,7 @@ def spawn_feature_gateway(
             fixture=None if before_spawn is not None else fixture,
             approval=approval,
             crons=crons,
+            headless=headless,
         )
 
         # Drain stderr asynchronously into a list so the buffer can't fill
@@ -1154,7 +1196,9 @@ def spawn_feature_gateway(
                 elif skip_model_download is False:
                     env.pop("KIROCREW_SKIP_MODEL_DOWNLOAD", None)
                 # No seed on restart: persisted bindings and payloads are the input.
-                proc = _launch_gateway(home, env, fixture=None, approval=approval, crons=crons)
+                proc = _launch_gateway(
+                    home, env, fixture=None, approval=approval, crons=crons, headless=headless
+                )
                 running = True
                 known_descendants = {}
                 stderr_buffer = []

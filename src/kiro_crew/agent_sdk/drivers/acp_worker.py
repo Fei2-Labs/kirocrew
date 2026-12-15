@@ -43,6 +43,8 @@ class AcpWorkerClient(Protocol):
 
     async def send_message(self, prompt: str, *, timeout: float) -> str: ...
 
+    async def new_conversation(self) -> None: ...
+
 
 def create_acp_worker_client(
     *,

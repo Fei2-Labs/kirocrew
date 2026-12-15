@@ -18,8 +18,10 @@ owner's (:func:`is_owner_only_for_teammates`):
 
 * the integrated Terminal and the external-terminal launcher
   (:data:`TERMINAL_PATH_PREFIXES`), the managed-environment lane's routes
-  (:data:`MANAGED_ENV_PATH_PREFIXES`), and the live-target cutover
-  (:data:`GATEWAY_CUTOVER_PATHS`), which chooses the code the gateway runs next;
+  (:data:`MANAGED_ENV_PATH_PREFIXES`), the live-target cutover
+  (:data:`GATEWAY_CUTOVER_PATHS`), which chooses the code the gateway runs next,
+  and the Computer Use live stream's routes (:data:`COMPUTER_USE_LIVE_PATH_PREFIXES`),
+  which show the host's desktop while no role can scope it;
 * every route the relay refuses a remote caller by its path alone
   (``kiro_relay.limits.remote_route_limit``): remote instances, whose routes mint a
   peer's owner token; Crew's local tokens and secrets, the vault, an app secret, a
@@ -34,6 +36,11 @@ owner's (:func:`is_owner_only_for_teammates`):
   only the host machine can turn back on; and the config keys that open a listener,
   open tunnels from this machine or name who is let in
   (:func:`is_admission_config_key`), which the config PATCH refuses a teammate.
+
+The Kiro sign-in, sign-out and profile change stay the machine owner's as well,
+refused in their own handlers (``kas_login._require_machine_owner`` for the
+sign-in and sign-out, ``kas_login._refuse_profile_change`` for the profile), since
+the account decides the credit pool every session on the Crew uses.
 
 A teammate is not the owner for redaction either: what they read stays redacted
 while the owner's switch is off (the recorded credential-redaction decision: the
@@ -57,6 +64,7 @@ from typing import Any
 
 __all__ = [
     "CHANNEL_CONNECTION_WRITES",
+    "COMPUTER_USE_LIVE_PATH_PREFIXES",
     "CRON_SECRET_GRANTS",
     "GATEWAY_CUTOVER_PATHS",
     "MANAGED_ENV_PATH_PREFIXES",
@@ -82,6 +90,11 @@ MANAGED_ENV_PATH_PREFIXES = ("/api/managed-environments",)
 #: the gateway at another checkout and restarts it there, so it chooses the code the
 #: gateway runs for every person on it.
 GATEWAY_CUTOVER_PATHS = ("/api/gateway/live-target/cutover",)
+
+#: The Computer Use live stream's routes (``dashboard/handlers/computer_use_live.py``):
+#: they start a stream of the window the agent drives on the host's desktop, which no
+#: role can scope yet. A teammate keeps the relay frames every owner socket gets.
+COMPUTER_USE_LIVE_PATH_PREFIXES = ("/api/computer-use/live",)
 
 
 #: Writes that create, change, link or remove a channel connection. Each holds the
@@ -143,7 +156,11 @@ def is_owner_only_for_teammates(request: Any) -> bool:
         return True
     if any(
         path == p or path.startswith(p + "/")
-        for p in (*MANAGED_ENV_PATH_PREFIXES, *GATEWAY_CUTOVER_PATHS)
+        for p in (
+            *MANAGED_ENV_PATH_PREFIXES,
+            *GATEWAY_CUTOVER_PATHS,
+            *COMPUTER_USE_LIVE_PATH_PREFIXES,
+        )
     ):
         return True
     if CRON_SECRET_GRANTS.match(path):

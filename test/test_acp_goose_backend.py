@@ -43,6 +43,23 @@ _GOOSE_LAUNCH = sdk_backends.launch_for(sdk_backends.ACP_BACKEND_GOOSE)
 # ── Vocabulary ──
 
 
+def _own_permission_frame(client: object, frame_id: str) -> object:
+    """A ``session/request_permission`` frame carrying this handle's own ``sessionId``.
+
+    The fork's ``_permission_frame_answerable`` refuses a frame with NO session id as
+    OWNERLESS (the runtime answers those once at connection level), so an empty
+    ``params`` never reaches the refusal under test. Derived from the client rather
+    than hardcoded so it cannot drift from the stub.
+    """
+    from kiro_crew.acp.types import JsonRpcMessage
+
+    return JsonRpcMessage(
+        id=frame_id,
+        method="session/request_permission",
+        params={"sessionId": getattr(client, "_session_id")},
+    )
+
+
 def test_goose_is_a_known_and_selectable_backend() -> None:
     """Known gates the kwarg; selectable is what the switch may persist."""
     assert GOOSE == "goose"
@@ -89,12 +106,12 @@ def test_goose_is_not_in_the_capability_sets_it_has_no_evidence_for() -> None:
 
 
 def test_goose_compacts_inline_on_a_driven_capture() -> None:
-    """goose 1.50.1 serves a manual ``/compact`` and finishes it inside the turn.
+    """goose 1.61.1 serves a manual ``/compact`` and finishes it inside the turn.
 
     ``test/fixtures/acp_frames/goose/compact-live.jsonl`` is the drive:
-    ``usage_update.used`` climbed 1529 -> 1991 -> 2453, the ``/compact`` turn
+    ``usage_update.used`` climbed 1172 -> 1248 -> 1324 -> 1400, the ``/compact`` turn
     ended with ``end_turn`` and no status frame, and the next ordinary turn read
-    1749. So Crew compacts it, and it is neither harness-managed nor recycled.
+    1274. So Crew compacts it, and it is neither harness-managed nor recycled.
     """
     assert GOOSE in sdk_backends.ACP_BACKENDS_COMPACT
     assert GOOSE in sdk_backends.ACP_BACKENDS_INLINE_COMPACTION
@@ -154,7 +171,7 @@ def _stub(backend: str = GOOSE) -> AcpClient:
 
 
 def _session_response(mode: str | None, *, advertised: bool = True) -> dict:
-    """A ``session/new`` / ``session/load`` result shaped as goose 1.50.1 sends one."""
+    """A ``session/new`` / ``session/load`` result shaped as goose 1.61.1 sends one."""
     resp: dict = {"sessionId": "goose-session-1"}
     if advertised:
         resp["modes"] = {
@@ -167,7 +184,6 @@ def _session_response(mode: str | None, *, advertised: bool = True) -> dict:
                     "name": "smart_approve",
                     "description": "Ask only for sensitive tool calls",
                 },
-                {"id": "chat", "name": "chat", "description": "Chat only, no tool calls"},
             ],
         }
     return resp
@@ -414,7 +430,7 @@ def test_goose_owns_its_own_sessions() -> None:
 #
 # The bug these pin: a spec ``mcp.deny`` set was silently ineffective on goose. The
 # identity readers knew codex's ``rawInput {server, tool}`` and kiro's ``_meta.kiro``;
-# goose sends ``rawInput`` as ``{"": "{}"}`` and states the identity in
+# goose's ``rawInput`` is the tool's own arguments and it states the identity in
 # ``_meta.goose.toolCall``. So the deny check found no identity to match AND the
 # compensating "unidentified MCP approval -> refuse" guard was gated on codex's marker,
 # which goose does not set. On an auto-approve path the switched-off tool ran.
@@ -445,31 +461,16 @@ def _corpus_update(fixture: str, tool_call_id: str) -> dict:
 
 def _goose_shell_update() -> dict:
     """The builtin shell ``tool_call`` from the live turn capture."""
-    return _corpus_update("turn-live.jsonl", "call_ub405veq")
+    return _corpus_update("turn-live.jsonl", "call_live_1")
 
 
 def _goose_tool_call_frame() -> dict:
-    """The ``tool_call`` update from the live MCP capture, field for field.
+    """The ``tool_call`` update from the live MCP capture.
 
-    Copied from ``test/fixtures/acp_frames/goose/mcp-stdio-mount-live.jsonl`` rather than
-    invented, including the ``rawInput`` of ``{"": "{}"}`` -- which is the whole reason
-    the rawInput channel cannot answer here and is the field a synthesized frame would
-    have gotten wrong.
+    Its ``rawInput`` is the tool's arguments (empty here), with no ``server`` or
+    ``tool`` key, which is why the rawInput channel cannot answer on this harness.
     """
-    return {
-        "sessionUpdate": "tool_call",
-        "toolCallId": "call_h6atgqyn",
-        "title": "crew-probe: crew probe echo",
-        "rawInput": {"": "{}"},
-        "_meta": {
-            "goose": {
-                "toolCall": {
-                    "toolName": "crew-probe__crew_probe_echo",
-                    "extensionName": "crew-probe",
-                }
-            }
-        },
-    }
+    return _corpus_update("mcp-stdio-mount-live.jsonl", "call_live_1")
 
 
 def test_the_shell_fixture_carries_the_harness_tool_identity() -> None:
@@ -657,7 +658,7 @@ def test_a_tool_call_no_channel_classified_is_refused_on_the_auto_approve_path()
     """
     import asyncio
 
-    from kiro_crew.acp.types import AcpEvent, JsonRpcMessage
+    from kiro_crew.acp.types import AcpEvent
 
     client = _stub()
     client._spec_denied_tools = {("some-server", "some-tool")}
@@ -679,12 +680,12 @@ def test_a_tool_call_no_channel_classified_is_refused_on_the_auto_approve_path()
 
     assert meta_builtin_shell(stripped) is False
     assert "kind" not in stripped
-    client._tool_call_unclassified["call_ub405veq"] = True
+    client._tool_call_unclassified["call_live_1"] = True
 
     event = AcpEvent(
         kind="permission_request",
         request_id="perm-9",
-        tool_call_id="call_ub405veq",
+        tool_call_id="call_live_1",
     )
     client._build_permission_event = lambda _msg: event  # type: ignore[method-assign]
 
@@ -698,16 +699,7 @@ def test_a_tool_call_no_channel_classified_is_refused_on_the_auto_approve_path()
 
     client._deny_spec_disabled_tool = _no_spec_deny  # type: ignore[method-assign]
 
-    # ``params`` carries this handle's own ``sessionId``: the fork's
-    # ``_permission_frame_answerable`` refuses a frame with NO session id as
-    # OWNERLESS (the runtime answers those once at connection level), so an
-    # empty params dict never reaches the refusal under test. Derived from the
-    # client rather than hardcoded so it cannot drift from the stub.
-    msg = JsonRpcMessage(
-        id="perm-9",
-        method="session/request_permission",
-        params={"sessionId": client._session_id},
-    )
+    msg = _own_permission_frame(client, "perm-9")
     asyncio.run(client._handle_permission(msg))
 
     assert rejected == ["perm-9"]
@@ -783,7 +775,7 @@ def test_the_shared_builder_caches_the_shell_signal_for_the_permission_event() -
         tool_name_cache={},
     )
     assert event.is_shell is True
-    assert shell_cache["call_ub405veq"] is True
+    assert shell_cache["call_live_1"] is True
     # And the same frame's identity is still not an MCP server.
     assert event.mcp_server_name == ""
 
@@ -815,11 +807,11 @@ def test_the_client_tool_call_path_classifies_and_records_the_verdict() -> None:
 
     assert event is not None
     assert event.is_shell is True
-    assert client._tool_call_is_shell["call_ub405veq"] is True
+    assert client._tool_call_is_shell["call_live_1"] is True
     # Classified, so the fail-closed refusal does not apply to it.
-    assert client._tool_call_unclassified["call_ub405veq"] is False
+    assert client._tool_call_unclassified["call_live_1"] is False
     # A builtin is not a served tool.
-    assert client._tool_call_mcp_server["call_ub405veq"] == ""
+    assert client._tool_call_mcp_server["call_live_1"] == ""
 
 
 def test_a_frame_with_no_channel_is_recorded_as_unclassified() -> None:
@@ -847,7 +839,7 @@ def test_a_frame_with_no_channel_is_recorded_as_unclassified() -> None:
 
     assert event is not None
     assert event.is_shell is False
-    assert client._tool_call_unclassified["call_ub405veq"] is True
+    assert client._tool_call_unclassified["call_live_1"] is True
 
 
 def test_the_refusal_is_scoped_to_harnesses_that_publish_a_channel() -> None:
@@ -890,7 +882,7 @@ def test_an_opencode_shaped_kindless_frame_is_not_refused() -> None:
     """
     import asyncio
 
-    from kiro_crew.acp.types import AcpEvent, JsonRpcMessage
+    from kiro_crew.acp.types import AcpEvent
 
     approved: list = []
     rejected: list = []
@@ -919,16 +911,7 @@ def test_an_opencode_shaped_kindless_frame_is_not_refused() -> None:
 
     client._deny_spec_disabled_tool = _no_spec_deny  # type: ignore[method-assign]
 
-    # ``params`` carries this handle's own ``sessionId``: the fork's
-    # ``_permission_frame_answerable`` refuses a frame with NO session id as
-    # OWNERLESS (the runtime answers those once at connection level), so an
-    # empty params dict never reaches the refusal under test. Derived from the
-    # client rather than hardcoded so it cannot drift from the stub.
-    msg = JsonRpcMessage(
-        id="perm-oc",
-        method="session/request_permission",
-        params={"sessionId": client._session_id},
-    )
+    msg = _own_permission_frame(client, "perm-oc")
     asyncio.run(client._handle_permission(msg))
 
     assert approved == ["perm-oc"]
@@ -1051,7 +1034,7 @@ def test_a_trusted_identity_naming_an_unplaced_server_is_refused() -> None:
     """
     import asyncio
 
-    from kiro_crew.acp.types import AcpEvent, JsonRpcMessage
+    from kiro_crew.acp.types import AcpEvent
 
     client = _deny_set_client(GOOSE, placed=["crew-probe"])
     rejected: list = []
@@ -1071,22 +1054,13 @@ def test_a_trusted_identity_naming_an_unplaced_server_is_refused() -> None:
     drifted = AcpEvent(
         kind="permission_request",
         request_id="perm-d",
-        tool_call_id="call_ub405veq",
+        tool_call_id="call_live_1",
         mcp_server_name="dev",
         tool_name="shell",
         mcp_identity_trusted=True,
     )
     client._build_permission_event = lambda _msg: drifted  # type: ignore[method-assign]
-    # ``params`` carries this handle's own ``sessionId``: the fork's
-    # ``_permission_frame_answerable`` refuses a frame with NO session id as
-    # OWNERLESS (the runtime answers those once at connection level), so an
-    # empty params dict never reaches the refusal under test. Derived from the
-    # client rather than hardcoded so it cannot drift from the stub.
-    msg = JsonRpcMessage(
-        id="perm-d",
-        method="session/request_permission",
-        params={"sessionId": client._session_id},
-    )
+    msg = _own_permission_frame(client, "perm-d")
     asyncio.run(client._handle_permission(msg))
 
     assert rejected == ["perm-d"]
@@ -1459,17 +1433,17 @@ class TestAReleaseOutsideTheVerifiedRangeIsNamedAtHandshake:
             self._client(tmp_path, "2.0.0")._note_goose_version()
         assert len(self._hits(caplog)) == 2
 
-    @pytest.mark.parametrize("version", ["1.50.1", "1.50.9"])
+    @pytest.mark.parametrize("version", ["1.61.1", "1.61.9"])
     def test_the_verified_range_is_silent(self, tmp_path, caplog, version):
         with caplog.at_level(logging.WARNING, logger="kiro_crew.acp.client"):
             self._client(tmp_path, version)._note_goose_version()
         assert not self._hits(caplog)
 
-    @pytest.mark.parametrize("version", ["1.51.0", "1.500.1", "1.5.0", ""])
+    @pytest.mark.parametrize("version", ["1.62.0", "1.610.1", "1.6.0", ""])
     def test_another_or_unknown_release_is_logged_with_both_versions(
         self, tmp_path, caplog, version
     ):
-        """The trailing dot on the prefix keeps 1.500.x and 1.5.x outside the range."""
+        """The trailing dot on the prefix keeps 1.610.x and 1.6.x outside the range."""
         with caplog.at_level(logging.WARNING, logger="kiro_crew.acp.client"):
             self._client(tmp_path, version)._note_goose_version()
         hits = self._hits(caplog)
@@ -1546,10 +1520,10 @@ def test_an_unclassified_call_is_refused_on_goose_without_a_deny_set() -> None:
     it fires on the empty set."""
     import asyncio
 
-    from kiro_crew.acp.types import AcpEvent, JsonRpcMessage
+    from kiro_crew.acp.types import AcpEvent
 
     client = _no_deny_set_client(GOOSE)
-    client._tool_call_unclassified["call_ub405veq"] = True
+    client._tool_call_unclassified["call_live_1"] = True
     rejected: list = []
     audited: list = []
 
@@ -1562,19 +1536,10 @@ def test_an_unclassified_call_is_refused_on_goose_without_a_deny_set() -> None:
     client.reject_tool = _reject  # type: ignore[method-assign]
     client.approve_tool = _never  # type: ignore[method-assign]
     client._audit_spec_restriction = lambda **kw: audited.append(kw)  # type: ignore[method-assign]
-    event = AcpEvent(kind="permission_request", request_id="perm-nd", tool_call_id="call_ub405veq")
+    event = AcpEvent(kind="permission_request", request_id="perm-nd", tool_call_id="call_live_1")
     client._build_permission_event = lambda _msg: event  # type: ignore[method-assign]
 
-    # ``params`` carries this handle's own ``sessionId``: the fork's
-    # ``_permission_frame_answerable`` refuses a frame with NO session id as
-    # OWNERLESS (the runtime answers those once at connection level), so an
-    # empty params dict never reaches the refusal under test. Derived from the
-    # client rather than hardcoded so it cannot drift from the stub.
-    msg = JsonRpcMessage(
-        id="perm-nd",
-        method="session/request_permission",
-        params={"sessionId": client._session_id},
-    )
+    msg = _own_permission_frame(client, "perm-nd")
     asyncio.run(client._handle_permission(msg))
 
     assert rejected == ["perm-nd"]
@@ -1584,7 +1549,7 @@ def test_an_unclassified_call_is_refused_on_goose_without_a_deny_set() -> None:
 def test_a_foreign_server_is_refused_on_goose_without_a_deny_set() -> None:
     import asyncio
 
-    from kiro_crew.acp.types import AcpEvent, JsonRpcMessage
+    from kiro_crew.acp.types import AcpEvent
 
     client = _no_deny_set_client(GOOSE, placed=["crew-probe"])
     rejected: list = []
@@ -1609,16 +1574,7 @@ def test_a_foreign_server_is_refused_on_goose_without_a_deny_set() -> None:
     )
     client._build_permission_event = lambda _msg: event  # type: ignore[method-assign]
 
-    # ``params`` carries this handle's own ``sessionId``: the fork's
-    # ``_permission_frame_answerable`` refuses a frame with NO session id as
-    # OWNERLESS (the runtime answers those once at connection level), so an
-    # empty params dict never reaches the refusal under test. Derived from the
-    # client rather than hardcoded so it cannot drift from the stub.
-    msg = JsonRpcMessage(
-        id="perm-nf",
-        method="session/request_permission",
-        params={"sessionId": client._session_id},
-    )
+    msg = _own_permission_frame(client, "perm-nf")
     asyncio.run(client._handle_permission(msg))
 
     assert rejected == ["perm-nf"]
@@ -1629,7 +1585,7 @@ def test_a_classified_goose_call_is_still_approved_without_a_deny_set() -> None:
     """Judging is not refusing: a classified call on the empty set is approved as before."""
     import asyncio
 
-    from kiro_crew.acp.types import AcpEvent, JsonRpcMessage
+    from kiro_crew.acp.types import AcpEvent
 
     client = _no_deny_set_client(GOOSE, placed=["crew-probe"])
     client._tool_call_unclassified["call_ok"] = False
@@ -1646,16 +1602,7 @@ def test_a_classified_goose_call_is_still_approved_without_a_deny_set() -> None:
     event = AcpEvent(kind="permission_request", request_id="perm-ok", tool_call_id="call_ok")
     client._build_permission_event = lambda _msg: event  # type: ignore[method-assign]
 
-    # ``params`` carries this handle's own ``sessionId``: the fork's
-    # ``_permission_frame_answerable`` refuses a frame with NO session id as
-    # OWNERLESS (the runtime answers those once at connection level), so an
-    # empty params dict never reaches the refusal under test. Derived from the
-    # client rather than hardcoded so it cannot drift from the stub.
-    msg = JsonRpcMessage(
-        id="perm-ok",
-        method="session/request_permission",
-        params={"sessionId": client._session_id},
-    )
+    msg = _own_permission_frame(client, "perm-ok")
     asyncio.run(client._handle_permission(msg))
     assert approved == ["perm-ok"]
 
@@ -1666,8 +1613,6 @@ def test_a_harness_outside_the_set_builds_nothing_without_a_deny_set() -> None:
     The event is built for the approval floor alone; nothing it advertised is
     recorded, so the answer this site sends is the one it always sent."""
     import asyncio
-
-    from kiro_crew.acp.types import JsonRpcMessage
 
     client = _no_deny_set_client(acp_backends.ACP_BACKEND_CLAUDE)
     client._tool_call_unclassified["call_c"] = True
@@ -1689,16 +1634,7 @@ def test_a_harness_outside_the_set_builds_nothing_without_a_deny_set() -> None:
     client.approve_tool = _approve  # type: ignore[method-assign]
     client._build_permission_event = _build  # type: ignore[method-assign]
 
-    # ``params`` carries this handle's own ``sessionId``: the fork's
-    # ``_permission_frame_answerable`` refuses a frame with NO session id as
-    # OWNERLESS (the runtime answers those once at connection level), so an
-    # empty params dict never reaches the refusal under test. Derived from the
-    # client rather than hardcoded so it cannot drift from the stub.
-    msg = JsonRpcMessage(
-        id="perm-c",
-        method="session/request_permission",
-        params={"sessionId": client._session_id},
-    )
+    msg = _own_permission_frame(client, "perm-c")
     asyncio.run(client._handle_permission(msg))
     assert approved == ["perm-c"]
     assert built == ["perm-c"], "the approval floor needs the event"
@@ -1720,12 +1656,13 @@ def test_the_drift_refusals_run_on_both_answering_sites() -> None:
 
 # ── An unconfigured harness: the declared message, and no retry ──
 
-#: The ``session/new`` error goose 1.50.1 and 1.52.0 return when no provider is
-#: configured, copied off the live wire (``goose acp``, empty config home).
+#: The ``session/new`` error goose 1.61.1 returns when no provider is configured,
+#: copied off the live wire (``goose acp``, empty config home). 1.50.1 and 1.52.0
+#: said ``Failed to resolve provider:``, which the same signature matches.
 _GOOSE_NO_PROVIDER_ERROR = {
     "code": -32603,
     "message": "Internal error",
-    "data": "Failed to resolve provider: Configuration value not found: GOOSE_PROVIDER",
+    "data": "Failed to resolve provider and model: Configuration value not found: GOOSE_PROVIDER",
 }
 
 
@@ -1880,3 +1817,157 @@ def test_a_keyring_only_goose_is_told_how_to_store_its_key_where_it_can_read_it(
     assert "GOOSE_DISABLE_KEYRING=true goose configure" in text
     assert "keyring" in text
     assert "secrets.yaml" in text
+
+
+# ── Reasoning effort, per model ──────────────────────────────────────────────
+
+
+def _effort_frames() -> list[dict]:
+    """Every frame of ``effort-live.jsonl``, header excluded."""
+    lines = (CORPUS / "effort-live.jsonl").read_text(encoding="utf-8").splitlines()
+    return [json.loads(line) for line in lines[1:]]
+
+
+def _config_option_sets() -> list[list[dict]]:
+    """Each ``configOptions`` array the capture carries, in wire order."""
+    sets = []
+    for frame in _effort_frames():
+        result = frame.get("result") or {}
+        update = (frame.get("params") or {}).get("update") or {}
+        options = result.get("configOptions") or update.get("configOptions")
+        if options:
+            sets.append(options)
+    return sets
+
+
+def _thinking_effort(options: list[dict]) -> tuple[str, list[str]]:
+    for option in options:
+        if option.get("id") == "thinking_effort":
+            return option["currentValue"], [v["value"] for v in option["options"]]
+    raise AssertionError("no thinking_effort option in this configOptions array")
+
+
+def _goose_provider(tmp_path, options: list[dict]):
+    """An ``AcpProvider`` on goose with one captured ``configOptions`` array stored."""
+    from kiro_crew.providers.acp import AcpProvider
+
+    provider = AcpProvider(acp_backend=GOOSE, work_dir=tmp_path, model="claude-sonnet-4")
+    provider._client._acp_config_options = options
+    return provider
+
+
+class TestGooseEffortReachesAThinkingModel:
+    """The capture is one live session: thinking model, a write, then a model switch."""
+
+    def test_the_capture_shows_the_option_following_the_model(self) -> None:
+        """The premise: goose offers levels on a thinking model and ``off`` alone otherwise."""
+        sets = [_thinking_effort(options) for options in _config_option_sets()]
+        full = ["off", "low", "medium", "high", "max"]
+        assert sets[0] == ("off", full)
+        # The write of ``high`` on the thinking model, as update then result.
+        assert sets[1] == ("high", full)
+        assert sets[2] == ("high", full)
+        # The switch to a model with no extended thinking, and a write there.
+        assert sets[3:] == [("off", ["off"])] * 4
+
+    def test_a_thinking_session_offers_the_control(self, tmp_path) -> None:
+        provider = _goose_provider(tmp_path, _config_option_sets()[0])
+
+        assert provider.supports_effort() is True
+        assert provider.get_valid_effort_levels() == ["off", "low", "medium", "high", "max"]
+        assert provider.accepts_effort_level("high") is True
+        # Absent from goose's vocabulary, so hidden rather than folded.
+        assert provider.accepts_effort_level("xhigh") is False
+
+    @pytest.mark.asyncio
+    async def test_the_level_is_written_under_thinking_effort(self, tmp_path) -> None:
+        from unittest.mock import AsyncMock, call
+
+        provider = _goose_provider(tmp_path, _config_option_sets()[0])
+        provider._client.set_config_option = AsyncMock()
+
+        await provider._set_effort_config_option("high")
+
+        # goose's own option id, and only the requested level: no ladder walk.
+        assert provider._client.set_config_option.await_args_list == [
+            call("thinking_effort", "high")
+        ]
+
+    def test_a_non_thinking_model_offers_no_control(self, tmp_path) -> None:
+        """``off`` alone: every write reads back ``off``, so no dropdown is offered."""
+        provider = _goose_provider(tmp_path, _config_option_sets()[-1])
+
+        assert provider.supports_effort() is False
+
+    def test_a_model_switch_update_withdraws_the_control(self, tmp_path) -> None:
+        """The live update after the switch is what moves the answer, not a re-spawn."""
+        from kiro_crew.acp.types import JsonRpcMessage
+
+        provider = _goose_provider(tmp_path, _config_option_sets()[0])
+        assert provider.supports_effort() is True
+        switch = [
+            frame
+            for frame in _effort_frames()
+            if ((frame.get("params") or {}).get("update") or {}).get("sessionUpdate")
+            == "config_option_update"
+        ][1]
+        # The capture is one session, so the client runs the session it names.
+        provider._client._session_id = switch["params"]["sessionId"]
+
+        provider._client._handle_config_option_update(
+            JsonRpcMessage(method=switch["method"], params=switch["params"])
+        )
+
+        assert provider.supports_effort() is False
+
+    @pytest.mark.asyncio
+    async def test_a_live_set_model_withdraws_the_control(self, tmp_path) -> None:
+        """``AcpProvider.set_model`` reads goose's answer to the ``model`` write itself.
+
+        The real path, not the notification handler: the switch goes through
+        ``AcpClient.set_config_option``, whose wait only buffers the
+        ``config_option_update`` that arrives first, so the answer must come from
+        the result's own ``configOptions``. The wire frames are the capture's.
+        """
+        from kiro_crew.acp.types import JsonRpcMessage
+
+        frames = _effort_frames()
+        # The model switch: goose's update, then the result of request id 5.
+        switch_update, switch_result = frames[4], frames[5]
+        assert switch_result["id"] == 5
+        assert _thinking_effort(switch_result["result"]["configOptions"]) == ("off", ["off"])
+        provider = _goose_provider(tmp_path, _config_option_sets()[0])
+        client = provider._client
+        client._session_id = "goose-session-1"
+        assert provider.supports_effort() is True
+
+        sent: list[tuple[str, dict]] = []
+        wire = [JsonRpcMessage.from_dict(switch_update), JsonRpcMessage.from_dict(switch_result)]
+
+        async def _send_request(method, params, **_kwargs):
+            sent.append((method, params))
+            return 5
+
+        async def _read_message(timeout=None, *, check_cancel=True):
+            return wire.pop(0) if wire else None
+
+        client._send_request = _send_request
+        client._read_message = _read_message
+
+        await provider.set_model("llama3.2:3b")
+
+        assert sent[0] == (
+            "session/set_config_option",
+            {"sessionId": "goose-session-1", "configId": "model", "value": "llama3.2:3b"},
+        )
+        assert provider.supports_effort() is False
+        # The off-only model takes no effort write after the switch.
+        assert [params["configId"] for _method, params in sent] == ["model"]
+
+    def test_the_knowledge_pool_sends_nothing_on_an_off_only_option(self) -> None:
+        from kiro_crew.knowledge.llm_pool import _select_effort_level
+
+        assert _select_effort_level("high", ["off"]) is None
+        assert _select_effort_level("high", ["off", "low", "medium", "high", "max"]) == "high"
+        # An option with no recognisable level at all keeps the lazy-backend attempt.
+        assert _select_effort_level("high", ["minimal"]) == "high"

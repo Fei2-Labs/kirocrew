@@ -22,10 +22,16 @@ means, so the person is shown the account and role the host setup gives and not
 the agent's words. A request that does not resolve is still held: the card says
 so, and a yes then records nothing. The resolved identity goes to the card
 only; no text this module hands back for the agent names it.
+
+On a host that is not served (``resolve.host_is_served``) nothing is ever
+handed out, so no call is held: a card there could only grant nothing, once per
+call. The ask is still recorded, and the tool refuses the call with the reason
+and the agent's next step (``access.answer``).
 """
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Any
 
@@ -50,33 +56,48 @@ async def _ask_for(event: Any) -> state.Ask:
     call_id = getattr(event, "tool_call_id", "") or ""
     args = state.call_arguments(event)
     if args is None:
-        return state.Ask("", "", "", None, "The call's arguments could not be read.")
+        return await _unread("", "", "The call's arguments could not be read.")
     digest = state.args_digest(args) or ""
     known = state.ask_for(call_id)
     if known is not None and known.args_digest == digest:
         return known
     profile, task = args["profile"], args["task"]
     if profile and not _PROFILE_RE.match(profile):
-        ask = state.Ask(digest, "", task, None, "The profile name is not valid.")
+        ask = await _unread(digest, task, "The profile name is not valid.")
     else:
         resolved = await resolve.identity(profile)
-        ask = state.Ask(digest, profile, task, resolved.key, resolved.detail)
+        ask = state.Ask(
+            digest, profile, task, resolved.key, resolved.detail, served=resolved.served
+        )
     return state.note_ask(call_id, ask)
+
+
+async def _unread(digest: str, task: str, why: str) -> state.Ask:
+    """The ask for a request the resolver is never asked about, which resolves nothing.
+
+    The one place such an ask is built, so each says whether this host is served:
+    where it is not, that is the reason, whatever else is wrong with the request.
+    """
+    from kiro_crew.aws_vend import resolve
+
+    served = await asyncio.to_thread(resolve.host_is_served)
+    return state.Ask(digest, "", task, None, why if served else resolve.NOT_SERVED, served=served)
 
 
 async def first_use(event: Any) -> str:
     """:data:`TERM` when *event* is a first call of the access tool for its identity, else ``""``.
 
     For a call of the tool the identity is resolved (once per call). When a
-    person already confirmed that identity the call is not held. Otherwise the
-    event's display input becomes the text a person confirms. Fails closed: a
-    call that is the tool's is held whatever goes wrong while it is read.
+    person already confirmed that identity, or the host is not served, the call
+    is not held. Otherwise the event's display input becomes the text a person
+    confirms. Fails closed: a call that is the tool's is held whatever goes
+    wrong while it is read.
     """
     if not state.is_access_call(event):
         return ""
     try:
         ask = await _ask_for(event)
-        if state.confirmed_in(ask.key):
+        if not ask.served or state.confirmed_in(ask.key):
             return ""
         event.tool_input = identity.card_text(ask.key, ask.profile, ask.task, ask.detail)
     except Exception as exc:  # noqa: BLE001 -- held either way

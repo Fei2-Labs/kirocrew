@@ -34,6 +34,7 @@ if TYPE_CHECKING:
         _discover_repo_roots,
         _git_repo_touches,
         _match_known_project_for,
+        _read_session_file_rows,
         _redact_project_path,
         _repo_scan_cache,
         _sel,
@@ -43,6 +44,8 @@ if TYPE_CHECKING:
         deny_app_slot_session_access,
         effective_session_key,
         git_command_env,
+        git_path_output,
+        is_sensitive_canonical_path,
         is_sensitive_path,
         load_window_off_loop,
         no_index_diff,
@@ -51,8 +54,10 @@ if TYPE_CHECKING:
         redact,
         redact_path_segments,
         require_owner_dashboard_request,
+        rows_omit_files,
         sandboxed_spawn_argv,
         session_runs_remotely,
+        slot_history_key,
         slot_not_found,
         worktree_probe_failure_is_empty_scope,
     )
@@ -392,7 +397,7 @@ async def api_project_git_status(request: web.Request) -> web.Response:
     """
     state: DashboardState = request.app["state"]
     caller = request.get("user", "dashboard")
-    raw = request.query.get("path", "").strip()
+    raw = request.query.get("path", "")
     if not raw:
         return web.json_response({"error": "path required", "code": "path_required"}, status=400)
     allowed = _slot_git_repo_snapshot(state, request.get("app", ""))
@@ -412,7 +417,7 @@ async def api_project_git_status(request: web.Request) -> web.Response:
     base = await asyncio.to_thread(lambda: os.path.realpath(os.path.expanduser(project)))
     # Both probes stat the filesystem (a stalled network mount would block the
     # event loop), so they run in a worker thread like the realpath above.
-    if await asyncio.to_thread(is_sensitive_path, base):
+    if await asyncio.to_thread(is_sensitive_canonical_path, base):
         _sel().log_api_access(
             caller=caller,
             operation="project_git_status",
@@ -554,7 +559,7 @@ async def api_project_git_status(request: web.Request) -> web.Response:
             # core.worktree, GIT_WORK_TREE and worktree pointers alike.
             if root_rc != 0:
                 return {"_status_unavailable": True}
-            effective = os.path.realpath(os.path.normpath(root_out.strip()))
+            effective = os.path.realpath(os.path.normpath(git_path_output(root_out)))
             # Compared against the realpath VERIFICATION approved, never against a
             # fresh resolve of the same path: a root swapped after verification
             # resolves to the attacker's target on both sides and would agree.
@@ -563,7 +568,7 @@ async def api_project_git_status(request: web.Request) -> web.Response:
                 return {"_status_filter_refused": "unreadable"}
             repo_root = known_root
         else:
-            repo_root = root_out.strip()
+            repo_root = git_path_output(root_out)
             if root_rc != 0 or not repo_root:
                 return {"_status_unavailable": True}
             # Same normalisation as discovery, so `repoRoot` has one shape on
@@ -700,6 +705,18 @@ async def api_project_git_status(request: web.Request) -> web.Response:
         except FileNotFoundError:
             pass
 
+        # The panel re-reads its log when ``head`` changes: a detached HEAD always
+        # reports branch "HEAD" and a branch without an upstream has no ahead
+        # count, so a new commit moves neither. Absent for an unborn HEAD, and a
+        # failed call drops the field without failing the status.
+        head_rc, head_out, _ = _run_git_bounded(
+            [*_git_cmd, "rev-parse", "HEAD"],
+            cwd=base,
+            env=_env,
+            timeout=5,
+        )
+        head = head_out.strip() if head_rc == 0 else ""
+
         result: dict = {"repo": True, "repoRoot": repo_root, "files": files[:_REPO_ROW_BUDGET]}
         for f in result["files"]:
             f["repoRoot"] = repo_root
@@ -717,6 +734,8 @@ async def api_project_git_status(request: web.Request) -> web.Response:
             result["ahead"] = ahead
         if behind:
             result["behind"] = behind
+        if head:
+            result["head"] = head
         return result
 
     fresh = request.query.get("refresh") == "1"
@@ -966,7 +985,7 @@ async def api_project_git_log(request: web.Request) -> web.Response:
     """
     state: DashboardState = request.app["state"]
     caller = request.get("user", "dashboard")
-    raw = request.query.get("path", "").strip()
+    raw = request.query.get("path", "")
     if not raw:
         return web.json_response({"error": "path required", "code": "path_required"}, status=400)
 
@@ -993,7 +1012,7 @@ async def api_project_git_log(request: web.Request) -> web.Response:
     base = await asyncio.to_thread(lambda: os.path.realpath(os.path.expanduser(project)))
     # Both probes stat the filesystem (a stalled network mount would block the
     # event loop), so they run in a worker thread like the realpath above.
-    if await asyncio.to_thread(is_sensitive_path, base):
+    if await asyncio.to_thread(is_sensitive_canonical_path, base):
         _sel().log_api_access(
             caller=caller,
             operation="project_git_log",
@@ -1264,7 +1283,8 @@ def _branch_diff(git_cmd: list[str], base: str, env: dict) -> dict:
     root_rc, root_out, _ = _run_git_bounded(
         [*git_cmd, "rev-parse", "--show-toplevel"], cwd=base, env=env, timeout=5
     )
-    if mb_rc != 0 or root_rc != 0 or not mb_out.strip() or not root_out.strip():
+    root_out = git_path_output(root_out)
+    if mb_rc != 0 or root_rc != 0 or not mb_out.strip() or not root_out:
         return {"_unavailable": True}
     raw_rc, raw_out, raw_cut = _run_git_bounded(
         [
@@ -1294,7 +1314,7 @@ def _branch_diff(git_cmd: list[str], base: str, env: dict) -> dict:
     omitted = max(0, len(entries) - _BRANCH_DIFF_MAX_FILES)
     shown = []
     for meta, path in entries[:_BRANCH_DIFF_MAX_FILES]:
-        if "160000" in meta[:2] or is_sensitive_path(os.path.join(root_out.strip(), path)):
+        if "160000" in meta[:2] or is_sensitive_path(os.path.join(root_out, path)):
             omitted += 1
         else:
             shown.append((meta, path, [sha for sha in meta[2:4] if sha.strip("0")]))
@@ -1360,7 +1380,7 @@ async def api_project_git_branch_diff(request: web.Request) -> web.Response:
         return owner_denied
     state: DashboardState = request.app["state"]
     caller = request.get("user", "dashboard")
-    raw = request.query.get("path", "").strip()
+    raw = request.query.get("path", "")
     if not raw:
         return web.json_response({"error": "path required", "code": "path_required"}, status=400)
     allowed = _slot_git_repo_snapshot(state, request.get("app", ""))
@@ -1536,10 +1556,28 @@ async def api_project_git_repos(request: web.Request) -> web.Response:
     touched = list(getattr(slot, "_git_repos", None) or [])
     omitted = _git_repo_touches.omitted_repo_count(slot)
     seeded = bool(getattr(slot, "_git_repos_seeded", False))
-    seed_paths = [] if seeded else _git_repo_touches.transcript_change_paths(slot.messages)
-    project_root, seed_roots, live = await asyncio.to_thread(
-        _git_repo_listing, project, touched, seed_paths
-    )
+    window: list = [] if seeded else list(slot.messages)
+    clog = None if seeded else getattr(state, "conversation_log", None)
+    history_key = slot_history_key(slot) if clog is not None else ""
+
+    def listing() -> tuple[str, _git_repo_touches.TouchCandidates, list[str]]:
+        rows, lost = window, False
+        if clog is not None:
+            # A restored slot holds only its newest window of rows, and an edit
+            # before it is still this chat's: the Files tab lists it from the
+            # same chain. The window goes last, so a row not saved yet still
+            # seeds and a row in both reads folds into its newest place.
+            try:
+                rows = [*_read_session_file_rows(clog, history_key), *window]
+            except (OSError, ValueError):
+                lost = True
+        seed_paths = _git_repo_touches.transcript_change_paths(rows)
+        # A turn that capped its ``file_changes`` left edits no row names, as
+        # the Files tab says for the same rows.
+        seed_paths.truncated |= lost or rows_omit_files(rows)
+        return _git_repo_listing(project, touched, seed_paths)
+
+    project_root, seed_roots, live = await asyncio.to_thread(listing)
     slot._git_repos_incomplete |= seed_roots.truncated
     if not seeded:
         # Back on the loop: fold the transcript's repositories in once, behind

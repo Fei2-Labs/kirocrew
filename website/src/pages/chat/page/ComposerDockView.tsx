@@ -26,7 +26,7 @@ import type { ChatMessage, SessionInfo, ChatSlot } from '../../../types'
 import type { ResizeInfo } from '../../../utils/resizeImage'
 import type { SessionRef } from '../../../utils/sessionRefs'
 import type { SlotApprovalMode } from '../../../utils/slotApprovalMode'
-import { SETTINGS_DEFAULT_MODEL_ID } from '../../../hooks/useSettingHighlight'
+import { SETTINGS_DEFAULT_MODEL_ID } from '../../../hooks/settingHighlightIds'
 import { settingsPath } from '../../../components/settingsPath'
 import { useKiroCliCanRunHere, useKiroCliSignInInTerminal } from '../../../components/KiroCliSignInInTerminal'
 import { useModelsAuthRequired } from '../../../providers/modelListHealth'
@@ -36,8 +36,8 @@ import { sessionMemoryTag } from '../../../lib/agentMemorySource'
 import { dismissFollowupItem, type FollowupItem } from '../../../store/chatSlice'
 import { usePersistedBool } from '../../../hooks/usePersistedBool'
 import { FOLLOWUP_START_SENDS_KEY } from '../followupStartSends'
-import type { OfferedAction } from '../../../app-sdk/protocol/optionActionTag'
-import { closeAskFor, closeSessionAsking } from '../../../hooks/useSessionActions'
+import { useNoteChips } from '../../../components/chat/noteChips'
+import { useShownFollowUps } from '../../../app-sdk/chatPanelHideContext'
 import { Input } from '../../../components/ui'
 import { KnowledgeBubbleChip } from '../ChatPageMessageContent'
 import type { useChatPageResourcesController } from '../useChatPageResourcesController'
@@ -57,9 +57,10 @@ import ProjectPicker from '../../../components/ProjectPicker'
 import { ProjectAwsProfileSection } from '../../../components/ProjectAwsProfile'
 import ModelEffortDropdown from '../../../components/ModelEffortDropdown'
 import ChatInput from '../../../components/ChatInput'
+import AppComposerSpots, { type ComposerSpotDraftState } from '../../../components/chat-input/AppComposerSpots'
 import { useStableCallbackProps } from '../useStableCallbackProps'
 import type { ComposerTypingLock } from '../shared-crew/useComposerTypingLock'
-import SessionControlHost from '../../../components/SessionControlHost'
+import SessionControlHost from '../../../components/LazySessionControlHost'
 import ErrorNotice from '../../../components/ErrorNotice'
 import { Glass } from '../../../components/Glass'
 import { GUIDE_KEEP_CLEAR } from '../../../guide/trustRoot'
@@ -110,8 +111,16 @@ function StableChatInput(props: React.ComponentProps<typeof ChatInput>) {
   return <ChatInput {...useStableCallbackProps(props)} value={value} />
 }
 
+/** The composer's Crew Mode chips, one element each: `memo(ChatInput)` compares
+ *  `agentBadge` by reference, so a chip built inline would re-render the whole
+ *  composer on every page render. */
+const CREW_CHIP = <CrewModeComposerChip />
+const CREW_WORKER_CHIP = <CrewModeComposerChip worker />
+
 /** The `/` menu of a composer that refuses `/fork` leaves it out. */
 const FORK_HIDDEN: readonly string[] = ['/fork']
+/** What a spent offer shows: nothing, with one identity across renders. */
+const NO_OPTIONS: readonly string[] = Object.freeze([])
 
 interface ComposerDockViewProps {
   embedded?: boolean
@@ -142,6 +151,9 @@ interface ComposerDockViewProps {
   composerDraft: ComposerDraftStore
   historySuggestions: SessionInfo[]
   showHistorySuggestions: boolean
+  /** Closes the chat side panel: the message box's unclaimed Escape does,
+   *  while the panel is open on the main chat page. */
+  closeSidePanel?: () => void
   chatConfig: ChatConfig
   agentDropdown: boolean
   agentDropdownRef: RefObject<HTMLDivElement>
@@ -221,8 +233,8 @@ interface ComposerDockViewProps {
   followUpPicked: Set<string>
   followUpPickedRef: MutableRefObject<Set<string>>
   followUpSourceKey: string | null
-  /** The zero-turn action the newest reply offers, or `null`. */
-  followUpAction: OfferedAction | null
+  /** The labels the newest reply's note tags offer. */
+  followUpNotes: readonly string[]
   toggleFollowUpOption: (o: string) => void
   dashCfg: ReturnType<typeof usePageFlags>['dashCfg']
   jevAutoConsented: boolean
@@ -368,14 +380,14 @@ interface ComposerDockViewProps {
  */
 export default function ComposerDockView({
   embedded, forkUnavailable = false, mode, activeSlot, connected, dispatch, navigate, provider, activityOpen, composerBusy, contextPct, contextTokens, rateLimit, knowledgeFetch, messages, pendingFollowup,
-  pendingQuestion, projectLocked, restoredQuestionNotice, sentMessages, slotRunning, slotStopping, composerDraft, historySuggestions, showHistorySuggestions, chatConfig, agentDropdown,
+  pendingQuestion, projectLocked, restoredQuestionNotice, sentMessages, slotRunning, slotStopping, composerDraft, historySuggestions, showHistorySuggestions, closeSidePanel, chatConfig, agentDropdown,
   agentDropdownRef, agentFilter, agentInputRef, defaultAgent, defaultAgentFailed, effectiveAgents, filteredAgents, installedAgents, setAgentDropdown, setAgentFilter, toggleDefaultAgent,
   codexPairModels, filteredModels, hiddenModelsQ, ownModelsFailed, ownModelsFetching, retryOwnModels, modelsBackend, jevRouteOn, modelDropdown, modelDropdownRef, modelFilter, modelInputRef, modelPickerConfigured, modelPickerReturnsFocusRef, setModelDropdown,
   setModelFilter, onAgentListKeyDown, onModelListKeyDown, anchorModelBtn, modelBtnRect, messageQuote, onJumpToQuote, applyAutomationChange, automation, automationCreationReady, automationOpen,
   automationSnapshotFailed, setAutomationOpen, prefillHint, setPrefillHint, pasteSlice, pendingFiles, pendingSessions, resizedInfo, unstageSessionRef, uploading, agentBtnRect, anchorAgentBtn,
   projectPickerOpen, setProjectPickerOpen, anchorProjectBtn, projectBtnRect, pendingDirs, composerRef, composerVoiceOptions, isMac, composerUploadFiles, dropTargetProps, handleCapture,
   handleFileOpen, handleOptimizeResult, tabsCtl, sendHeld, composerBandRef, scrollBottom, handleResumeSession, composerRootChange, composerUserEdit, followUpMulti,
-  followUpOptions, followUpPicked, followUpPickedRef, followUpSourceKey, followUpAction, toggleFollowUpOption, dashCfg, jevAutoConsented, refusedPress, setRefusedPress, send, composerSend, pickModel, setProject, projectSwitching, switchAgent,
+  followUpOptions, followUpPicked, followUpPickedRef, followUpSourceKey, followUpNotes, toggleFollowUpOption, dashCfg, jevAutoConsented, refusedPress, setRefusedPress, send, composerSend, pickModel, setProject, projectSwitching, switchAgent,
   currentSlot, activeFolderName, anchorSessionControl, openSessionControl, refreshSessionControlStatuses, sessionControlKey, sessionControlRect, sessionControls, setOpenSessionControl,
   activeAgentName, attachmentAnnouncement, clampOutOfTokens, handleAddToContext, mentionKeyEdit, optimizerMentionGuard, mentionEditRange, removeDirChip, removeFileChip, replacePendingFiles, selectPickedFile, followupAddToSession,
   followupStartInNewChat, followupStartInWorktree, displayMode, _modelPinActive, _modelPinAgent, _modelPinPinned, _pinShownModel, _slotProject, defaultEffort, effectiveEffort, effortNotOffered, effortLevelsOverride,
@@ -387,10 +399,16 @@ export default function ComposerDockView({
   // A chat on a Session Environment runs in its workspace; see ChatPane.
   const runsHere = useSlotRunsHere(currentSlot && currentSlot.executor !== 'remote' ? currentSlot.key : null)
   const crewModeNoteId = useId()
+  // A note chip's pick spends the whole offer, as a sent reply does.
+  const noteChips = useNoteChips(activeSlot, followUpSourceKey)
+  const shownFollowUpOptions = useShownFollowUps(noteChips.spent ? NO_OPTIONS : followUpOptions)
+  const shownFollowUpNotes = useShownFollowUps(noteChips.spent ? NO_OPTIONS : followUpNotes)
   // "Send follow-ups with one click": browser-local, off unless stored as '1'
   // (followupStartSends.ts). The card renders its footer and its Start mode
   // from this one value.
   const [followupStartSends] = usePersistedBool(FOLLOWUP_START_SENDS_KEY, false)
+  // Startup apps' boxes beside send. An embedded or pop-out chat page has none.
+  const appSpots = (state: ComposerSpotDraftState) => <AppComposerSpots sessionKey={activeSlot} {...state} />
   // App composer actions: rows in "+" whose apps insert plain text.
   const composerActions = useComposerActionItems()
   // A queued turn opens without the composer going idle; the staged-pick badge
@@ -508,7 +526,7 @@ export default function ComposerDockView({
               {!(activityOpen && tabsCtl.tabs.find(t => t.id === tabsCtl.activeId)?.kind === 'subagents') && <SubagentProgressBar slot={activeSlot} />}
               {!(activityOpen && tabsCtl.tabs.find(t => t.id === tabsCtl.activeId)?.kind === 'workflows') && <WorkflowProgressBar slot={activeSlot} />}
               <SubagentDeliveryProgress count={systemDeliveryCount} />
-              <QueueStack key={activeSlot} messages={queuedMessages} onCancel={handleCancelQueued} onCancelAll={handleCancelAllQueued} onInterrupt={handleInterruptQueued} onEdit={handleEditQueued} onEditOpen={handleEditOpenQueued} onReorder={handleReorderQueued} pendingIds={queuePendingIds} fuseBelow={followUpOptions.length === 0 && !knowledgeFetch.pendingKnowledge} />
+              <QueueStack key={activeSlot} messages={queuedMessages} onCancel={handleCancelQueued} onCancelAll={handleCancelAllQueued} onInterrupt={handleInterruptQueued} onEdit={handleEditQueued} onEditOpen={handleEditOpenQueued} onReorder={handleReorderQueued} pendingIds={queuePendingIds} fuseBelow={shownFollowUpOptions.length === 0 && !knowledgeFetch.pendingKnowledge} />
               </div>
               {flyingQuote && <FlyingQuote text={flyingQuote.text} from={flyingQuote.from} targetRef={inputAreaRef} onComplete={endQuoteFlight} />}
               <div ref={inputAreaRef} className="relative z-10 dock-inert">
@@ -798,8 +816,8 @@ export default function ComposerDockView({
               // kept one. On a crew member that is not itself a conductor its tip
               // names the role, Worker, so it does not read as a conductor.
               agentBadge={crewChipPressed ? undefined
-                : agentPickerHidden || agentPickerKept ? <CrewModeComposerChip />
-                : steerWorker !== undefined ? <CrewModeComposerChip worker /> : undefined}
+                : agentPickerHidden || agentPickerKept ? CREW_CHIP
+                : steerWorker !== undefined ? CREW_WORKER_CHIP : undefined}
               onAgentClick={provider.capabilities.agentTemplates && !agentPickerHidden && !agentSwitchLocked && steerWorker === undefined ? (rect, trigger) => { anchorAgentBtn(rect, trigger); setAgentDropdown(!agentDropdown) } : undefined}
               onModelClick={(rect, trigger, composerHadFocus) => {
                 modelPickerReturnsFocusRef.current = !!composerHadFocus
@@ -810,6 +828,7 @@ export default function ComposerDockView({
                 setProjectPickerOpen(o => !o)
               }}
               sessionControls={composerSessionControls}
+              appSpots={embedded ? undefined : appSpots}
               composerActions={composerActions}
               onSessionControlClick={(key, rect, trigger) => {
                 anchorSessionControl(rect, trigger)
@@ -873,6 +892,9 @@ export default function ComposerDockView({
               onContinue={handleContinue}
               continuing={continuing}
               onStop={stopTurn}
+              // The stop-reply chord is the main chat's (a popout's included),
+              // never a chat embedded in another page.
+              stopShortcut={!embedded || !forkUnavailable}
               isQueued={slotStopping}
               stopState={currentSlot?.stop_state}
               compacting={!!currentSlot?.compacting}
@@ -880,7 +902,7 @@ export default function ComposerDockView({
               approvalMode={displayMode}
               approveForMe={approveForMe}
               afterApprovalMode={crewModeMidChatOffered
-                ? <CrewModeChip testId="crew-mode-switch" onTurnOn={turnOnCrewMode} busy={crewModeBusy} disabled={memorySwitching || !!crewModeSwitching} />
+                ? <CrewModeChip testId="crew-mode-switch" iconOnly onTurnOn={turnOnCrewMode} busy={crewModeBusy} disabled={memorySwitching || !!crewModeSwitching} />
                 : undefined}
               providerId={provider.id}
               reasoningEffort={effectiveEffort}
@@ -899,21 +921,19 @@ export default function ComposerDockView({
               onAutomationChange={applyAutomationChange}
               onOptimizeResult={handleOptimizeResult}
               onOptimizingChange={handleOptimizingChange}
+              onCloseSidePanel={activityOpen && !embedded ? closeSidePanel : undefined}
               memoryMode={currentSlot?.memory_mode ?? 'persistent'}
               sentMessages={sentMessages}
               onEditLastRequest={handleEditLastRequest}
-              followUpOptions={followUpOptions}
+              followUpOptions={shownFollowUpOptions}
               followUpPicked={followUpPicked}
               quickSend={dashCfg?.quick_send}
               followUpLayout={chatConfig.followUpLayout}
               followUpSourceKey={followUpSourceKey}
               followUpMulti={followUpMulti}
-              // Only the main chat page offers the close; an embedded panel's host owns its lifetime.
-              followUpAction={embedded ? null : followUpAction}
-              // The close's own final check decides: where it would ask nothing, the chip arms.
-              onFollowUpAction={(_action, armInstead) => closeSessionAsking(dispatch, activeSlot, armInstead)}
-              // Click twice only where the shared close would not ask on its own.
-              followUpActionNeedsSecondClick={() => closeAskFor(activeSlot) === null}
+              // An embedded panel offers notes as well: a note leaves the panel's host in charge.
+              followUpNotes={shownFollowUpNotes}
+              onFollowUpNote={noteChips.postNote}
               onFollowUpSelect={(o: string, e: React.MouseEvent, _key: string | null | undefined, sendNow: (text: string) => void) => {
                 // One-click: enabled + no shift + not busy + not already in multi-select.
                 // `sendNow` is the composer's chip send: it steers or queues per the slot's busy-send mode.

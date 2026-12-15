@@ -66,7 +66,7 @@ def _is_python_test_file(rel: str) -> bool:
         return True
     if rel.startswith("test/"):
         return True
-    if rel.startswith("src/kiro_crew/apps/builtins/"):
+    if rel.startswith(("src/kiro_crew/apps/builtins/", "src/kiro_crew/crew_image/")):
         parts = rel.split("/")
         return any(part == "tests" or part.endswith("_tests") for part in parts[:-1])
     return False

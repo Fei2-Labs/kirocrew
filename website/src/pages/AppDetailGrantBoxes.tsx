@@ -6,13 +6,15 @@ import { Toggle } from '../components/ui'
 import ErrorNotice from '../components/ErrorNotice'
 import { desktopCapabilityLine, knownDesktopCapabilities, type DesktopCapability } from '../components/appstore/desktopCapabilities'
 import { browserVerbLine, knownBrowserVerbs, type BrowserVerb } from '../components/appstore/browserVerbs'
-import { hostDataLine, knownHostData } from '../components/appstore/hostData'
+import { hostDataLine, isExportEntry, knownHostData, type HostDataEntry } from '../components/appstore/hostData'
 import { usePreviewFlag } from '../hooks/usePreviewFlag'
 import { PREVIEW_APP_BROWSER_SDK } from '../utils/previewFlags'
 import { chatLaunchLine, chatLaunchScopeLine, knownChatLaunch } from '../components/appstore/chatLaunch'
 import { recipeLine } from '../components/appstore/browserRecipes'
 import { BrowserRecipeList, type BrowserRecipeItem } from '../components/appstore/BrowserRecipeList'
 import type { AgentToolGrant } from '../components/appstore/agentTools'
+// The App page's Crew API rows use the trust prompt's plain scope lines.
+export { CrewApiScopeList, crewApiScopeLine } from '../components/appstore/crewApiScopes'
 
 export { browserVerbLine, knownBrowserVerbs, knownDesktopCapabilities }
 export { default as AppDetailAgentTools } from './AppDetailAgentTools'
@@ -164,6 +166,26 @@ export function MembersStaged() {
   return <div className="text-[13px]" data-testid="members-staged">{i18nT('pages.appDetailPage.grants_reconsent_members')}</div>
 }
 
+/** The reconsent line for a held-back `permissions.unattended`. */
+export function UnattendedStaged() {
+  return <div className="text-[13px]" data-testid="unattended-staged">{i18nT('pages.appDetailPage.grants_reconsent_unattended')}</div>
+}
+
+/** The reconsent line for a held-back `permissions.slack`. */
+export function SlackStaged() {
+  return <div className="text-[13px]" data-testid="slack-staged">{i18nT('pages.appDetailPage.grants_reconsent_slack')}</div>
+}
+
+/** The reconsent line for a held-back `permissions.pods`. */
+export function PodsStaged() {
+  return <div className="text-[13px]" data-testid="pods-staged">{i18nT('pages.appDetailPage.grants_reconsent_pods')}</div>
+}
+
+/** The reconsent line for a held-back `permissions.pullRequests`. */
+export function PullRequestsStaged() {
+  return <div className="text-[13px]" data-testid="pull-requests-staged">{i18nT('pages.appDetailPage.grants_reconsent_pull_requests')}</div>
+}
+
 /**
  * What `permissions.desktopCapabilities` lets the app's desktop windows do. Each
  * capability an update holds back carries its own "not approved" tag.
@@ -201,17 +223,37 @@ export function DesktopCapabilitiesStaged({ staged }: { staged: DesktopCapabilit
   )
 }
 
-/** `permissions.hostData` entries an update holds back, each in the trust prompt's words. */
-export function HostDataStaged({ staged }: { staged: string[] }) {
-  const entries = knownHostData(staged)
+function HostDataGroup({ label, entries, testId }: { label: string; entries: HostDataEntry[]; testId: string }) {
   if (entries.length === 0) return null
   return (
     <div>
-      <div className="text-[13px]">{i18nT('pages.appDetailPage.grants_reconsent_host_data')}</div>
-      <ul className="list-disc pl-5 mt-1 text-[13px]" data-testid="staged-host-data">
+      <div className="text-[13px]">{label}</div>
+      <ul className="list-disc pl-5 mt-1 text-[13px]" data-testid={testId}>
         {entries.map(entry => <li key={entry}>{hostDataLine(entry)}</li>)}
       </ul>
     </div>
+  )
+}
+
+/**
+ * `permissions.hostData` entries an update holds back, each in the trust prompt's words.
+ * The chat pictures' image bytes go as they are, so with that entry held the copies'
+ * label says only text is cleaned, as the trust prompt's lead does.
+ */
+export function HostDataStaged({ staged }: { staged: string[] }) {
+  const entries = knownHostData(staged)
+  const copies = entries.filter(isExportEntry)
+  return (
+    <>
+      <HostDataGroup label={i18nT('pages.appDetailPage.grants_reconsent_host_data')} entries={entries.filter(e => !isExportEntry(e))} testId="staged-host-data" />
+      <HostDataGroup
+        label={copies.includes('export.sessions.attachments')
+          ? i18nT('pages.appDetailPage.grants_reconsent_host_exports_with_pictures')
+          : i18nT('pages.appDetailPage.grants_reconsent_host_exports')}
+        entries={copies}
+        testId="staged-host-exports"
+      />
+    </>
   )
 }
 
@@ -252,12 +294,12 @@ export function BrowserVerbsBox({ declared, staged, preview }: { declared: Brows
   )
 }
 
-/** The browser verbs waiting for the owner, one line each, for the approval notice. */
-export function BrowserVerbsStaged({ staged }: { staged: BrowserVerb[] }) {
+/** The browser verbs waiting for the owner, one line each, for the approval notice; *first* names the first-approval button. */
+export function BrowserVerbsStaged({ staged, first = false }: { staged: BrowserVerb[]; first?: boolean }) {
   if (staged.length === 0) return null
   return (
     <>
-      <div className="text-[13px]" data-testid="staged-browser-note">{i18nT('pages.appDetailPage.grants_reconsent_browser')}</div>
+      <div className="text-[13px]" data-testid="staged-browser-note">{i18nT(first ? 'pages.appDetailPage.grants_first_browser' : 'pages.appDetailPage.grants_reconsent_browser')}</div>
       {staged.map(verb => (
         <div key={verb} className="text-[13px]" data-testid="staged-browser-verb">{browserVerbLine(verb)}</div>
       ))}

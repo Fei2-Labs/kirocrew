@@ -8,8 +8,9 @@ and ``test/test_crew_api_scopes.py`` holds the whole table equal to those two fi
 
 :func:`refusal_for` is the one decision: it answers why an app credential may not call a
 route, or ``None`` when the route's row admits it. It never admits by default. A
-route with no row, an Owner route, a route that names an entitlement and the route
-only an embed credential may call are each refused, whatever the scopes.
+route with no row, an Owner route and the route only an embed credential may call are
+each refused, whatever the scopes; a route that names an entitlement is refused to a
+caller that lacks it.
 
 This is not :mod:`kiro_crew.dashboard.route_access`. That table labels every gateway
 route with an action name and a *stability* tier, and no request reads it. This one
@@ -26,6 +27,7 @@ from typing import Final
 
 from aiohttp import web
 
+from kiro_crew.dashboard import crew_api_chat_names
 from kiro_crew.dashboard.crew_api_errors import contract_error, request_id_for
 
 __all__ = [
@@ -33,6 +35,7 @@ __all__ = [
     "APP_REFUSED",
     "CREDENTIAL_KEY",
     "EMBED",
+    "NONE",
     "OWNER",
     "PUBLIC",
     "ROUTES",
@@ -50,6 +53,8 @@ OWNER: Final = "owner"
 ANY: Final = frozenset({"any"})
 #: ``x-crew-scope: embed``: only an embed credential may call the route.
 EMBED: Final = frozenset({"embed"})
+#: ``x-crew-scope: none``: the route takes no credential, so no credential's scope admits it.
+NONE: Final = frozenset({"none"})
 
 #: Where token auth puts the verified app credential on the request.
 CREDENTIAL_KEY: Final = "crew_api_credential"
@@ -122,7 +127,10 @@ ROUTES: Final[Mapping[tuple[str, str], RouteScope]] = {
     ("GET", "/v1/crew/capabilities"): _PUBLIC_ANY,
     ("GET", "/v1/crew/info"): _PUBLIC_ANY,
     ("GET", "/v1/crew/grant"): _PUBLIC_ANY,
-    ("GET", "/v1/crew/events"): _pub("conversations:read", "instance:read", "bots:wake"),
+    ("POST", "/v1/crew/token"): RouteScope(PUBLIC, NONE),
+    ("GET", "/v1/crew/events"): _pub(
+        "conversations:read", "instance:read", "bots:wake", crew_api_chat_names.SCOPE
+    ),
     ("GET", "/v1/crew/approvals"): _pub("conversations:read"),
     ("GET", "/v1/crew/approvals/{approval_id}"): _pub("conversations:read"),
     ("POST", "/v1/crew/approvals/{approval_id}/decision"): RouteScope(PUBLIC, EMBED),
@@ -131,6 +139,9 @@ ROUTES: Final[Mapping[tuple[str, str], RouteScope]] = {
     ("GET", "/v1/crew/bots/{bot_id}/goals"): _pub("bots:read"),
     ("GET", "/v1/crew/bots/{bot_id}/reports"): _pub("bots:read"),
     ("POST", "/v1/crew/bots/{bot_id}/wake"): _pub("bots:wake"),
+    ("GET", crew_api_chat_names.PATH): _pub(crew_api_chat_names.SCOPE),
+    # No scope yet: the machine owner alone reads a chat's items.
+    ("GET", crew_api_chat_names.ITEMS_PATH): _pub(),
     ("GET", "/v1/crew/artifacts"): _pub("artifacts:read"),
     ("POST", "/v1/crew/artifacts"): _pub("artifacts:write"),
     ("GET", "/v1/crew/artifacts/{artifact_id}"): _pub("artifacts:read"),
@@ -139,6 +150,7 @@ ROUTES: Final[Mapping[tuple[str, str], RouteScope]] = {
     ("GET", "/v1/crew/artifacts/{artifact_id}/versions"): _pub("artifacts:read"),
     ("GET", "/v1/crew/artifacts/{artifact_id}/comments"): _pub("artifacts:read"),
     ("POST", "/v1/crew/artifacts/{artifact_id}/comments"): _pub("artifacts:write"),
+    ("POST", "/v1/crew/github/commands/{command_id}"): _pub("github:run", needs=("github.run",)),
     ("POST", "/v1/crew/notifications"): _pub("notifications:send", needs=("notifications.send",)),
     ("GET", "/v1/crew/schedules"): _SCHEDULES,
     ("POST", "/v1/crew/schedules"): _SCHEDULES,
@@ -156,6 +168,7 @@ ROUTES: Final[Mapping[tuple[str, str], RouteScope]] = {
     ("DELETE", "/v1/crew/webhooks/{webhook_id}"): _pub("webhooks:manage"),
     ("GET", "/v1/crew/owner/bots"): _own("bots:manage"),
     ("GET", "/v1/crew/owner/grants"): _own("grants:manage"),
+    ("POST", "/v1/crew/owner/grants"): _own("grants:manage"),
     ("PATCH", "/v1/crew/owner/grants/{grant_id}"): _own("grants:manage"),
     ("DELETE", "/v1/crew/owner/grants/{grant_id}"): _own("grants:manage"),
     ("POST", "/v1/crew/owner/grants/{grant_id}/resume"): _own("grants:manage"),
@@ -186,12 +199,17 @@ def route_key(request: web.Request) -> tuple[str, str]:
 
 
 def refusal_for(
-    key: tuple[str, str], held: Collection[str], owner_only_today: Collection[str]
+    key: tuple[str, str],
+    held: Collection[str],
+    owner_only_today: Collection[str],
+    entitlements: Collection[str] = (),
 ) -> Refusal | None:
-    """Why an app credential holding the scopes *held* may not call route *key*.
+    """Why an app credential holding the scopes *held* and the *entitlements* may not
+    call route *key*.
 
     ``None`` when the route's row admits it. The order is the contract's: the tier,
-    then the entitlement, then the scope. *owner_only_today* names the Public
+    then the entitlement, then the scope. Where a row names several entitlements, the
+    refusal names the first one the caller lacks, in the spec's order. *owner_only_today* names the Public
     patterns that serve the owner alone for now. It is read before the table, so
     such a route is refused by tier even where its row would admit the caller.
     """
@@ -202,11 +220,11 @@ def refusal_for(
         return Refusal("owner_only", APP_REFUSED, "no-row")
     if row.api_tier != PUBLIC:
         return Refusal("owner_only", APP_REFUSED, "owner_only")
-    if row.entitlements:
-        # shortcut: no app credential carries an entitlement yet, so a route that
-        # names one is refused outright. Replace this branch when entitlement
-        # checks exist.
-        missing = row.entitlements[0]
+    if row.scopes == NONE:
+        # A route that takes no credential is never one an app credential calls.
+        return Refusal("owner_only", APP_REFUSED, "takes-no-credential")
+    missing = next((e for e in row.entitlements if e not in entitlements), "")
+    if missing:
         return Refusal("entitlement_required", f"needs {missing}", "entitlement_required", missing)
     if row.scopes == EMBED:
         return Refusal(
@@ -239,7 +257,9 @@ def require_scope(
     """
     credential = request.get(CREDENTIAL_KEY)
     if credential is not None:
-        refusal = refusal_for(key, credential.scopes, owner_only_today)
+        refusal = refusal_for(
+            key, credential.scopes, owner_only_today, getattr(credential, "entitlements", ())
+        )
     elif request.get("is_dashboard_user") is True and request.get("app") == "":
         refusal = None
     else:

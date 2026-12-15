@@ -40,6 +40,7 @@ from kiro_crew.agent_sdk.drivers.acp import (
     goose_side_home_supported,
 )
 from kiro_crew.agent_sdk.host_auth import signed_out_message
+from kiro_crew.channel_spec_hooks import SessionSpecGate
 from kiro_crew.config.loader import KiroCrewConfig, rescan_before_refusal, resolve_agent_bindings
 from kiro_crew.dashboard.chat_utils import (
     blocked_links_for_workspace,
@@ -192,6 +193,7 @@ _SIDECAR_FULL_FALLBACK = (
     "This chat has no room for more thread replies. Start a new chat to keep discussing."
 )
 _GONE_FALLBACK = "This chat is gone, so the reply was not kept."
+_CLOSED_WORKER_FALLBACK = "This chat was closed, so the reply was not answered."
 _PARENT_GONE_FALLBACK = "That message is no longer in this chat, so the reply was not kept."
 _UNANSWERED_FALLBACK = "This reply was stored but not answered: Kiro Crew stopped. Send it again."
 
@@ -338,6 +340,35 @@ async def _transcript(state: DashboardState, slot: _ChatSlot) -> list[dict[str, 
         logger.warning("read_messages_chained failed for %s", key, exc_info=True)
         disk = []
     return _visible((disk[:older] if disk else []) + list(slot.messages))
+
+
+async def _lookup_parent(
+    state: DashboardState, slot: _ChatSlot, mid: str
+) -> tuple[dict[str, Any] | None, list[dict[str, Any]]] | None:
+    """:func:`_find_parent` over :func:`_transcript`, then over the rows a size
+    rotation moved into the archive placed before them: slot detail still pages
+    those rows in, so a thread on one opens. The archive is read only on a miss,
+    since a Bot's archive grows for its whole life. ``None`` means the archive
+    could not be read, which the routes answer as unavailable, not as gone.
+    """
+    rows = await _transcript(state, slot)
+    parent, context = _find_parent(rows, mid)
+    log = state.conversation_log
+    if parent is not None or log is None:
+        return parent, context
+    key = slot_history_key(slot)
+    try:
+        rotated = await asyncio.to_thread(log.read_rotated_messages_chained, key)
+    except Exception:
+        logger.warning("read_rotated_messages_chained failed for %s", key, exc_info=True)
+        return None
+    if not rotated:
+        return None, []
+    # shortcut: the archived rows go before the live chain. Slot detail shows them
+    # in that order only when the first chain member rotated; when a later member
+    # rotated, only the context lines before such a parent can differ. Read the
+    # full chained corpus if that context matters.
+    return _find_parent(_visible(rotated) + rows, mid)
 
 
 def _find_parent(
@@ -566,8 +597,10 @@ async def api_chat_thread_detail(request: web.Request) -> web.Response:
     if refused is not None:
         return refused
     assert slot is not None
-    rows = await _transcript(state, slot)
-    parent, _ = _find_parent(rows, mid)
+    found = await _lookup_parent(state, slot, mid)
+    if found is None:
+        return _unavailable()
+    parent, _ = found
     if parent is None:
         return web.json_response(
             {"error": "That message is no longer in this chat.", "code": "parent_not_found"},
@@ -663,8 +696,10 @@ async def api_chat_thread_reply(request: web.Request) -> web.Response:
     # one replaced before it is simply the chat the parent belongs to. Handed
     # to both appends so the crewmate's reply is held to the same transcript.
     identity = await asyncio.to_thread(log.thread_transcript_identity, history_key)
-    rows = await _transcript(state, slot)
-    parent, context_before = _find_parent(rows, mid)
+    found = await _lookup_parent(state, slot, mid)
+    if found is None:
+        return _unavailable()
+    parent, context_before = found
     if parent is None:
         return web.json_response(
             {"error": "That message is no longer in this chat.", "code": "parent_not_found"},
@@ -1078,6 +1113,13 @@ async def _thread_turn_body(
         if log is None:
             _final(_FAILED_FALLBACK, is_error=True)
             return
+        from kiro_crew.dashboard.crewmate_worktree_scope import settle_worker_project
+
+        # A Bot worker's close cleanup may be removing the folder its project names.
+        if not await settle_worker_project(state, slot):
+            logger.info("Thread turn: Bot worker's chat was closed slot=%s mid=%s", slot.key, mid)
+            _final(_CLOSED_WORKER_FALLBACK, is_error=True)
+            return
         project: str | None = slot.project or None
         slot_agent: str | None = slot.agent or None
         kiro_agent: str | None = None
@@ -1208,6 +1250,8 @@ async def _thread_turn_body(
                         agent=slot_agent or "kirocrew",
                         app=slot._app or "",
                         on_chunk=_on_chunk,
+                        # The spec PreToolUse hooks, asked first as on a Side Chat turn.
+                        spec_hooks=SessionSpecGate(provider, session_key),
                     )
                 ),
             )

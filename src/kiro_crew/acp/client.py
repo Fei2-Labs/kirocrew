@@ -65,6 +65,7 @@ from kiro_crew.acp import client_claude_seed as _client_claude_seed  # noqa: F40
 from kiro_crew.acp import client_claude_session as _client_claude_session  # noqa: F401
 from kiro_crew.acp import client_lifecycle as _client_lifecycle  # noqa: F401
 from kiro_crew.acp import client_mcp_array as _client_mcp_array  # noqa: F401
+from kiro_crew.acp import client_mcp_array_spec as _client_mcp_array_spec  # noqa: F401
 from kiro_crew.acp import client_model_selection as _client_model_selection  # noqa: F401
 from kiro_crew.acp import client_node_paths as _client_node_paths  # noqa: F401
 from kiro_crew.acp import client_permissions as _client_permissions  # noqa: F401
@@ -490,6 +491,7 @@ from kiro_crew.security import (  # noqa: F401
     redact_credentials,
     redact_exfiltration_urls,
     sandbox_credential_targets,
+    write_protected_home_targets,
 )
 from kiro_crew.security.credential_sources import tool_output_fingerprints  # noqa: F401
 from kiro_crew.sel import sel  # noqa: F401
@@ -884,6 +886,7 @@ _CLIENT_OWNERS: tuple[str, ...] = (
     "kiro_crew.acp.client_antigravity",
     "kiro_crew.acp.client_copilot",
     "kiro_crew.acp.client_devin",
+    "kiro_crew.acp.client_claude_file_asks",
     "kiro_crew.acp.client_claude_session",
     "kiro_crew.acp.client_claude_seed",
     "kiro_crew.acp.client_seed_ownership",
@@ -897,12 +900,14 @@ _CLIENT_OWNERS: tuple[str, ...] = (
     # the import order.
     "kiro_crew.acp.client_opencode_session",
     "kiro_crew.acp.client_mcp_array",
+    "kiro_crew.acp.client_mcp_array_spec",
     "kiro_crew.acp.client_usage",
     "kiro_crew.acp.client_transport",
     "kiro_crew.acp.client_lifecycle",
     "kiro_crew.acp.client_turn_control",
     "kiro_crew.acp.client_native_children",
     "kiro_crew.acp.client_start",
+    "kiro_crew.acp.client_new_conversation_base",
     "kiro_crew.acp.client_claude_mode_seams",
     "kiro_crew.acp.client_turn",
     "kiro_crew.acp.client_new_conversation",

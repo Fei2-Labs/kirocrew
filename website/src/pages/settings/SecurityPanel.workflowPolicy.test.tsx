@@ -11,7 +11,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { screen, fireEvent, waitFor, cleanup } from '@testing-library/react'
 
 import { renderWithProviders } from '../../test/helpers'
-import type { WorkflowPolicyData } from '../../api/client'
+import type { WorkflowPolicyData } from '../../api/client/security'
 
 vi.mock('../../api/client', () => ({
   api: {

@@ -14,9 +14,9 @@ from __future__ import annotations
 import logging
 import time
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 
-from kiro_crew.cron_service.schedule import _job_tz
+from kiro_crew.cron_service.schedule import _ahead_of_clock, _job_tz
 
 # The cron subsystem logs on one channel whichever owner emits the record, so an
 # operator's logger filter and the tests' caplog targets keep matching.
@@ -41,6 +41,9 @@ _ALERT_AFTER_DEFAULT = 1
 # What the job's own ``cron-<id>`` tab shows when a run re-creates it after the
 # person closed it: its history (``resume``) or none of it (``fresh``).
 ON_TAB_CLOSE_VALUES = ("resume", "fresh")
+
+#: What :meth:`CronJob.health` reports for a job that needs attention.
+JobHealth = Literal["auto_paused", "error"]
 
 
 def validate_on_tab_close(value: object) -> str:
@@ -122,6 +125,13 @@ def validate_alert_after_failures(value: Any) -> int:
             f"(1 = alert on the first failure), got {limit}"
         )
     return limit
+
+
+#: The grant-epoch key a job's allowed deny rules are pinned under: the job id with
+#: this prefix, so it never collides with the job's secret-grant epoch.
+DENY_ALLOW_EPOCH_PREFIX = "deny-allow:"
+#: The key of the never-reused generation counter each allow pin is minted from.
+DENY_ALLOW_GEN_PREFIX = "deny-allow-gen:"
 
 
 @dataclass
@@ -212,6 +222,11 @@ class CronJob:
     # script's Skip(), so its history row is marked idle and the Logs tab can
     # hide it. Reset at the start of every run.
     idle_run: bool = False
+    # Runtime-only (never serialized): set by the gateway when THIS run was
+    # skipped before anything ran (its Bot is paused), so the run leaves the
+    # previous run's outcome and the failure count as they were. Reset at the
+    # start of every run.
+    run_skipped: bool = False
     # Runtime-only (never serialized): the end of what THIS script run printed,
     # already redacted, so its history row's trace shows it whatever the run's
     # outcome. Reset at the start of every run.
@@ -241,6 +256,12 @@ class CronJob:
     # repeated result from none. Command and script jobs clear ``last_result``
     # on every result-less exit. Reset at each run start by _run_job_isolated.
     result_produced: bool = False
+    # Runtime-only (never serialized): True once THIS run's "ended without a
+    # result" rows were written into its tab
+    # (dashboard.cron_run_ending.inject_cron_run_ending_to_dashboard), so the
+    # failure handler and the timeout alert write one pair between them.
+    # Reset at each run start by _run_job_isolated.
+    run_ending_written: bool = False
     # Runtime-only, reset by _execute_with_timeout at the start of every run:
     # True once THIS run's failure has been counted via record_failure(). The
     # timeout handler consults it so a run that already recorded its failure
@@ -382,6 +403,10 @@ class CronJob:
     # be treated as "not filed"; the run still delivers and the skip is recorded
     # once (``cron_inject.chat_folder_for_minted_tab``).
     chat_folder_id: str = ""
+    # The dashboard chat (``dashboard:<slot>``) a result is ALSO posted into,
+    # named on ``POST /api/crons``. Delivery only: the job keeps its own tab,
+    # session and identity. ``""`` posts into no other chat.
+    target_session_key: str = ""
     # Optional project directory an agent job's session runs in.
     # ``""`` (and a record written before the field existed) keeps
     # today's cwd: the bound agent's workspace, else the per-session scratch
@@ -450,6 +475,12 @@ class CronJob:
     # stored field, which costs nothing: it only ever suppresses or permits a
     # REQUEST, and nothing is granted without the operator's approval.
     secret_env_resurfaced_pin: str = ""
+    # Deny rules the owner allowed for this job alone, by refusal key, from the
+    # card a refused run raises (``dashboard.cron_deny_allow``). The store is
+    # agent-writable, so the list counts only while ``deny_rule_allows_pin``, a
+    # keyed HMAC under an epoch kept beside the grant epochs, verifies.
+    deny_rule_allows: list[str] = field(default_factory=list)
+    deny_rule_allows_pin: str = ""
 
     def set_run_result(self, value: str) -> None:
         """Record a result produced by the CURRENT run.
@@ -527,6 +558,30 @@ class CronJob:
         except Exception:
             logger.debug("SEL logging failed in cron auto-pause transition", exc_info=True)
 
+    def health(self) -> JobHealth | None:
+        """``"auto_paused"``, ``"error"`` or ``None``: whether this job needs attention.
+
+        The ONE test of a job's health. ``kirocrew doctor`` asks it of the job it
+        builds from each stored record (:func:`~kiro_crew.cron.unhealthy_jobs_from_disk`)
+        and ``kirocrew cron list`` of each loaded job, so the two commands cannot
+        disagree about which jobs are failing.
+
+        A user's own pause is not a health signal and hides both states; a
+        one-shot its own run parked is not a user pause
+        (:func:`parked_by_its_run`), so its failure still counts. Auto-pause wins
+        over a recorded error: re-triggering a paused job does not un-pause it.
+        """
+        parked = parked_by_its_run(
+            self.schedule.kind, self.user_paused, self.user_pause_requested, self.last_run_ts
+        )
+        if self.user_paused and not parked:
+            return None
+        if self.auto_paused:
+            return "auto_paused"
+        if self.last_status == "error":
+            return "error"
+        return None
+
     def auto_pause_limit(self) -> int | None:
         """Consecutive failures that auto-pause this job, or ``None`` for never.
 
@@ -557,7 +612,7 @@ class CronJob:
             return _ALERT_AFTER_DEFAULT
         return limit
 
-    def failure_backoff_until(self) -> float | None:
+    def failure_backoff_until(self, now: float | None = None) -> float | None:
         """Epoch before which a failing job must not fire, or ``None``.
 
         Every job still enabled once its streak reaches the default limit backs
@@ -570,7 +625,10 @@ class CronJob:
 
         The delay counts from ``last_run_ts``. For an ``every`` job that is the
         start of the last run, because ``close_run`` restores the start time;
-        for a cron-expression job it is the last run's completion.
+        for a cron-expression job it is the last run's completion. Given *now*,
+        a ``last_run_ts`` more than one timer poll after it and after the clock
+        counts no backoff: the host clock stepped back since the run, and the delay
+        would add the step.
         """
         limit = self.auto_pause_limit()
         if limit is not None and limit <= _AUTO_PAUSE_THRESHOLD and not self.enabled:
@@ -581,6 +639,8 @@ class CronJob:
         excess = failures - _AUTO_PAUSE_THRESHOLD
         last = self.last_run_ts
         if excess < 0 or not isinstance(last, (int, float)) or isinstance(last, bool) or not last:
+            return None
+        if now is not None and _ahead_of_clock(last, now):
             return None
         # min() on the exponent first, so a huge streak cannot build a huge int.
         delay = min(
@@ -685,15 +745,16 @@ class CronJob:
     def record_success(self) -> None:
         """Reset the failure counter and lift any execution auto-pause.
 
-        Clearing an auto-pause also re-enables the job: :func:`_job_enabled`
+        Clearing an auto-pause also re-enables the job: ``store._record_is_enabled``
         rebuilds ``enabled`` on load as ``not user_paused and not auto_paused``,
         so leaving it False would pause the job in memory only, until a restart
         silently resumed it. A user pause stays: ``user_paused`` is never changed
         by execution; lifting it is ``enable_job``'s job.
 
-        This is the ONE place that resets the failure-alert dedup fields: every
-        success path routes here, so a relapse after recovery alerts fresh instead
-        of being suppressed for up to ``_FAILURE_REMINDER_SECS``.
+        Every success path resets the failure-alert dedup fields here, so a
+        relapse after recovery alerts fresh instead of being suppressed for up to
+        ``_FAILURE_REMINDER_SECS``. A resume that lifts an auto-pause resets them
+        too (``CronService._enable_job_locked``), and so does a timeout.
 
         Drops ``auto_paused_at_start``: a pause this run lifts itself is not an
         outside resume, so a later failure of the same run still counts.

@@ -276,6 +276,9 @@ class TestCapAlignment:
         # Written only by the scheduler when it resurfaces a stale grant's
         # re-approval request; never via CRON_ADD_SCHEMA.
         "secret_env_resurfaced_pin",
+        # The pin over a job's allowed deny rules: minted only by the owner's
+        # deny-rules route, never via CRON_ADD_SCHEMA.
+        "deny_rule_allows_pin",
         # The app bridge's stamp of the manifest entry an app job was built
         # from: written by register_app_crons_with_service alone, never via
         # CRON_ADD_SCHEMA or any operator update. General ID cap applies.
@@ -290,6 +293,8 @@ class TestCapAlignment:
         # is accepted on POST/PATCH /api/crons and has no CRON_ADD_SCHEMA entry.
         "channel_type",
         "target_id",
+        # The chat a job also posts into: named on POST /api/crons only.
+        "target_session_key",
     }
 
     def test_table_caps_match_cron_add_schema(self):

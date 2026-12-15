@@ -236,6 +236,9 @@ class TestAllStatusSnapshotCallersPassTheUpdateFields:
             "update_check_interval_secs",
             "update_required",
             "update_min_version",
+            "update_required_by_policy",
+            "update_image_version",
+            "update_image_command",
             "version_display",
             # Fork identity, the other half of `version`: this build's version
             # is UPSTREAM's base, so on its own it cannot tell a fork build

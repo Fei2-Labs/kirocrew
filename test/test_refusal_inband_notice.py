@@ -90,7 +90,7 @@ class _SteerClient(LLMProvider):
     def last_steer_monotonic(self) -> float:
         return 0.0
 
-    async def steer(self, message: str) -> bool:
+    async def steer(self, message: str, *, origin: str = "user") -> bool:
         self.calls.append("steer")
         self.steered.append(message)
         return self._steer_result
@@ -100,7 +100,7 @@ class _SteerClient(LLMProvider):
 
 
 class _RaisingSteerClient(_SteerClient):
-    async def steer(self, message: str) -> bool:
+    async def steer(self, message: str, *, origin: str = "user") -> bool:
         self.calls.append("steer")
         raise RuntimeError("transport gone")
 
@@ -178,7 +178,9 @@ class TestSteerPolicyNotice:
     @pytest.mark.asyncio
     async def test_client_missing_the_attribute_is_treated_as_unsupported(self):
         class _Bare:
-            async def steer(self, message: str) -> bool:  # pragma: no cover - never reached
+            async def steer(
+                self, message: str, *, origin: str = "user"
+            ) -> bool:  # pragma: no cover - never reached
                 raise AssertionError("must not be called")
 
         notices: list[str] = []
@@ -322,7 +324,8 @@ class TestFloorDenialExplainsItself:
 
     def test_regex_tier_denial_carries_no_explanation_line(self):
         # Unchanged for a real pattern match: there the identifier IS accurate.
-        out = self._deny("rm -rf /")
+        # under ``/``, not ``/`` itself: the root-wipe floor is not a regex tier
+        out = self._deny("rm -rf /opt")
         assert out
         assert len(out.splitlines()) == 1
 
