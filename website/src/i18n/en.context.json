@@ -204,6 +204,7 @@
     "components.chatInput.project_switch_pending": "Line of the composer's project chip tooltip and accessible name, also announced to screen readers, while a project picked during a running response has not taken effect yet. {{project}} is the picked project's folder name, inserted verbatim; keep the placeholder. The switch applies from the user's next message.",
     "components.chatInput.queue_run_after_the_current_work_finishes_desc": "Description under the Queue option in the busy composer's send menu. 'Current work' can be either a live response or background sub-agents, so do not narrow it to the current turn.",
     "components.chatInput.queue_run_after_the_current_work_finishes_enter": "Tooltip for the busy composer's Queue action. It waits until all current work is finished; `Enter` names the keyboard key and must stay verbatim.",
+    "components.chatInput.rate_limit_allowed": "Status of the plan-limit row in the composer's context-usage popover when the harness reports the plan's quota is not near its limit; sits beside 'Near limit' and 'Rate limited'. Means the quota is fine, not an acknowledgement.",
     "components.chatInput.release_to_keep_draft": "Hold-to-talk button label shown after the finger slides sideways. Lifting the finger stops recording and leaves the transcript unsent in the message box; 'draft' is that unsent text, not a saved file.",
     "components.chatInput.release_to_send": "Hold-to-talk button label shown while the finger holds it. Lifting the finger stops recording and sends the message; 'send' is the verb.",
     "components.chatInput.release_to_steer": "Hold-to-talk label shown after the finger slides up and to the right while the agent is still working. Lifting the finger stops recording and sends the transcript as a steer: a message delivered into the running turn to redirect it. Use the same verb as the composer's Steer button.",
@@ -1697,7 +1698,6 @@
     "utils.toolCallTitle.mcp_with_arg": "Tool-call row title for a generic tool. {{title}} is the tool's display name, {{arg}} its most telling argument. Use the locale's colon.",
     "utils.toolCallTitle.print": "Tool-call row title in the chat transcript for a lone echo/printf that only writes text to the terminal. Verb, not a printer.",
     "utils.toolCallTitle.read_range": "Tool-call row title for reading part of a file. {{from}} and {{to}} are 1-based line numbers; keep the en dash between them.",
-    "components.chatInput.rate_limit_allowed": "Status of the plan-limit row in the composer's context-usage popover when the harness reports the plan's quota is not near its limit; sits beside 'Near limit' and 'Rate limited'. Means the quota is fine, not an acknowledgement.",
     "utils.toolCallTitle.request": "Tool-call row title for an HTTP call. {{method}} is an HTTP method such as POST (stays in English); {{host}} is the host name that was called.",
     "utils.toolCallTitle.search_web": "Tool-call row title for a web search. {{query}} is the search text, shown inside the locale's quotation marks."
   }

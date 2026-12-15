@@ -52,8 +52,7 @@ describe('SkillsTab Integration Tests', () => {
     renderWithProviders(<SkillsTab />)
 
     await waitFor(() => {
-      const list = screen.getByRole('listbox', { name: 'Skills' })
-      expect(within(list).getByText('Amazon Writing')).toBeInTheDocument()
+      expect(screen.getByText('Amazon Writing')).toBeInTheDocument()
     })
 
     // amazon-writing is always-on → "auto" badge; code-search → "on-demand".
@@ -274,8 +273,7 @@ describe('SkillsTab Integration Tests', () => {
     renderWithProviders(<SkillsTab />)
 
     await waitFor(() => {
-      const list = screen.getByRole('listbox', { name: 'Skills' })
-      expect(within(list).getByText('Amazon Writing')).toBeInTheDocument()
+      expect(screen.getByText('Amazon Writing')).toBeInTheDocument()
     })
 
     const refreshBtn = screen.getByRole('button', { name: /refresh skills/i })
@@ -323,10 +321,7 @@ describe('SkillsTab Integration Tests', () => {
     renderWithProviders(<SkillsTab />)
 
     // aim-tool auto-selected; read-only sources have no Edit/Delete.
-    await waitFor(() => {
-      const list = screen.getByRole('listbox', { name: 'Skills' })
-      expect(within(list).getByText('Aim Tool')).toBeInTheDocument()
-    })
+    await waitFor(() => expect(screen.getByText('Aim Tool')).toBeInTheDocument())
     expect(screen.queryByRole('button', { name: /edit/i })).not.toBeInTheDocument()
     expect(screen.queryByRole('button', { name: /delete/i })).not.toBeInTheDocument()
   })

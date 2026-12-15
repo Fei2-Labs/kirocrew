@@ -43,7 +43,7 @@ function namespaceUnavailableError(
 
 describe('AcpAdapter model fallback on a non-kiro backend', () => {
   beforeEach(() => {
-    vi.clearAllMocks()
+    vi.resetAllMocks()
     localStorage.clear()
   })
 
@@ -175,7 +175,7 @@ const EMPTY_SESSIONS = {
 
 describe('AcpAdapter billing on a backend that reports none', () => {
   beforeEach(() => {
-    vi.clearAllMocks()
+    vi.resetAllMocks()
     localStorage.clear()
   })
 

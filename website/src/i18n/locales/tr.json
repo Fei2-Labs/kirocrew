@@ -179,7 +179,9 @@
     "update_available_2": "güncelleme mevcut",
     "updates": "güncellemeler",
     "updates_count_one": "{{count}} güncelleme",
-    "updates_count_other": "{{count}} güncelleme"
+    "updates_count_other": "{{count}} güncelleme",
+    "active_harness": "Yeni oturumlar {{label}} kullanır. Açık sohbetler başladıkları çalışma ortamını korur.",
+    "harness_new_sessions": "Yeni oturumlar"
   },
   "appChatLaunch": {
     "cancelled": "Oturum değiştirdiğiniz için gönderme iptal edildi.",
@@ -594,7 +596,8 @@
         "stat_this_month": "Bu ay",
         "storage_consent_needed": "Bu hesap için bulut depolama henüz onaylanmadı. Aşağıdan onaylayın, ardından yenileyin.",
         "view_grid": "Izgara görünümü",
-        "view_list": "Liste görünümü"
+        "view_list": "Liste görünümü",
+        "folder_deleted": "{{objects}} öğe silindi."
       },
       "manifest": {
         "configuration_1": "Bu makinede zaten bulunan profillerden bir hesap ekleyin, ardından her ücretli hizmeti ilk kullanımından önce hesap başına bir kez onaylayın.",
@@ -1609,7 +1612,8 @@
           "triggered": "Tetiklendi",
           "watching": "İzleniyor"
         },
-        "title": "İzleme Listesi"
+        "title": "İzleme Listesi",
+        "clear_confirm_desc": "Tamamlanan {{count}} öğeyi siler. Bu işlem geri alınamaz."
       },
       "widget": {
         "open_in_browser": "Tarayıcıda aç",
@@ -3515,7 +3519,13 @@
       "use_a_skill": "Beceri kullan",
       "used": "Kullanılan",
       "voice_input": "Sesli giriş",
-      "voice_input_with_key": "Sesli giriş ({{name}})"
+      "voice_input_with_key": "Sesli giriş ({{name}})",
+      "limit_type": "Limit türü",
+      "plan_limit": "Plan limiti",
+      "rate_limit_allowed": "Tamam",
+      "rate_limit_rejected": "Hız sınırına ulaşıldı",
+      "rate_limit_warning": "Limite yakın",
+      "resets": "Sıfırlanma"
     },
     "chatPane": {
       "agent_list": "Ajan listesi",
@@ -4717,7 +4727,12 @@
       "status_failed": "Depo durumu okunamadı. Commit geçmişi güncel olmayabilir.",
       "status_failed_no_history": "Ayrı bir sorun: değişiklik listesi okunamadı. Yeniden denemek için yenileyin.",
       "uncommitted": "{{count}} commit edilmemiş",
-      "uncommitted_capped": "{{count}}+ commit edilmemiş"
+      "uncommitted_capped": "{{count}}+ commit edilmemiş",
+      "repo_skipped": "atlandı",
+      "repo_skipped_reason": "Güvenlik için atlandı: bu deponun git yapılandırmasını okumak güvenli değil",
+      "repos_count_one": "{{count}} depo",
+      "repos_count_other": "{{count}} depo",
+      "repos_truncated": "Bazı depolar taranmadı"
     },
     "globalChatSearch": {
       "any_bot": "Tüm botlar",
@@ -8124,7 +8139,8 @@
       "open_update_settings": "Güncelleme ayarlarını aç",
       "update_available": "Güncelleme var",
       "update_ready": "Güncelleme hazır",
-      "update_when_i_restart": "Yeniden başlatınca güncelle"
+      "update_when_i_restart": "Yeniden başlatınca güncelle",
+      "upstream_sync": "Upstream eşitleme"
     },
     "voiceDictationPanel": {
       "esc_to_cancel_click_mic_to_finish": "İptal için Esc, bitirmek için mikrofona tıklayın",
@@ -13368,7 +13384,8 @@
       "value_prop_stripe": "Stripe müşterilerini, ödemelerini ve faturalarını sorgular.",
       "value_prop_vercel": "Vercel projelerinizi ve dağıtımlarınızı inceler.",
       "waiting_for_approval": "Onay bekleniyor",
-      "waiting_for_approval_address": "Onay adresi bekleniyor. Yetkilendirmeyi şimdi başlatmak için herhangi bir sohbet mesajı gönderin."
+      "waiting_for_approval_address": "Onay adresi bekleniyor. Yetkilendirmeyi şimdi başlatmak için herhangi bir sohbet mesajı gönderin.",
+      "mcp_servers": "MCP Sunucuları"
     },
     "contextBreakdown": {
       "axis_turn_n": "Tur {{n}}",
@@ -13801,7 +13818,8 @@
       "worktree": "Çalışma ağacı",
       "worktrees": "Çalışma ağaçları",
       "worktrees_count": "Çalışma ağaçları ({{count}})",
-      "worktrees_created_under_a_previous_repository_na": "Önceki bir depo adı altında oluşturulmuş çalışma ağaçları. Varsayılan olarak gizlidir; “Birleştirilenleri buda” kapsamına yine de girer."
+      "worktrees_created_under_a_previous_repository_na": "Önceki bir depo adı altında oluşturulmuş çalışma ağaçları. Varsayılan olarak gizlidir; “Birleştirilenleri buda” kapsamına yine de girer.",
+      "force_remove_confirm_desc": "{{count}} çalışma ağacında birleştirilmemiş veya kaydedilmemiş iş var. Bunları kaldırmak tüm yerel değişiklikleri kalıcı olarak siler. Bu işlem geri alınamaz."
     },
     "developer": {
       "agentBackendTab": {
@@ -13904,7 +13922,8 @@
         "switch_saved": "Kaydedildi. Yeni oturumlar {{name}} kullanır.",
         "use_button_in_use": "Kullanımda",
         "use_switches_new_sessions": "Yeni oturumlar {{current}} yerine {{name}} kullanır.",
-        "word_not_offered": "Sunulmuyor"
+        "word_not_offered": "Sunulmuyor",
+        "devin": "Devin CLI"
       },
       "debugToolsTab": {
         "overlays_the_chat_with_live_scroll_and_anchor_dia": "Sohbetin üzerine canlı kaydırma ve çapa tanılama bilgilerini bindirir",
@@ -15190,7 +15209,9 @@
       "why_session_label": "Sohbetin oturum etiketini istiyor; paylaşılan bir arka uç bunu taşıyamadığı için her sohbet kendi kopyasını çalıştırır.",
       "why_shared": "Tüm yeni sohbetler tek bir kopya kullanır.",
       "why_stub_off": "Paylaş açık olduğundan, MCP Apps için gereken ağ geçidi üzerinden çalışır. Tüm sohbetlerde tek kopya kullanılması için MCP paylaşımının açılması bekleniyor.",
-      "with_sharing": "Paylaşımla bellek"
+      "with_sharing": "Paylaşımla bellek",
+      "resolve_all_failed": "{{failed}} sunucu önceden yüklenemedi.",
+      "resolve_ready": "{{ready}} sunucu önceden yüklendi."
     },
     "mcpPage": {
       "bot_workers_note": "Buraya eklenen bir sunucu Bot çalışanlarına ulaşmaz. Bir Bot'un çalışanları bir sunucuyu yalnızca sunucu o Bot'a eklendiğinde alır.",
@@ -15916,7 +15937,9 @@
       "unread_message": "Okunmamış mesaj",
       "unstar": "Yıldızı kaldır: {{name}}",
       "webview_retry": "Tekrar dene",
-      "your_schedules": "Zamanlamalarınız"
+      "your_schedules": "Zamanlamalarınız",
+      "hidden_more_hint_one": "{{names}} ve henüz kullanmadığınız {{count}} bot daha gizli ve yukarıdaki sayıya dahil değil.",
+      "hidden_more_hint_other": "{{names}} ve henüz kullanmadığınız {{count}} bot daha gizli ve yukarıdaki sayıya dahil değil."
     },
     "migrationPage": {
       "app_migration": "Uygulama Taşıma",
@@ -16984,7 +17007,9 @@
         "validation_findings": "Doğrulama bulguları",
         "version_range": "(v{{from}} → v{{to}})",
         "workspace": "çalışma alanı",
-        "your_account": "Hesabınız"
+        "your_account": "Hesabınız",
+        "budget_group_cold_detail": "{{count}} beceri · {{size}} boşta",
+        "budget_group_counting_detail": "{{count}} beceri · harcamanın %{{pct}} kadarı"
       },
       "steeringTab": {
         "always_on_markdown_conventions_injected_into_eve": "Ajanın okuduğu Markdown kuralları. Her dosyanın dahil etme modu ne zaman okunacağını belirler: her zaman, yalnızca eşleşen dosyalar için veya istek üzerine. Genel dosyalar ~/.kiro/steering içinde bulunur ve her yerde geçerlidir; çalışma alanı dosyaları <project>/.kiro/steering içinde bulunur ve yalnızca o projede geçerlidir.",
@@ -17245,6 +17270,43 @@
         "title": "İş akışı kitaplığı",
         "updated": "Güncellendi: {{date}}",
         "workflow_description": "Açıklama"
+      },
+      "acpBackend": {
+        "all_features_supported": "Varsayılan. Tüm özellikler desteklenir.",
+        "cancel": "İptal",
+        "cap_agent_profiles": "Ajan profilleri",
+        "cap_billing": "Maliyet ve limitler",
+        "cap_mcp_tool_search": "MCP Araç Arama",
+        "cap_mid_turn_steer": "Tur ortasında yönlendirme",
+        "cap_native_resume": "Oturumu sürdürme",
+        "cap_reasoning_effort": "Akıl yürütme düzeyi",
+        "cap_registry_model_ids": "Kiro model kataloğunu kullanır",
+        "cap_session_sharing": "Paylaşılan alt ajan çalışma ortamı",
+        "cap_slash_commands": "Eğik çizgi komutları",
+        "cap_turn_usage": "Tur başına kullanım",
+        "confirm_body": "Bu bağdaştırıcı deneyseldir. {{productName}} özelliklerinden {{total}} içinden {{count}} tanesi farklı çalışır, kullanılamaz veya doğrulanmamıştır.",
+        "confirm_prerequisites": "Bunları önce Gateway sunucusunda, sırayla çalıştırın.",
+        "confirm_switch": "Bağdaştırıcıyı değiştir",
+        "confirm_title": "{{backend}} bağdaştırıcısına geçilsin mi?",
+        "experimental": "Deneysel",
+        "features_differ": "{{total}} özellikten {{count}} tanesi farklı çalışır, kullanılamaz veya doğrulanmamıştır.",
+        "level_degraded": "Farklı çalışır",
+        "level_supported": "Desteklenir",
+        "level_unavailable": "Kullanılamaz",
+        "level_unverified": "Doğrulanmadı",
+        "not_enabled_in_this_build": "Bu derlemede etkin değil: {{backends}}. Deneysel ACP bağdaştırıcıları belgelerine bakın.",
+        "not_installed": "Bağdaştırıcı yüklü değil",
+        "show_what_changes": "Nelerin değiştiğini göster",
+        "title": "ACP Bağdaştırıcısı",
+        "applies_to_new_sessions": "Yeni sohbetler bu çalışma ortamını kullanır. Zaten açık olan bir sohbet başladığı ortamı korur; burada değiştirmek oturumun ortasında onu değiştirmez.",
+        "confirm_model_reset": "Model seçimleri sıfırlanır; her çalışma ortamının kendi model listesi vardır. Buna açık sohbetler de dahildir.",
+        "confirm_open_sessions": "Bu, oturumun ortasında çalışma ortamını değiştirmez. Açık sohbetler, yeni bir sohbet başlatana kadar başladıkları ortamı korur.",
+        "load_failed": "ACP bağdaştırıcıları yüklenemedi. Tekrar deneyin.",
+        "routing_bypassed": "Araç çağrıları {{productName}} güvenlik kapısını atlar; yeni oturumlar araç çağrılarını reddeder",
+        "routing_indeterminate": "Araç çağrısı yönlendirmesi doğrulanmadı; yeni oturumlar araç çağrılarını reddeder",
+        "routing_reason": "{{reason}}",
+        "routing_routed": "Araç çağrıları {{productName}} güvenlik kapısına ulaşır",
+        "ungated_opt_out": "Kapısız araçlara izin verilir. Bu arka ucun kendi onayladığı çağrılar için yasaklı komut kuralları, hassas yol engelleme ve yönetişim tavanı dikkate alınmaz."
       }
     },
     "overviewPage": {
@@ -17676,7 +17738,9 @@
       "working_directory": "Çalışma dizini",
       "wsl2": "WSL2",
       "wsl2_no_distros": "Yüklü WSL2 dağıtımı yok",
-      "wsl2_unavailable": "WSL2 bu ana makinede kullanılamıyor"
+      "wsl2_unavailable": "WSL2 bu ana makinede kullanılamıyor",
+      "acp_backend": "ACP Bağdaştırıcısı",
+      "acp_backend_experimental": "{{label}} (deneysel)"
     },
     "sessionArchive": {
       "fuzzy_filter_substring_match": "Arşivleri filtrele…",
@@ -18067,7 +18131,18 @@
         "what_you_d_get_plain": "Edinecekleriniz",
         "what_you_d_get_read_all": "Tam notları oku",
         "you_are_on_the_latest_version": "En son sürümü kullanıyorsunuz.",
-        "you_re_on_the_latest_version": "En son sürümü kullanıyorsunuz."
+        "you_re_on_the_latest_version": "En son sürümü kullanıyorsunuz.",
+        "automatic_updates_unavailable_fork": "Bu derleme bir çatallamadan paketlendiği için otomatik güncellemeler kullanılamaz. Güncelleme akışı upstream sürümlerini yayımlar; bunlar bu derlemeyi güncellemek yerine onun yerini alır.",
+        "based_on_upstream": "upstream {{version}} tabanlı · çatallama {{revision}}",
+        "fork_check_update": "Çatallama güncellemesini denetle",
+        "fork_sync_badge": "çatallama eşitlemesi gerekli",
+        "fork_sync_panel": "Bu çatallama upstream'in (v{{version}}) {{distance}}. Uyumluluğu denetleyin, birleştirin ve gönderin; kurulumlar upstream'den değil, çatallamadan güncellenir.",
+        "fork_uncommitted_changes": "kaydedilmemiş değişiklikler",
+        "fork_up_to_date": "Bu çatallama güncel.",
+        "fork_update_withheld": "Upstream {{version}} kullanılabilir. Kurmak bu çatallamanın yerini alacağı için burada sunulmuyor.",
+        "fork_upgrade_success": "Kuruldu. Çalıştırmak için gateway'i yeniden başlatın.",
+        "fork_upgrade_to": "{{version}} sürümüne yükselt",
+        "fork_upgrading": "Yükseltiliyor…"
       },
       "appModels": {
         "failed_to_save": "{{app}} için model kaydedilemedi.",
@@ -20591,7 +20666,21 @@
         "yolo_turn_off_keeps_modes": "Her sohbet kendi Normal, Okuma veya Güven modunu korur.",
         "yolo_turn_on": "Aç",
         "yolo_turn_on_failed": "Otomatik onay açılamadı.",
-        "your_custom_denies": "Özel reddetme kurallarınız"
+        "your_custom_denies": "Özel reddetme kurallarınız",
+        "allow_external_handoff_desc": "{{productName}} dışında çalışan bir ajanın (Claude Code, OpenClaw, Codex) burada izleyip sürdürebileceğiniz bir oturum başlatmasına izin verir.",
+        "allow_external_handoff_title": "Diğer ajanların işi devretmesine izin ver",
+        "allow_external_handoff_warning": "Sizin adınıza çalışan herhangi bir program bu makinede gözetimsiz bir oturum başlatabilir. Oturum yine de onay ayarlarınızın kapsamadığı her araçta durur.",
+        "failed_to_save_workflow_policy": "Kaydedilemedi",
+        "forward_ssh_agent_desc": "Ajanın korumalı alanın içinden ssh uzak depolarını ve ssh ile imzalı commit'leri kullanmasına izin verir.",
+        "forward_ssh_agent_title": "ssh-agent soketini ilet",
+        "forward_ssh_agent_warning": "ssh-agent'ınızdaki her anahtar, agent kilidi açık kaldığı sürece korumalı alanda çalışan her şey tarafından kullanılabilir hale gelir.",
+        "git_publication_desc": "Ajanın bir dalı gönderip gönderemeyeceğine kimin karar vereceği.",
+        "git_publication_protected": "{{productName}} korumalı (önerilen)",
+        "git_publication_protected_desc": "{{productName}}, dal belirtmeyen bir gönderimi ve main, master veya mainline dalına yapılan gönderimi reddeder.",
+        "git_publication_repository_governed": "Depo yönetimli",
+        "git_publication_repository_governed_desc": "Karar uzak sunucunundur. {{productName}} dal adlarını okumayı bırakır; sınırı kural kümeleri, dal koruması ve zorunlu incelemeler belirler.",
+        "git_publication_repository_governed_warning": "Buna güvenmeden önce uzak depoda dal korumasını yapılandırın. Bu makinedeki hiçbir şey main dalına yapılan bir gönderimi durdurmaz.",
+        "git_publication_title": "Git yayımlama"
       },
       "sessionControlSection": {
         "failed_to_load": "Oturum denetimi ayarı yüklenemedi.",

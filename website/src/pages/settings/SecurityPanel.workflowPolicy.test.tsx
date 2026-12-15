@@ -77,7 +77,7 @@ async function renderRules(data: WorkflowPolicyData = policy()) {
 describe('git publication mode', () => {
   beforeEach(() => {
     cleanup()
-    vi.clearAllMocks()
+    vi.resetAllMocks()
     ;(api.deniedCommands as ReturnType<typeof vi.fn>).mockResolvedValue({
       builtins: [], user_added: [], disable_all: false, effective_count: 0, governance_locked: false,
     })
@@ -126,7 +126,7 @@ describe('git publication mode', () => {
 describe('ssh-agent forwarding', () => {
   beforeEach(() => {
     cleanup()
-    vi.clearAllMocks()
+    vi.resetAllMocks()
     ;(api.deniedCommands as ReturnType<typeof vi.fn>).mockResolvedValue({
       builtins: [], user_added: [], disable_all: false, effective_count: 0, governance_locked: false,
     })
@@ -161,7 +161,7 @@ describe('ssh-agent forwarding', () => {
 describe('external handoff', () => {
   beforeEach(() => {
     cleanup()
-    vi.clearAllMocks()
+    vi.resetAllMocks()
     ;(api.deniedCommands as ReturnType<typeof vi.fn>).mockResolvedValue({
       builtins: [], user_added: [], disable_all: false, effective_count: 0, governance_locked: false,
     })

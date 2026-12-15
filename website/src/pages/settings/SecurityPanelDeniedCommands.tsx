@@ -78,7 +78,7 @@ export function WorkflowPolicyCard() {
         {(['protected', 'repository_governed'] as const).map(k => {
           const selected = mode === k
           return (
-            <button
+            <Btn
               key={k}
               type="button"
               role="radio"
@@ -102,7 +102,7 @@ export function WorkflowPolicyCard() {
                     : i18nT('pages.settings.securityPanel.git_publication_repository_governed_desc')}
                 </span>
               </span>
-            </button>
+            </Btn>
           )
         })}
       </div>
@@ -114,6 +114,7 @@ export function WorkflowPolicyCard() {
       )}
 
       <div className="border-t border-border mt-3 pt-2">
+        {/* no-config-key: writes workflow_policy.json through /api/security/workflow-policy, not config.json */}
         <SettingsToggle
           label={i18nT('pages.settings.securityPanel.forward_ssh_agent_title')}
           description={i18nT('pages.settings.securityPanel.forward_ssh_agent_desc')}
@@ -130,6 +131,7 @@ export function WorkflowPolicyCard() {
       </div>
 
       <div className="border-t border-border mt-3 pt-2">
+        {/* no-config-key: writes workflow_policy.json through /api/security/workflow-policy, not config.json */}
         <SettingsToggle
           label={i18nT('pages.settings.securityPanel.allow_external_handoff_title')}
           description={i18nT('pages.settings.securityPanel.allow_external_handoff_desc')}
