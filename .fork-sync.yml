@@ -1723,6 +1723,10 @@ divergences:
     what: pr-policy.yml's cross-platform scan runs the default branch's code-review-history.sh first and, when it names a proven upstream sync point, diffs from that point instead of HEAD^1. A failed probe or no sync point keeps HEAD^1.
     why: The scan (added upstream in 0.17) diffed HEAD^1..HEAD, which on a sync is the whole upstream aggregate; upstream's own code then reads as this pull request's added lines. Same class as i18n-base-resolver-follows-upstream-on-sync.
     pinned_by: .github/workflows/pr-policy.yml
+  - id: stability-scope-follows-upstream-on-sync
+    what: "ci.yml's new-test-stability \"Select test files to repeat\" step probes code-review-history.sh and, when it names a proven upstream sync point, passes it as STABILITY_UPSTREAM; scripts/new_test_stability_scope.py then repeats only test files that differ from both the base and upstream. A failed probe or no sync point keeps the base-only selection."
+    why: "At the 0.17 sync the base-only selection named 3964 test files, upstream's verbatim copies included, and the 3x repeat hit the 90-minute cap on its first pass. Files identical to upstream already passed upstream's own stability gate. Same class as pr-policy-portability-follows-upstream-on-sync."
+    pinned_by: test/test_new_test_stability_scope.py
   - id: flake-ratchet-batch-base-reads
     what: test_flake_pattern_ratchet.py's tree scan reads base blobs with one `git cat-file --batch` process per scan instead of one `git show` spawn per file, parsed as bytes because the batch headers count bytes. Upstream's per-file spawns cost the 300-second step budget at sync scale (~17.7k files) and the lane timed out or crashed its worker before finishing. The comparison semantics are unchanged.
     pinned_by: test/test_flake_pattern_ratchet.py

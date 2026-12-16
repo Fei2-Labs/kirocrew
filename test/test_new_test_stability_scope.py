@@ -12,7 +12,10 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
-from new_test_stability_scope import filter_stability_scope  # noqa: E402
+from new_test_stability_scope import (  # noqa: E402
+    filter_stability_scope,
+    narrow_to_fork_written,
+)
 
 # Basic inclusion / exclusion
 
@@ -99,3 +102,23 @@ def test_mixed_pr_diff_keeps_only_test_files():
 def test_leaf_name_pattern(path: str, expected: bool) -> None:
     result = filter_stability_scope([path], set())
     assert bool(result) == expected
+
+
+def test_a_sync_repeats_only_files_that_differ_from_upstream_too():
+    vs_base = ["test/test_a.py", "test/test_b.py", "test/test_c.py"]
+    vs_upstream = ["test/test_c.py", "test/test_a.py", "test/test_fork_only.py"]
+    assert narrow_to_fork_written(vs_base, vs_upstream) == [
+        "test/test_a.py",
+        "test/test_c.py",
+    ]
+
+
+def test_the_stability_step_narrows_a_sync_to_the_probed_upstream():
+    workflow = (
+        Path(__file__).resolve().parent.parent / ".github" / "workflows" / "ci.yml"
+    ).read_text(encoding="utf-8")
+    step = workflow.split("- name: Select test files to repeat", 1)[1]
+    step = step.split("- name:", 1)[0]
+    assert "STABILITY_HEAD: ${{ github.event.pull_request.head.sha }}" in step
+    assert "bash .github/scripts/code-review-history.sh" in step
+    assert "export STABILITY_UPSTREAM" in step

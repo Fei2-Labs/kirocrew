@@ -3416,6 +3416,7 @@ jobs:
         id: scope
         env:
           STABILITY_BASE: ${{ github.event.pull_request.base.sha }}
+          STABILITY_HEAD: ${{ github.event.pull_request.head.sha }}
           TARGETS_FILE: ${{ runner.temp }}/stability-targets.txt
         shell: bash
         run: |
@@ -3425,6 +3426,20 @@ jobs:
             echo "Fork-neutral PR: skipping Windows stability."
             echo "skip=true" >> "$GITHUB_OUTPUT"
             exit 0
+          fi
+          # Fork: an upstream-sync PR repeats only the test files that differ
+          # from upstream too; the probe names the proven sync point, and a
+          # failed or empty probe keeps the ordinary base-only selection.
+          if [ -n "${STABILITY_HEAD:-}" ] && [ -f .github/scripts/code-review-history.sh ]; then
+            probe_out="$(mktemp)"
+            if BASE_TIP="$STABILITY_BASE" HEAD_SHA="$STABILITY_HEAD" GITHUB_OUTPUT="$probe_out" \
+                bash .github/scripts/code-review-history.sh >/dev/null 2>&1; then
+              STABILITY_UPSTREAM="$(grep '^upstream_sha=' "$probe_out" | cut -d= -f2 || true)"
+              if [ -n "$STABILITY_UPSTREAM" ]; then
+                echo "::notice::Upstream sync: repeating only test files that differ from upstream $STABILITY_UPSTREAM."
+                export STABILITY_UPSTREAM
+              fi
+            fi
           fi
           python scripts/new_test_stability_scope.py > "$TARGETS_FILE"
           if [ ! -s "$TARGETS_FILE" ]; then
