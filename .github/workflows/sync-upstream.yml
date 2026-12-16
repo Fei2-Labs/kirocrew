@@ -110,6 +110,9 @@ jobs:
         if: steps.assess.outputs.clean == 'yes'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # gh prefers a remote named "upstream" as its base repo; pin it so PRs
+          # and issues land here, not on the upstream project.
+          GH_REPO: ${{ github.repository }}
           UP: ${{ steps.cfg.outputs.remote }}/${{ steps.cfg.outputs.branch }}
           BR: ${{ steps.cfg.outputs.sync_branch }}
           BASE: ${{ steps.cfg.outputs.fork_branch }}
@@ -176,6 +179,9 @@ jobs:
         if: steps.assess.outputs.clean == 'no'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # gh prefers a remote named "upstream" as its base repo; pin it so PRs
+          # and issues land here, not on the upstream project.
+          GH_REPO: ${{ github.repository }}
           UP: ${{ steps.cfg.outputs.remote }}/${{ steps.cfg.outputs.branch }}
         run: |
           set -euo pipefail
