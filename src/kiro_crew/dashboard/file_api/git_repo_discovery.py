@@ -13,8 +13,6 @@ import os
 import time
 from typing import TYPE_CHECKING
 
-from kiro_crew.git_worktree_scope import git_path_output
-
 if TYPE_CHECKING:
     from itertools import islice
 
@@ -29,6 +27,7 @@ if TYPE_CHECKING:
         _read_git_meta_prefix,
         _repo_scan_cache,
         _run_git_bounded,
+        git_path_output,
         is_sensitive_path,
     )
 
