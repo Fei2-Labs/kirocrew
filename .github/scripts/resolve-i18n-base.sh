@@ -118,8 +118,16 @@ if [ "${GITHUB_EVENT_NAME:-}" = pull_request ] && [ -n "${GITHUB_EVENT_PATH:-}" 
     if [ ! -f "$CACHE_FILE" ]; then
       PROBE_OUT="${RUNNER_TEMP:-/tmp}/upstream-probe-$CACHE_KEY.out"
       rm -f "$PROBE_OUT"
+      # Probe-only mode needs a full-history checkout and declines in a shallow
+      # one. A depth-1 job runs the ordinary mode instead, which first deepens
+      # the input histories without blobs (as fast-gate's source gates do), so
+      # the probe can name the sync point there too.
+      PROBE_ONLY=1
+      if [ "$(git rev-parse --is-shallow-repository)" = true ]; then
+        PROBE_ONLY=
+      fi
       if BASE_TIP="$REF" HEAD_SHA="$PR_HEAD_SHA" \
-          UPSTREAM_PROBE_ONLY=1 CODE_REVIEW_UPSTREAM_URL= \
+          UPSTREAM_PROBE_ONLY="$PROBE_ONLY" CODE_REVIEW_UPSTREAM_URL= \
           GITHUB_OUTPUT="$PROBE_OUT" bash "$(dirname "$0")/code-review-history.sh" >&2; then
         grep '^upstream_sha=' "$PROBE_OUT" 2>/dev/null | cut -d= -f2 > "$CACHE_FILE" || : > "$CACHE_FILE"
       else

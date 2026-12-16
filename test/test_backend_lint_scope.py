@@ -225,8 +225,11 @@ def test_the_evaluator_reads_value_semantics() -> None:
 
 _FLEET = "codebuild-kirocrew-gha-linux-9-2 instance-size:large"
 _GROUP = "kirocrew-linux-4-core"
-# Fork: the hosted fallback is 24.04, as `changes` emits it (divergences/hosted-linux-runner-2404).
-_HOSTED = "ubuntu-24.04"
+_HOSTED = "ubuntu-latest"
+#: Fork (divergences/hosted-linux-runner-2404): on a hosted runner `changes` sends
+#: the backend tests to ubuntu-24.04 (Playwright cannot install Chromium on 26.04),
+#: while backend-lint keeps upstream's inline ubuntu-latest; lint needs no browser.
+_FORK_HOSTED_TEST_RUNNER = "ubuntu-24.04"
 _BASE = {
     "github.repository": _REPO,
     "github.actor_id": "111",
@@ -312,7 +315,11 @@ def test_backend_lint_runs_where_the_changes_route_would_send_it(
         consumer, {**values, "needs.changes.outputs.linux_runner_large": label}
     )
     own = evaluate(ci["jobs"]["backend-lint"]["runs-on"], values)
-    assert own == through_changes == expected
+    if expected == _HOSTED:
+        assert through_changes == _FORK_HOSTED_TEST_RUNNER
+        assert own == expected
+    else:
+        assert own == through_changes == expected
 
 
 @pytest.mark.parametrize("case", sorted(_CASES))
