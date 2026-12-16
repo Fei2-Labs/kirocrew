@@ -37,7 +37,7 @@ for _p in (_scripts, _test):
 
 from leaf_test_scope import _LEAF_NAME, REPO_ROOT, corpus_gates  # noqa: E402
 from platform_collect_ignore_helpers import platform_ignore_names  # noqa: E402
-from ratchet_scope import changed_paths_at, resolve_base  # noqa: E402
+from ratchet_scope import _git_strict, changed_paths_at, resolve_base  # noqa: E402
 
 
 def filter_stability_scope(paths: list[str], gates: set[str]) -> list[str]:
@@ -69,6 +69,18 @@ def narrow_to_fork_written(paths: list[str], vs_upstream: list[str]) -> list[str
     """
     upstream_changed = set(vs_upstream)
     return [path for path in paths if path in upstream_changed]
+
+
+def paths_changed_since(upstream: str) -> list[str]:
+    """Paths HEAD changes against ``upstream``, deletions dropped.
+
+    Not :func:`changed_paths_at`: on a CI merge-commit checkout that one
+    ignores its base and diffs ``HEAD^1..HEAD``, which would make the
+    narrowing a no-op. HEAD is the merge commit there, so these are the
+    merged path names the working tree holds.
+    """
+    out = _git_strict("diff", "--name-only", "-z", "--diff-filter=d", upstream, "HEAD")
+    return [p for p in out.split("\0") if p]
 
 
 def main(argv: list[str]) -> int:
@@ -106,7 +118,7 @@ def main(argv: list[str]) -> int:
     paths = changed_paths_at(resolved)
     upstream = args.upstream or os.environ.get("STABILITY_UPSTREAM", "")
     if upstream:
-        paths = narrow_to_fork_written(paths, changed_paths_at(upstream))
+        paths = narrow_to_fork_written(paths, paths_changed_since(upstream))
 
     for path in filter_stability_scope(paths, gates):
         print(path)

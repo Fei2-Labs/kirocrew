@@ -15,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 from new_test_stability_scope import (  # noqa: E402
     filter_stability_scope,
     narrow_to_fork_written,
+    paths_changed_since,
 )
 
 # Basic inclusion / exclusion
@@ -122,3 +123,18 @@ def test_the_stability_step_narrows_a_sync_to_the_probed_upstream():
     assert "STABILITY_HEAD: ${{ github.event.pull_request.head.sha }}" in step
     assert "bash .github/scripts/code-review-history.sh" in step
     assert "export STABILITY_UPSTREAM" in step
+
+
+def test_the_upstream_side_diffs_upstream_to_head_even_on_a_merge_commit(monkeypatch):
+    import new_test_stability_scope as scope
+
+    calls = []
+
+    def fake_git(*args):
+        calls.append(args)
+        return "test/test_a.py\0test/test_b.py\0"
+
+    monkeypatch.setattr(scope, "_git_strict", fake_git)
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request")
+    assert paths_changed_since("abc123") == ["test/test_a.py", "test/test_b.py"]
+    assert calls == [("diff", "--name-only", "-z", "--diff-filter=d", "abc123", "HEAD")]
