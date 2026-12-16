@@ -85,7 +85,10 @@ jobs:
           if [ "$behind" -eq 0 ]; then
             echo "clean=skip" >> "$GITHUB_OUTPUT"; echo "Already current."; exit 0
           fi
-          git log --oneline --no-decorate "HEAD..${UP}" | head -30 > /tmp/incoming.txt
+          # -n 30, not `| head -30`: head closes the pipe early and under
+          # pipefail git log dies with SIGPIPE (exit 141) once >30 commits are
+          # incoming, which failed every scheduled run while the fork was behind.
+          git log --oneline --no-decorate -n 30 "HEAD..${UP}" > /tmp/incoming.txt
           # merge-tree probes the merge without touching the working tree:
           # exit 0 = clean; exit 1 = conflicts, named after the tree OID on line 1.
           # Reading the exit code the wrong way round reports a conflicted merge as
