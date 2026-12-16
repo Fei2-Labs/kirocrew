@@ -213,10 +213,17 @@ jobs:
             echo
             echo "| path | policy |"
             echo "|---|---|"
+            # A far-behind fork can have thousands of conflicted paths; GitHub
+            # rejects a body over 65536 characters, so list the first 100 only.
             while IFS= read -r f; do
               [ -n "$f" ] || continue
               echo "| \`$f\` | $(classify "$f") |"
-            done < /tmp/conflicts.txt
+            done < <(head -n 100 /tmp/conflicts.txt)
+            total=$(wc -l < /tmp/conflicts.txt)
+            if [ "$total" -gt 100 ]; then
+              echo
+              echo "…and $((total - 100)) more conflicted path(s); run \`./scripts/sync-upstream.sh\` locally for the full list."
+            fi
             echo
             echo "### Resolve locally"
             echo '```bash'
