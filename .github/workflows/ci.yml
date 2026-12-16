@@ -5182,7 +5182,10 @@ jobs:
     # the shards run on `kirocrew-linux-4-core`, where the slowest of five
     # observed fork shards took 18.3 minutes, leaving under 7 of the 25. The
     # fleet keeps 25, so this costs the fast path nothing.
-    timeout-minutes: ${{ startsWith(needs.changes.outputs.linux_runner_large, 'codebuild-') && 25 || 35 }}
+    # Fork: 45 on a hosted runner, not upstream's 35. A sync PR runs the whole
+    # unit suite per shard (about 32 minutes on this fork's hosted runner) after
+    # the i18n base resolver deepens the shallow checkout to find the sync point.
+    timeout-minutes: ${{ startsWith(needs.changes.outputs.linux_runner_large, 'codebuild-') && 25 || 45 }}
     strategy:
       max-parallel: 4
       # Don't cancel sibling shards when one fails -- we want the full failure

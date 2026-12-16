@@ -1712,7 +1712,7 @@ divergences:
     why: "agent.provider is fixed to acp, so upstream's read can never name Claude Code; the live backend does, and a chat opened on claude keeps claude's commands after the configured default switches. Upstream 0.17's test_turn_loop_config_memo.py pins its memoized read in three slash-gate tests; the fork replaces them with one test that the gate never asks the loader. The queue-drain half of that file is upstream's and unchanged."
     pinned_by: "test/test_turn_loop_config_memo.py::test_the_slash_gate_never_asks_the_config_loader, ::test_a_warm_turn_rebuilds_no_config_from_the_slash_gate"
   - id: backend-lint-timeout-fits-a-sync
-    what: "ci.yml's backend-lint job (Backend Lint & Type Check) has a 45-minute timeout instead of upstream's 25."
+    what: "ci.yml's backend-lint job (Backend Lint & Type Check) has a 45-minute timeout instead of upstream's 25, and frontend-test (Frontend Tests) 45 instead of 35 on a hosted runner."
     why: "An upstream sync regenerates .github/black-baseline.txt, so the black gate checks the whole tree; on the fork's hosted runner that step alone took 18 minutes at the 0.17 sync, the job hit 25 mid-mypy twice, and every backend test shard skipped behind it. Ordinary pull requests finish well inside either cap."
     pinned_by: .github/workflows/ci.yml
   - id: pr-hygiene-subject-check-follows-upstream-on-sync
