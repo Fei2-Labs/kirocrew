@@ -2367,7 +2367,9 @@ jobs:
     # All eight shards share the actor-gated large label; absent output is hosted.
     runs-on: ${{ startsWith(needs.changes.outputs.windows_runner, 'codebuild-') && format('codebuild-kirocrew-gha-windows-{0}-{1} instance-size:large', github.run_id, github.run_attempt) || needs.changes.outputs.windows_runner || 'windows-latest' }}
     # Retain the existing Windows budget and coverage-free run.
-    timeout-minutes: 60
+    # Fork: 80 on a hosted runner, not 60. A sync-scale shard on this fork's
+    # hosted Windows runner took 48 to 65 minutes, so 60 cancelled it at 94%.
+    timeout-minutes: ${{ startsWith(needs.changes.outputs.windows_runner, 'codebuild-') && 60 || 80 }}
     strategy:
       # 4 protects the pool this run is NOT on CodeBuild for; the CodeBuild label has
       # its own account quota. startsWith(..., 'codebuild-') is true only on
