@@ -134,9 +134,16 @@ jobs:
     # minutes inside the cap, which is the invariant, for about the same total
     # lane wall time. Eight is also the last count that stays two waves; past
     # it the next lever is the slow tests themselves, not a ninth shard.
-    # The cap is 60: on a slow or capacity-limited macOS arm64 runner a shard
+    # The cap is 90: on a slow or capacity-limited macOS arm64 runner a shard
     # with no failing test can stall for minutes and still be running at 40.
-    timeout-minutes: 60
+    # MEASURED on the nightlies of 2026-12-08..16 (kirocrew#146): at the old cap of
+    # 60, shards 1 and 2 were cancelled at 96% progress on slow-runner nights
+    # while the other shards of the same run passed, so the 60 minute cap
+    # cancelled healthy shards and the nightly publish chain went red on most
+    # nights. 90 is 1.5x the old cap.
+    # shortcut: a longer cap, not a ninth shard (still two waves); revisit when a
+    # healthy shard nears 75 minutes.
+    timeout-minutes: 90
     strategy:
       max-parallel: 4
       # Full failure picture across shards, same as backend-test.
