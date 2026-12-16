@@ -18,6 +18,8 @@ from typing import Any
 import pytest
 import yaml
 
+from kiro_crew.testing.wait import FALLBACK_TIMEOUT_SECS
+
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / ".github" / "workflows" / "pr-hygiene.yml"
 
@@ -101,6 +103,7 @@ def test_the_commit_count_step_counts_two_as_green_and_sync_as_exempt(tmp_path: 
             cwd=repo,
             check=True,
             capture_output=True,
+            timeout=FALLBACK_TIMEOUT_SECS,
             text=True,
             encoding="utf-8",
         ).stdout.strip()

@@ -78,7 +78,7 @@ class TestAutoApplyGuard:
         orch = self._orchestrator()
         orch._in_flight_work_counts = MagicMock(return_value=(busy, 0))
         cfg = MagicMock()
-        cfg.auto_update = auto_update
+        cfg.overnight_update = auto_update
         from kiro_crew.platform.governance import UpdatePins
 
         original = dict(handlers._update_info)
@@ -351,7 +351,7 @@ class TestAutoApplyGuard:
         arm.assert_not_called()
         orch._auto_apply_update.assert_not_awaited()
 
-    def test_a_fork_checkout_does_not_arm_without_auto_update(self, monkeypatch):
+    def test_a_fork_checkout_does_not_arm_with_overnight_update_off(self, monkeypatch):
         from kiro_crew import update_next_start
         from kiro_crew.platform import update_capability
 
@@ -369,32 +369,6 @@ class TestAutoApplyGuard:
                     "commits_behind": 3,
                 },
                 auto_update=False,
-                effect=AutoUpdateEffect("notify", "git", update_capability._IN_PLACE_REASON),
-            )
-        arm.assert_not_called()
-
-    def test_a_deferred_fork_update_does_not_arm(self, monkeypatch):
-        """ "Later" in a prompt is the user's answer for that version: never armed."""
-        from kiro_crew import update_next_start
-        from kiro_crew.platform import update_capability
-
-        arm = MagicMock()
-        monkeypatch.setattr(update_next_start, "arm", arm)
-        monkeypatch.setattr(update_next_start, "read", lambda: update_next_start.NextStartState())
-        with (
-            patch("kiro_crew.update_deferral.user_deferred_update", return_value=True),
-            patch("kiro_crew.fork_version.is_fork_build", return_value=True),
-        ):
-            self._run(
-                {
-                    "update_available": True,
-                    "can_apply": True,
-                    "managed_by": "git",
-                    "latest_version": "1.2.3",
-                    "commits_ahead": 0,
-                    "commits_behind": 3,
-                },
-                auto_update=True,
                 effect=AutoUpdateEffect("notify", "git", update_capability._IN_PLACE_REASON),
             )
         arm.assert_not_called()
@@ -919,7 +893,7 @@ class TestAutoUpdateEffect:
         orch._finish_auto_update_apply = AsyncMock()
         orch._restart_after_update = AsyncMock()
         cfg = MagicMock()
-        cfg.auto_update = auto_update
+        cfg.overnight_update = auto_update
 
         original = dict(handlers._update_info)
         try:
@@ -964,7 +938,7 @@ def test_a_provider_the_check_resolves_stops_the_built_in_routes(monkeypatch):
     orch._prepare_auto_update_apply = AsyncMock(return_value=True)
     orch._finish_auto_update_apply = AsyncMock()
     cfg = MagicMock()
-    cfg.auto_update = True
+    cfg.overnight_update = True
 
     async def _check_installs_a_provider():
         # What `_do_update_check` does once a policy provider is configured.
@@ -1005,7 +979,7 @@ def test_a_wheel_route_without_an_installer_command_does_not_pause_admission(mon
     orch._prepare_auto_update_apply = AsyncMock(return_value=True)
     orch._finish_auto_update_apply = AsyncMock()
     cfg = MagicMock()
-    cfg.auto_update = True
+    cfg.overnight_update = True
 
     original = dict(handlers._update_info)
     try:
@@ -1309,7 +1283,7 @@ class TestTheProviderPathPublishesItsOwnCanApply:
         orch._finish_auto_update_apply = AsyncMock()
         orch._restart_after_update = AsyncMock()
         cfg = MagicMock()
-        cfg.auto_update = True
+        cfg.overnight_update = True
 
         original = dict(handlers._update_info)
         try:

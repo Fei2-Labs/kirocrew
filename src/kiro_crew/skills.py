@@ -37,6 +37,7 @@ from kiro_crew import pinned_fs  # noqa: F401
 from kiro_crew import skill_trust  # noqa: F401
 from kiro_crew import skill_live_loaders as _live_loaders
 from kiro_crew import skills_body_reads as _body_reads
+from kiro_crew import skills_builtin_restore as _restore
 from kiro_crew import skills_builtin_sync as _builtin_sync
 from kiro_crew import skills_candidate_tree as _candidate_tree
 from kiro_crew import skills_discovery as _discovery
@@ -150,7 +151,6 @@ from kiro_crew.skills_auto_model import (  # noqa: F401
 from kiro_crew.skills_body_reads import (  # noqa: F401
     _CONTENT_READ_TOOLS,
     _SHELL_READ_VERBS,
-    _SHELL_SEGMENT_RE,
     _SHELL_SKILL_PATH_RE,
     _TOOL_READ_PATH_KEYS,
     PINNED_SKILL_BODIES_CAP,
@@ -263,6 +263,7 @@ from kiro_crew.skills_selection import (  # noqa: F401
     _SHORT_DESC_CHARS,
     _packaged_skill_names,
 )
+from kiro_crew.skills_uninstalled import UninstallNotRecorded, mark_uninstalled
 from kiro_crew.trigger_match import MIN_TRIGGER_OVERLAP, trigger_score, words_of  # noqa: F401
 
 logger = logging.getLogger(__name__)
@@ -464,6 +465,9 @@ class SkillsLoader:
         #: ``(path, fingerprint) -> resolves into a shipped root``; see
         #: ``skills_selection._is_user_authored``.
         self._shipped_root_memo: dict[tuple[str, str], bool] = {}
+        #: ``(path, fingerprint) -> os.path.realpath(path)`` for the Context Budget
+        #: screen's apps test; see ``dashboard.handlers.skill_budget._origin``.
+        self._budget_realpath_memo: dict[tuple[str, str], str] = {}
         # (canonical key, allowed) pairs already audited, so the enforcement
         # record is written on first use rather than once per message.
         self._audited_projects: set[tuple[str, bool]] = set()
@@ -911,8 +915,20 @@ class SkillsLoader:
         self._invalidate_iter_cache()  # so the removal is reflected in list_skills() now
         if not gone:
             raise OSError(f"Cannot remove skill {name!r}: {(stuck or [str(skill_dir)])[0]} stays")
+        if name in _packaged_skill_names():
+            # Recorded only after the removal succeeded, so a failed delete never
+            # leaves a record that would hide a still-installed skill's future
+            # updates. Without it the next start reinstalls the skill, so a failed
+            # record write is raised, never reported as a finished delete.
+            try:
+                mark_uninstalled(self._dir, name)
+            except OSError as exc:
+                raise UninstallNotRecorded(name, exc) from exc
         logger.info("Deleted skill: %s", name)
         return True
+
+    uninstalled_builtins = _restore.uninstalled_builtins
+    restore_builtin = _restore.restore_builtin
 
     # ── Auto skill creation ──
 
@@ -1537,6 +1553,7 @@ _OWNERS: tuple[str, ...] = (
     "kiro_crew.skills_builtin_sync",
     "kiro_crew.skills_body_reads",
     "kiro_crew.skills_selection",
+    "kiro_crew.skills_builtin_restore",
     "kiro_crew.skills_candidate_tree",
     "kiro_crew.skills_review",
 )

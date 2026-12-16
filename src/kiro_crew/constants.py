@@ -814,14 +814,14 @@ class _MarkerMatcher:
             head_count,
             markers_before,
             option_labels,
+            unfenced,
         )
 
-        source = text
-        text = as_newlines(source)
+        source, text = text, as_newlines(text)
         if head_count(text) > HEAD_CAP:
             return
         if self._pattern is _RAW_OPTIONS_RE_LINE:
-            candidates = _line_marker_candidates(self._pattern, text)
+            candidates = unfenced(_line_marker_candidates(self._pattern, text), source, _FenceWalk)
         else:
             candidates = self._pattern.finditer(text)
         for match in candidates:
@@ -1081,8 +1081,9 @@ def relocate_glued_tail_marker(text: str) -> str:
 #   * ``<!-- keep-visible -->``       — collapse-all exemption
 #   * ``<!-- deliver:<route> -->``    — heartbeat routing
 #   * ``<!-- plan_task_id:<id> -->``  — task-planner Apply-to-Tasks anchor
-#   * ``<!-- option-action:close=<label> -->`` — dashboard close-session chip,
-#     matched by string checks (``_is_string_tag_line``), not by these regexes
+#   * ``<!-- option-action:note=<label> -->`` — dashboard note chip (old replies
+#     also end in an ``option-action:close=`` tag, which offers nothing), matched
+#     by string checks (``_is_string_tag_line``), not by these regexes
 #
 # ONE GRAMMAR, TAIL-ANCHORED + FENCE-GUARDED, case-insensitive, both
 # recognizers (this regex and ``website/src/app-sdk/protocol/

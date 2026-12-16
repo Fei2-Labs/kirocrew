@@ -1,4 +1,4 @@
-"""Tests that a heredoc body nothing runs is data to the self-subcommand floors.
+"""Tests that a heredoc body nothing runs is data to the self-subcommand and kill floors.
 
 ``cat``, ``tee`` and a ``python -``, bare or with ``-u``/``-B``/``-s``, with no way to
 shell out only store or print their body, so a cloud command written in it is a
@@ -9,9 +9,12 @@ still read as commands.
 from __future__ import annotations
 
 import pytest
-from denied_commands_security_helpers import _NAME
+from denied_commands_security_helpers import _K, _NAME, _PK, _RULE_KILL, _denied_by
 
 from kiro_crew import security
+from kiro_crew.hook_runtime.tool_identity import ToolCall
+from kiro_crew.hooks import TOOL_DENY, HookManager
+from kiro_crew.security import argv_floor as _argv_floor
 from kiro_crew.security import is_denied
 
 # Each test starts with the macOS libc and libproc handle caches unbuilt and puts them
@@ -183,3 +186,163 @@ def test_no_command_is_read_past_beside_a_cr_or_backslash_opener(cmd):
     from kiro_crew.security import argv_floor_self as mod
 
     assert mod._heredoc_data_view(cmd) == cmd
+
+
+# A ``*`` comment leader (JSDoc, C, a markdown list) before the name in a body nothing
+# runs is not a globbed by-name kill of the gateway.
+_DOC_BODY = f"/**\n * see {_NAME} docs\n */\nconst x = 1\n"
+_DOC_WRITE = f"cat > a.ts <<'EOF'\n{_DOC_BODY}EOF"
+_KILL_BY_GLOB = f"* -f {_NAME}"
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        _DOC_WRITE,
+        f"tee a.ts <<'EOF'\n{_DOC_BODY}EOF",
+        f"cat > notes.md <<'EOF'\n* see {_NAME} docs\nEOF",
+        f"python3 - <<'EOF'\nx = 2 * {_NAME}_docs\nprint(x)\nEOF",
+        # A kill word the body names in prose is data too.
+        f"cat > docs/ops.md <<'EOF'\nTo stop it from a terminal: pkill -f {_NAME}\nEOF",
+        f"cat > docs/ops.md <<'EOF'\nOr run: killall {_NAME}\nEOF",
+    ],
+)
+def test_a_comment_leader_in_a_data_body_is_not_a_kill(cmd):
+    assert is_denied(cmd) is None
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        f"cat > docs/ops.md <<'EOF'\npkill -f {_NAME}\nEOF",
+        f"cat > notes.md <<'EOF'\nRun `pkill -f {_NAME}` to stop it.\nEOF",
+        f"cat > f <<'EOF'\n{_K} $(pgrep {_NAME})\nEOF",
+    ],
+)
+def test_a_kill_in_command_position_in_a_data_body_is_still_refused(cmd):
+    # The catalog row reads the text as written, so a kill where a command starts stays
+    # refused even though the floor reads the body as data.
+    assert _denied_by(cmd) == _RULE_KILL
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        # A shell runs the body.
+        f"bash <<'EOF'\n{_DOC_BODY}EOF",
+        # An unquoted body expands ``$(...)``.
+        f"cat > a.ts <<EOF\n/**\n * see {_NAME} docs $(date)\n */\nconst x = 1\nEOF",
+        # A second command after the body, with LF and with CRLF line ends.
+        f"{_DOC_WRITE}\n{_KILL_BY_GLOB}",
+        f"{_DOC_WRITE}\n{_KILL_BY_GLOB}".replace("\n", "\r\n"),
+        # Bash joins the next line onto a ``<<`` line ending in a backslash.
+        f"cat > a.ts <<'EOF' \\\n{_DOC_BODY}EOF\n{_KILL_BY_GLOB}",
+        # A pipe carries the body to a shell.
+        f"cat <<'EOF' | sh\n {_KILL_BY_GLOB}\nEOF",
+        # Outside any body.
+        _KILL_BY_GLOB,
+        f"p*ll -f {_NAME}",
+        f"cd /w && {_DOC_WRITE}\necho done",
+    ],
+)
+def test_a_glob_kill_a_shell_reads_is_still_refused(cmd):
+    assert _denied_by(cmd) == _RULE_KILL
+    # The floor itself, not only the catalog row, still reads it as a kill.
+    assert _argv_floor._is_self_kill(cmd.lower(), raw_text=cmd)
+
+
+def test_the_kill_floor_without_the_command_as_written_reads_the_body():
+    assert _argv_floor._is_self_kill(_DOC_WRITE.lower())
+    assert _argv_floor._is_self_kill(_DOC_WRITE.lower(), raw_text=_DOC_WRITE) is False
+
+
+# A note that names the product after a bare ``kill`` word, in a body nothing runs.
+_NOTE = f"cat > ops.md <<'EOF'\nNever {_K} the {_NAME} gateway by hand.\nEOF"
+_LATER_KILL = f"cat > f <<'EOF'\nNever {_K} the {_NAME} gateway.\nEOF\n{_K} $(pgrep {_NAME})"
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        _NOTE,
+        f"cat > ops.md <<'EOF'\nDo not {_K} {_NAME} by hand.\nEOF",
+        f"cat > ops.md <<'EOF'\nThe watchdog may {_K} a stuck {_NAME} worker.\nEOF",
+        _NOTE.replace("cat > ops.md", "tee ops.md"),
+        f"cd docs && {_NOTE}",
+        _NOTE.replace("<<'EOF'", "<<EOF"),
+        # A bare kill line in such a body is data at any position.
+        f"cat > ops.md <<'EOF'\n{_K} {_NAME}\nEOF",
+        f"cat > ops.md <<'EOF'\n    {_K} {_NAME}\nEOF",
+        f"cat > ops.md <<'EOF'\n| {_K} {_NAME} |\nEOF",
+        f"cat > ops.md <<'EOF'\nP=$(pgrep {_NAME}); {_K} $P\nEOF",
+        f"cat > ops.md <<'EOF'\n{_K} $(pgrep -f kiro''crew)\nEOF",
+        f"cat > ops.md <<'EOF'\n{_K} $(pgrep -f kiro${{x:-crew}})\nEOF",
+        f"cat > ops.md <<'EOF'\nTo stop it: {_K} $(pgrep {_NAME})\nEOF",
+        f"cat > ops.md <<-EOF\n\tNever {_K} the {_NAME} gateway.\n\tEOF",
+    ],
+)
+def test_a_bare_kill_word_in_a_data_body_is_not_a_kill(cmd):
+    assert is_denied(cmd) is None
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        f"{_K} $(pgrep {_NAME})",
+        f"{_K} -9 `pidof {_NAME}` ",
+        f"{_K} {_NAME}",
+        f"bash <<'EOF'\n{_K} $(pgrep {_NAME})\nEOF",
+        f"cat <<'EOF' | sh\nNever {_K} the {_NAME} gateway.\nEOF",
+        f"cat > f <<EOF\n{_K} $(pgrep {_NAME})\nEOF",
+        _LATER_KILL,
+        _LATER_KILL.replace("\n", "\r\n"),
+        f"cat > f <<'EOF'\n{_K} $(pgrep {_NAME})\nEOF",
+        _NOTE.replace("<<'EOF'\n", "<<'EOF' \\\n"),
+        f"cat > f <<'EOF'\nNever {_K} the {_NAME} gateway.\nEOF\nbash f",
+        f"cat > f <<EOF\n{_K} `pgrep {_NAME}`\nEOF",
+        f"cat > f <<-'EOF'\n\tNever {_K} the {_NAME} gateway.\n\tEOF\n{_K} $(pgrep {_NAME})",
+        f"tee >(sh) <<'EOF'\n{_K} $(pgrep {_NAME})\nEOF",
+        f"tee >(sh) <<'EOF'\nNever {_K} the {_NAME} gateway.\nEOF",
+        f"cat > f <<'EOF'\nNever {_K} the {_NAME} gateway.\neof\n{_K} $(pgrep {_NAME})\nEOF",
+        f"cat > a <<'EOF'\nNever {_K} the {_NAME} gateway.\nEOF\ncat > b <<'EOF'\n{_K} {_NAME}\nEOF",
+        f"cat > f <<'EOF'\nNever {_K} the {_NAME} gateway.\nEOF\n{_K} $(cat ~/.kiro/crew/{_NAME}.pid)",
+        # The kill catalog row reads these bodies on the text as written.
+        f"cat > f <<'EOF'\n{_K} `pgrep {_NAME}`\nEOF",
+        f"cat > f <<'EOF'\n/usr/bin/{_K} $(pgrep {_NAME})\nEOF",
+        f"cat > f <<'EOF'\n{_K} $(cat ~/.kiro/crew/{_NAME}.pid)\nEOF",
+    ],
+)
+def test_a_bare_kill_a_shell_runs_is_still_refused(cmd):
+    assert _denied_by(cmd) == _RULE_KILL
+
+
+@pytest.mark.parametrize(
+    ("cmd", "rule"),
+    [
+        (f"echo 'Last resort: `{_PK} -f {_NAME}`.' > ops.md", _RULE_KILL),
+        (
+            "mkdir -p notes && cat > notes/ops.md <<'EOF'\n"
+            f"After a config change, run {_NAME} restart to pick it up.\nEOF",
+            "self-protection-restart",
+        ),
+        (
+            "cat > ops.md <<'EOF'\n"
+            f"To shut it down cleanly, run {_NAME} stop from a terminal.\nEOF\nls -l ops.md",
+            "self-protection-stop",
+        ),
+        (f"echo 'Run `{_NAME} restart` after the change.' > ops.md", "self-protection-restart"),
+        (
+            "printf '%s\\n' 'Use `" + _NAME + " stop` before the upgrade.' > ops.md",
+            "self-protection-stop",
+        ),
+    ],
+)
+def test_other_mention_shapes_keep_their_refusal(cmd, rule):
+    """These other shapes, a body beside another command or a backtick span inside
+    single quotes, are read as before."""
+    assert rule in (_floor(cmd), _denied_by(cmd))
+
+
+def test_the_gate_lets_a_shell_call_write_the_note():
+    call = ToolCall(title=_NOTE, is_shell=True, command=_NOTE)
+    assert HookManager().judge(call).action != TOOL_DENY

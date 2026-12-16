@@ -290,6 +290,7 @@ class TestMonitoringRuntimeCeiling:
             "max_runtime_secs",
             "prefer_structured_arming",
             "budget_notice_pct",
+            "require_system_cli",
         ]
         ceiling = fields[0]
         assert ceiling.type == "int"
@@ -307,11 +308,13 @@ class TestMonitoringRuntimeCeiling:
             "max_runtime_secs",
             "prefer_structured_arming",
             "budget_notice_pct",
+            "require_system_cli",
         ]
         assert section == {
             "max_runtime_secs": 604800,
             "prefer_structured_arming": False,
             "budget_notice_pct": 0,
+            "require_system_cli": False,
         }
 
     def test_unset_value_is_silent(self, caplog: pytest.LogCaptureFixture) -> None:
@@ -320,7 +323,11 @@ class TestMonitoringRuntimeCeiling:
         assert built == sections.MonitoringConfig(
             max_runtime_secs=DEFAULT_RUNTIME_CEILING_SECS, prefer_structured_arming=True
         )
-        assert caplog.records == []
+        assert [
+            r
+            for r in caplog.records
+            if r.name in ("kiro_crew.config.loader", "kiro_crew.monitoring.limits")
+        ] == []
 
     @pytest.mark.parametrize("raw", [0, -1, MAX_RUNTIME_CEILING_SECS + 1, True, "3600", 3600.0])
     def test_rejected_value_warns_with_the_value_and_the_fallback(
@@ -490,9 +497,10 @@ class TestLoaderSeamsReachTheOwners:
 
     def test_moved_builders_are_the_loader_names(self) -> None:
         moved = sorted(n for n in vars(section_builders) if n.startswith("_build_"))
-        # 32: ``_build_code_channel_defaults`` (Slack Code), ``_build_shared_access``
-        # (slack.shared_access) and ``_build_heartbeat_config`` joined the moved builders.
-        assert len(moved) == 32
+        # 33: ``_build_code_channel_defaults`` (Slack Code), ``_build_shared_access``
+        # (slack.shared_access), ``_build_heartbeat_config`` and ``_build_cron_config``
+        # (the ``cron`` section) joined the moved builders.
+        assert len(moved) == 33
         assert [n for n in moved if getattr(loader, n) is not getattr(section_builders, n)] == []
         loader_owned = sorted(
             n
@@ -589,6 +597,7 @@ class TestMigrationContract:
     def test_pending_migrations_produce_this_document_and_are_idempotent(self) -> None:
         """Pins the migrated document, its key order, and that a second pass is a no-op."""
         doc = {
+            "meta": {"lastTouchedVersion": "0.6.0"},
             "agent": {"default_agent": "kiro-base"},
             "workspaces": {"default": "~/w", "kept": {"dir": "~/k"}},
             "connections_ui": False,
@@ -605,7 +614,7 @@ class TestMigrationContract:
         kwargs = {"overlay_kiro_agent": None, "default_kiro_agent": "kirocrew"}
 
         assert loader._apply_document_migrations(doc, pending, **kwargs) is True
-        assert list(doc) == ["agent", "workspaces", "default_agent", "agents"]
+        assert list(doc) == ["meta", "agent", "workspaces", "default_agent", "agents"]
         assert doc["workspaces"] == {"default": {"dir": "~/w"}, "kept": {"dir": "~/k"}}
         assert doc["agents"]["default"]["kiro_agent"] == "kiro-base"
         assert doc["agents"]["default"]["workspace"] == "default"

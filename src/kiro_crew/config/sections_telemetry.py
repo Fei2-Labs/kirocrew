@@ -5,15 +5,11 @@ An owner of the :mod:`kiro_crew.config.sections` facade; it never imports the fa
 
 from __future__ import annotations
 
-import logging
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlsplit as _urlsplit
 
 from kiro_crew.config.fields import _meta
-
-logger = logging.getLogger("kiro_crew.config.loader")
-
 
 # Default endpoint for the anonymous usage beacon (see kiro_crew/beacon.py).
 # Lives here with the other config defaults so beacon.py adds no import edge
@@ -93,6 +89,17 @@ class TelemetryConfig:
             "size cap.",
         ),
     )
+    personal_app_ids: bool = field(
+        default=True,
+        metadata=_meta(
+            "Personal App Ids",
+            "Label each personal app (one with no store id) in app metrics with a "
+            "random id made on this machine, personal.<16 hex>, instead of private. "
+            "Only a destination your build lists for it receives the id, at most 50 "
+            "a day; every other destination still gets private. The id never holds "
+            "the app's name, path or URL. Off: every personal app is private.",
+        ),
+    )
     otlp_endpoint: str = field(
         default="",
         metadata=_meta(
@@ -123,7 +130,8 @@ class TelemetryConfig:
             "OTLP Endpoint above, not to these entries. temporality "
             "is '' (core default), 'cumulative' or 'delta'; allow is a list of "
             "metric names or the preset 'PRODUCT_METRICS', and without it the "
-            "collector gets every metric; point_attributes adds fixed labels "
+            "collector gets every metric except a held one (no destination gets "
+            "those); point_attributes adds fixed labels "
             "from a reviewed key set (ClientType); resource_allow keeps only the "
             "named resource keys. Set enabled to false to turn an entry off. "
             "Every entry obeys the 'enabled' switch above and the "
@@ -253,6 +261,17 @@ class TelemetryConfig:
             "taken when the credit pill refreshes.",
         ),
     )
+    day_spike_factor: float = field(
+        default=0.0,
+        metadata=_meta(
+            "Daily Credit Spike Factor",
+            "Send one notification a day when the credits you have used today are at "
+            "least this many times your average over the recent days you used any "
+            "(for example 3). 0 = off. Needs three such days and at least 5 credits "
+            "today. Needs the dashboard open, since the check runs when the credit "
+            "pill refreshes, and a refresh whose reading is another sign-in's is skipped.",
+        ),
+    )
     beacon_endpoint: str = field(
         default=_DEFAULT_BEACON_ENDPOINT,
         metadata=_meta(
@@ -265,14 +284,22 @@ class TelemetryConfig:
     )
 
     def __post_init__(self) -> None:
+        # Once per disk read of the config files, since ``load()`` builds this on every
+        # call. Imported here, so this owner's module-scope imports stay downward.
+        from kiro_crew.config.sections_agent_fields import _warn_agent_field_once
+
         if self.export_interval_seconds < 1:
-            logger.warning("export_interval_seconds %d < 1, using 1", self.export_interval_seconds)
+            _warn_agent_field_once(
+                "export_interval_seconds %d < 1, using 1", self.export_interval_seconds
+            )
             object.__setattr__(self, "export_interval_seconds", 1)
         if self.retention_days < 0:
-            logger.warning("retention_days %d < 0, using 0 (no age pruning)", self.retention_days)
+            _warn_agent_field_once(
+                "retention_days %d < 0, using 0 (no age pruning)", self.retention_days
+            )
             object.__setattr__(self, "retention_days", 0)
         if self.max_total_mb < 0:
-            logger.warning("max_total_mb %d < 0, using 0 (no size cap)", self.max_total_mb)
+            _warn_agent_field_once("max_total_mb %d < 0, using 0 (no size cap)", self.max_total_mb)
             object.__setattr__(self, "max_total_mb", 0)
         # Fail CLOSED on an unusable beacon endpoint: clear it rather than send
         # the heartbeat in plaintext or defer a parse failure to the send path.
@@ -293,7 +320,9 @@ class TelemetryConfig:
             except ValueError:
                 usable = False
             if not usable:
-                logger.warning("beacon_endpoint is not a usable https:// URL; beacon disabled")
+                _warn_agent_field_once(
+                    "beacon_endpoint is not a usable https:// URL; beacon disabled"
+                )
                 endpoint = ""
         if endpoint != self.beacon_endpoint:
             object.__setattr__(self, "beacon_endpoint", endpoint)

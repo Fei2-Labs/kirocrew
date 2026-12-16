@@ -2,11 +2,13 @@ import { APP_STATE_EVENT } from '../app-sdk/appState'
 import { isRelayCrewWindow } from '../utils/offlineReason'
 import { useEffect, useRef, useCallback } from 'react'
 import { isLookPreviewFrame } from '../utils/lookPreview'
-import { useQueryClient } from '@tanstack/react-query'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useAppDispatch } from '../store'
 import { sseTodoUpdate, sseMcpReportUpdate, sseSlotTitle, triggerRefresh, triggerRefreshExceptCatalog, triggerLiveRefresh, triggerCronRefresh, fetchSlots, remoteSlotRead } from '../store/dashboardSlice'
 import { addNotification, ackNotificationByTs, unackNotificationByTs, applyNotificationDismiss, clearAllNotifications } from '../store/notificationsSlice'
 import { dispatchMcNotification, dispatchLiveNotification } from './notificationEvent'
+import { NOTIFICATION_DND_KEY, notificationDndQueryOptions, parseNotificationDnd } from './useNotificationDnd'
+import { quietsWorkerNote } from './quietWorkerChats'
 import {
   fetchHistory, sseChatMessage, sseChatMessageUpdate, sseChatMessagePatchByTs, refreshSlot, retireSwappedRows, warmSlotCache, sseContextUsage, clearMessages, clearSlotCache, resolveElicitationRow, sseSubagentPending, setSubagentApprovalTarget, sseSubagentSpawn, sseSubagentQueued, sseSubagentTool, sseSubagentStalled, sseSubagentRetrying, sseSubagentDone, sseSubagentSnapshot, subagentReplayDone, subagentReplayTruncated, sseSubagentBatchUpdate, sseSubagentBatchChunks, sseToolResult, sseActivityEvent, sseSideResult, sseWorkflowEvent, removeQueuedMessage, appendQueuedMessage, cancelQueuedMessage, editQueuedMessage, reorderQueuedMessages, sseMcpAppRender, sseSideQueue, sideClose, sideClosedElsewhere, queueEntryAttachments, isTerminalWorkflowStatus,
   forgetSideSteerSubmittedText, noteSideQueueDroppedByClose, readSideSteerSubmittedText,
@@ -18,8 +20,10 @@ import { readSideChatDraft, writeSideChatDraft } from '../chat-core/composer/sid
 import { mergeIntoDraft } from '../utils/chatDrafts'
 import { applyGuideUpdate } from '../api/guide'
 import { patchPromptAbove } from '../api/promptAbove'
+import { promptHistoryQueryKey } from '../components/useSentPromptHistory'
 import { handleGuideObserveFrame } from '../guide/liveObservation'
 import { applyCardUpdate } from '../api/cards'
+import { coordinatorDenyOverrideMeta } from '../api/client/approvals'
 import type { Notification, TodoList, McpSessionReport } from '../types'
 import { i18nT } from '../i18n/t'
 import { CONFIG_PENDING_QUERY_KEY } from '../pages/settings/configPendingQuery'
@@ -80,6 +84,7 @@ import { attachFocusRelay, focusedSlotForCurrentSurface, recordShown } from './w
 import { emitAppReload, emitChannelEvent, emitComputerUseFrame, emitCronHistory, emitResumeAllDone } from './websocket/browserEvents'
 import { createReconnectSnapshotWait, runFirstConnect, runReconnectCatchUp, type ReconnectSnapshotWait } from './websocket/reconnectCatchUp'
 import { browserLiveStore } from './useBrowserLive'
+import { computerUseLiveStore } from './useComputerUseLive'
 import { applySharedCrewFrame, onSharedCrewSocketOpen, setSharedCrewSender } from './sharedCrew/sharedCrewSocket'
 import { batchedUnlessOpen } from '../lib/streamBatch'
 import { ackRead } from '../lib/readOutbox'
@@ -96,7 +101,7 @@ import { noteCrewSteerReceipt } from '../lib/crewSteerNotice'
    `chat_segment` and `chat_done` arms), and the silence watchdog, whose
    constants and thaw grace test/test_ws_status_cadence_contract.py reads
    from this file. Every export below keeps its original import path. */
-export { __resetRedactionHealForTests, __resetTurnEndCronRefreshForTests, healRedactionSwitchAfterReconnect, TURN_END_CRON_REFRESH_MS } from './websocket/serverState'
+export { __resetRedactionHealForTests, __resetTurnEndCronRefreshForTests, healRedactionSwitchAfterReconnect, invalidateRefreshQueries, TURN_END_CRON_REFRESH_MS } from './websocket/serverState'
 // The crewmate dashboard's cache prefix and its frame handler, reached through
 // this facade like every other owner binding. Both are named so a caller can
 // invalidate the same key the handler invalidates: a second spelling of that
@@ -146,6 +151,9 @@ const getDashboardState = () => store.getState().dashboard
 export function useWebSocket() {
   const dispatch = useAppDispatch()
   const queryClient = useQueryClient()
+  // Completion reads the cache even in panes without the header or Settings.
+  // Keep it observed for loading/refetching, without re-rendering the socket.
+  useQuery({ ...notificationDndQueryOptions, notifyOnChangeProps: [] })
   const socket = useSocketConnection()
   const { reconnectingRef } = socket
   // The silence watchdog: one instance for the hook's whole lifetime, re-seeded
@@ -208,7 +216,7 @@ export function useWebSocket() {
             slot, role: 'permission',
             content: `[${a.source || 'agent'}] ${a.tool || 'Unknown'}`,
             ts: String(a.ts || Date.now() / 1000),
-            meta: { tool_input: a.tool_input || '', approval_id: a.id, source: a.source, registry: 'coordinator', approval_target: target, ...(a.tool_call_id ? { tool_call_id: a.tool_call_id } : {}), ...(a.aws_first_use ? { aws_first_use: '1' } : {}) },
+            meta: { tool_input: a.tool_input || '', approval_id: a.id, source: a.source, registry: 'coordinator', approval_target: target, ...(a.tool_call_id ? { tool_call_id: a.tool_call_id } : {}), ...(a.aws_first_use ? { aws_first_use: '1' } : {}), ...(a.soft_confirm ? { soft_confirm: a.soft_confirm, soft_confirm_why: a.soft_confirm_why || '' } : {}), ...coordinatorDenyOverrideMeta(a) },
           }))
         }
       })
@@ -227,6 +235,9 @@ export function useWebSocket() {
       slotList.resetForConnection()
       // A new socket starts unwatched; the gateway's hello re-sends the set.
       foldWatchRef.current?.reset()
+      // The desktop view's live stream: a later socket asks a watching panel to join
+      // again, so the gateway tells it the stream's state again.
+      computerUseLiveStore.opened()
       // The gateway scopes stream frames per socket, so a new one starts empty.
       chunkWatchRef.current?.onOpen()
       // A fold revision is minted by the gateway process that folded, so numbers
@@ -295,17 +306,19 @@ export function useWebSocket() {
       // user's real sessions, runs or notices. The socket stays open only so
       // the frame never shows a disconnected state.
       if (isLookPreviewFrame()) return
-      // The one binary family: a live-browser screencast frame (owner sockets
-      // only). It never touches the JSON router, the store or React: the
-      // live-browser store acks it, keeps it for Replay and paints it.
+      // The binary family: a live frame (owner sockets only), for the desktop
+      // view or the live-browser card by its header type. It never touches the
+      // JSON router, the store or React: each live store paints and acks it.
       if (e.data instanceof ArrayBuffer) {
-        browserLiveStore.applyBinary(e.data)
+        if (!computerUseLiveStore.applyBinary(e.data)) browserLiveStore.applyBinary(e.data)
         return
       }
       if (typeof Blob !== 'undefined' && e.data instanceof Blob) {
         // A socket that ignored `binaryType` (a test double, an old shim):
         // still a frame, read asynchronously.
-        e.data.arrayBuffer().then((buf) => browserLiveStore.applyBinary(buf), () => {})
+        e.data.arrayBuffer().then((buf) => {
+          if (!computerUseLiveStore.applyBinary(buf)) browserLiveStore.applyBinary(buf)
+        }, () => {})
         return
       }
       try {
@@ -328,6 +341,7 @@ export function useWebSocket() {
           case 'shared_crew.typing_lease':
           case 'shared_crew.memory_change':
           case 'shared_crew.people':
+          case 'shared_crew.kept_draft_refused':
             applySharedCrewFrame(queryClient, data)
             break
           case 'slots_diff':
@@ -428,6 +442,11 @@ export function useWebSocket() {
             if (slotKey) invalidateChatPins(queryClient, slotKey)
             break
           }
+          case 'memory_activity':
+            // Owner-only frame: memory ids a recall or a session start just read,
+            // no text. An open memory graph lights them (MemoryGraphTab).
+            window.dispatchEvent(new CustomEvent('mc:memory-activity', { detail: data }))
+            break
           case 'crew_steer_unrecorded': {
             // Owner-only frame: a steer into a Crew Mode worker was delivered but
             // its background ledger record failed. Same note a receipt's
@@ -455,8 +474,10 @@ export function useWebSocket() {
             // RFC Phase 3: muted-channel (silenced) and passive notes are
             // feed-only — no sound. So is a quiet replacement: a keyed note
             // moving along its lifecycle at no higher priority. A no_sound note
-            // keeps every other surface and only plays no sound.
-            if (!n.silenced && n.priority !== 'passive' && !n.quiet && !n.no_sound) {
+            // keeps every other surface and only plays no sound. With "Silence chats opened by Bots and scheduled jobs"
+            // on, a note a worker chat published plays none either.
+            if (!n.silenced && n.priority !== 'passive' && !n.quiet && !n.no_sound
+              && !quietsWorkerNote(store.getState().dashboard.slots, n)) {
               dispatchMcNotification(n.kind)
             }
             // The in-app banner hears LIVE arrivals only. A reconnect catch-up
@@ -512,6 +533,11 @@ export function useWebSocket() {
             // bell badge (derived from items) converges to 0. Idempotent.
             dispatch(clearAllNotifications())
             break
+          case 'notification_dnd':
+            // Do Not Disturb started or ended from another view: {until, manual} as the GET returns it.
+            void queryClient.cancelQueries({ queryKey: NOTIFICATION_DND_KEY })
+            queryClient.setQueryData(NOTIFICATION_DND_KEY, parseNotificationDnd(data))
+            break
           case 'approval': {
             // The approvals module refreshes the shared `global-approvals` cache,
             // which the command center reads too.
@@ -534,7 +560,7 @@ export function useWebSocket() {
                 role: 'permission',
                 content: `[${data.source || 'agent'}] ${data.tool || 'Unknown'}`,
                 ts: String(data.ts || Date.now() / 1000),
-                meta: { tool_input: data.tool_input || '', approval_id: data.id, source: data.source, registry: 'coordinator', approval_target: target, ...(data.tool_call_id ? { tool_call_id: data.tool_call_id } : {}), ...(data.aws_first_use ? { aws_first_use: '1' } : {}) },
+                meta: { tool_input: data.tool_input || '', approval_id: data.id, source: data.source, registry: 'coordinator', approval_target: target, ...(data.tool_call_id ? { tool_call_id: data.tool_call_id } : {}), ...(data.aws_first_use ? { aws_first_use: '1' } : {}), ...(data.soft_confirm ? { soft_confirm: data.soft_confirm, soft_confirm_why: data.soft_confirm_why || '' } : {}), ...coordinatorDenyOverrideMeta(data) },
               }))
               // For spawn approvals, create a pending subagent entry instead of a toolLog approval.
               // Require an explicit slot from the event: falling back to activeSlot would
@@ -599,6 +625,13 @@ export function useWebSocket() {
             // next frame and resurrect discarded text into the just-cleared
             // pane. Keyed delete — other slots' in-flight buffers are theirs.
             buffers.dropSlotChunks(clearSlot)
+            // ↑ offers none of the cleared conversation's prompts. Emptied, not
+            // invalidated: the transcript on disk still holds them. A read in
+            // flight would land them back, so it is cancelled first; the
+            // cancel reverts the query synchronously, before the empty write.
+            const promptsKey = promptHistoryQueryKey(clearSlot)
+            void queryClient.cancelQueries({ queryKey: promptsKey, exact: true })
+            queryClient.setQueryData(promptsKey, { prompts: [] })
             if (clearSlot === store.getState().chat.activeSlot) {
               // An older page still loading would land the cleared rows back.
               abortActiveOlderFetch()
@@ -1221,6 +1254,10 @@ export function useWebSocket() {
           case 'computer_use_frame':
             emitComputerUseFrame(data)
             break
+          case 'computer_use_live':
+            // The desktop view's live stream state (owner sockets only).
+            computerUseLiveStore.applyEvent(data)
+            break
           case 'browser_live':
             // The live-browser card's state (owner sockets only). The store
             // checks every field; the card reads it through useBrowserLive.
@@ -1231,7 +1268,10 @@ export function useWebSocket() {
     }
 
     ws.onclose = (ev) => {
-      if (socket.wsRef.current === ws) reconnectSnapshot.disarm()
+      if (socket.wsRef.current === ws) {
+        reconnectSnapshot.disarm()
+        computerUseLiveStore.reset()
+      }
       socket.handleClose(ws, dispatch, voice.releaseVoiceOnSocketLoss, connect, ev?.code, ev?.reason, ev?.wasClean)
     }
 

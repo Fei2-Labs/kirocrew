@@ -254,10 +254,10 @@ def _git_revision() -> tuple[str, bool]:
     # stuck on for every build on a working checkout, and a marker that never
     # clears carries no signal. An untracked file under `src/kiro_crew/` or
     # `website/src/` can change what runs; one beside them cannot.
-    status = _run(["status", "--porcelain", "--untracked-files=no"])
+    status = _run(["status", "--porcelain", "-z", "--untracked-files=no"])
     dirty = bool(status is not None and status.strip())
     if not dirty:
-        shipped = _run(["status", "--porcelain", "--", *SHIPPED_SOURCE_PATHS])
+        shipped = _run(["status", "--porcelain", "-z", "--", *SHIPPED_SOURCE_PATHS])
         dirty = bool(shipped is not None and shipped.strip())
     return revision[:REVISION_WIDTH], dirty
 

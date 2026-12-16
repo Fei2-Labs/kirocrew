@@ -280,8 +280,9 @@ def _npm_copilot(root, version: str, *, name: str = "@github/copilot") -> str:
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="npm bin links are symlinks on POSIX")
-class TestCopilotReleaseProbe:
-    """Any readable installed Copilot release is available to the probe.
+class TestCopilotWrongVersion:
+    """UX: a Copilot CLI on any release but the verified one refuses every chat at
+    the handshake, so the row must not call it Installed.
 
     Read from the install's own manifest, so each case lays down a real npm layout
     and lets the spawn's resolver find it.
@@ -295,11 +296,14 @@ class TestCopilotReleaseProbe:
         monkeypatch.setattr(client, "_self_served_bin_caches", {})
         return probe.probe_backend(ACP_BACKEND_COPILOT)
 
-    def test_another_release_is_installed(self, monkeypatch, tmp_path):
+    def test_another_release_is_missing_the_verified_one(self, monkeypatch, tmp_path):
+        from kiro_crew.agent_sdk.backends import COPILOT_VERIFIED_VERSION
+
         state = self._probe(monkeypatch, _npm_copilot(tmp_path, "1.0.103"))
-        assert state.installed == probe.INSTALLED
-        assert state.found_version == ""
-        assert state.missing_components == ()
+        assert state.installed == probe.MISSING
+        assert state.found_version == "1.0.103"
+        assert state.missing_components == (f"copilot {COPILOT_VERIFIED_VERSION}",)
+        assert state.install_command == f"npm i -g @github/copilot@{COPILOT_VERIFIED_VERSION}"
 
     def test_the_verified_release_is_installed(self, monkeypatch, tmp_path):
         from kiro_crew.agent_sdk.backends import COPILOT_VERIFIED_VERSION
@@ -329,7 +333,9 @@ class TestCopilotReleaseProbe:
         (tmp_path / "copilot.cmd").write_text("@echo off\n")
         assert copilot_installed_version(str(tmp_path / "copilot.cmd")) == "1.0.102"
 
-    @pytest.mark.parametrize("backend", sorted(ACP_BACKENDS_SELF_SERVED_ACP - {"copilot"}))
+    @pytest.mark.parametrize(
+        "backend", sorted(ACP_BACKENDS_SELF_SERVED_ACP - {"copilot", "opencode"})
+    )
     def test_no_other_harness_reads_a_version(self, backend, monkeypatch):
         from kiro_crew.agent_sdk.drivers import acp as driver
 
@@ -1046,6 +1052,8 @@ class TestEndpointPayloadShape:
                 "installed",
                 "missing_components",
                 "install_command",
+                # Text for an install no one command performs (Antigravity); MISSING-only.
+                "install_instructions",
                 # Non-empty only on a wrong-release MISSING verdict (Copilot's pin).
                 "found_version",
                 "restart_required",
@@ -1100,6 +1108,7 @@ class TestEndpointPayloadShape:
             "installed": "installed",
             "missing_components": [],
             "install_command": "",
+            "install_instructions": "",
             "found_version": "",
             "restart_required": False,
             # Kiro CLI is not an enforced harness, so no host refuses it.

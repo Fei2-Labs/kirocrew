@@ -200,7 +200,10 @@ def test_shard_selection_and_checks_stay_intact(jobs):
         "matrix": {"group": list(range(1, 9))},
     }
     assert job["env"]["SHARD_COUNT"] == 8
-    assert job["timeout-minutes"] == 60
+    # Fork (divergences/backend-lint-timeout-fits-a-sync): hosted Windows shards get 80.
+    assert job["timeout-minutes"] == (
+        "${{ startsWith(needs.changes.outputs.windows_runner, 'codebuild-') && 60 || 80 }}"
+    )
     # The one condition is the fork Windows scope, and it skips only on an
     # explicit 'false' (test_ci_fork_windows_scope_posix.py runs that logic).
     assert job["if"] == (
@@ -217,7 +220,7 @@ def test_shard_selection_and_checks_stay_intact(jobs):
     assert command == (
         "-p scripts.ci_pytest_progress -p scripts.ci_file_shards -p scripts.ci_main_red_skip "
         "-p scripts.ci_shard_retry "
-        '--ci-progress-dir "$RUNNER_TEMP/pytest-progress" '
+        '--ci-progress-dir="$RUNNER_TEMP/pytest-progress" '
         '-q -n "$WORKERS" --timeout=180 --no-cov --max-worker-restart=0 '
         '-m "not ipv6_required and not real_venv and not static_scan" '
         '--file-shards "$SHARD_COUNT" --file-shard ${{ matrix.group }} '

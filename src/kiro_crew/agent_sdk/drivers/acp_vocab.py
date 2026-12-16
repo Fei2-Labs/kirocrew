@@ -5,7 +5,7 @@ tool-call-update, tool-result and turn-complete event kinds, the stop reasons of
 structured-status frame and its wait reasons, the terminal tool-call statuses, the session-start and prompt timeouts, the
 runtime error family a refused session start raises, the
 reasons the handle auto-rejected a sub-agent's permission request, the
-native-child marker, the notice a harness reports for the person, the mark a dashboard
+native-child marker and the statuses its card stays open on, the notice a harness reports for the person, the mark a dashboard
 turn's stream draws background work under and the background cards its harness still
 runs (and loses) are backend
 vocabulary a consumer compares against or raises on, and so is the continuation that hands a timed-out call back to the
@@ -59,6 +59,7 @@ from kiro_crew.acp.session_handle_native_children import (
     AUTO_REJECT_MISSING_SECURITY_CONTEXT,
     AUTO_REJECT_STRANDED_BETWEEN_TURNS,
     NATIVE_CHILD_NOT_RESUMABLE,
+    NATIVE_CHILD_RUNNING_STATUSES,
 )
 from kiro_crew.acp.session_handle_runtime_contract import (
     AcpRequestTimeout,
@@ -90,6 +91,7 @@ from kiro_crew.acp.types import (
     STOP_CLASS_SUCCEEDED,
     STOP_REASON_CANCEL_UNACKED,
     STOP_REASON_CANCELLED,
+    STOP_REASON_MAX_TOKENS,
     STOP_REASON_MAX_TURN_REQUESTS,
     STOP_REASON_REFUSAL,
     STOP_REASON_STALE_RECOVER,
@@ -130,6 +132,7 @@ __all__ = [
     "NATIVE_CHILD_NOT_RESUMABLE",
     "ACP_BACKENDS_AUTO_MODEL",
     "PROVIDER_LABEL_CLAUDE",
+    "NATIVE_CHILD_RUNNING_STATUSES",
     "PROVIDER_LABEL_DEFAULT",
     "PROVIDER_LABEL_KAS",
     "backend_serves_auto_model",
@@ -142,6 +145,7 @@ __all__ = [
     "STOP_CLASS_SUCCEEDED",
     "STOP_REASON_CANCEL_UNACKED",
     "STOP_REASON_CANCELLED",
+    "STOP_REASON_MAX_TOKENS",
     "STOP_REASON_MAX_TURN_REQUESTS",
     "STOP_REASON_REFUSAL",
     "STOP_REASON_STALE_RECOVER",

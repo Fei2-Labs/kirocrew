@@ -75,6 +75,7 @@ __all__ = [
     "forget_cached_resolution",
     "is_auth_failure_output",
     "is_recoverable_auth_failure",
+    "is_tool_interrupted_marker",
     "kas_engine_gap",
     "kas_engine_start_verdict",
     "kas_engine_unsupported_reason",
@@ -91,6 +92,7 @@ __all__ = [
     "resolve_usable_model",
     "run_kiro_native_commands",
     "settings_default_model",
+    "strands_model_is_foreign",
     "drain_skill_view_aliases",
     "prune_skill_view_aliases_at_stop",
     "skill_view_alias_census",
@@ -128,6 +130,13 @@ def finish_suspended_spawn(process: object, pid: int, *, label: str) -> bool:
     except AcpError:
         return False
     return True
+
+
+def is_tool_interrupted_marker(chunk: str) -> bool:
+    """Whether *chunk* is the text a backend ends a turn with after interrupting its tool use."""
+    from kiro_crew.acp.client import _is_tool_interrupted_marker as _impl
+
+    return _impl(chunk)
 
 
 def provider_data_text(error: object) -> str:
@@ -203,7 +212,9 @@ def resolve_usable_model(preferred: str, advertised: object, *, backend: str = "
     return _impl(preferred, advertised, backend=backend)  # type: ignore[arg-type]
 
 
-async def apply_configured_model(handle: object, configured_model: str, *, backend: str) -> None:
+async def apply_configured_model(
+    handle: object, configured_model: str, *, backend: str, raise_on_error: bool = False
+) -> None:
     """Put a session that has just started on its configured model.
 
     Thin delegation to
@@ -216,7 +227,23 @@ async def apply_configured_model(handle: object, configured_model: str, *, backe
     """
     from kiro_crew.acp.session_handle_model_selection import apply_configured_model as _impl
 
-    await _impl(handle, configured_model, backend=backend)  # type: ignore[arg-type]
+    await _impl(handle, configured_model, backend=backend, raise_on_error=raise_on_error)  # type: ignore[arg-type]
+
+
+async def apply_effort_config_option(
+    session: object,
+    level: str,
+    *,
+    backend: str,
+    advertised: list[str] | None,
+    require_exact: bool = False,
+) -> bool | None:
+    """Apply effort through the ACP writer shared by standalone and shared sessions."""
+    from kiro_crew.acp.client_model_selection import apply_effort_config_option as _impl
+
+    return await _impl(
+        session, level, backend=backend, advertised=advertised, require_exact=require_exact
+    )
 
 
 def build_acp_provider(
@@ -427,6 +454,47 @@ def advertised_model_ids(entries: object) -> list[str]:
     from kiro_crew.acp.client import advertised_model_ids as _impl
 
     return _impl(entries)
+
+
+def strands_model_is_foreign(model_id: str) -> bool:
+    """Whether the Strands launch drops *model_id* as another harness's id.
+
+    Thin delegation to :func:`kiro_crew.acp.harness.strands.strands_model_is_foreign`,
+    so the spawn route (``dashboard/messaging_api/spawn.py``) refuses such a pin
+    through the SDK surface instead of importing the ACP layer. Function-local import
+    for the same reason as :func:`resolve_pin_spelling`.
+    """
+    from kiro_crew.acp.harness.strands import strands_model_is_foreign as _impl
+
+    return _impl(model_id)
+
+
+def pick_served_default(current: str, advertised: object) -> str:
+    """The served model a session on *current* must switch to, or ``""``.
+
+    Thin delegation to :func:`kiro_crew.acp.client.pick_served_default`, so the
+    Knowledge extraction pool (``knowledge/extraction_backend.py``) reaches it
+    through the SDK surface instead of importing the ACP layer (the
+    agent-sdk-boundary gate refuses a new edge). Function-local import for the
+    same reason as :func:`resolve_pin_spelling`.
+    """
+    from kiro_crew.acp.client import pick_served_default as _impl
+
+    return _impl(current, advertised)  # type: ignore[arg-type]
+
+
+def new_runtime(**kwargs: Any) -> Any:
+    """A new, unspawned ``AcpRuntime`` built from *kwargs*, for a caller that owns its process.
+
+    Thin delegation to :class:`kiro_crew.acp.runtime.AcpRuntime`, so the Knowledge
+    extraction pool's own KAS runtime (``knowledge/llm_pool_runtime.py``) is built
+    through the SDK surface instead of importing the ACP layer (the
+    agent-sdk-boundary gate refuses a new edge). Function-local import for the
+    same reason as :func:`resolve_pin_spelling`.
+    """
+    from kiro_crew.acp.runtime import AcpRuntime
+
+    return AcpRuntime(**kwargs)
 
 
 def model_is_unusable(model_id: str, advertised: object) -> bool:
@@ -1084,6 +1152,20 @@ def claude_adapter_disk_version() -> str:
     return _claude_adapter_installed_version(adapter_argv)
 
 
+def claude_required_run_build() -> str:
+    """The Claude Code build the installed claude-agent-acp ships, or ``""``.
+
+    The build a required run is pinned to (``harness.claude.required_run_claude_code``):
+    the SDK's native package of the exact version the adapter's manifest names.
+    ``""`` when the adapter does not resolve or ships no such build. Blocking
+    (small file reads).
+    """
+    from kiro_crew.acp.client import _resolve_claude_acp_bin
+    from kiro_crew.acp.harness.claude import required_run_claude_code
+
+    return required_run_claude_code(_resolve_claude_acp_bin()) or ""
+
+
 def claude_adapter_version_is_below_floor(version: str) -> bool:
     """Whether a READABLE *version* is below the floor the installers pin to.
 
@@ -1307,10 +1389,10 @@ def antigravity_cached_negative() -> bool:
 
 
 def antigravity_install_hint() -> str:
-    """The registry/version guidance shared with the spawn failure."""
-    from kiro_crew.acp.harness.antigravity import ANTIGRAVITY_INSTALL_HINT
+    """The install steps for this host's archive, with the verified-version rule."""
+    from kiro_crew.acp.harness.antigravity import antigravity_install_hint as _hint
 
-    return ANTIGRAVITY_INSTALL_HINT
+    return _hint()
 
 
 def self_served_cached_negative(backend: str) -> bool:
@@ -1351,15 +1433,44 @@ def self_served_wrong_version(backend: str) -> str:
     """The release *backend*'s binary would run, when it is not the one Crew verified.
 
     ``""`` when the binary does not resolve, when its release cannot be read, when it
-    is the verified one, and for every harness with no single verified release. Only
-    Copilot CLI has one (``COPILOT_VERIFIED_VERSION``): a session on any other release
-    is refused at the handshake, so an install row that only looked for the binary
-    would call a harness ready that refuses every chat. Read from the install's own
-    manifest, never by running it.
+    is the verified one, and for every harness with no verified release. Copilot CLI
+    has one release (``COPILOT_VERIFIED_VERSION``) and OpenCode one major line
+    (``OPENCODE_TESTED_RELEASE``): a session on any other is refused at the start, so
+    an install row that only looked for the binary would call a harness ready that
+    refuses every chat. Read from the install's own manifest, never by running it.
     """
-    # Fork change: skip the Copilot verified-version gate so any installed
-    # release is accepted (see client_copilot.py for the rationale).
-    return ""
+    from kiro_crew.agent_sdk.backends import (
+        ACP_BACKEND_COPILOT,
+        ACP_BACKEND_OPENCODE,
+        COPILOT_VERIFIED_VERSION,
+    )
+
+    if backend not in (ACP_BACKEND_COPILOT, ACP_BACKEND_OPENCODE):
+        return ""
+    from kiro_crew.acp.client import _resolve_self_served_bin
+
+    binary, _searched_path = _resolve_self_served_bin(backend)
+    if not binary:
+        return ""
+    if backend == ACP_BACKEND_OPENCODE:
+        from kiro_crew.acp.harness.opencode import opencode_wrong_major_version
+
+        return opencode_wrong_major_version(binary)
+    from kiro_crew.acp.harness.copilot import copilot_installed_version
+
+    version = copilot_installed_version(binary)
+    return version if version and version != COPILOT_VERIFIED_VERSION else ""
+
+
+def self_served_verified_release(backend: str) -> str:
+    """The release a wrong-version row of *backend* names as missing (Copilot or OpenCode)."""
+    from kiro_crew.agent_sdk.backends import ACP_BACKEND_OPENCODE, COPILOT_VERIFIED_VERSION
+
+    if backend == ACP_BACKEND_OPENCODE:
+        from kiro_crew.acp.harness.opencode import OPENCODE_TESTED_RELEASE
+
+        return OPENCODE_TESTED_RELEASE
+    return COPILOT_VERIFIED_VERSION
 
 
 def strands_wrong_version() -> str:
@@ -1383,9 +1494,11 @@ def strands_python_env_missing() -> tuple[str, str]:
     on the way, owner-only, which is also what the first spawn would do. Blocking.
     """
     from kiro_crew.acp.harness.strands import (
+        STRANDS_PYTHON_FLOOR,
         strands_project_dir,
         strands_python_env_issue,
         strands_python_setup_command,
+        strands_venv_too_old,
     )
 
     try:
@@ -1394,6 +1507,16 @@ def strands_python_env_missing() -> tuple[str, str]:
         return f"Strands project directory ({exc})", ""
     if not strands_python_env_issue(project_dir):
         return "", ""
+    old = strands_venv_too_old(project_dir)
+    if old is not None:
+        # The setup command alone leaves the old environment in place.
+        venv = os.path.join(project_dir, ".venv")
+        need = ".".join(str(part) for part in STRANDS_PYTHON_FLOOR)
+        return (
+            f"Strands Python environment (Python {old[0]}.{old[1]} at {venv}; delete it and "
+            f"create it again with Python {need} or newer)",
+            strands_python_setup_command(project_dir),
+        )
     return "Strands Python environment", strands_python_setup_command(project_dir)
 
 

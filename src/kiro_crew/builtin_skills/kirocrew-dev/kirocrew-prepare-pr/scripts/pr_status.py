@@ -118,6 +118,8 @@ _review_contract = _verdict._review_contract
 _green_age = _load_sibling("green_age.py", "_prepare_pr_green_age")
 # argv[0] resolution and the batch-launcher guard every runner below applies.
 _tool_argv = _load_sibling("_tool_argv.py", "_prepare_pr_status_tool_argv")
+# A timed run that a launcher's child cannot hold past its timeout on Windows.
+_bounded_run = _load_sibling("_bounded_run.py", "_prepare_pr_status_bounded_run")
 REVIEWED_STAMP_RE = _review_contract.REVIEWED_STAMP_RE
 BLOCK_MERGE_RE = _review_contract.BLOCK_MERGE_RE
 DEFAULT_MARKER_AUTHORS = _review_contract.DEFAULT_MARKER_AUTHORS
@@ -373,6 +375,12 @@ def run(args):
     if refused:
         return refused
     try:
+        if "-z" in args:
+            # Bytes, and stdout unstripped: text mode turns a CR inside a name into a
+            # newline, and a strip drops a space the first name starts with.
+            raw = subprocess.run(argv, capture_output=True)
+            out = raw.stdout.decode("utf-8", "replace")
+            return raw.returncode, out, raw.stderr.decode("utf-8", "replace").strip()
         p = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace")
         return p.returncode, p.stdout.strip(), p.stderr.strip()
     except OSError as exc:
@@ -1083,7 +1091,7 @@ def bounded_run(args, timeout=_GATE_CALL_TIMEOUT_SECS):
     if refused:
         return refused
     try:
-        p = subprocess.run(
+        p = _bounded_run.run(
             argv,
             capture_output=True,
             text=True,

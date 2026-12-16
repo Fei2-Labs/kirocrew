@@ -10,6 +10,13 @@ Exits with nothing when the set is empty.
 
 Consumes STABILITY_BASE (the PR's base.sha from the CI event payload)
 or the ``--base`` argument.
+
+Fork: on an upstream-sync pull request CI also passes STABILITY_UPSTREAM
+(or ``--upstream``), the proven upstream sync point. A test file the sync
+brings in byte-identical to upstream's copy already passed upstream's own
+stability gate, and repeating thousands of them overruns the job's timeout,
+so only files that differ from BOTH the base and upstream are repeated:
+the ones the sync's merge resolution or the fork's own changes wrote.
 """
 
 from __future__ import annotations
@@ -30,7 +37,7 @@ for _p in (_scripts, _test):
 
 from leaf_test_scope import _LEAF_NAME, REPO_ROOT, corpus_gates  # noqa: E402
 from platform_collect_ignore_helpers import platform_ignore_names  # noqa: E402
-from ratchet_scope import changed_paths_at, resolve_base  # noqa: E402
+from ratchet_scope import _git_strict, changed_paths_at, resolve_base  # noqa: E402
 
 
 def filter_stability_scope(paths: list[str], gates: set[str]) -> list[str]:
@@ -53,12 +60,40 @@ def filter_stability_scope(paths: list[str], gates: set[str]) -> list[str]:
     return result
 
 
+def narrow_to_fork_written(paths: list[str], vs_upstream: list[str]) -> list[str]:
+    """Keep the paths that also differ from the upstream sync point.
+
+    A path changed against the base but identical to upstream came in
+    verbatim from upstream; a path the fork or the merge resolution wrote
+    differs from both. Order follows ``paths``.
+    """
+    upstream_changed = set(vs_upstream)
+    return [path for path in paths if path in upstream_changed]
+
+
+def paths_changed_since(upstream: str) -> list[str]:
+    """Paths HEAD changes against ``upstream``, deletions dropped.
+
+    Not :func:`changed_paths_at`: on a CI merge-commit checkout that one
+    ignores its base and diffs ``HEAD^1..HEAD``, which would make the
+    narrowing a no-op. HEAD is the merge commit there, so these are the
+    merged path names the working tree holds.
+    """
+    out = _git_strict("diff", "--name-only", "-z", "--diff-filter=d", upstream, "HEAD")
+    return [p for p in out.split("\0") if p]
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--base",
         default="",
         help="base SHA (default: $STABILITY_BASE)",
+    )
+    parser.add_argument(
+        "--upstream",
+        default="",
+        help="upstream sync point of a sync PR (default: $STABILITY_UPSTREAM)",
     )
     args = parser.parse_args(argv)
 
@@ -80,7 +115,12 @@ def main(argv: list[str]) -> int:
     if sys.platform == "win32":
         gates |= {f"test/{name}" for name in platform_ignore_names("win32")}
 
-    for path in filter_stability_scope(changed_paths_at(resolved), gates):
+    paths = changed_paths_at(resolved)
+    upstream = args.upstream or os.environ.get("STABILITY_UPSTREAM", "")
+    if upstream:
+        paths = narrow_to_fork_written(paths, paths_changed_since(upstream))
+
+    for path in filter_stability_scope(paths, gates):
         print(path)
     return 0
 

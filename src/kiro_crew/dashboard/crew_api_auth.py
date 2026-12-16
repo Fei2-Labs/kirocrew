@@ -13,12 +13,19 @@ app-scope check and audit as for a cookie. A new credential kind is added here.
 :func:`judge_app_credential` recognises the second kind, the access token local
 authorization issues to an app, and judges it by the matched route's row in
 :mod:`kiro_crew.dashboard.crew_api_scopes`. It admits the credential on the routes
-:data:`APP_SERVED_ROUTES` names and refuses it on every other.
+:data:`APP_SERVED_ROUTES` names and refuses it on every other. While the owner has
+paused its grant it is refused ``grant_paused`` there too, except on
+:data:`PAUSED_SERVED_ROUTES`.
+
+:func:`app_credential_refusal_now` judges an admitted app credential again, for a
+request that stays open (an event stream, a wait): the 401 or 403 the credential
+would get now, or ``None`` while it still holds.
 
 :data:`OWNER_ONLY_PUBLIC_ROUTES` names the Public routes (``/v1/models``,
 ``/v1/responses``, the two that read a response back and the one that cancels it,
-the two conversation routes, the two read-only approval routes,
-``/v1/crew/capabilities``, ``/v1/crew/info``) served through
+the two conversation routes, the event stream, the two read-only approval routes,
+``/v1/crew/capabilities``, ``/v1/crew/info``, the Bot and artifact routes, the chat
+list, one chat's items, the knowledge search and the notification send) served through
 :func:`kiro_crew.dashboard.crew_api_owner.owner_route`.
 
 The frozen ``/v1/chat/completions`` is outside this module: it keeps the credentials
@@ -33,10 +40,12 @@ from typing import Final
 
 from aiohttp import web
 
-from kiro_crew.dashboard import crew_api_scopes, local_authorization
+from kiro_crew.dashboard import crew_api_chat_names, crew_api_scopes, local_authorization
+from kiro_crew.dashboard.crew_api_app_turn import LOCAL_GRANT_APP_PREFIX
 from kiro_crew.dashboard.crew_api_errors import contract_error, is_crew_api_path, request_id_for
 from kiro_crew.dashboard.kiro_relay.caller import published_relay_caller
-from kiro_crew.dashboard.origin import is_direct_local_request, is_proxied_request
+from kiro_crew.dashboard.origin import is_direct_local_request, is_entry_request, is_proxied_request
+from kiro_crew.dashboard.token_auth_paths import ENTRY_TOKEN_PATH
 from kiro_crew.dashboard.token_auth_tokens import validate_token_with_app_off_loop
 from kiro_crew.sel import sel
 
@@ -48,7 +57,7 @@ _SCHEME = "bearer"
 #: ``request["app"]``, each followed by the grant id. The ``:`` keeps either from
 #: being an installed app's name, which holds no ``:``.
 APP_CREDENTIAL_USER_PREFIX = "app:"
-APP_CREDENTIAL_APP_PREFIX = "local-grant:"
+APP_CREDENTIAL_APP_PREFIX = LOCAL_GRANT_APP_PREFIX
 APP_CREDENTIAL_OPERATION = "crew_api.app_credential"
 APP_CREDENTIAL_REFUSED = crew_api_scopes.APP_REFUSED
 #: The audit word for a route whose row admits the credential and which serves no app.
@@ -97,6 +106,19 @@ OWNER_ONLY_PUBLIC_ROUTES = {
     # Not a ``.read``: the handler opens a report through ``ArtifactStore.get``,
     # which can write to the artifact's record.
     "/v1/crew/bots/{bot_id}/reports": "crew_api.bots.reports.resolve",
+    "/v1/crew/bots/{bot_id}/wake": "crew_api.bots.wake",
+    crew_api_chat_names.PATH: "crew_api.chats.list",
+    # The machine owner alone: no app is served it (not in APP_SERVED_ROUTES).
+    crew_api_chat_names.ITEMS_PATH: "crew_api.chats.items.list",
+    # The path's GET lists, under its own name (crew_api_artifacts.LIST_OPERATION).
+    "/v1/crew/artifacts": "crew_api.artifacts.create",
+    # Not a ``.read``: ``ArtifactStore.get`` can write to the artifact's record.
+    "/v1/crew/artifacts/{artifact_id}": "crew_api.artifacts.resolve",
+    "/v1/crew/artifacts/{artifact_id}/versions": "crew_api.artifacts.versions.list",
+    # The path's GET lists, under its own name (crew_api_artifact_comments.LIST_OPERATION).
+    "/v1/crew/artifacts/{artifact_id}/comments": "crew_api.artifacts.comments.create",
+    "/v1/crew/knowledge/search": "crew_api.knowledge.search",
+    "/v1/crew/notifications": "crew_api.notifications.send",
 }
 
 #: The routes that serve an app credential, by their ``crew_api_scopes.ROUTES`` key.
@@ -106,13 +128,54 @@ OWNER_ONLY_PUBLIC_ROUTES = {
 APP_SERVED_ROUTES: Final = frozenset(
     {
         ("GET", "/v1/models"),
+        ("POST", "/v1/responses"),
+        ("GET", "/v1/responses/{response_id}"),
+        ("GET", "/v1/responses/{response_id}/input_items"),
+        ("POST", "/v1/responses/{response_id}/cancel"),
+        ("POST", "/v1/conversations"),
+        ("GET", "/v1/conversations"),
+        ("GET", "/v1/conversations/{conversation_id}"),
+        ("POST", "/v1/conversations/{conversation_id}"),
+        ("DELETE", "/v1/conversations/{conversation_id}"),
+        ("GET", "/v1/conversations/{conversation_id}/items"),
+        ("GET", "/v1/crew/events"),
+        ("GET", "/v1/crew/approvals"),
+        ("GET", "/v1/crew/approvals/{approval_id}"),
         ("GET", "/v1/crew/grant"),
         ("GET", "/v1/crew/bots"),
         ("GET", "/v1/crew/bots/{bot_id}/goals"),
         ("GET", "/v1/crew/bots/{bot_id}/reports"),
+        ("POST", "/v1/crew/bots/{bot_id}/wake"),
+        ("GET", crew_api_chat_names.PATH),
         ("GET", "/v1/crew/capabilities"),
         ("GET", "/v1/crew/info"),
+        ("GET", "/v1/crew/artifacts"),
+        ("POST", "/v1/crew/artifacts"),
+        ("GET", "/v1/crew/artifacts/{artifact_id}"),
+        ("PATCH", "/v1/crew/artifacts/{artifact_id}"),
+        ("DELETE", "/v1/crew/artifacts/{artifact_id}"),
+        ("GET", "/v1/crew/artifacts/{artifact_id}/versions"),
+        ("GET", "/v1/crew/artifacts/{artifact_id}/comments"),
+        ("POST", "/v1/crew/artifacts/{artifact_id}/comments"),
+        ("POST", "/v1/crew/github/commands/{command_id}"),
+        ("POST", "/v1/crew/knowledge/search"),
+        ("POST", "/v1/crew/notifications"),
     }
+)
+
+
+#: The routes that take no credential, for an app that trades a secret the owner gave it
+#: for its first token. They serve no credential of any kind, and only on the entry port
+#: (``crew_api_entry_grants``).
+SECRET_EXCHANGE_ROUTES: Final = frozenset({("POST", ENTRY_TOKEN_PATH)})
+
+#: The :data:`APP_SERVED_ROUTES` a paused grant's credential still reaches: the app's
+#: own grant, so it can tell the user why it stopped. Every other route answers it
+#: ``403 grant_paused``.
+PAUSED_SERVED_ROUTES: Final = frozenset({("GET", "/v1/crew/grant")})
+GRANT_PAUSED: Final = "grant_paused"
+_GRANT_PAUSED_MESSAGE = (
+    "This grant is paused and the user has to resume it; do not retry automatically."
 )
 
 
@@ -236,6 +299,83 @@ async def _refused_app_credential(request: web.Request, credential: str) -> web.
     return contract_error(401, code, message, request_id_for(request), {"X-Auth-Required": "true"})
 
 
+async def app_credential_refusal_now(request: web.Request) -> web.Response | None:
+    """The answer an admitted app credential's request would get now, or ``None``.
+
+    For a request that stays open after :func:`judge_app_credential` admitted it.
+    The same judgement, taken again: a token past its expiry is ``401 invalid_token``,
+    a revoked grant ``401 token_revoked``, a paused grant ``403 grant_paused``, and a
+    credential that fails to verify for any other reason the plain 401. A request
+    that carries no app credential is ``None``: its own admission judges it.
+    """
+    admitted = request.get(crew_api_scopes.CREDENTIAL_KEY)
+    if admitted is None:
+        return None
+    credential = crew_api_bearer(request) or ""
+    try:
+        found = await asyncio.to_thread(
+            lambda: local_authorization.gateway_local_authorization().verify(credential)
+        )
+    except Exception:
+        logger.warning("Crew API app credential check failed")
+        found = None
+    if found is not None and found.grant_id == admitted.grant_id:
+        if not found.paused:
+            return None
+        await _audit_app_credential(
+            request, f"{APP_CREDENTIAL_USER_PREFIX}{admitted.grant_id}", GRANT_PAUSED, request.path
+        )
+        return crew_api_scopes.Refusal(GRANT_PAUSED, _GRANT_PAUSED_MESSAGE, GRANT_PAUSED).response(
+            request
+        )
+    refused = await _refused_app_credential(request, credential)
+    if refused is not None:
+        return refused
+    await _audit_app_credential(
+        request, f"{APP_CREDENTIAL_USER_PREFIX}{admitted.grant_id}", "token-invalid", request.path
+    )
+    return contract_error(
+        401,
+        "invalid_token",
+        "The access token is not valid.",
+        request_id_for(request),
+        {"X-Auth-Required": "true"},
+    )
+
+
+async def recheck_app_credential(request: web.Request) -> web.Response | None:
+    """Reapply token auth once after a command body read, publishing the fresh credential.
+
+    Return the refusal a fresh request would get, or ``None`` when admitted. The
+    handler checks its installed kind and App against this same verified credential.
+    """
+    answer = await judge_app_credential(request, crew_api_bearer(request) or "")
+    if answer is ADMITTED:
+        return None
+    if isinstance(answer, web.Response):
+        return answer
+    return contract_error(
+        401,
+        "invalid_token",
+        "The access token is not valid.",
+        request_id_for(request),
+        {"X-Auth-Required": "true"},
+    )
+
+
+def _wrong_path(request: web.Request, found: local_authorization.LocalCredential) -> str | None:
+    """Why *found* is not honoured on the way *request* reached the gateway, else ``None``.
+
+    An entry grant's token is honoured only on a request that arrived on the entry port;
+    every other app credential only on a request made directly from this machine. No app
+    credential is honoured on a request the relay delivered.
+    """
+    relayed = published_relay_caller(request) is not None
+    if found.kind == local_authorization.KIND_ENTRY:
+        return None if is_entry_request(request) and not relayed else "not-entry-port"
+    return None if is_direct_local_request(request) and not relayed else "not-direct-local"
+
+
 async def judge_app_credential(
     request: web.Request, credential: str
 ) -> web.Response | AppAdmitted | None:
@@ -253,8 +393,12 @@ async def judge_app_credential(
     row admits it answers :data:`ADMITTED` only when :data:`APP_SERVED_ROUTES` names the
     route, after the ``allowed`` audit row. On any other route it is
     refused ``403 owner_only`` with :data:`NO_APP_ROUTE` on the audit row, and the
-    request never reaches a handler. It is accepted only from this machine, like the
-    routes that issued it: through any forwarder this returns ``None`` as well, so the
+    request never reaches a handler. A credential of a paused grant that would be let
+    in is refused ``403 grant_paused`` instead, on every route but
+    :data:`PAUSED_SERVED_ROUTES`: a new app route is covered by joining
+    :data:`APP_SERVED_ROUTES`. It is accepted only from this machine, like the
+    routes that issued it, except an entry grant's token, which is accepted only on the
+    entry port (:func:`_wrong_path`): anywhere else this returns ``None`` as well, so the
     answer is byte for byte the 401 of a credential that does not verify.
 
     The caller's identity is published on the request before the answer, for the handler
@@ -275,18 +419,24 @@ async def judge_app_credential(
         return await _refused_app_credential(request, credential)
     caller = f"{APP_CREDENTIAL_USER_PREFIX}{found.grant_id}"
     resources = f"{request.path} client_id={_audit_text(found.client_id)}"
-    if not is_direct_local_request(request) or published_relay_caller(request) is not None:
+    if (wrong_path := _wrong_path(request, found)) is not None:
         # Answered as any credential that does not verify: only the audit row says why.
-        await _audit_app_credential(request, caller, "not-direct-local", resources)
+        await _audit_app_credential(request, caller, wrong_path, resources)
         return None
     request["user"] = caller
     request["app"] = f"{APP_CREDENTIAL_APP_PREFIX}{found.grant_id}"
     request["is_dashboard_user"] = False
     request[crew_api_scopes.CREDENTIAL_KEY] = found
     key = crew_api_scopes.route_key(request)
-    refusal = crew_api_scopes.refusal_for(key, found.scopes, app_owner_only_routes())
+    refusal = crew_api_scopes.refusal_for(
+        key, found.scopes, app_owner_only_routes(), found.entitlements
+    )
     if refusal is None and key not in APP_SERVED_ROUTES:
         refusal = crew_api_scopes.Refusal("owner_only", APP_CREDENTIAL_REFUSED, NO_APP_ROUTE)
+    # Last, so a paused grant is told grant_paused only where it would be let in, and
+    # before any handler reads the path: the answer is the same for every resource.
+    if refusal is None and found.paused and key not in PAUSED_SERVED_ROUTES:
+        refusal = crew_api_scopes.Refusal(GRANT_PAUSED, _GRANT_PAUSED_MESSAGE, GRANT_PAUSED)
     await _audit_app_credential(
         request, caller, "" if refusal is None else refusal.audit, resources
     )

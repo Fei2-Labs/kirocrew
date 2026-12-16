@@ -182,3 +182,21 @@ def test_a_push_keeps_the_base_it_was_given(tmp_path: Path) -> None:
     push_env = _pull_request_event(env, tmp_path, c["pr_head"], event="push")
 
     assert _run(push_env, clone, "bash", str(SCRIPT), c["stale_base"]) == c["stale_base"]
+
+
+def test_a_shallow_checkout_probes_in_the_ordinary_mode() -> None:
+    """Fork (divergences/i18n-base-resolver-follows-upstream-on-sync).
+
+    Probe-only mode declines in a shallow checkout, which left every depth-1
+    consumer (frontend-test, i18n-render, docs-contract-tests,
+    metrics-schema-history) measuring an upstream sync against the fork's base
+    branch. The resolver passes an empty UPSTREAM_PROBE_ONLY there, so the
+    ordinary mode deepens the histories first and can name the sync point.
+    """
+    source = SCRIPT.read_text(encoding="utf-8")
+    assert 'UPSTREAM_PROBE_ONLY="$PROBE_ONLY"' in source
+    assert "UPSTREAM_PROBE_ONLY=1 " not in source
+    shallow_branch = source.index(
+        'if [ "$(git rev-parse --is-shallow-repository)" = true ]; then\n        PROBE_ONLY='
+    )
+    assert shallow_branch < source.index('UPSTREAM_PROBE_ONLY="$PROBE_ONLY"')

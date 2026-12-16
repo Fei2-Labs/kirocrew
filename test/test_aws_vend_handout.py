@@ -176,6 +176,31 @@ def test_a_request_that_did_not_resolve_says_a_yes_gives_nothing():
     assert "Account:" not in text
 
 
+@pytest.mark.asyncio
+async def test_a_host_that_is_not_served_holds_no_call_and_raises_no_card(fake_aws, monkeypatch):
+    """Nothing is handed out there, so a card could only grant nothing, once per call."""
+    unresolved = access_event(profile="missing")
+    assert await hold.first_use(unresolved) == hold.TERM
+    assert identity.SIGN_IN_STEP in unresolved.tool_input
+    monkeypatch.setattr(resolve, "host_is_served", lambda: False)
+    calls = [
+        access_event(call_id="call-a", task="another made-up task"),
+        access_event(call_id="call-b", task="another made-up task"),
+        access_event(call_id="call-c", profile="not a profile name", task="a third task"),
+        access_event(call_id="call-d", task="x" * 4000),
+    ]
+    shown = [call.tool_input for call in calls]
+
+    held = [await hold.first_use(call) for call in calls]
+
+    assert held == ["", "", "", ""]
+    assert [call.tool_input for call in calls] == shown
+    assert state.call_arguments(calls[3]) is None
+    # The asks are still recorded, so the tool's refusal names the reason.
+    ask = state.unresolved({"profile": "", "task": "another made-up task"})
+    assert ask is not None and ask.served is False and ask.detail == resolve.NOT_SERVED
+
+
 # -- the resolver -------------------------------------------------------------
 
 
@@ -265,6 +290,7 @@ async def test_a_host_that_is_not_served_resolves_nothing(fake_aws, monkeypatch)
     resolved = await resolve.identity("")
 
     assert resolved.key is None and "does not hand out" in resolved.detail
+    assert resolved.served is False
     assert fake_aws.calls == []
 
 
@@ -343,7 +369,7 @@ async def test_no_approval_is_recorded_for_a_request_that_did_not_resolve(fake_a
     await hold.first_use(event)
 
     assert state.note_approval("s1", event, Owner("s1")) == ""
-    assert state.unresolved_detail({"profile": "missing", "task": event.raw_tool_params["task"]})
+    assert state.unresolved({"profile": "missing", "task": event.raw_tool_params["task"]})
 
 
 @pytest.mark.asyncio

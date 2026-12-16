@@ -1190,6 +1190,10 @@ class TestRedactionSinkRegistry:
             # The shared dashboard memory helper recursively runs the exfil
             # scanner followed by the credential scanner for every text value.
             "_redact_memory_field(",
+            # memory_graph_activity.py imports the graph routes' cached id redactor
+            # (dashboard/handlers/memory_graph_layout_api.py `_redacted`) under this
+            # name; it runs _redact_memory_field, so exfil then credential, per id.
+            "redact_graph_id(",
             # redact_mcp_error scrubs the exact configured header values first
             # (mcp_discovery_server_info.py), then runs redact_exfiltration_urls THEN
             # redact_credentials -- strictly more than either
@@ -1237,6 +1241,10 @@ class TestRedactionSinkRegistry:
             # redacted_for_app (apps/app_redaction.py) is redact_via_context under
             # always_scan, the same pass in the caller's thread.
             "redacted_for_app(",
+            # _redact_obj (dashboard/handlers/workflows.py) runs redact_exfiltration_urls
+            # THEN redact_credentials on every string, dict keys included; the
+            # Kiro Workflows routes import it rather than defining their own pair.
+            "_redact_obj(",
         )
         for label, module, detail in security_posture._REDACTION_SINKS:
             text = (pkg / module).read_text(encoding="utf-8")

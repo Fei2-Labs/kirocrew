@@ -248,8 +248,6 @@ _CONVERTED: list[tuple[str, str]] = [
     ("eval/tasks.py", "_write_record"),
     ("memory_provider/migration.py", "_atomic_write"),
     ("apps/builtins/auto_improvement/backend/store.py", "write_json_atomic"),
-    ("apps/builtins/crew_companion/store.py", "_save_locked"),
-    ("apps/builtins/code_review_sage/sage_lib/store.py", "atomic_write_locked"),
     ("weixin/client.py", "_atomic_json_write"),
     ("embeddings_download.py", "_install_file"),
     ("sel_rotation.py", "_prune_live_locked"),
@@ -679,7 +677,7 @@ def test_node_compile_cache_relocate_survives_a_contended_rename(
     dest = cache / "v22.1.0" / "deadbeef"
     attempts = _hold_rename_calls(monkeypatch, (lambda _src, dst: dst == dest, 2))
 
-    assert ncc._relocate_prewarm_cache(str(scratch), str(cache)) is True
+    assert ncc._relocate_prewarm_cache(str(scratch), str(cache)) == {str(dest)}
 
     assert attempts == [3]
     assert dest.read_bytes() == b"x" * 64

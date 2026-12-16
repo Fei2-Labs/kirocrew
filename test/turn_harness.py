@@ -564,7 +564,7 @@ class ScriptedProvider(LLMProvider):
     async def reject_tool(self, request_id: str | int) -> None:
         self.record("reject_tool", request_id)
 
-    async def steer(self, message: str) -> bool:
+    async def steer(self, message: str, *, origin: str = "user") -> bool:
         self.record("steer", message)
         self._last_steer = time.monotonic()
         return True
@@ -618,6 +618,7 @@ _SESSION_ANSWERS: dict[str, Any] = {
     "aflush": None,
     # No agentSpawn hook ran, so none is kept.
     "agent_spawn_context": (),
+    "agent_spawn_context_owed_pending": False,
     "allocation_requested_model": "",
     "begin_turn": None,
     # The healthy session cuts its turn cleanly at the ceiling: the native
@@ -628,6 +629,7 @@ _SESSION_ANSWERS: dict[str, Any] = {
     "compact_wait_budget_secs": 60.0,
     # Below the threshold: nothing to say mid-turn about a coming compaction.
     "compaction_due_after_turn": False,
+    "consume_agent_spawn_context_owed": None,
     "consume_first_turn_history_owed": False,
     "consume_needs_reinjection": False,
     "consume_provider_switch_replay": False,
@@ -641,6 +643,7 @@ _SESSION_ANSWERS: dict[str, Any] = {
     "is_mirror_paused": False,
     "is_slack_paused": False,
     "mapped_sid": "",
+    "mark_agent_spawn_context_owed": None,
     "mark_first_turn_history_owed": False,
     "mark_needs_reinjection": None,
     "mark_provider_switch_replay": False,
@@ -735,7 +738,9 @@ def _link_answers(sessions: Any, helper: Any) -> None:
     """Answer the reverse lookups from the same link stores the setters write."""
     slack_keys: list[str] = []
 
-    def _set_slack_link(key: str, thread_ts: str, channel_id: str | None) -> None:
+    def _set_slack_link(
+        key: str, thread_ts: str, channel_id: str | None, *, owner_dm_mark: str = ""
+    ) -> None:
         if key not in slack_keys:
             slack_keys.append(key)
         helper.set_slack_link.side_effect(key, thread_ts, channel_id)

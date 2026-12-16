@@ -39,6 +39,8 @@ q() { yq -r "$1 // \"\"" "$CFG" 2>/dev/null; }
 
 UPSTREAM_REMOTE=$(q '.upstream.remote'); UPSTREAM_REMOTE=${UPSTREAM_REMOTE:-upstream}
 UPSTREAM_BRANCH=$(q '.upstream.branch'); UPSTREAM_BRANCH=${UPSTREAM_BRANCH:-main}
+# Display text only (titles, headings); every git command below reads UP.
+UP_NAME="${UPSTREAM_REMOTE}"/"${UPSTREAM_BRANCH}"
 FORK_BRANCH=$(q '.upstream.fork_branch'); FORK_BRANCH=${FORK_BRANCH:-main}
 # The default is a separate assignment on purpose. Inline as
 # ${SYNC_TMPL:-sync/upstream-{date}} bash closes the expansion at the FIRST `}`,
@@ -191,7 +193,7 @@ EOF
     git push -u origin "$br" || die "push failed"
     command -v gh >/dev/null || { ok "pushed $br — open the PR manually (gh not found)"; exit 0; }
     gh pr create --base "$FORK_BRANCH" --head "$br" \
-      --title "merge: sync ${UPSTREAM_REMOTE}/${UPSTREAM_BRANCH}" \
+      --title "merge: sync ${UP_NAME}" \
       --body "$(cat <<EOB
 Automated upstream sync. **Do not merge on a green tick alone** — a textually
 clean merge can still leave two features unwired (see the fork-upstream-sync
@@ -211,15 +213,15 @@ esac
 # ── default / --report: fetch and assess ────────────────────────────────────
 report_only=false; [ "${1:-}" = "--report" ] && report_only=true
 
-head_ "Fetching ${UPSTREAM_REMOTE}/${UPSTREAM_BRANCH}"
+head_ "Fetching ${UP_NAME}"
 git fetch "$UPSTREAM_REMOTE" "$UPSTREAM_BRANCH" 2>&1 | sed 's/^/  /' \
   || die "fetch failed — is the '$UPSTREAM_REMOTE' remote configured?"
 
-UP="${UPSTREAM_REMOTE}/${UPSTREAM_BRANCH}"
+UP="refs/remotes/${UPSTREAM_REMOTE}/${UPSTREAM_BRANCH}"
 behind=$(git rev-list --count "HEAD..${UP}")
 ahead=$(git rev-list --count "${UP}..HEAD")
 
-if [ "$behind" -eq 0 ]; then ok "already current with $UP (fork is $ahead ahead)"; exit 0; fi
+if [ "$behind" -eq 0 ]; then ok "already current with $UP_NAME (fork is $ahead ahead)"; exit 0; fi
 info "$behind upstream commit(s) to take; this fork is $ahead ahead"
 
 head_ "Incoming (newest 15)"
@@ -292,7 +294,7 @@ cat <<EOF
 
 ${BOLD}To proceed${OFF}
   git checkout -b $SYNC_BRANCH
-  git merge $UP                 # leaves the conflicts in the tree
+  git merge $UP_NAME              # leaves the conflicts in the tree
   # resolve BY POLICY above; prefer the union when both sides only ADD entries
   # read the whole function afterwards, not just the marked region
   ./scripts/sync-upstream.sh --gates

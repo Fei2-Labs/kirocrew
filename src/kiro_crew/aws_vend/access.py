@@ -92,15 +92,20 @@ async def answer(session_key: str, args: Any) -> dict[str, Any]:
     where = f"profile={normal['profile'] or '-'}"
     approval = state.take_approval(session_key, normal)
     if approval is None:
-        detail = state.unresolved_detail(normal)
-        if detail == resolve.NOT_SERVED:
-            return _refuse(session_key, where, detail, "not_served")
-        if detail is not None:
+        ask = state.unresolved(normal)
+        # On a host that is not served KAS runs the call unasked (``acp.kas_aws_ask``),
+        # so the hold may never have seen it.
+        if (ask is not None and not ask.served) or (
+            ask is None and not await asyncio.to_thread(resolve.host_is_served)
+        ):
+            reason = f"{resolve.NOT_SERVED} {resolve.NOT_SERVED_STEP}"
+            return _refuse(session_key, where, reason, "not_served")
+        if ask is not None:
             return _refuse(
                 session_key,
                 where,
                 f"{profile_label(normal['profile'])} did not resolve on this host"
-                + (f" ({redact(detail)[:300]})" if detail else "")
+                + (f" ({redact(ask.detail)[:300]})" if ask.detail else "")
                 + f". {resolve.OWNER_STEP}",
                 "not_resolved",
             )

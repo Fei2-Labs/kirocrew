@@ -10,7 +10,7 @@ tests patch on :mod:`kiro_crew.cron`, or one that module defines, is read throug
 it on each call (``seams``).
 
 Instance fields written: ``_active_session_keys``, ``_finished_session_keys``,
-``_interrupt_alert``, ``_push_refresh``, ``_timeout_alert``.
+``_interrupt_alert``, ``_push_refresh``, ``_run_ending_alert``, ``_timeout_alert``.
 
 Instance fields read: ``_active_session_lock``, ``_history``, ``_runs``.
 """
@@ -18,7 +18,7 @@ Instance fields read: ``_active_session_lock``, ``_history``, ``_runs``.
 from __future__ import annotations
 
 import asyncio
-from typing import TYPE_CHECKING, Any, Coroutine
+from typing import TYPE_CHECKING, Any, Callable, Coroutine
 
 from kiro_crew.cron_history import CronHistoryStore
 from kiro_crew.cron_service.claims import _manual_run_refused, _RunClaim
@@ -144,6 +144,11 @@ def is_running(self: CronService, job_id: str) -> bool:
     return job_id in self._claims
 
 
+def claimed_run_count(self: CronService) -> int:
+    """How many runs are claimed now, from the claim to their end, a jitter wait included."""
+    return len(self._claims)
+
+
 def _claim_run(self: CronService, job_id: str, trigger: str) -> _RunClaim:
     """Claim ``job_id`` for a new run and return the claim (:meth:`RunClaims.claim`).
 
@@ -200,6 +205,21 @@ def run_trigger(self: CronService, job_id: str) -> str | None:
     return claim.trigger if claim is not None else None
 
 
+def run_teardown(self: CronService, job_id: str) -> str:
+    """Which teardown has taken a job's running run: ``"cancelled"``, ``"reaped"`` or ``""``.
+
+    ``""`` for a job with no run and for a run no teardown has taken. Read by
+    the gateway's failure handler while the teardown's kill makes the turn
+    raise: the claim is still stored then, taken and flagged.
+    """
+    claim = self._runs.claims.get(job_id)
+    if claim is None or not claim.taken:
+        return ""
+    if claim.cancelled:
+        return "cancelled"
+    return "reaped" if claim.reaped else ""
+
+
 def set_refresh_callback(self: CronService, cb: Any) -> None:
     """Set the dashboard refresh callback."""
     self._push_refresh = cb
@@ -215,6 +235,16 @@ def set_timeout_alert(self: CronService, cb: Any) -> None:
     self._timeout_alert = cb
 
 
+def set_run_ending_alert(self: CronService, cb: Any) -> None:
+    """Set the SYNC callback ``cb(run, detail)`` that writes a deadline-ended run into its tab.
+
+    The gateway sets its ending-row writer here. ``run`` is a copy of the job the
+    run executed on, taken when the deadline ended it, so a later run of the job,
+    which resets that object's runtime-only fields, cannot change what it reads.
+    """
+    self._run_ending_alert = cb
+
+
 def set_interrupt_alert(self: CronService, cb: Any) -> None:
     """Set the coroutine function ``cb(job, detail)`` that tells the user a run was stopped.
 
@@ -226,8 +256,17 @@ def set_interrupt_alert(self: CronService, cb: Any) -> None:
     self._interrupt_alert = cb
 
 
-def trigger_run(self: CronService, job_id: str, *, expected_owner: str | None = None) -> bool:
+def trigger_run(
+    self: CronService,
+    job_id: str,
+    *,
+    expected_owner: str | None = None,
+    on_done: Callable[[], None] | None = None,
+) -> bool:
     """Start a manual run of ``job_id`` now; False when one is already in flight.
+
+    *on_done*, when given, is called once that run's task ends, however it ends
+    (finished, refused before dispatch, cancelled).
 
     The check-and-claim the manual-run route and ``CronSDK.run_job_async`` share.
     Loop-only and await-free, so nothing interleaves between the guard and the
@@ -239,6 +278,8 @@ def trigger_run(self: CronService, job_id: str, *, expected_owner: str | None = 
         return False
     task = asyncio.create_task(self.run_job(job_id, expected_owner=expected_owner))
     self.attach_run_task(job_id, task)
+    if on_done is not None:
+        task.add_done_callback(lambda _task: on_done())
     return True
 
 

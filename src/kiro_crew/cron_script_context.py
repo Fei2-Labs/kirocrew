@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from kiro_crew.cron_script_mcp import KeptMcpServers
+from kiro_crew.cron_session_rows import muted_apps_from_config, session_state_rows
 from kiro_crew.json_line import parse_json_object_line
 from kiro_crew.loopback_http import loopback_urlopen
 from kiro_crew.mcp_gateway.claim import STUB_SESSION_TOKEN_ENV
@@ -111,10 +112,15 @@ class ScriptContext:
     _port: int = 5476
     _secret: str = ""
     _session_token: str = ""
+    #: The ``time.monotonic()`` reading by which a local MCP server must answer a
+    #: call, set by the launcher inside the script's timeout; ``None`` waits.
+    _mcp_answer_by: float | None = None
     _kept_servers: KeptMcpServers = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
-        self._kept_servers = KeptMcpServers(session_key=f"cron:{self.job.id}")
+        self._kept_servers = KeptMcpServers(
+            session_key=f"cron:{self.job.id}", answer_by=self._mcp_answer_by
+        )
         # The parent injects the port it minted the credential for. Preferring it
         # keeps credential and dial target from one resolution; KIROCREW_PORT is the
         # fallback for a directly-constructed context and is 5476 on a --port auto
@@ -191,6 +197,30 @@ class ScriptContext:
             raise RuntimeError(f"list_session_folders() failed: {self._reason(result)}")
         return result
 
+    def list_sessions(self) -> list[dict]:
+        """Return each dashboard chat's state, read from ``GET /api/chat/slots``.
+
+        One dict per chat: ``slot``, ``title``, ``folder_id``, ``status`` (one of
+        ``SESSION_STATUSES``), ``unread`` (``True``, ``False`` or ``None`` when
+        the read state is unknown), ``last_activity`` and ``last_reply`` (ISO
+        times, empty when unknown). Incognito, temporary and channel-born chats
+        are left out. A cron bound to a crew member sees only the chats that
+        member owns or created, as the gateway filters the list for it, and gets
+        no read times, so its ``unread`` is ``None`` on every row.
+        Sends nothing and changes nothing. Raises RuntimeError if the gateway
+        refuses or cannot be reached.
+        """
+        result = self._exchange(
+            urllib.request.Request(
+                f"http://127.0.0.1:{self._port}/api/chat/slots",
+                headers=self._headers(),
+                method="GET",
+            )
+        )
+        if not isinstance(result, list):
+            raise RuntimeError(f"list_sessions() failed: {self._reason(result)}")
+        return session_state_rows(result, muted_apps_from_config())
+
     def create_session_folder(self, name: str, *, parent_id: str = "") -> dict:
         """Create a session folder and return it (``POST /api/chat/folders``).
 
@@ -218,6 +248,8 @@ class ScriptContext:
         An omitted argument is left out of the request, so the gateway applies
         its own default for it. The name is redacted the way ``notify()``
         redacts its text, because it is rendered in the dashboard sidebar.
+        A name starting with ``cron-`` or ``workflow-`` is the gateway's own
+        for a scheduled run's tab and is refused with ``not_creator``.
         When ``agent.session_control`` is false the gateway refuses with
         ``session_control_disabled``, and this method raises RuntimeError
         carrying that code. Raises RuntimeError if the gateway refuses or

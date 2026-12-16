@@ -42,6 +42,7 @@ from source_corpus import repo_files, repo_root
 from test_ratchet_scope import _GIT_COMMAND_LINE_CONFIG, _fixture_git_env
 
 from kiro_crew.platform.update_governance import _GIT_LOCATION_VARS
+from kiro_crew.testing.wait import FALLBACK_TIMEOUT_SECS
 
 _RATCHET_SCOPE_SCRIPT = repo_root() / "scripts" / "ratchet_scope.py"
 _SPEC = importlib.util.spec_from_file_location("ratchet_scope", _RATCHET_SCOPE_SCRIPT)
@@ -66,7 +67,7 @@ def _is_python_test_file(rel: str) -> bool:
         return True
     if rel.startswith("test/"):
         return True
-    if rel.startswith("src/kiro_crew/apps/builtins/"):
+    if rel.startswith(("src/kiro_crew/apps/builtins/", "src/kiro_crew/crew_image/")):
         parts = rel.split("/")
         return any(part == "tests" or part.endswith("_tests") for part in parts[:-1])
     return False
@@ -1132,6 +1133,7 @@ def change_risen(root: Path, base: str) -> dict[tuple[str, str], tuple[int, int]
             ["git", "cat-file", "--batch"],
             input="".join(f"{base}:{path}\n" for path in base_paths).encode(),
             capture_output=True,
+            timeout=FALLBACK_TIMEOUT_SECS,
             cwd=root,
         )
         if proc.returncode == 0:

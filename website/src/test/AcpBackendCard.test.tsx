@@ -107,7 +107,7 @@ function renderCard(
 }
 
 describe('AcpBackendCard', () => {
-  beforeEach(() => vi.clearAllMocks())
+  beforeEach(() => vi.resetAllMocks())
 
   it('keeps the dedicated tab visibly occupied while adapters load', () => {
     ;acpBackendsMock.mockReturnValue(new Promise(() => {}))
@@ -470,7 +470,7 @@ describe('AcpBackendCard — deep link', () => {
   let scrollIntoView: ReturnType<typeof vi.fn>
 
   beforeEach(() => {
-    vi.clearAllMocks()
+    vi.resetAllMocks()
     scrollIntoView = vi.fn()
     Element.prototype.scrollIntoView = scrollIntoView
   })

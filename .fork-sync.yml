@@ -633,6 +633,25 @@ divergences:
     decided: 2026-09-23
     retired: 2026-12-13
 
+  - id: llm-pool-one-config-read
+    what: |
+      `knowledge/llm_pool.py` reads `config.json` once per decision and derives
+      both the backend and the sandbox tier from that one read (`AcpWorker`
+      takes a `config_snapshot`). `LLMPool.start` holds its snapshot in
+      `_start_config` while it fans out its workers, so they share one security
+      state; any later `_create_worker` (reaper scale-up, a replaced worker)
+      reads afresh, as upstream does, so a later `agent.sandbox` edit reaches the
+      next worker. The fork's `AcpWorkerClient` protocol
+      (`agent_sdk/drivers/acp_worker.py`) carries every method upstream's pool
+      helpers call on the client (`new_conversation` since 0.17).
+    why: |
+      Upstream reads each value separately per construction; a Settings save
+      between the two reads could hand a worker the backend of one save and the
+      sandbox of another. The 0.17 sync first merged this as "always reuse the
+      start snapshot", which silently undid upstream's per-construction read.
+    pinned_by: "test/test_llm_pool.py::TestLLMPoolStart::test_all_workers_use_the_pool_start_config_snapshot (one snapshot per start), test/test_llm_pool_extraction_backend.py::TestAPick::test_a_spawnable_tool_less_pick_runs_while_chats_run_kas (a later build reads afresh), mypy over knowledge/llm_pool_reset.py (the protocol)"
+    decided: 2026-12-15
+
   - id: direct-factory-spec-admission
     what: |
       `DefaultProviderRegistry.create_factory` is upstream's one line
@@ -645,7 +664,10 @@ divergences:
       `session_allocation_parts/get_or_create.py` passes the parent's backend to
       that factory as `backend_override` instead of asking for a second factory
       (`PROVIDER_BACKEND_FACTORY_ATTR` and `_provider_factory_for_backend` are
-      gone). `_acp` takes a named `inherit_config_model` (False on that
+      gone). The child's kwargs come from
+      `subagent_manager/turn_session.spawn_backend_kwargs`, which upstream's
+      `start_kwargs` must call instead of setting `model` / `backend_override`
+      inline. `_acp` takes a named `inherit_config_model` (False on that
       crossover) so the configured harness's model pins do not follow the
       child onto a harness that never served them.
     why: |
@@ -655,7 +677,7 @@ divergences:
       the provider builds its client, not a whole dispatcher. On a sync, keep the
       client pick in `AcpProvider.__init__`, `_acp`'s `inherit_config_model` and
       the `backend_override` crossover.
-    pinned_by: "test/test_agent_sdk_driver_seams.py::test_the_provider_picks_the_admitting_client_by_dialect, test/test_acp_provider.py::test_a_substituted_client_class_is_constructed_unchanged, test/test_provider_dispatch.py::TestAcpBackendOverride, test/test_subagent_acp_child.py::TestLiveHarness::test_factory_crossover_keeps_a_live_adapter_parent"
+    pinned_by: "test/test_subagent_spawn_backend_kwargs.py (start_kwargs keeps spawn_backend_kwargs; the 0.17 sync's upstream_wins pick of turn_session.py dropped it), test/test_agent_sdk_driver_seams.py::test_the_provider_picks_the_admitting_client_by_dialect, test/test_acp_provider.py::test_a_substituted_client_class_is_constructed_unchanged, test/test_provider_dispatch.py::TestAcpBackendOverride, test/test_subagent_acp_child.py::TestLiveHarness::test_factory_crossover_keeps_a_live_adapter_parent"
     decided: 2026-12-13
 
   - id: multi-repo-git-panel
@@ -1572,7 +1594,7 @@ divergences:
     decided: 2026-12-02
     note: |
       Every sync that changes `__version__`: rewrite BUILD_VERSION to
-      `<new base>.1`. 2026-12-02: 0.13.0.1 -> 0.16.0.1.
+      `<new base>.1`. 2026-12-02: 0.13.0.1 -> 0.16.0.1. 2026-12-15: 0.16.0.1 -> 0.17.0.1.
 
   - id: spec-adapter-client-composes-with-served-class
     what: |
@@ -1680,7 +1702,31 @@ divergences:
   - id: windows-stability-argv-chunked
     what: ci.yml's New-test stability step on Windows invokes pytest once per 80-file chunk of the changed-test target list instead of passing every target in one argv. A sync-scale diff produces more test files than fit in a Windows command line (`Argument list too long`), which read as a test failure though no test ran. Chunking preserves the exact semantics, including the rc-5 empty-scope handling per invocation.
     why: The 2026-12 sync diff touched thousands of test files; the un-chunked argv exceeded the Windows limit and the lane could never go green on a sync.
+    pinned_by: ".github/workflows/ci.yml; since 0.17 the chunk loop keeps upstream's one `pytest` call with `${TARGETS[@]+\"${TARGETS[@]}\"}` (TARGETS holds one chunk, ALL_TARGETS the list), which test/test_ci_fleet_routing_expression_parity.py::test_new_test_stability_collects_its_files_without_the_sibling_walk requires"
+  - id: hosted-linux-runner-2404
+    what: "On GitHub-hosted runners ci.yml's changes job emits linux_runner / linux_runner_large=ubuntu-24.04, not ubuntu-latest, so the jobs routed through it (backend tests, e2e, i18n render) run on 24.04. backend-lint keeps upstream's inline ubuntu-latest fallback unchanged."
+    why: "On Ubuntu 26.04 Playwright cannot install Chromium, which reds the E2E and i18n render jobs (#73). Upstream runs on its own fleet and never reaches the hosted arm. Upstream 0.17's test_backend_lint_scope.py holds backend-lint to the changes route; on the hosted arm the fork's test expects the two to differ by exactly this pin (test_ci_nonroot_boundary.py and the routing-expression parity test keep backend-lint's expression upstream's)."
+    pinned_by: "test/test_backend_lint_scope.py::test_backend_lint_runs_where_the_changes_route_would_send_it (_FORK_HOSTED_TEST_RUNNER)"
+  - id: slash-gate-reads-the-live-backend
+    what: "dashboard/chat_turn/slash_commands.py decides whether a turn's slash vocabulary is Claude Code's from the live slot's backend (_chat_turn_backend -> capabilities_for(...).provider_seam), with no config read on the event loop. Upstream reads agent.provider through load_memo.memoized."
+    why: "agent.provider is fixed to acp, so upstream's read can never name Claude Code; the live backend does, and a chat opened on claude keeps claude's commands after the configured default switches. Upstream 0.17's test_turn_loop_config_memo.py pins its memoized read in three slash-gate tests; the fork replaces them with one test that the gate never asks the loader. The queue-drain half of that file is upstream's and unchanged."
+    pinned_by: "test/test_turn_loop_config_memo.py::test_the_slash_gate_never_asks_the_config_loader, ::test_a_warm_turn_rebuilds_no_config_from_the_slash_gate"
+  - id: backend-lint-timeout-fits-a-sync
+    what: "ci.yml's backend-lint job (Backend Lint & Type Check) has a 45-minute timeout instead of upstream's 25, frontend-test (Frontend Tests) 45 instead of 35 on a hosted runner, and backend-test-windows 80 instead of 60 on a hosted runner (test_ci_windows_canary.py pins the expression)."
+    why: "An upstream sync regenerates .github/black-baseline.txt, so the black gate checks the whole tree; on the fork's hosted runner that step alone took 18 minutes at the 0.17 sync, the job hit 25 mid-mypy twice, and every backend test shard skipped behind it. Ordinary pull requests finish well inside either cap."
     pinned_by: .github/workflows/ci.yml
+  - id: pr-hygiene-subject-check-follows-upstream-on-sync
+    what: pr-hygiene.yml's "Check commit subjects against AGENTS.md" step (added upstream in 0.17) reads `steps.diffbase.outputs.upstream_sha`; when it is nonempty it logs only `HEAD ^merge-base ^upstream_sha`, the branch's own commits. Ordinary pull requests keep `merge-base..HEAD`.
+    why: On a sync the merge-base range holds every merged upstream commit, whose subjects carry the squash suffix ` (#n)` added after upstream's own check ran, so dozens exceed 72 characters and the lane could never go green.
+    pinned_by: .github/workflows/pr-hygiene.yml
+  - id: pr-policy-portability-follows-upstream-on-sync
+    what: pr-policy.yml's cross-platform scan runs the default branch's code-review-history.sh first and, when it names a proven upstream sync point, diffs from that point instead of HEAD^1. A failed probe or no sync point keeps HEAD^1.
+    why: The scan (added upstream in 0.17) diffed HEAD^1..HEAD, which on a sync is the whole upstream aggregate; upstream's own code then reads as this pull request's added lines. Same class as i18n-base-resolver-follows-upstream-on-sync.
+    pinned_by: .github/workflows/pr-policy.yml
+  - id: stability-scope-follows-upstream-on-sync
+    what: "ci.yml's new-test-stability \"Select test files to repeat\" step probes code-review-history.sh and, when it names a proven upstream sync point, passes it as STABILITY_UPSTREAM; scripts/new_test_stability_scope.py then repeats only test files that differ from both the base and upstream. A failed probe or no sync point keeps the base-only selection."
+    why: "At the 0.17 sync the base-only selection named 3964 test files, upstream's verbatim copies included, and the 3x repeat hit the 90-minute cap on its first pass. Files identical to upstream already passed upstream's own stability gate. Same class as pr-policy-portability-follows-upstream-on-sync."
+    pinned_by: test/test_new_test_stability_scope.py
   - id: flake-ratchet-batch-base-reads
     what: test_flake_pattern_ratchet.py's tree scan reads base blobs with one `git cat-file --batch` process per scan instead of one `git show` spawn per file, parsed as bytes because the batch headers count bytes. Upstream's per-file spawns cost the 300-second step budget at sync scale (~17.7k files) and the lane timed out or crashed its worker before finishing. The comparison semantics are unchanged.
     pinned_by: test/test_flake_pattern_ratchet.py

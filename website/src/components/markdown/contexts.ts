@@ -1,5 +1,6 @@
 import type React from 'react'
 import { createContext } from 'react'
+import type { GatewayPlatform } from '../../hooks/useGatewayPlatform'
 
 /**
  * The React contexts the markdown pipeline's modules share.
@@ -43,10 +44,9 @@ export const CompactImagesCtx = createContext<boolean>(false)
 /**
  * When true, every fenced code block in the subtree renders copy-only (the
  * plain CodeBlock), as the `readOnlyCode` prop does for one renderer. For a
- * transcript whose code is another machine's (a crew window): Edit and Run in
- * terminal would act on THIS machine. And for a user's own message
- * (`renderUserContent`): the scratch editor never writes back to the sent
- * message, so its pencil would promise an edit that does not happen.
+ * transcript whose code is another machine's (a crew window): Run in terminal
+ * would act on THIS machine. And for a user's own message
+ * (`renderUserContent`): the message's own edit is Edit & resend.
  * Default false.
  */
 export const ReadOnlyCodeCtx = createContext<boolean>(false)
@@ -278,3 +278,11 @@ export const ParagraphNoticeSlotCtx = createContext<HTMLElement | null>(null)
  */
 export type QuoteJumpFor = (quoted: string) => (() => void) | null
 export const QuoteJumpCtx = createContext<QuoteJumpFor | null>(null)
+
+/**
+ * The gateway host's platform (`useGatewayPlatform`), which words the path
+ * chip's reveal hint. Read once per markdown block (`MarkdownBlock`) and handed
+ * down, so a message full of code spans holds one query observer, not one per
+ * span. `'other'` (the generic wording) outside a block.
+ */
+export const GatewayPlatformCtx = createContext<GatewayPlatform>('other')

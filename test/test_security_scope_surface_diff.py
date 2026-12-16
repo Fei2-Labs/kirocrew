@@ -432,11 +432,25 @@ def test_an_in_scope_empty_surface_diff_fails_the_fork_lane_at_construction(
     assert "empty diff" in result.stdout
 
 
+def _patch_cap(script: str) -> int:
+    """The byte cap a lane's patch step fails closed above (its ``-gt <n>`` test)."""
+    match = re.search(r"-gt (\d+) \]", script)
+    assert match, "the step carries no patch size cap"
+    return int(match.group(1))
+
+
+#: The cap the upstream same-repo lane carries. The fork lane follows it, so a
+#: deliberate upstream change moves both lanes together; this floor only stops a
+#: sync from quietly dropping the cap back to something small or removing it.
+_PATCH_CAP_FLOOR = 1_000_000
+
+
 def test_the_same_repo_consumer_still_refuses_an_oversized_patch(tmp_path: Path) -> None:
-    result = _run_same_repo_check(tmp_path, "x" * 1_000_001)
+    cap = _patch_cap(_step_script(_workflow(SAME_REPO), SAME_CHECK_STEP))
+    result = _run_same_repo_check(tmp_path, "x" * (cap + 1))
 
     assert result.returncode != 0, _proc_log(result)
-    assert "diff exceeds 1 MB" in result.stdout
+    assert "diff exceeds" in result.stdout
 
 
 def test_every_extraction_uses_the_sentinel_contract() -> None:
@@ -460,13 +474,13 @@ def test_every_extraction_uses_the_sentinel_contract() -> None:
         assert 'if [ "${#surface[@]}" -lt 2 ]; then' in script
 
 
-def test_the_one_megabyte_cap_is_not_weakened() -> None:
+def test_the_patch_cap_is_not_weakened() -> None:
     same_check = _step_script(_workflow(SAME_REPO), SAME_CHECK_STEP)
     fork_diff = _step_script(_workflow(FORK), FORK_DIFF_STEP)
-    assert "-gt 1000000" in same_check
     assert "empty diff" in same_check
-    assert "-gt 1000000" in fork_diff
     assert "empty diff" in fork_diff
+    # One cap for both lanes, never below the floor.
+    assert _patch_cap(same_check) == _patch_cap(fork_diff) >= _PATCH_CAP_FLOOR
 
 
 def test_an_out_of_scope_empty_patch_cannot_fail_the_fork_lane() -> None:
@@ -484,7 +498,7 @@ def test_an_out_of_scope_empty_patch_cannot_fail_the_fork_lane() -> None:
     condition = str(diff.get("if") or "")
     assert "steps.scope.outputs.in_scope == 'true'" in condition
     assert "steps.human_override.outputs.active != 'true'" in condition
-    assert "-gt 1000000" in str(diff.get("run") or "")
+    assert _patch_cap(str(diff.get("run") or "")) >= _PATCH_CAP_FLOOR
     assert '[ ! -s "$PATCH" ]' in str(diff.get("run") or "")
     assert scope.get("id") == "scope"
 
@@ -521,4 +535,5 @@ def test_the_same_repo_patch_checks_remain_behind_the_scope_gate() -> None:
         assert "steps.scope.outputs.in_scope == 'true'" in condition
         assert "steps.human_override.outputs.active != 'true'" in condition
     script = str(check.get("run") or "")
-    assert script.index("-gt 1000000") < script.index('[ ! -s "$PATCH" ]')
+    cap_test = f"-gt {_patch_cap(script)} ]"
+    assert script.index(cap_test) < script.index('[ ! -s "$PATCH" ]')

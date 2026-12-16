@@ -60,6 +60,11 @@ vi.mock('./chat/TurnNavigationMinimap', () => ({ default: () => null }))
 vi.mock('./chat/EarlierMessagesBar', () => ({ default: () => null }))
 vi.mock('../components/WelcomeView', () => ({ default: (p: { agentWelcome?: string }) => { seen.welcome = p; return null } }))
 vi.mock('../components/SessionPulseSurveyCard', () => ({ default: () => null }))
+// The row reads the chat's rows from the store, which this file renders no
+// Provider for. The stand-in shows the props the view hands it.
+vi.mock('./chat/WhereYouLeftOffRow', () => ({
+  default: (p: { slot: string; busy: boolean }) => <div data-testid="where-you-left-off-host" data-slot={p.slot} data-busy={String(p.busy)} />,
+}))
 vi.mock('../components/ChatTranscriptSkeleton', () => ({ ChatTranscriptSkeleton: () => null }))
 vi.mock('../hooks/virtualizer/MeasureFarm', () => ({ MeasureFarm: () => null }))
 vi.mock('../api/client', () => ({ api: {} }))
@@ -224,6 +229,17 @@ describe('ChatTitleOverlay', () => {
     expect(screen.queryByTestId('slack-thread-link-header')).toBeNull()
   })
 
+  it('tints the title row for a coloured session unless the header band is off, and keeps the dot either way', () => {
+    const colored = { '--session-color': '#e11d48' }
+    const { container, unmount } = render(<ChatTitleOverlay {...base({ headerColorStyle: colored })} />)
+    expect(container.querySelector('.chat-header-colored')).not.toBeNull()
+    expect(container.querySelector('.chat-header-dot')).not.toBeNull()
+    unmount()
+    const off = render(<ChatTitleOverlay {...base({ headerColorStyle: colored, headerBand: false })} />)
+    expect(off.container.querySelector('.chat-header-colored')).toBeNull()
+    expect(off.container.querySelector('.chat-header-dot')).not.toBeNull()
+  })
+
   it('links a session mirrored to a Slack thread to that thread in the header', () => {
     const { unmount } = render(<ChatTitleOverlay {...base({ currentSlot: { key: 'slot-a', messages: 0, running: false, slack_linked: false } as never })} />)
     expect(screen.queryByTestId('slack-thread-link-header')).toBeNull()
@@ -233,6 +249,26 @@ describe('ChatTitleOverlay', () => {
     } as never })} />)
     expect(screen.getByTestId('slack-thread-link-header')).toHaveAttribute('href', threadUrl('C0THREAD1', TS1))
     expect(screen.queryByTestId('code-channel-badge-header')).toBeNull()
+  })
+
+  it('puts the session\'s Slack link at the trailing edge, right before Pop out or, in a pop-out window, Return', () => {
+    // The box that grows into the row's free space holds the link, and the
+    // controls' group follows it directly, led by Pop out / Return.
+    const leadsControls = (chip: HTMLElement, control: HTMLElement) => {
+      expect(chip.parentElement).toHaveClass('grow', 'justify-end')
+      expect(chip.parentElement!.nextElementSibling).toBe(control.parentElement)
+      expect(control.parentElement!.firstElementChild).toBe(control)
+    }
+    const { unmount } = render(<ChatTitleOverlay {...base({ currentSlot: {
+      key: 'slot-a', title: 'Alpha', messages: 0, running: false, slack_linked: true, slack_channel: 'C0THREAD1', slack_thread_ts: TS1,
+    } as never })} />)
+    leadsControls(screen.getByTestId('slack-thread-link-header'), screen.getByRole('button', { name: /pop out/i }))
+    unmount()
+    render(<ChatTitleOverlay {...base({ popout: true, embedMode: 'chat', currentSlot: {
+      key: 'slot-a', title: 'Alpha', messages: 0, running: false,
+      code_channel: { channel_name: 'fix-login', status: 'active', web_url: 'https://slack.com/app_redirect?channel=C0CODE1&team=T0TEAM1' },
+    } as never })} />)
+    leadsControls(screen.getByTestId('code-channel-badge-header'), screen.getByRole('button', { name: 'Return to main window' }))
   })
 
   it('offers no reveal on an embedded chat, and renames the active session', () => {
@@ -369,6 +405,35 @@ describe('ChatTranscriptView', () => {
     expect(p.decideRow).toHaveBeenCalledWith(pending, 'approve')
     await act(async () => { await noId.onApprove('approve') })
     expect(p.decideRow).toHaveBeenLastCalledWith(undefined, 'approve')
+  })
+
+  describe('the "Where you left off" row', () => {
+    const leftOff = () => screen.queryByTestId('where-you-left-off-host')
+    const opened = (over: Partial<TranscriptProps> = {}) => base([], { activeSlot: 'chat-a', slotLoading: false, slotSwitchTarget: null, ...over })
+
+    it('mounts for the open chat once its history has loaded, not busy while nothing runs', () => {
+      renderView(<ChatTranscriptView {...opened()} />)
+      expect(leftOff()?.dataset).toMatchObject({ slot: 'chat-a', busy: 'false' })
+    })
+
+    it.each([
+      ['embedded', { embedded: true }],
+      ['popped out', { popout: true }],
+      ['still loading its history', { slotLoading: true }],
+      ['reloading in place', { slotSwitchTarget: 'chat-a' }],
+      ['not open', { activeSlot: null }],
+    ])('does not mount while the chat is %s', (_case, over) => {
+      renderView(<ChatTranscriptView {...opened(over as Partial<TranscriptProps>)} />)
+      expect(leftOff()).toBeNull()
+    })
+
+    it.each([
+      ['a turn runs', { slotRunning: true }],
+      ['a catch-up is being prepared', { currentSlot: { key: 'chat-a', messages: 1, running: false, preparing: true } as never }],
+    ])('is busy while %s', (_case, over) => {
+      renderView(<ChatTranscriptView {...opened(over)} />)
+      expect(leftOff()?.dataset.busy).toBe('true')
+    })
   })
 
   // #23564: a cron note is read against a transcript the user can see. While the

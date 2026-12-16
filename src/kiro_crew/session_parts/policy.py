@@ -109,6 +109,7 @@ POOL_DECISIONS: frozenset[str] = frozenset(
         "bypass_parent_denies",
         "bypass_session_masks",
         "bypass_model_at_launch",
+        "bypass_required_run",
         "disabled",
         "other",
     }
@@ -410,6 +411,7 @@ def _session_model(
                 crew_backend=(
                     crewmate_backend_pin(cfg, session_key) if backend_override is None else None
                 ),
+                required_pick=None,
             )
         crew_name = _resolve_allocation_crew_identity(cfg, agent, crew_agent)
         if not registry_model_ids:

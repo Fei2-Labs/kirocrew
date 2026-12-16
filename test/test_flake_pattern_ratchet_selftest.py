@@ -461,6 +461,7 @@ def test_the_scan_covers_the_test_trees_and_nothing_else() -> None:
     assert _is_python_test_file(
         "src/kiro_crew/apps/builtins/x/crew/runtime/container_tests/test_a.py"
     )
+    assert _is_python_test_file("src/kiro_crew/crew_image/runtime/container_tests/test_a.py")
     assert _is_python_test_file("conftest.py")
     assert not _is_python_test_file("src/kiro_crew/session.py")
     assert _is_js_test_file("website/src/pages/a.test.tsx")

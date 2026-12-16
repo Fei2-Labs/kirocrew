@@ -17,8 +17,9 @@ import { SettingsSection, SettingsCard, SettingsToggle } from '../../components/
 import Modal from '../../components/Modal'
 import InfoTip from '../../components/InfoTip'
 import {
-  api, type DeniedCommandsData, type DeniedCommandRule, type DeniedUserRule, type WorkflowPolicyData,
+  api, type DeniedCommandsData, type DeniedCommandRule, type DeniedUserRule,
 } from '../../api/client'
+import type { WorkflowPolicyData } from '../../api/client/security'
 import { i18nT } from '../../i18n/t'
 import { compareText, fmtNumber } from '../../i18n/format'
 import ErrorNotice from '../../components/ErrorNotice'
@@ -29,10 +30,15 @@ import { trustFailureMessage } from './SecurityPanelTrust'
  *  (SecurityPanelLayers.tsx): at module scope `i18nT()` would resolve once at boot. */
 export const PINNED_TOOLTIP_KEY = 'pages.settings.securityPanel.pinned_by_policy'
 const FLOOR_TOOLTIP_KEY = 'pages.settings.securityPanel.enforced_by_floor'
+const PROFILE_TOOLTIP_KEY = 'pages.settings.securityPanel.pinned_by_profile'
 
-/** A rule is locked (forced-on, non-toggleable) when governance pins it or an
- *  always-on floor enforces it. `lock_reason` picks the tooltip wording. */
+/** A rule is locked (forced-on, non-toggleable) when governance pins it for every
+ *  session or an always-on floor enforces it. A rule a governance profile alone
+ *  pins holds only for the sessions bound to that profile, so it shows the
+ *  owner's own choice: off, it is a live switch the owner can turn on; on, it is
+ *  locked, since the API refuses its disable. `lock_reason` picks the tooltip. */
 function isRuleLocked(rule: DeniedCommandRule): boolean {
+  if (rule.lock_reason === 'profile') return rule.enabled
   return rule.pinned || rule.lock_reason === 'floor'
 }
 
@@ -72,7 +78,7 @@ export function WorkflowPolicyCard() {
         {(['protected', 'repository_governed'] as const).map(k => {
           const selected = mode === k
           return (
-            <button
+            <Btn
               key={k}
               type="button"
               role="radio"
@@ -96,7 +102,7 @@ export function WorkflowPolicyCard() {
                     : i18nT('pages.settings.securityPanel.git_publication_repository_governed_desc')}
                 </span>
               </span>
-            </button>
+            </Btn>
           )
         })}
       </div>
@@ -108,6 +114,7 @@ export function WorkflowPolicyCard() {
       )}
 
       <div className="border-t border-border mt-3 pt-2">
+        {/* no-config-key: writes workflow_policy.json through /api/security/workflow-policy, not config.json */}
         <SettingsToggle
           label={i18nT('pages.settings.securityPanel.forward_ssh_agent_title')}
           description={i18nT('pages.settings.securityPanel.forward_ssh_agent_desc')}
@@ -124,6 +131,7 @@ export function WorkflowPolicyCard() {
       </div>
 
       <div className="border-t border-border mt-3 pt-2">
+        {/* no-config-key: writes workflow_policy.json through /api/security/workflow-policy, not config.json */}
         <SettingsToggle
           label={i18nT('pages.settings.securityPanel.allow_external_handoff_title')}
           description={i18nT('pages.settings.securityPanel.allow_external_handoff_desc')}
@@ -190,9 +198,9 @@ function BuiltinDenyRow({ rule, dimmed, onToggle, error, errorHandoff }: { rule:
         {isRuleLocked(rule) ? (
           <span className="flex items-center gap-1.5 shrink-0">
             <Lock size={13} className="text-muted" />
-            {/* Two literal i18nT call sites (not one with a computed key) so the
-                static key checker keeps verifying both catalog keys. */}
-            <InfoTip text={rule.lock_reason === 'floor' ? i18nT(FLOOR_TOOLTIP_KEY) : i18nT(PINNED_TOOLTIP_KEY)} />
+            {/* Literal i18nT call sites (not one with a computed key) so the
+                static key checker keeps verifying every catalog key. */}
+            <InfoTip text={rule.lock_reason === 'floor' ? i18nT(FLOOR_TOOLTIP_KEY) : rule.lock_reason === 'profile' ? i18nT(PROFILE_TOOLTIP_KEY) : i18nT(PINNED_TOOLTIP_KEY)} />
             <Toggle checked disabled onChange={() => { /* locked — forced on */ }} label={rule.description} />
           </span>
         ) : (
@@ -213,6 +221,11 @@ function BuiltinDenyRow({ rule, dimmed, onToggle, error, errorHandoff }: { rule:
             <p className="mt-1.5 ml-6 text-[12px] text-muted">
               {i18nT('pages.settings.securityPanel.edition_rule_tooltip')}
             </p>
+          )}
+          {/* A live profile-pinned row has no lock tooltip (an InfoTip would be a
+              third control in the row), so the expand panel says why it is there. */}
+          {rule.lock_reason === 'profile' && !rule.enabled && (
+            <p className="mt-1.5 ml-6 text-[12px] text-muted">{i18nT(PROFILE_TOOLTIP_KEY)}</p>
           )}
           <pre className="mt-1.5 ml-6 overflow-x-auto rounded-md bg-bg-elevated border border-border px-2.5 py-1.5 text-[12px] font-mono text-muted whitespace-pre-wrap break-all">{rule.pattern}</pre>
         </>
@@ -756,6 +769,14 @@ export function DeniedCommandsSection({ draft, onDraftChange, noteDraft, onNoteD
       <div className="text-[12px] text-muted mb-2 leading-relaxed" data-testid="denied-indirection-limit">
         {i18nT('pages.settings.securityPanel.rules_read_the_command_line_not_the_program_body')}
       </div>
+      {/* What a live YOLO does to these rules, in the same danger color as the
+        * YOLO mode text: a rule that offers an override card is allowed once with
+        * no card, sub-agent calls and background turns of the chat included;
+        * floors, the credential and self-protection families and governance
+        * pins get no card. */}
+      <div className="text-[12px] text-danger mb-2 leading-relaxed" data-testid="denied-yolo-unlocked">
+        {i18nT('pages.settings.securityPanel.yolo_skips_unlocked_deny_rules')}
+      </div>
 
       {/* Card A — Built-in denies */}
       <SettingsCard>
@@ -765,12 +786,15 @@ export function DeniedCommandsSection({ draft, onDraftChange, noteDraft, onNoteD
           <div className="flex-1 min-w-0 mr-4">
             <div className="flex items-center gap-1.5">
               <span className="text-[13px] font-semibold text-text">{i18nT('pages.settings.securityPanel.disable_all_built_in_denies')}</span>
+              {/* What stays enforced is in the tip; the confirm dialog states the
+                  cost again before anything turns off. */}
+              <InfoTip
+                text={governanceLocked
+                  ? i18nT('pages.settings.securityPanel.turn_off_every_rule_governance_locked')
+                  : i18nT('pages.settings.securityPanel.turn_off_every_rule')}
+                placement="top"
+              />
               {governanceLocked && <Lock size={13} className="text-muted" />}
-            </div>
-            <div className="text-[12px] text-muted mt-0.5 leading-relaxed">
-              {governanceLocked
-                ? i18nT('pages.settings.securityPanel.turn_off_every_rule_governance_locked')
-                : i18nT('pages.settings.securityPanel.turn_off_every_rule')}
             </div>
           </div>
           {/* Disable-all stays available even when governance-locked: the
@@ -793,6 +817,12 @@ export function DeniedCommandsSection({ draft, onDraftChange, noteDraft, onNoteD
           testId={disableAllError ? 'denied-disable-all-error' : undefined}
         />
 
+        {/* Every built-in rule ships off (docs/decisions/2026-12-09-built-in-
+            denied-command-rules-ship-off-and-owners-turn-them-on.md), so the card
+            says so before the reader takes an off switch for a broken one. */}
+        <div className="text-[12px] text-muted mt-1 leading-relaxed" data-testid="denied-builtins-ship-off">
+          {i18nT('pages.settings.securityPanel.built_in_rules_ship_off')}
+        </div>
         <div className="text-[12px] text-muted mt-1 mb-2 leading-relaxed">
           {i18nT('pages.settings.securityPanel.disabling_a_rule_that_overlaps_an_always_on_cont')}
         </div>
@@ -884,7 +914,10 @@ export function DeniedCommandsSection({ draft, onDraftChange, noteDraft, onNoteD
       {/* Card B — Your custom denies */}
       <SettingsCard index={1}>
         <div className="flex items-center justify-between gap-2">
-          <div className="text-[13px] font-semibold text-text" data-setting-label={i18nT('pages.settings.securityPanel.your_custom_denies')}>{i18nT('pages.settings.securityPanel.your_custom_denies')}</div>
+          <div className="flex items-center gap-1.5">
+            <div className="text-[13px] font-semibold text-text" data-setting-label={i18nT('pages.settings.securityPanel.your_custom_denies')}>{i18nT('pages.settings.securityPanel.your_custom_denies')}</div>
+            <InfoTip text={i18nT('pages.settings.securityPanel.add_your_own_deny_patterns_python_compatible_reg')} placement="top" />
+          </div>
           {(dc?.user_added.length ?? 0) > 1 && (
             <IconButton
               variant={sortAZ ? 'active' : 'default'}
@@ -895,9 +928,6 @@ export function DeniedCommandsSection({ draft, onDraftChange, noteDraft, onNoteD
               <ArrowDownAZ size={14} />
             </IconButton>
           )}
-        </div>
-        <div className="text-[12px] text-muted mt-0.5 mb-1 leading-relaxed">
-          {i18nT('pages.settings.securityPanel.add_your_own_deny_patterns_python_compatible_reg')}
         </div>
         {visibleUserRules.length > 0 && (
           <div className="divide-y divide-border">

@@ -344,7 +344,12 @@ class TestCIProgress(unittest.TestCase):
 
         workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
         job = workflow["jobs"]["backend-test-windows"]
-        self.assertEqual(job["timeout-minutes"], 60)
+        # Fork: a hosted Windows runner gets 80 minutes so a sync-scale run
+        # fits (.fork-sync.yml backend-lint-timeout-fits-a-sync); CodeBuild keeps 60.
+        self.assertEqual(
+            job["timeout-minutes"],
+            "${{ startsWith(needs.changes.outputs.windows_runner, 'codebuild-') && 60 || 80 }}",
+        )
         count = job["env"]["SHARD_COUNT"]
         self.assertEqual(count, 8)
         self.assertEqual(job["strategy"]["matrix"]["group"], list(range(1, count + 1)))
@@ -369,6 +374,9 @@ class TestCIProgress(unittest.TestCase):
         self.assertIn('[ "$WORKERS" -ge 1 ] || WORKERS=1', command)
         peak = next(s for s in job["steps"] if s.get("name") == "Report peak memory")
         self.assertEqual(peak["if"], "${{ always() }}")
+        # A job cancel leaves a running always() step alone, so only the step's
+        # own timeout bounds a hang there; it only reports, so it never fails the shard.
+        self.assertEqual((peak["timeout-minutes"], peak["continue-on-error"]), (2, True))
         self.assertIn('"$RUNNER_TEMP/mem-peak-mib"', command)
         self.assertIn('"$RUNNER_TEMP/mem-peak-mib"', peak["run"])
         self.assertIn("-p scripts.ci_pytest_progress", command)
@@ -414,9 +422,8 @@ class TestCIProgress(unittest.TestCase):
         self.assertEqual(command.count('-n "$WORKERS"'), 4)
         self.assertNotIn("-n auto", command)
         self.assertEqual(command.count("-p scripts.ci_file_shards"), 3)
-        self.assertIn("--cov=kiro_crew --cov=sage_lib", command)
-        self.assertIn("--cov=src/kiro_crew/apps/builtins/aws_control/crew/packaging", command)
-        self.assertIn("--cov=src/kiro_crew/apps/builtins/code_review_sage/tests", command)
+        self.assertIn("--cov=kiro_crew", command.split())
+        self.assertIn("--cov=src/kiro_crew/crew_packaging", command)
         # The full-suite run writes its data file and prints no terminal table;
         # the reduced and leaf runs carry --no-cov, so the flag appears once.
         full = command.rsplit("exit 0", 1)[1]

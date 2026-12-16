@@ -57,16 +57,13 @@ describe('bulk-delete confirmation token', () => {
     }
   })
 
-  it('keeps the instruction sentence separate from the "Type" column header', () => {
-    // English "Type" is a noun in the table header and an imperative verb in
-    // the confirmation. One shared key forced translators to pick one meaning,
-    // and es/pt both picked the noun ("Tipo delete para confirmar"), which is
-    // not an instruction. The instruction is its own whole-sentence key.
+  it('keeps the instruction as its own whole-sentence key', () => {
+    // English "Type" is both a noun and an imperative verb. A key shared with
+    // a "Type" noun forced translators to pick one meaning, and es/pt picked
+    // the noun ("Tipo delete para confirmar"), which is not an instruction.
     for (const { code } of AUTHORED) {
       expect(FLAT[code]['pages.schedulePage.type_token_to_confirm'],
         `${code} is missing the instruction`).toBeTruthy()
-      expect(FLAT[code]['pages.schedulePage.type'],
-        `${code} is missing the column header`).toBeTruthy()
     }
   })
 
@@ -189,6 +186,11 @@ export const CONFIRM_OPERAND_KEY_EXEMPTIONS: Record<string, string> = {
     'the {{name}} operand is the display name of the person who started the chat, the '
     + 'subject at the head of its own sentence ("{{name}} started this chat."), in a '
     + 'reason line whose confirm names no object: the chat being closed is never interpolated',
+  'hooks.useSessionActions.close_confirm.reason_jobs_one':
+    'the {{jobs}} operand is a list of job names that close_confirm.job_name has each put in '
+    + 'this locale\'s quotes, so wrapping it again would quote the whole list',
+  'hooks.useSessionActions.close_confirm.reason_jobs_other':
+    'the same list of quoted job names as close_confirm.reason_jobs_one',
   'settings.advanced.reset_confirm':
     'the {{value}} operand is the setting\'s current value, printed after its own '
     + '"Current:" label at the end of the line, so the label already marks where it starts '

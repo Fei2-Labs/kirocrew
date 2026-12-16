@@ -12,11 +12,13 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
-from new_test_stability_scope import filter_stability_scope  # noqa: E402
+from new_test_stability_scope import (  # noqa: E402
+    filter_stability_scope,
+    narrow_to_fork_written,
+    paths_changed_since,
+)
 
-# ---------------------------------------------------------------------------
 # Basic inclusion / exclusion
-# ---------------------------------------------------------------------------
 
 
 def test_leaf_test_file_kept():
@@ -46,9 +48,7 @@ def test_subdirectory_test_excluded():
     assert filter_stability_scope(["test/workflows/test_foo.py"], set()) == []
 
 
-# ---------------------------------------------------------------------------
 # Corpus gate exclusion
-# ---------------------------------------------------------------------------
 
 
 def test_corpus_gate_excluded():
@@ -63,9 +63,7 @@ def test_non_gate_kept_when_gate_set_non_empty():
     assert result == ["test/test_foo.py"]
 
 
-# ---------------------------------------------------------------------------
 # Order and deduplication (order is preserved, list is the input)
-# ---------------------------------------------------------------------------
 
 
 def test_order_preserved():
@@ -78,9 +76,7 @@ def test_empty_inputs():
     assert filter_stability_scope([], {"test/test_gate.py"}) == []
 
 
-# ---------------------------------------------------------------------------
 # Mixed input (src changes + test changes, the non-leaf PR shape)
-# ---------------------------------------------------------------------------
 
 
 def test_mixed_pr_diff_keeps_only_test_files():
@@ -107,3 +103,38 @@ def test_mixed_pr_diff_keeps_only_test_files():
 def test_leaf_name_pattern(path: str, expected: bool) -> None:
     result = filter_stability_scope([path], set())
     assert bool(result) == expected
+
+
+def test_a_sync_repeats_only_files_that_differ_from_upstream_too():
+    vs_base = ["test/test_a.py", "test/test_b.py", "test/test_c.py"]
+    vs_upstream = ["test/test_c.py", "test/test_a.py", "test/test_fork_only.py"]
+    assert narrow_to_fork_written(vs_base, vs_upstream) == [
+        "test/test_a.py",
+        "test/test_c.py",
+    ]
+
+
+def test_the_stability_step_narrows_a_sync_to_the_probed_upstream():
+    workflow = (
+        Path(__file__).resolve().parent.parent / ".github" / "workflows" / "ci.yml"
+    ).read_text(encoding="utf-8")
+    step = workflow.split("- name: Select test files to repeat", 1)[1]
+    step = step.split("- name:", 1)[0]
+    assert "STABILITY_HEAD: ${{ github.event.pull_request.head.sha }}" in step
+    assert "bash .github/scripts/code-review-history.sh" in step
+    assert "export STABILITY_UPSTREAM" in step
+
+
+def test_the_upstream_side_diffs_upstream_to_head_even_on_a_merge_commit(monkeypatch):
+    import new_test_stability_scope as scope
+
+    calls = []
+
+    def fake_git(*args):
+        calls.append(args)
+        return "test/test_a.py\0test/test_b.py\0"
+
+    monkeypatch.setattr(scope, "_git_strict", fake_git)
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request")
+    assert paths_changed_since("abc123") == ["test/test_a.py", "test/test_b.py"]
+    assert calls == [("diff", "--name-only", "-z", "--diff-filter=d", "abc123", "HEAD")]
