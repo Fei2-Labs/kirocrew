@@ -1041,7 +1041,10 @@ refused before the wire (`ACP_BACKEND_PROMPT_COMMAND_ALLOWLIST`), the write's ow
 answer is read back, and a frame or config answer reporting `allow_all` on or the
 `autopilot` mode stops the harness, in a turn's reader or before the next prompt
 (`ACP_BACKEND_FORBIDDEN_MODES`). A permission state a harness can move by prompt text
-is a prompt-path concern, not only a session-start one.
+is a prompt-path concern, not only a session-start one. Where the permission option
+IS `mode`, a `current_mode_update` naming any mode but the required one stops the
+harness, except the modes in `ACP_BACKEND_ASKING_MODES` (Devin's `ask` and `plan`,
+measured still asking).
 
 **The second is configuration the REPOSITORY brings.** An independent review read the
 harness's bundle and asked whether a repository's hooks load; driven live, a

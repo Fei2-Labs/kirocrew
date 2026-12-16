@@ -25,6 +25,7 @@ import pytest
 from conftest import requires_symlinks
 from kiro_crew import beacon, platform_compat
 from kiro_crew.apps import install_receipt
+from kiro_crew.testing.wait import FALLBACK_TIMEOUT_SECS
 
 # Captured before any fixture can monkeypatch the module attribute, so the
 # dedicated tests below can exercise the REAL implementation.
@@ -335,6 +336,7 @@ class TestDistributionStamp:
             revision = subprocess.run(
                 ["git", "-C", str(_STAMP_SCRIPT.parents[1]), "rev-parse", "--short=8", "HEAD"],
                 capture_output=True,
+                timeout=FALLBACK_TIMEOUT_SECS,
                 text=True,
                 encoding="utf-8",
                 check=False,
@@ -342,6 +344,7 @@ class TestDistributionStamp:
             website_tree = subprocess.run(
                 ["git", "-C", str(_STAMP_SCRIPT.parents[1]), "rev-parse", "HEAD:website"],
                 capture_output=True,
+                timeout=FALLBACK_TIMEOUT_SECS,
                 text=True,
                 encoding="utf-8",
                 check=False,

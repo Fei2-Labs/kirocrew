@@ -225,7 +225,8 @@ def test_the_evaluator_reads_value_semantics() -> None:
 
 _FLEET = "codebuild-kirocrew-gha-linux-9-2 instance-size:large"
 _GROUP = "kirocrew-linux-4-core"
-_HOSTED = "ubuntu-latest"
+# Fork: the hosted fallback is 24.04, as `changes` emits it (divergences/hosted-linux-runner-2404).
+_HOSTED = "ubuntu-24.04"
 _BASE = {
     "github.repository": _REPO,
     "github.actor_id": "111",

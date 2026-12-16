@@ -222,6 +222,7 @@ GET /api/projects/{id}
 GET /api/ready
 GET /api/resource-subscriptions
 GET /api/security/config-pending
+GET /api/security/workflow-policy
 GET /api/sel/events
 GET /api/sel/verify
 GET /api/session-control/crews
@@ -245,6 +246,7 @@ GET /api/sso-ttl
 GET /api/stream
 GET /api/tasks/{task_id}/timeline
 GET /api/token/local
+GET /api/update/fork
 GET /api/version
 GET /api/wakatime/oauth/callback
 GET /api/work-ledger
@@ -298,6 +300,7 @@ PATCH /api/knowledge/items/{id}
 PATCH /api/knowledge/sources/{id}
 PATCH /api/memory/provider/items/{id}
 PATCH /api/security/soft-confirm-allows
+PATCH /api/security/workflow-policy
 PATCH /v1/crew/artifacts/{artifact_id}
 PATCH /v1/crew/owner/grants/{grant_id}
 POST /api/agent-ask/open
@@ -424,6 +427,7 @@ POST /api/cards/agent/propose
 POST /api/cards/agent/request-hook
 POST /api/cards/agent/request-server
 POST /api/channel/upload-file
+POST /api/chat/handoff
 POST /api/chat/slots/{name}/mirror-link
 POST /api/chat/slots/{name}/mirror-pause
 POST /api/chat/slots/{name}/mirror-unlink
@@ -576,6 +580,7 @@ POST /api/terminal/external-grant
 POST /api/terminal/sessions
 POST /api/update-message
 POST /api/update/approve
+POST /api/update/fork
 POST /api/update/revalidate
 POST /api/work-ledger/rebuild
 POST /api/work-ledger/record

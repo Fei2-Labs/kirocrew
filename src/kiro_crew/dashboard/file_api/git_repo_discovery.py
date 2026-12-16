@@ -13,6 +13,8 @@ import os
 import time
 from typing import TYPE_CHECKING
 
+from kiro_crew.git_worktree_scope import git_path_output
+
 if TYPE_CHECKING:
     from itertools import islice
 
@@ -71,7 +73,7 @@ def _discover_repo_roots(
         # scanned descendants carry native separators. Normalising here keeps every
         # root in one spelling, so the dispatch below can compare them as paths and
         # a row's `repoRoot` does not change shape with the discovery route.
-        roots = [os.path.normpath(root_out.strip()) if root_rc == 0 else base]
+        roots = [os.path.normpath(git_path_output(root_out)) if root_rc == 0 else base]
     else:
 
         visited = 0

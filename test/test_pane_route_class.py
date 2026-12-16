@@ -53,6 +53,13 @@ _SPA_CALLS_DENIED_BY_DECISION: frozenset[Route] = frozenset(
         # The Computer Use live view's two routes, described above.
         ("POST", "/api/computer-use/live/visibility"),
         ("POST", "/api/computer-use/live/ack"),
+        # Fork-only owner controls. The fork self-update installs and restarts
+        # the host's own package, and the workflow policy is part of the
+        # security ceiling a relayed pane must neither read nor loosen.
+        ("GET", "/api/update/fork"),
+        ("POST", "/api/update/fork"),
+        ("GET", "/api/security/workflow-policy"),
+        ("PATCH", "/api/security/workflow-policy"),
     }
 )
 

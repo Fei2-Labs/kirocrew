@@ -496,7 +496,7 @@ class TestTheWindowsRecordWalksTheAttributedTree:
 
         assert asked == [(4242, "111"), (4242, "111")], "the walk did not start at the root"
         assert client._child_pids == {5151: ("c1", None)}
-        tracked = (_tracking_file / "kiro_pids.txt").read_text(encoding="utf-8")
+        tracked = (_tracking_file / "run" / "kiro_pids.txt").read_text(encoding="utf-8")
         assert tracked.splitlines() == ["5151:4242:c1"]
 
     @pytest.mark.asyncio
@@ -506,7 +506,7 @@ class TestTheWindowsRecordWalksTheAttributedTree:
         client, _asked = await self._refresh([[5151], []])
 
         assert client._child_pids == {}, "a pid that left the attributed tree was recorded"
-        assert not (_tracking_file / "kiro_pids.txt").exists()
+        assert not (_tracking_file / "run" / "kiro_pids.txt").exists()
 
     @pytest.mark.asyncio
     async def test_a_child_with_no_readable_identity_is_not_recorded(
@@ -515,7 +515,7 @@ class TestTheWindowsRecordWalksTheAttributedTree:
         client, _asked = await self._refresh([[5151], [5151]], child_start=None)
 
         assert client._child_pids == {}, "a child with no identity was recorded"
-        assert not (_tracking_file / "kiro_pids.txt").exists()
+        assert not (_tracking_file / "run" / "kiro_pids.txt").exists()
 
     @pytest.mark.asyncio
     async def test_posix_keeps_its_own_walk(self) -> None:

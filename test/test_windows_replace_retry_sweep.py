@@ -677,7 +677,7 @@ def test_node_compile_cache_relocate_survives_a_contended_rename(
     dest = cache / "v22.1.0" / "deadbeef"
     attempts = _hold_rename_calls(monkeypatch, (lambda _src, dst: dst == dest, 2))
 
-    assert ncc._relocate_prewarm_cache(str(scratch), str(cache)) is True
+    assert ncc._relocate_prewarm_cache(str(scratch), str(cache)) == {str(dest)}
 
     assert attempts == [3]
     assert dest.read_bytes() == b"x" * 64

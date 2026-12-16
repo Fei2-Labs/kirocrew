@@ -301,14 +301,10 @@ Read `references/apps-and-artifacts.md` for the `kirocrew app` commands.
 
 Read `references/security-and-governance.md` for the profiling commands.
 
-## Security, Eval & Governance
+## Security, Eval & Governance Policy
 
 Read `references/security-and-governance.md` for security, audit, secrets,
-grants, eval and handoff commands.
-
-## Governance Policy
-
-Read `references/security-and-governance.md` for the governance policy commands.
+grants, eval, handoff and governance policy commands.
 
 ## Cloud (Bring-Your-Own AWS)
 

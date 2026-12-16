@@ -389,7 +389,19 @@ def _listed_files(
     ``T``, and none of them is listed by a ``D`` or an ``AM`` filter.
     """
     pick = f"--diff-filter={diff_filter}"
-    args = ["diff", "--no-color", *render.counts, "--numstat", "-z", pick, rng, "--", *pathspecs]
+    # The surface is files and directories with no magic, so none is a glob.
+    args = [
+        "--literal-pathspecs",
+        "diff",
+        "--no-color",
+        *render.counts,
+        "--numstat",
+        "-z",
+        pick,
+        rng,
+        "--",
+        *pathspecs,
+    ]
     out = _git([*render.prefix, *args], cwd, env)
     removed: dict[bytes, str] = {}
     for record in out.split(b"\0"):
@@ -725,7 +737,16 @@ def build(
     """The review diff for ``rng``: git's patch with pure-removal bodies omitted."""
     render = rendering(base_commit, cwd, env)
     patch = _git(
-        [*render.prefix, "diff", "--no-color", *render.patch, rng, "--", *pathspecs],
+        [
+            "--literal-pathspecs",
+            *render.prefix,
+            "diff",
+            "--no-color",
+            *render.patch,
+            rng,
+            "--",
+            *pathspecs,
+        ],
         cwd,
         env,
     )

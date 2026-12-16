@@ -134,21 +134,14 @@ async def test_a_warm_turn_rebuilds_no_config_from_the_slash_gate(
 
 
 @pytest.mark.asyncio
-async def test_a_config_edit_is_read_again_by_the_next_turns_slash_gate(
-    data_home, tmp_path, monkeypatch
-) -> None:
-    turn = _Turn(tmp_path)
-    async with TestClient(TestServer(_make_app(turn.state))) as http:
-        await turn.send(http, "made-up first message")
-        gate_loads = _rebuilds_from(monkeypatch, _GATE)
-        _write_config(data_home, "agent", "chat_turn_timeout_secs", 1234)
-        await turn.send(http, "made-up second message")
-    assert len(turn.streamed) == 2
-    assert len(gate_loads) == 1
+async def test_the_slash_gate_never_asks_the_config_loader(data_home, tmp_path) -> None:
+    """Fork (divergences/slash-gate-reads-the-live-backend): no config read at all.
 
-
-@pytest.mark.asyncio
-async def test_a_replaced_loader_is_asked_on_every_turn(data_home, tmp_path) -> None:
+    The gate names the harness family from the live slot's backend
+    (``_chat_turn_backend``), so a config edit, a replaced loader or a loader that
+    raises cannot reach it, and every turn still runs. Upstream's three tests of
+    its memoized ``agent.provider`` read pin a mechanism this gate does not use.
+    """
     turn = _Turn(tmp_path)
     asked_by_gate: list[str] = []
     config = KiroCrewConfig()
@@ -167,31 +160,8 @@ async def test_a_replaced_loader_is_asked_on_every_turn(data_home, tmp_path) -> 
             await turn.send(http, "made-up first message")
             await turn.send(http, "made-up second message")
             await turn.send(http, "made-up third message")
-    assert len(asked_by_gate) == 3
-
-
-@pytest.mark.asyncio
-async def test_a_load_that_raises_is_asked_again_by_the_next_turn(
-    data_home, tmp_path, monkeypatch
-) -> None:
-    turn = _Turn(tmp_path)
-    asked_by_gate: list[str] = []
-
-    def failing(cls):
-        frame = sys._getframe(1)
-        while frame is not None:
-            if frame.f_code.co_filename.endswith(_GATE):
-                asked_by_gate.append("asked")
-                break
-            frame = frame.f_back
-        raise RuntimeError("made-up load failure")
-
-    monkeypatch.setattr(KiroCrewConfig, "_load_resolved", classmethod(failing))
-    async with TestClient(TestServer(_make_app(turn.state))) as http:
-        for _ in range(2):
-            await turn.send(http, "made-up message")
-    assert turn.streamed == []
-    assert len(asked_by_gate) == 2
+    assert len(turn.streamed) == 3
+    assert asked_by_gate == []
 
 
 # ── the queue drain ──

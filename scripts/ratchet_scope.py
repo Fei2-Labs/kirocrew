@@ -44,6 +44,7 @@ from __future__ import annotations
 import os
 import re
 import subprocess
+import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -58,6 +59,16 @@ ROOT = Path(__file__).resolve().parents[1]
 WHOLE_TREE_ENV = "RATCHET_SCOPE_WHOLE_TREE"
 
 _HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
+
+
+def _git_names():
+    """``scripts/git_names.py``: reads a patch header's path as ``git apply`` does."""
+    scripts = os.path.dirname(os.path.abspath(__file__))
+    if scripts not in sys.path:
+        sys.path.insert(0, scripts)
+    import git_names  # noqa: E402  (reused, not copied)
+
+    return git_names
 
 
 def _run_git(
@@ -342,10 +353,8 @@ def _added_from_diff(args: list[str]) -> dict[str, set[int]] | None:
     added: dict[str, set[int]] = {}
     current: str | None = None
     for line in proc.stdout.splitlines():
-        if line.startswith("+++ b/"):
-            current = line[6:]
-        elif line.startswith("+++ "):
-            current = None
+        if line.startswith("+++ "):
+            current = _git_names().header_path(line)
         elif current is not None:
             match = _HUNK_RE.match(line)
             if match:

@@ -22,6 +22,8 @@ from test_project_git_status_log import (  # noqa: F401
     repo_template_fixture,
 )
 
+from kiro_crew.testing.wait import FALLBACK_TIMEOUT_SECS
+
 pytestmark = pytest.mark.usefixtures("passthrough_sandbox")
 
 
@@ -248,6 +250,7 @@ class TestGitLogDiscoveryBoundary:
             ["git", "rev-parse", "--git-dir"],
             cwd=str(repo),
             capture_output=True,
+            timeout=FALLBACK_TIMEOUT_SECS,
             text=True,
             encoding="utf-8",
             check=False,

@@ -96,6 +96,8 @@ PINS: tuple[Pin, ...] = (
     # Its only pin is the tested line, so a release inside that line is not newer.
     Pin("mimocode", "@mimo-ai/cli", _ACP + "harness/mimocode.py", "_MIMOCODE_TESTED_VERSION"),
     Pin("antigravity", "antigravity-acp", _AGY, "ANTIGRAVITY_VERIFIED_VERSION", url=_REGISTRY),
+    # The ACP registry lists Devin CLI by its id; the release list carries no dates.
+    Pin("devin", "devin", _LAUNCH, "DEVIN_VERIFIED_VERSION", url=_REGISTRY),
     Pin("kiro-cli", "kiro-cli", "packaging/kiro-cli-version", "", url=_KIRO),
 )
 ROWS: dict[str, list[Pin]] = {}

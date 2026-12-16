@@ -424,7 +424,7 @@ def pin_table_at(revision: str) -> str:
     object fails closed rather than silently comparing the wrong table.
     """
     listed = subprocess.run(
-        ["git", "ls-tree", "--name-only", revision, "--", PINS_PATH],
+        ["git", "ls-tree", "-z", "--name-only", revision, "--", PINS_PATH],
         capture_output=True,
         text=True,
         encoding="utf-8",

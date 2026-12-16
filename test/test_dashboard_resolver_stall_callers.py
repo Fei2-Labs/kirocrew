@@ -37,7 +37,7 @@ from test_file_grep import (
 )
 from test_project_git_status_log import _git  # noqa: F401
 from test_project_git_status_log import _make_app as _git_app
-from test_project_git_status_log import _repo_template, repo  # noqa: F401
+from test_project_git_status_log import repo_fixture, repo_template_fixture  # noqa: F401
 from test_project_tree import (  # noqa: F401
     _make_app,
     mock_sel,

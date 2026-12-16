@@ -454,9 +454,16 @@ def _all_workflow_files() -> list[Path]:
 
 def _expected_inline_expression(workflow_name: str, job_id: str = "") -> str:
     if (workflow_name, job_id) in _INLINE_LARGE_JOBS:
-        return _expected_inline_expression(workflow_name).replace(
-            "format('codebuild-kirocrew-gha-linux-{0}-{1}'",
-            "format('codebuild-kirocrew-gha-linux-{0}-{1} instance-size:large'",
+        # Fork (divergences/hosted-linux-runner-2404): the inline copy falls back
+        # to the hosted label `changes` emits, ubuntu-24.04, so backend-lint runs
+        # where the backend tests do.
+        return (
+            _expected_inline_expression(workflow_name)
+            .replace(
+                "format('codebuild-kirocrew-gha-linux-{0}-{1}'",
+                "format('codebuild-kirocrew-gha-linux-{0}-{1} instance-size:large'",
+            )
+            .replace("|| 'ubuntu-latest' }}", "|| 'ubuntu-24.04' }}")
         )
     if workflow_name in _PUSH_ONLY_WORKFLOWS:
         return _CANONICAL_PUSH_EXPR

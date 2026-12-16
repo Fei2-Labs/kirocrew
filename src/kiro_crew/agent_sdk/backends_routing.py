@@ -800,6 +800,15 @@ ACP_BACKEND_FORBIDDEN_MODES: dict = {
     ACP_BACKEND_DEVIN: frozenset({"smart", "bypass"}),
 }
 
+#: Harness id -> the modes a ``current_mode_update`` may name besides the required
+#: one, for a member whose permission option IS ``mode`` and whose other modes keep
+#: asking. Devin's ``ask`` and ``plan`` were measured still asking under the ``ask``
+#: rules Crew seeds, so seeing one is not drift; every mode outside the required one
+#: and this row (``smart``, ``bypass``, a mode a later release adds) is.
+ACP_BACKEND_ASKING_MODES: dict = {
+    ACP_BACKEND_DEVIN: frozenset({"ask", "plan"}),
+}
+
 
 def session_config_drift_issue(backend: str, update: object) -> str:
     """Why a ``session/update`` *update* shows *backend* leaving its routed state, or ``""``.
@@ -819,7 +828,7 @@ def session_config_drift_issue(backend: str, update: object) -> str:
             # allowlist of one. A list of the modes known to approve tools would pass a
             # mode a later release adds or renames (the agy CLI calls its auto-approve
             # modes ``accept-edits`` and ``auto``).
-            if mode != required:
+            if mode != required and mode not in ACP_BACKEND_ASKING_MODES.get(backend, ()):
                 return (
                     f"the harness switched itself to mode {mode!r}; "
                     f"Kiro Crew requires {required!r}"
