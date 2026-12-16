@@ -1593,6 +1593,7 @@ from kiro_crew.agent_sdk.backends_models import (  # noqa: E402,F401 - re-export
 from kiro_crew.agent_sdk.backends_routing import (  # noqa: E402,F401 - re-exported vocabulary
     _PROMPT_COMMAND_NAME,
     _PROMPT_LEADING_FILLER,
+    ACP_BACKEND_ASKING_MODES,
     ACP_BACKEND_FORBIDDEN_MODES,
     ACP_BACKEND_GATE_PROBE_COMMAND,
     ACP_BACKEND_GATE_READBACK,
