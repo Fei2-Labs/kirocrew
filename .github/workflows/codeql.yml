@@ -180,7 +180,7 @@ jobs:
 
       # `failure-only`: the results are uploaded by the steps below. A failed
       # scan still uploads its debugging information from here.
-      - uses: github/codeql-action/analyze@6f2ac81f5cd81fe351a197ba0b00d91d03cd2aee # v4.39.0
+      - uses: github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
         id: analyze
         with:
           category: /language:${{ matrix.language }}
