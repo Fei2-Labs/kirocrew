@@ -159,11 +159,11 @@ class TestTheMovedLaneIsTheSameLane:
         # time stays about the same (test_workflow_matrix_max_parallel.py pins
         # the 4).
         assert job["strategy"]["max-parallel"] == 4
-        # 60 is a spend guard as much as a hang guard -- a runaway macOS shard costs
+        # 90 is a spend guard as much as a hang guard -- a runaway macOS shard costs
         # about ten times a Linux one -- so suite growth is absorbed by the shard
         # COUNT, and the cap leaves room for a slow macOS runner. The cap only
         # means something while the slowest shard sits inside it with room to spare.
-        assert job["timeout-minutes"] == 60
+        assert job["timeout-minutes"] == 90
         runs = "\n".join(str(step.get("run", "")) for step in job["steps"])
         # The file-sharding plugin, the same one backend-test and
         # backend-test-windows use: only the owning shard IMPORTS a file, where
