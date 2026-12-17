@@ -102,46 +102,67 @@ dispatch), following the `worker_conducts` recipe in
 - Owner-only, written by `dashboard/agent_admin/crew_update.py`,
   `api_kirocrew_agent_update`; not in `members_parts/self_edit.py`
   `SELF_EDITABLE_FIELDS`, so a Bot cannot widen its own list.
-- An entry must name an existing Bot of this gateway that is not the Bot
-  itself; an entry that stops resolving (renamed, removed) is skipped at
-  dispatch and shown as stale on the Profile row.
-- Listed in `dashboard/handlers/core_config_view.py`'s untrusted-text list
-  handling the way other per-Bot list fields are.
+- Cleaned by *drop, never refuse* (`bot_delegates.clean_delegates`), the
+  conversation-starters rule: the load keeps the shape only (a non-empty name,
+  not the Bot itself, not `default`, not a repeat, at most 16), and the owner's
+  save also leaves out a name that is not a Bot, naming each value left out in
+  `warnings`. An entry that stops resolving (renamed, removed) is refused at
+  dispatch (`delegate_not_found`) and shown as stale on the Profile row.
+- Withheld from `GET /api/agents`, as the other Profile-only fields are.
 
 ### 5.2 Dispatch into the specialist's worker
 
-The front desk dispatches with the tools its thread already has (the work
-ledger's dispatch and `session_create`), naming a listed Bot or `auto`
-(section 5.4). In `create_session`:
+The front desk dispatches with the tools its thread already has
+(`session_create`), naming a listed Bot or `auto` (section 5.4). The hand-off is
+recognised on the create route (`dashboard/bot_delegation.py`), before the
+ready-worker take, and never inside `create_session`, which is at the file line
+cap:
 
-- A request from a front desk's conductor naming a Bot in its `delegates_to` is
-  a **delegated worker request**, recognised next to `_hands_off_to_own_worker`.
-  It opens a worker of the **specialist**: `MATE_WORKER_AGENT` on the
-  specialist's memory store and member id, exactly as the specialist's own
-  thread would (`mate_worker.is_own_worker_execution` holds for the child).
-- Defaults come from the **specialist's** record: `worker_session_defaults`
-  reads the child's member, and the harness comes from
-  `crewmate_worker_backend` for the specialist (its pin), not the caller's.
-- Approval posture is seeded from the specialist's Profile
-  (`crewmate_approval.seed_new_worker` with the child's member id), and the
-  specialist's `Workers at once` applies (it already counts by the child's
-  member id, `dashboard/state_parts/bot_worker_cap.py`).
+- A `session_create` from a Bot's own thread whose name-first `agent` (no
+  `agent_kind`) is on that Bot's `delegates_to` is a **delegated worker
+  request**. Anything else keeps today's resolution, so a name not in the list
+  keeps today's refusal.
+- The route calls `create_session` with the **specialist's thread** as the
+  caller and no agent. That is the specialist's own-worker path
+  (`_hands_off_to_own_worker`), so the child is `MATE_WORKER_AGENT` on the
+  specialist's memory store, member id, workspace, worker pins
+  (`worker_session_defaults`), harness (`crewmate_worker_backend`), approval
+  posture and `Workers at once`, exactly as the specialist's own dispatch opens
+  one. Nothing the create path derives from its caller has to learn a second
+  caller.
+- The specialist's thread must be loadable: a closed one is reopened from its
+  transcript, as a goal check-in reopens one (`goal_reminder._load_thread`). A
+  Bot whose thread was never opened is refused `delegate_no_thread`.
+- The gateway then records the **front desk as the worker's manager**
+  (`session_managers`, the record `session_handoff` writes, with the right to
+  bind work-ledger items), before the answer returns. The desk reaches the worker
+  for the verbs that run a session (`send`, `read`, `summary`, `stop`, `close`,
+  and the other `HANDOFF_WIDENED_OPERATIONS`); `_created_by` stays the
+  specialist's thread, so the worker is filed with the specialist, where the
+  person can open and take it over, and the creator's verbs stay there.
 - The task is recorded in the front desk's work ledger like any dispatch
-  (decision `2026-11-06-every-task-a-bot-dispatches-goes-into-its-work-ledger.md`).
-- The report path is unchanged: `dashboard/mate_thread_wakes.py` routes a
-  worker's report to the thread that created it by lineage, which is the front
-  desk.
-- A name not in the list keeps today's refusal.
+  (decision `2026-11-06-every-task-a-bot-dispatches-goes-into-its-work-ledger.md`);
+  the manager record carries the right to bind it.
+- Reports go to the desk: `mate_thread_wakes.reporting_creator` names the
+  managing thread when the record hands the worker to a Bot's thread other than
+  its creator. A closed desk gets nothing, never the specialist, which did not
+  ask for the work. A handoff to anything else keeps today's routing.
+- Both Bots must use one workspace. The session fence does not let a session
+  follow one in another workspace, and this RFC does not widen it: the request is
+  refused `delegate_workspace_mismatch`.
+- The desk is charged for each worker it manages, as a handoff's receiver is
+  (`creator_slot_count`); past its cap the request is refused
+  `creator_slot_cap_reached`.
 
 ### 5.3 The lock
 
-A delegated worker request that carries `model`, `reasoning_effort` or `backend`
-is refused before anything is allocated, with `delegate_pin_locked` (400) naming
-the specialist and its configured values. The check sits in `create_session`
-after the binding resolution and before inheritance, not in
-`select_provider_backend`, which never raises (harness-parity H3, H13). Later
-model switches on that session (`session_set_model`) from the front desk are
-refused the same way; the person can still change them on the session.
+A delegated worker request that carries `model`, `reasoning_effort`, `backend`
+or a folder it names (a folder inherited from the desk's own is not a pick) is
+refused before anything is allocated, with `delegate_pin_locked` (400) naming the
+fields. The check is on the route, not in `select_provider_backend`, which never
+raises (harness-parity H3, H13). A later `session_set_model` from the front desk
+is refused `not_creator`, because model switches follow the creator; the person
+can still change them on the session.
 
 ### 5.4 Routing: `bot.route`
 
@@ -207,6 +228,12 @@ Nothing is removed or migrated.
 - The list is owner-only; a Bot cannot add itself a delegate.
 - A delegated worker runs under the specialist's own approval posture, deny
   rules, harness and sandbox; no fence widens, and the front desk gains no tool.
+- The desk's reach over the worker is the manager record `session_handoff`
+  already writes, written by the gateway into a file no sandboxed process reads
+  or writes, and scoped to the verbs that run a session. A specialist in another
+  workspace is refused rather than widening the workspace fence.
+- The audit log records each hand-off as a `session_delegate` row for the desk,
+  naming the specialist and its thread.
 - `bot.route` sends only the brief and the owner's Bot descriptions, under the
   existing consent, governance and credential-scrub gate of the decision seam.
 
@@ -238,8 +265,8 @@ The owner records this as a fork decision entry when accepting this RFC.
 
 1. A paused specialist: refuse the dispatch (`delegate_paused`) or queue it?
    Proposed: refuse, so the front desk tells the person.
-2. Should a front desk see a specialist's open sessions to send a follow-up into
-   one instead of opening a new worker? Proposed: yes, through the existing
-   `session_send` on sessions it created.
+2. Should a front desk send a follow-up into a worker it handed on instead of
+   opening a new one? Resolved by 5.2: the desk manages each worker it handed
+   on, so `session_send` reaches it.
 3. Thresholds for `bot.route` (0.3 / 0.5) start as constants; an owner setting
    can follow if they need tuning.
