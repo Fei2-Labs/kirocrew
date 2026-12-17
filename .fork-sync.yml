@@ -415,10 +415,12 @@ divergences:
     why: |
       Fork-only harness (#136). Upstream has no `devin` id, so a sync that takes
       upstream's side of any file in the list above drops a table row while the
-      rest of the harness survives and still imports. The aws-control standalone
-      fence cannot carry Devin's credential leaf (that app is pinned to an
-      upstream repository this fork cannot push to), so
-      `test_acp_mimocode_backend.py` lists it as a known gap (#139).
+      rest of the harness survives and still imports. The crew packager's
+      standalone fence (`crew_packaging/pipeline/sensitive.py`,
+      `_SENSITIVE_RELATIVE_DIRS`) carries Devin's credential leaf as a fork
+      edit (#139). A sync that takes upstream's side of that file drops it;
+      `test_acp_mimocode_backend.py::test_the_standalone_fence_lists_devin_credential_leaf`
+      fails when that happens. Re-add the row.
     pinned_by: "test/test_acp_devin_backend.py, test/test_harness_parity.py, test/test_acp_frame_replay.py, test/test_acp_launch_goldens.py, test/test_agent_host_contract_parity.py, test/test_agent_backend_editable.py"
     decided: 2026-12-08
     note: |
