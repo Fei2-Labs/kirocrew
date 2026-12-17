@@ -50,6 +50,7 @@ _SENSITIVE_RELATIVE_DIRS = (
     ".kiro/crew-auth-staging",
     ".kube/config",
     ".local/share/amazon-q",
+    ".local/share/devin/credentials.toml",
     ".local/share/kiro-cli",
     ".local/share/mimocode/auth.json",
     ".local/share/opencode/auth.json",
