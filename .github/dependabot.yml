@@ -1,9 +1,16 @@
 version: 2
 updates:
+  # Fork edit (.fork-sync.yml `dependabot-actions-security-only`): no version pull
+  # requests for actions, only security updates. Upstream bumps the actions and
+  # each sync brings them in; here every bump ran the full CI matrix, and a week's
+  # batch held the free plan's concurrent-job cap for hours.
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
       interval: "weekly"
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 0
 
   # The adapters the Real Adapter Contract Tests lane drives (codex-acp, opencode).
   # The assertions in test_codex_session_mcp.py and test_opencode_session_mcp.py

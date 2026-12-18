@@ -428,6 +428,23 @@ divergences:
       ACP_BACKEND_DEVIN still does; a new upstream capability set needs an
       explicit Devin decision like every other harness.
 
+  - id: dependabot-actions-security-only
+    what: |
+      `.github/dependabot.yml`: the `github-actions` entry carries
+      `open-pull-requests-limit: 0`, so Dependabot opens only security updates
+      for actions in the fork, no version bumps, and the 7-day `cooldown` every
+      other entry has (Semgrep's dependabot-missing-cooldown rule).
+    why: |
+      Upstream bumps its actions and every sync brings those bumps in, so a
+      fork-side version pull request only repeats one. Each ran the full CI
+      matrix (60 jobs, often 400+ minutes), and a weekly batch held the free
+      plan's concurrent-job cap, queueing every other pull request's shards.
+    pinned_by: "test/test_fork_dependabot_actions.py"
+    decided: 2026-12-18
+    note: |
+      A sync that takes upstream's dependabot.yml drops the limit; the pin test
+      fails, re-add the line.
+
   - id: real-adapter-session-handoff-byte-ceilings
     what: |
       `test/real_adapters/harness_probe/expectations.json` carries exact
