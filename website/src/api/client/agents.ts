@@ -152,6 +152,9 @@ export interface MemberRosterRow {
   /** The prompts the Bot's empty chat offers as buttons: up to four lines of at most
    *  120 characters, already checked by the gateway. Absent on an older gateway. */
   starters?: string[]
+  /** The Bots this one may hand a task to (`agents.<name>.delegates_to`), set by the
+   *  owner on the Profile tab. Absent on an older gateway. */
+  delegates_to?: string[]
   /** The person created this crewmate (the Crewmates page's create, or an
    *  approved `crewmate.create` / `crewmate.import` card): `source` is
    *  `kirocrew` AND the record carries a member id. Never true for the reserved

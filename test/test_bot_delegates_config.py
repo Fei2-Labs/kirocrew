@@ -9,14 +9,18 @@ to the Bot's own desk as one block naming each listed Bot and its role.
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
+from chat_test_helpers import _make_state
 
 from kiro_crew.bot_delegates import DELEGATES_MAX, clean_delegates
 from kiro_crew.config.loader import KiroCrewAgentConfig, KiroCrewConfig
 from kiro_crew.config.paths import config_dir
+from kiro_crew.testing.synthetic_credentials import github_classic
 
 
 @pytest.fixture(autouse=True)
@@ -219,3 +223,40 @@ def test_the_desk_is_taught_the_list_only_where_it_can_hand_on(
     )
     assert ("[BOTS YOU HAND TASKS TO]" in text) is shown
     assert ("- design: Draws the UI." in text) is shown
+
+
+@pytest.mark.asyncio
+async def test_roster_rows_carry_the_list_for_the_profile_switches(tmp_path):
+    """``GET /api/members`` ships each Bot's ``delegates_to`` so the Profile tab can
+    show its switches; a name the roster mask would change is left out."""
+    from kiro_crew.dashboard.handlers.members import api_members
+
+    secret = github_classic()
+    desk = KiroCrewAgentConfig(kiro_agent="desk", delegates_to=["spec"])
+    # Stored by code, not the loader, so the roster's own guard is what leaves it out.
+    desk.delegates_to.append(secret)
+    fake = SimpleNamespace(
+        agents={"desk": desk, "spec": KiroCrewAgentConfig(kiro_agent="spec")},
+        default_agent="spec",
+        memory_stores={},
+        degraded_sections=frozenset(),
+    )
+
+    @web.middleware
+    async def _auth(request: web.Request, handler):
+        request.setdefault("app", "")
+        request.setdefault("user", "local-app")
+        return await handler(request)
+
+    app = web.Application(middlewares=[_auth])
+    app["state"] = _make_state(tmp_path)
+    app.router.add_get("/api/members", api_members)
+    with patch("kiro_crew.dashboard.handlers.members.KiroCrewConfig.load", return_value=fake):
+        async with TestClient(TestServer(app)) as client:
+            resp = await client.get("/api/members")
+            assert resp.status == 200
+            text = await resp.text()
+    rows = {r["name"]: r for r in json.loads(text)["members"]}
+    assert rows["desk"]["delegates_to"] == ["spec"]
+    assert rows["spec"]["delegates_to"] == []
+    assert secret not in text

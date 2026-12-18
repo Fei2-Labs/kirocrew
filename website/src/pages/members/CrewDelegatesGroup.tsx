@@ -1,0 +1,81 @@
+import { useMemo } from 'react'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { useTranslation } from 'react-i18next'
+import { Bot } from 'lucide-react'
+import { api, type MemberRosterRow } from '../../api/client'
+import { MEMBERS_ROSTER_QUERY_KEY, membersRosterQuery } from '../../api/membersQuery'
+import { Toggle } from '../../components/ui'
+import ErrorNotice from '../../components/ErrorNotice'
+import { crewDisplayName } from '../../components/AgentSelector'
+import { compareText } from '../../i18n/format'
+import { RowGroup, RowStatic } from './profileRow'
+import { listedByDefault } from './rosterFilter'
+
+/** The reserved member every gateway has; the gateway refuses it as a delegate. */
+const RESERVED_DEFAULT_MEMBER = 'default'
+
+/**
+ * The Bots this Bot may hand a task to (`delegates_to`), one switch each. A Bot
+ * switched on here gets the task as its own worker, on the model and harness the
+ * person set for it, and the report comes back to this Bot. Each flip saves the
+ * whole list; the gateway keeps only names that are Bots and the roster refetch
+ * shows what it kept.
+ */
+export default function CrewDelegatesGroup({ member, name }: { member: MemberRosterRow; name: string }) {
+  const { t } = useTranslation()
+  const queryClient = useQueryClient()
+  // The roster the Bots page already holds: read from the cache, never fetched here,
+  // so this group adds no request and no refetch of its own.
+  const { data: roster } = useQuery({ ...membersRosterQuery, enabled: false })
+  const saved = useMemo(() => member.delegates_to ?? [], [member.delegates_to])
+
+  // Every other Bot the roster lists, plus any already on the list, so a saved
+  // pick stays visible to switch off even after its row stopped being listed.
+  const candidates = useMemo(() => {
+    const rows = (roster ?? []).filter((row) =>
+      row.name !== member.name
+      && row.name !== RESERVED_DEFAULT_MEMBER
+      && (listedByDefault(row) || saved.includes(row.name)))
+    return rows
+      .map((row) => ({ name: row.name, label: crewDisplayName(row) }))
+      .sort((a, b) => compareText(a.label, b.label))
+  }, [roster, member.name, saved])
+
+  const save = useMutation({
+    mutationFn: (delegates_to: string[]) => api.updateKirocrewAgent(member.name, { delegates_to }),
+    onSettled: () => queryClient.invalidateQueries({ queryKey: MEMBERS_ROSTER_QUERY_KEY }),
+  })
+
+  if (candidates.length === 0) return null
+
+  const shown = save.isPending && save.variables ? save.variables : saved
+  const flip = (bot: string, on: boolean) => {
+    const next = on ? [...shown.filter((n) => n !== bot), bot] : shown.filter((n) => n !== bot)
+    save.mutate(next)
+  }
+
+  return (
+    <>
+      <RowGroup caption={t('pages.membersPage.profile_delegates_hint', { name })} testId="crew-profile-delegates">
+        <div className="px-3.5 pt-3 pb-1 text-[13px] font-semibold text-text" id="crew-profile-delegates-title">
+          {t('pages.membersPage.profile_delegates_title')}
+        </div>
+        <div role="group" aria-labelledby="crew-profile-delegates-title">
+          {candidates.map((bot) => (
+            <RowStatic key={bot.name} icon={<Bot size={16} />} label={bot.label} testId={`crew-profile-delegate-${bot.name}`}>
+              <Toggle
+                checked={shown.includes(bot.name)}
+                onChange={(on) => flip(bot.name, on)}
+                disabled={save.isPending}
+                label={bot.label}
+              />
+            </RowStatic>
+          ))}
+        </div>
+      </RowGroup>
+      {/* No hand-off: the switch write failed and the saved list is unchanged;
+          nothing on this page is lost by staying. */}
+      <ErrorNotice message={save.isError ? t('pages.membersPage.profile_delegates_failed') : null} testId="crew-profile-delegates-error" />
+    </>
+  )
+}
