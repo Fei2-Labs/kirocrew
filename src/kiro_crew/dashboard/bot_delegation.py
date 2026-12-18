@@ -1,0 +1,207 @@
+"""A front-desk Bot hands a task to another Bot: a worker of that Bot it manages.
+
+``rfc-bot-delegates-to-specialist-bots.md``. A ``session_create`` from a Bot's own
+thread whose ``agent`` names a Bot on its ``delegates_to`` list
+(:mod:`kiro_crew.bot_delegates`) opens a worker of the NAMED Bot. The named Bot's
+thread creates it, so everything the create path derives from its caller is that
+Bot's, as its owner set it: harness, model, reasoning effort, memory, permissions,
+approval posture, workspace and Workers at once. The gateway then hands the worker to
+the front desk's thread (:mod:`kiro_crew.dashboard.session_managers`), which sends to
+it, reads it, stops and closes it, and gets its reports
+(``mate_thread_wakes.reporting_creator``). The worker stays filed with the named Bot,
+where the person can open it and take it over.
+
+The front desk does not choose what the owner set on the named Bot: a create that
+names ``model``, ``reasoning_effort``, ``backend`` or a folder is refused
+``delegate_pin_locked``, never run another way. The other refusals say why the
+hand-off cannot happen now: the listed name names no Bot (``delegate_not_found``), or
+the Bot has no thread to own a worker (``delegate_no_thread``). The worker runs in the
+named Bot's workspace, and the desk follows it there: the session fence waives the
+workspace wall for a Bot's thread on a session it was handed this way, for the verbs a
+handoff moves (``caller_access._delegated_reach``).
+"""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
+
+from kiro_crew.dashboard.mate_thread_wakes import is_crewmate_thread
+
+if TYPE_CHECKING:  # pragma: no cover - typing only
+    from kiro_crew.config.loader import KiroCrewConfig
+    from kiro_crew.dashboard.state import DashboardState
+
+#: What a front desk may not set on a worker it hands on, the named Bot's own: each
+#: create field, with the ``session_create`` argument the refusal names it by.
+LOCKED_FIELDS = (
+    ("model", "model"),
+    ("reasoning_effort", "reasoning_effort"),
+    ("backend", "backend"),
+    ("folder_id", "folder"),
+)
+
+
+@dataclass(frozen=True)
+class Delegation:
+    """One hand-off: the front desk's thread, the named Bot, and that Bot's thread."""
+
+    front_key: str
+    bot: str
+    thread_key: str
+
+
+def _listed(cfg: "KiroCrewConfig", front: str, requested: str) -> bool:
+    entry = cfg.agents.get(front)
+    return entry is not None and requested in getattr(entry, "delegates_to", ())
+
+
+def _thread_key(cfg: "KiroCrewConfig", bot: str) -> str:
+    """*bot*'s own thread slot key, or ``""`` when it has none. File IO: off the loop."""
+    from kiro_crew import members as members_mod
+    from kiro_crew.dashboard.handlers.members import _thread_key as bound_thread_key
+
+    return bound_thread_key(members_mod.member_slug(bot, cfg), bot)
+
+
+def _locked(asked: "dict[str, Any]") -> list[str]:
+    """The arguments in *asked* the named Bot's owner decides; an inherited folder is not one."""
+    return [
+        argument
+        for field, argument in LOCKED_FIELDS
+        if asked.get(field) and not (field == "folder_id" and asked.get("folder_inherited"))
+    ]
+
+
+async def resolve(
+    state: "DashboardState", caller_session_key: str, asked: "dict[str, Any]"
+) -> Delegation | None:
+    """The hand-off *asked* makes, or ``None`` for any other create. Raises a refusal.
+
+    Only a Bot's own thread hands on, and only for a name-first ``agent`` (no
+    ``agent_kind``) its owner listed. Anything else is an ordinary create and keeps
+    its own resolution, which refuses a peer Bot as it did before.
+    """
+    from kiro_crew import members as members_mod
+    from kiro_crew.config.loader import KiroCrewConfig
+    from kiro_crew.dashboard import session_control as sc
+
+    requested = asked.get("agent") or ""
+    if not isinstance(requested, str) or not requested or asked.get("agent_kind"):
+        return None
+    front_key = sc.caller_slot_key(state, caller_session_key)
+    front = state.get_slot(front_key) if front_key else None
+    if front is None or not is_crewmate_thread(front) or front.agent == requested:
+        return None
+    cfg = await asyncio.to_thread(KiroCrewConfig.load)
+    if not _listed(cfg, front.agent, requested):
+        return None
+    locked = _locked(asked)
+    if locked:
+        raise sc.SessionControlError(
+            f"{requested} runs on its own {', '.join(locked)}, set by its owner; "
+            "leave them out to hand it the task",
+            code="delegate_pin_locked",
+        )
+    if not members_mod.is_configured_dispatchable_member(requested, cfg):
+        raise sc.SessionControlError(
+            f"{requested} is on your list, but no Bot here has that name",
+            status=404,
+            code="delegate_not_found",
+        )
+    no_thread = sc.SessionControlError(
+        f"{requested} has no chat thread to run a worker from yet; the user opens "
+        f"{requested}'s chat once, then hand it the task again",
+        status=409,
+        code="delegate_no_thread",
+    )
+    thread_key = await asyncio.to_thread(_thread_key, cfg, requested)
+    if not thread_key:
+        raise no_thread
+    from kiro_crew.dashboard.goal_reminder import _load_thread
+
+    if await _load_thread(state, thread_key):
+        raise no_thread
+    thread = state.get_slot(thread_key)
+    if (
+        thread is None
+        or not is_crewmate_thread(thread)
+        or thread.agent != requested
+        or getattr(thread, "is_closing", False)
+    ):
+        raise no_thread
+    from kiro_crew.dashboard.state import creator_slot_cap_refusal
+
+    # The front desk is charged for every session it manages, as a handoff's
+    # receiver is (``creator_slot_count``), so it must have room for this one.
+    if (cap := creator_slot_cap_refusal(state, front.key)) is not None:
+        raise sc.SessionControlError(cap, status=409, code="creator_slot_cap_reached")
+    return Delegation(front_key=front.key, bot=requested, thread_key=thread.key)
+
+
+async def create(
+    state: "DashboardState",
+    delegation: Delegation,
+    *,
+    title: str,
+    dry_run: bool,
+    asked: "dict[str, Any]",
+) -> "dict[str, Any]":
+    """Open *delegation*'s worker and hand it to the front desk; the create's answer.
+
+    The named Bot's thread is the caller, with no agent, so the create path opens
+    that Bot's own worker exactly as the Bot's own dispatch would. The worker is
+    handed to the front desk before the answer returns, so the route's first message,
+    sent as the front desk, already finds it managed.
+    """
+    from kiro_crew.dashboard import session_control as sc
+    from kiro_crew.dashboard import session_managers
+
+    own = {
+        **asked,
+        "agent": "",
+        "agent_kind": "",
+        "folder_id": "",
+        "folder_inherited": False,
+        # The named Bot's thread is a member's thread, so the create path fences it;
+        # its own worker selects no other member's memory, so nothing reads this.
+        "caller_fenced": True,
+    }
+    await sc.prewarm_enabled_check()
+    result = await sc.create_session(
+        state, caller_session_key=delegation.thread_key, title=title, dry_run=dry_run, **own
+    )
+    if dry_run:
+        return {**result, "delegated_to": delegation.bot}
+    target = str(result.get("target") or "")
+    slot = state.get_slot(target) if target else None
+    if slot is None:
+        raise sc.SessionControlError(
+            f"{delegation.bot}'s worker closed before it could be handed to you",
+            status=409,
+            code="delegate_handoff_failed",
+        )
+    tab = str(getattr(slot, "_tab_id", "") or "")
+    try:
+        async with session_managers.HANDOFF_LOCK:
+            # With the right to bind it to a work-ledger item: the desk tracks the task
+            # it handed on in its own ledger, as it tracks any dispatch.
+            await asyncio.to_thread(
+                session_managers.write, {target: (delegation.front_key, tab, True)}
+            )
+    except OSError as exc:
+        raise sc.SessionControlError(
+            f"{delegation.bot}'s worker {target} was opened, but handing it to you could "
+            "not be saved; it stays with that Bot, where the user can follow it",
+            status=500,
+            code="delegate_handoff_failed",
+        ) from exc
+    sc._audit(
+        caller_session_key=delegation.front_key,
+        operation="delegate",
+        slot_key=target,
+        outcome="allowed",
+        detail={"bot": delegation.bot, "creator": delegation.thread_key},
+    )
+    return {**result, "delegated_to": delegation.bot, "manager": delegation.front_key}

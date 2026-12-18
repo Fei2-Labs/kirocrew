@@ -374,7 +374,6 @@ dashboard/session_control_parts/session_tree.py::_tree_mutation_locks
 dashboard/session_control_parts/session_tree.py::_tree_pending_edges
 dashboard/session_control_parts/session_tree.py::_tree_pending_slots
 dashboard/session_control_replay.py::_kept
-dashboard/session_managers.py::_cache
 dashboard/session_transfer_intake.py::_expansion_lock
 dashboard/session_transfer_intake.py::_expansion_slots
 dashboard/skill_read_ahead.py::_started

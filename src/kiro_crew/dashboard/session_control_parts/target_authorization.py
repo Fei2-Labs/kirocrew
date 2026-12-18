@@ -24,6 +24,7 @@ from kiro_crew.dashboard.session_control_parts.caller_access import (
     _channel_link_of,
     _conductor_fenced,
     _cron_caller,
+    _delegated_reach,
     _dispatch_bypass,
     _member_caller,
     _outside_reach,
@@ -754,7 +755,9 @@ def _broadcast_resolution_slots(
             continue
         if _has_channel_mirror(state, slot):
             continue
-        if getattr(slot, "workspace", "default") != getattr(caller_slot, "workspace", "default"):
+        if getattr(slot, "workspace", "default") != getattr(
+            caller_slot, "workspace", "default"
+        ) and not _delegated_reach(caller_slot, slot, caller_key, "send"):
             continue
         # The same reach the delivery gate applies for ``send``: the manager, and with
         # the chain switch on every manager above it, so a title two reachable
@@ -1207,9 +1210,11 @@ def authorize_target(
     # Workspaces are the memory boundary; reaching across one would let a
     # session act on work it cannot see. Refused below, after the fence verdict,
     # so one refusal names both walls: a workspace fix cannot clear the fence.
+    # A worker a Bot handed to another Bot runs in that Bot's workspace, and the Bot
+    # that handed it on still runs it (`_delegated_reach`); no other wall moves.
     other_workspace = getattr(slot, "workspace", "default") != getattr(
         caller_slot, "workspace", "default"
-    )
+    ) and not _delegated_reach(caller_slot, slot, caller_key, operation)
     # Resolve the fence verdict ONCE. A caller passing ``precomputed_ownership_fenced``
     # already holds it — the HTTP gate's verified member admission, or
     # ``close_target``'s up-front pass — so honour that value rather than

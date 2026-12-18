@@ -648,8 +648,8 @@ _LISTINGS: tuple[dict[str, Any], ...] = (
                         "therefore gets a second conductor, which has no fs_write and "
                         "cannot do the work. Name the agent the child needs "
                         "explicitly \u2014 kirocrew-worker for a leaf work item. "
-                        "In a Bot's own chat this field is not used: the "
-                        "session is always that Bot's own worker."
+                        "In a Bot's own chat: its own worker, or the worker of a "
+                        "Bot in [BOTS YOU HAND TASKS TO]."
                     ),
                 },
                 "agent_kind": {

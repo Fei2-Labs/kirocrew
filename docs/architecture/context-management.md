@@ -994,7 +994,7 @@ order — earlier outranks later, with one stated exception:
 
 | Layer | Owner | Source | Writable by |
 |--:|---|---|---|
-| 1 `[MEMBER IDENTITY]` | product, derived | the crew's key (its short name), `display_name`, `description` + `triggers` in `config.json`. The head names both names: the display name is what the user sees and what a rename changes, the short name is a system identifier that stays | dashboard |
+| 1 `[MEMBER IDENTITY]` | product, derived | the crew's key (its short name), `display_name`, `description` + `triggers` in `config.json`. The head names both names: the display name is what the user sees and what a rename changes, the short name is a system identifier that stays. On the desk, where the turn can hand work on (`_member_dispatch_held`), it ends with `[BOTS YOU HAND TASKS TO]` (`conductor.delegates`): each Bot of `delegates_to` by name, label and the start of its description | dashboard |
 | 2 `[HOW YOU WORK]` | product | `_MEMBER_HOW_YOU_WORK`, identical for every member except item 6 (below) | nobody |
 | 3 `[PERMANENT RULES]` | the user | `<data home>/member-records/member-rules/<slug>.json` | dashboard only |
 | 3c `[YOUR SOUL]` | the user | `<data home>/member-records/member-soul/<slug>.json`; below the rules and goals, read as a description, not a rule. While it is set, the project `SOUL.md` is left out of the member's essentials | dashboard only (the Bot editor's Soul section) |

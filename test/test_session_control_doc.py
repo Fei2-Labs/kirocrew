@@ -162,9 +162,10 @@ def test_the_page_matches_the_session_control_group_and_the_channel_block(
 
 
 def _session_control_source() -> str:
-    """The facade and every owner module it composes, where the refusal codes live."""
+    """The facade, every owner module it composes, and the Bot hand-off the create
+    route runs (``bot_delegation.py``): where the refusal codes live."""
     dashboard = Path(__file__).parent.parent / "src" / "kiro_crew" / "dashboard"
-    paths = [dashboard / "session_control.py"]
+    paths = [dashboard / "session_control.py", dashboard / "bot_delegation.py"]
     paths += sorted((dashboard / "session_control_parts").glob("*.py"))
     return "\n".join(path.read_text(encoding="utf-8") for path in paths)
 

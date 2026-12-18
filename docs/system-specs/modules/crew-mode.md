@@ -5959,6 +5959,58 @@ RFC's §5.1 hint as its caption), which writes `PUT /api/agents/{name}`
 refused write shows a notice under the group while the switch keeps the stored
 value (`CrewProfileSettings.test.tsx`).
 
+**A Bot hands a task to another Bot only when its owner lists it**
+([rfc-bot-delegates-to-specialist-bots](../../request-for-change/rfc-bot-delegates-to-specialist-bots.md)).
+`agents.<name>.delegates_to` (`KiroCrewAgentConfig.delegates_to`, empty by
+default) names the Bots this one may hand a task to. Only the owner writes it,
+through `PUT /api/agents/{name}`; no Bot tool does, and `GET /api/agents` withholds
+it. `bot_delegates.clean_delegates` cleans it by *drop, never refuse*: the load
+keeps the shape only (a non-empty name, not the Bot itself, not `default`, not a
+repeat, at most `DELEGATES_MAX`), and the save also leaves out a name that is no
+Bot, each named by its place in `warnings`.
+
+The hand-off runs on the create route, before the ready-worker take
+(`dashboard/bot_delegation.py`). It applies to a `session_create` from a Bot's own
+thread (`mate_thread_wakes.is_crewmate_thread`) whose name-first `agent` (no
+`agent_kind`) is on that Bot's list; any other create keeps its own resolution,
+which refuses a peer Bot as before. The front desk may not choose what the owner
+set on the named Bot: `model`, `reasoning_effort`, `backend` or a folder it names
+(an inherited folder is not a pick) is refused `delegate_pin_locked`. The other
+refusals are `delegate_not_found` (the listed name names no Bot),
+`delegate_no_thread` (the Bot has no DM binding, or its thread cannot be loaded:
+a closed one is reopened from its transcript, as a goal check-in does, through
+`goal_reminder._load_thread`) and `creator_slot_cap_reached` (the desk is charged
+for each session it manages).
+
+The worker is `create_session` with the named Bot's thread as the caller and no
+agent, which is that Bot's own worker exactly as its own dispatch opens it: its
+harness, model, worker pins, reasoning effort, memory, approval posture,
+workspace and Workers at once. `_created_by` stays that thread, so the sidebar
+files the worker under the named Bot, where the person can open and take it
+over, and the creator's verbs (`set_model`, rename, fork) stay with it. Before the
+answer returns, `session_managers.write` (under `HANDOFF_LOCK`) makes the desk the
+worker's manager, with the right to bind it to the desk's work-ledger items
+(`bind_holder`), so the route's first message, sent as the desk, already finds it
+reachable; the session-tree edge is not moved. The desk reaches the worker for the
+verbs a handoff moves (`HANDOFF_WIDENED_OPERATIONS`), in the listed Bot's workspace
+too: every Bot gets a workspace of its own by default, so `authorize_target` and the
+name-resolution set (`_broadcast_resolution_slots`) waive the workspace wall for a
+Bot's thread on a session it manages and did not create
+(`caller_access._delegated_reach`). Only a hand-off makes that record: no session
+manages a Bot's thread, so `session_handoff` cannot name one as the receiver, and it
+refuses a target in another workspace. Every other refusal still applies, and the
+creator's verbs stay behind the wall. The desk gets the worker's reports:
+`mate_thread_wakes.reporting_creator` names the managing thread when a record
+hands the worker to a Bot's thread other than its creator, and a closed desk gets
+nothing, never the creator. A handoff to anything else leaves the report with the
+creator, as before. The create's answer adds `delegated_to` and `manager`, and the
+SEL records a `session_delegate` row for the desk naming the Bot and its thread.
+The desk is taught its list only where it can hand one on: the `conductor.delegates`
+block (`context_assembly/member.py` `_delegates_part`, each Bot's name, label and
+the start of its description) rides on the desk only, under the same
+`_member_dispatch_held` verdict that names the ledger tools
+(`test/test_bot_delegation.py`, `test/test_bot_delegates_config.py`).
+
 **A stale worker is released, not capped.** A Bot opens as many workers as
 its work needs; memory is bounded by the cgroup `max_memory_mb`. A worker idle
 past `session.timeout_secs` is stopped by the idle sweep like any session, its

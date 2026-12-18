@@ -31,3 +31,25 @@ def _reset_session_control_replays():
         yield
     finally:
         clear()
+
+
+@per_test_guard
+def _reset_session_managers_cache():
+    """Start each test with no cached session-manager records.
+
+    ``dashboard.session_managers`` reads its records file once per process and keeps
+    it in ``_cache``. The ownership fence and the worker-report routing
+    (``mate_thread_wakes.reporting_creator``) both read it, so a record one test wrote
+    would name the manager of a later test's slot with the same key.
+    """
+
+    def clear():
+        module = sys.modules.get("kiro_crew.dashboard.session_managers")
+        if module is not None:
+            module.reset_cache()
+
+    clear()
+    try:
+        yield
+    finally:
+        clear()

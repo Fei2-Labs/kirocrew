@@ -350,6 +350,14 @@ switch off 0 still sets no limit. Owned by
 when its owner says so") and
 [rfc-bot-workers-conduct](../../request-for-change/rfc-bot-workers-conduct.md).
 
+`agents.<name>.delegates_to` (default empty) is the owner's list of the Bots this
+one may hand a task to. It is written only through `PUT /api/agents/{name}`, which
+saves the names that are Bots and names each value left out in `warnings` (a
+non-list keeps the saved list). A hand-edited value is cleaned on load, never
+refused (`bot_delegates.clean_delegates`). It is read at each hand-off, never
+cached. Owned by [crew-mode](crew-mode.md#conductor-and-worker) ("A Bot hands a
+task to another Bot only when its owner lists it").
+
 ## Orchestration prompt contract
 
 `config/prompt.md` guides direct work and delegation using a concrete-value
