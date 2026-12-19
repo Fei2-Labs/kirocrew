@@ -92,6 +92,16 @@ export const DECISIONS_NUDGE_WAKE_POINT = 'nudge.wake'
 export const DECISIONS_BROWSER_STEP_POINT = 'browser.step'
 
 /**
+ * The point that picks which listed Bot a front-desk Bot hands a task to when it
+ * names none (`decisions/points/bot_route.py`).
+ *
+ * Named here for the same cross-layer reason: the Decisions card lists it, with what
+ * it sends, so the person can see that a task's text and the Bots' roles may reach
+ * the decision model.
+ */
+export const DECISIONS_BOT_ROUTE_POINT = 'bot.route'
+
+/**
  * Config path of the sampling share. One of the six `decisions.*` values the config
  * PATCH accepts, beside the three `model_route` tiers and the two `nudge_wake` keys;
  * the address and the credential are deliberately not among them.
