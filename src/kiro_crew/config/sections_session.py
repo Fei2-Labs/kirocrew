@@ -496,6 +496,17 @@ class KiroCrewAgentConfig:
             "workers, an idle one at once and a busy one when its turn ends.",
         ),
     )
+    delegates_to: list[str] = field(
+        default_factory=list,
+        metadata=_meta(
+            "Hands tasks to",
+            "Bots this Bot may hand a task to. Naming one opens a worker of that Bot, "
+            "which runs on that Bot's harness, model, memory, permissions and Workers "
+            "at once; this Bot follows it and gets its reports, and cannot change its "
+            "model, reasoning effort or harness. Set by the owner; the Bot cannot "
+            "change it. Up to 16 names; empty by default, which hands nothing on.",
+        ),
+    )
     approval_mode: str = field(
         default="",
         metadata=_meta(

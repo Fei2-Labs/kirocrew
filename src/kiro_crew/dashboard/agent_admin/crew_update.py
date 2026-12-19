@@ -721,6 +721,17 @@ async def api_kirocrew_agent_update(request: web.Request) -> web.Response:
                 }
             else:
                 warnings.append("starters must be a list of text; the saved starters were kept")
+        if "delegates_to" in body:
+            # The owner's list of Bots this one may hand a task to: only this owner
+            # route writes it, never a Bot tool. A value that is not one of the
+            # configured Bots is left out and named in ``warnings``, the rest saved.
+            from kiro_crew.bot_delegates import clean_delegates
+
+            delegates = clean_delegates(body["delegates_to"], name, known=cfg.agents.keys())
+            warnings.extend(delegates.warnings)
+            if isinstance(body["delegates_to"], list):
+                agent.delegates_to = delegates.kept
+                changed.append("delegates_to")
         if "display_name" in body:
             # Presentation only, but strictly a string: a non-string here would
             # be stored verbatim and then rendered by every roster surface.

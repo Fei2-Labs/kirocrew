@@ -15100,6 +15100,34 @@
       "defaultValue": false
     },
     {
+      "path": "agents.*.delegates_to",
+      "kind": "core",
+      "type": "array",
+      "required": false,
+      "deprecated": false,
+      "sensitive": false,
+      "tags": [],
+      "label": "Hands tasks to",
+      "help": "Bots this Bot may hand a task to. Naming one opens a worker of that Bot, which runs on that Bot's harness, model, memory, permissions and Workers at once; this Bot follows it and gets its reports, and cannot change its model, reasoning effort or harness. Set by the owner; the Bot cannot change it. Up to 16 names; empty by default, which hands nothing on.",
+      "hasChildren": true,
+      "enumValues": null,
+      "defaultValue": []
+    },
+    {
+      "path": "agents.*.delegates_to.*",
+      "kind": "core",
+      "type": "string",
+      "required": false,
+      "deprecated": false,
+      "sensitive": false,
+      "tags": [],
+      "label": "*",
+      "help": "",
+      "hasChildren": false,
+      "enumValues": null,
+      "defaultValue": null
+    },
+    {
       "path": "agents.*.approval_mode",
       "kind": "core",
       "type": "string",

@@ -631,6 +631,7 @@ from conftest_resets_search import (  # noqa: E402,F401 -- bound for pytest and 
 )
 from conftest_resets_session_control import (  # noqa: E402,F401 -- bound for pytest and importers
     _reset_session_control_replays,
+    _reset_session_managers_cache,
 )
 from conftest_resets_session_search import (  # noqa: E402,F401 -- bound for pytest and importers
     _forget_mcp_listing_logs,

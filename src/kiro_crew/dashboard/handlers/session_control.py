@@ -552,13 +552,24 @@ async def _create(request: web.Request) -> web.Response:
             "trigger_skills": body.get("skills"),
             "context_withheld": context_withheld,
         }
-        # A conductor that recorded its goal may hold a ready worker: a create that
-        # asks for exactly that session takes it, and any other create closes it.
-        result = (
-            None
-            if dry_run
-            else await ready_worker.take(state, _read_session_key(request), title, asked)
-        )
+        # A Bot's thread naming a Bot its owner listed hands that Bot the task: a
+        # worker of that Bot, which this Bot manages (`bot_delegation`).
+        from kiro_crew.dashboard import bot_delegation
+
+        delegation = await bot_delegation.resolve(state, _read_session_key(request), asked)
+        result: dict[str, Any] | None
+        if delegation is not None:
+            result = await bot_delegation.create(
+                state, delegation, title=title, dry_run=dry_run, asked=asked
+            )
+        else:
+            # A conductor that recorded its goal may hold a ready worker: a create that
+            # asks for exactly that session takes it, and any other create closes it.
+            result = (
+                None
+                if dry_run
+                else await ready_worker.take(state, _read_session_key(request), title, asked)
+            )
         if result is None:
             # Warmed AFTER the body read, which suspends: a config edit landing in that
             # window would change the fingerprint and leave `create_session`'s own

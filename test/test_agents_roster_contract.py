@@ -113,6 +113,10 @@ WITHHELD_RECORD_FIELDS = frozenset(
         # The Bot's empty-chat prompts: shipped on GET /api/members (the chat's own
         # read), not here, so the crew editor does not round-trip them.
         "starters",
+        # The owner's list of Bots this one hands tasks to: read by
+        # `session_create`'s hand-off (`bot_delegation`), which the crew editor
+        # never shows, so it does not round-trip it.
+        "delegates_to",
     }
 )
 
@@ -153,6 +157,7 @@ def _seed_config_with_every_field_set() -> dict:
                 "telegram_account": "probe-telegram-binding",
                 "worker_model": "probe-worker-model",
                 "worker_reasoning_effort": "low",
+                "delegates_to": ["probe-delegate"],
             },
         },
         "default_agent": "roster-probe",
@@ -191,6 +196,7 @@ class TestRosterRowKeySet:
         assert not (set(row) & WITHHELD_RECORD_FIELDS)
         assert "probe-telegram-binding" not in json.dumps(row)
         assert "probe-worker-model" not in json.dumps(row)
+        assert "probe-delegate" not in json.dumps(row)
 
     @pytest.mark.asyncio
     async def test_project_row_ships_the_same_key_set(self, monkeypatch, tmp_path: Path) -> None:

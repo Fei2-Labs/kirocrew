@@ -133,6 +133,7 @@ if TYPE_CHECKING:  # every owner-defined name this module forwards, for type che
         _conductor_fenced,
         _created_by_other,
         _cron_caller,
+        _delegated_reach,
         _delegation_lineage_fenced,
         _dispatch_bypass,
         _manager_chain_on,

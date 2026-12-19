@@ -1140,6 +1140,11 @@ def build_config(
                 # cached load does not repeat them.
                 for warning in starters.warnings if doc.disk_read else ():
                     logger.warning("config: agents[%r].starters: %s", name, warning)
+                from kiro_crew.bot_delegates import clean_delegates
+
+                delegates = clean_delegates(crew.get("delegates_to"), name)
+                for warning in delegates.warnings if doc.disk_read else ():
+                    logger.warning("config: agents[%r]: %s", name, warning)
                 agents[name] = KiroCrewAgentConfig(
                     member_id=crew.get("member_id"),
                     kiro_agent=crew.read("kiro_agent", _safe_str),
@@ -1188,6 +1193,9 @@ def build_config(
                     # The owner's switch for conducting workers: a stray string
                     # reads as off, the way every other per-Bot bool does.
                     worker_conducts=crew.read("worker_conducts", _safe_bool),
+                    # The owner's list of Bots this one may hand a task to, cleaned
+                    # by shape here; dispatch judges each name again.
+                    delegates_to=delegates.kept,
                     # Hand-editable, and a safety switch: only a real bool is
                     # honoured; anything else reads as the default (off).
                     dashboard_card_send=crew.read("dashboard_card_send", _safe_bool),

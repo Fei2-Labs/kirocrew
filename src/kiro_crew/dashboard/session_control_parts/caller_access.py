@@ -585,6 +585,29 @@ def _outside_reach(state: "DashboardState", slot: Any, caller_key: str, operatio
     return True
 
 
+def _delegated_reach(caller_slot: Any, slot: Any, caller_key: str, operation: str) -> bool:
+    """Whether a Bot's thread reaches *slot* in another workspace as the Bot that handed it on.
+
+    A Bot's thread manages a session it did not create only after handing a task to a
+    Bot its owner listed (``dashboard.bot_delegation``): no session manages a Bot's
+    thread, so ``session_handoff`` can never name one as the receiver, and a handoff
+    refuses a target in another workspace anyway. A record naming a Bot's thread as
+    the manager of a session some other session created is therefore that hand-off,
+    which runs in the listed Bot's workspace by design. Only the verbs a handoff moves
+    are waived, and only the workspace wall; every other refusal still applies.
+    """
+    if operation not in HANDOFF_WIDENED_OPERATIONS:
+        return False
+    creator = str(getattr(slot, "_created_by", "") or "")
+    if not creator or creator == caller_key or session_managers.holder(slot) != caller_key:
+        return False
+    # Function-local: mate_thread_wakes imports the members facade, which this
+    # owner keeps off its import floor.
+    from kiro_crew.dashboard.mate_thread_wakes import is_crewmate_thread
+
+    return is_crewmate_thread(caller_slot)
+
+
 def _app_owned_cron_refusal(state: "DashboardState", caller_key: str) -> tuple[str, str] | None:
     """``(message, code)`` when *caller_key* is an APP's cron, else ``None``.
 

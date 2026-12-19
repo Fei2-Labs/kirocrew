@@ -256,6 +256,36 @@ def _fill(key: str, /, **values: str) -> str:
     return crewmate_prompts.fill(key, **values)
 
 
+#: How much of a listed Bot's description its row carries.
+_DELEGATE_ROLE_CHARS = 200
+
+
+def _delegates_part(cfg: Any, crew: Any) -> str:
+    """The Bots the owner set this one to hand tasks to (``delegates_to``), or ``""``.
+
+    One row per listed Bot still configured under a name that may reach a model:
+    its name, the label the user sees when that differs, and the start of its
+    description. Each value is scrubbed as the identity's own are.
+    """
+    names = getattr(crew, "delegates_to", None)
+    if not isinstance(names, list) or not names:
+        return ""
+    from kiro_crew.agent_files import member_label
+    from kiro_crew.members import is_dispatchable_member_name
+
+    rows: list[str] = []
+    for name in names:
+        entry = cfg.agents.get(name) if isinstance(name, str) else None
+        if entry is None or not is_dispatchable_member_name(name):
+            continue
+        label = member_label(name, entry)
+        role = getattr(entry, "description", "")
+        role = role.strip()[:_DELEGATE_ROLE_CHARS] if isinstance(role, str) else ""
+        row = f"- {name}" + (f" ({label})" if label != name else "") + (f": {role}" if role else "")
+        rows.append(_markers._scrub_member_payload(row))
+    return _fill("conductor.delegates", listing="\n".join(rows)) if rows else ""
+
+
 # Product-owned working protocol for crew members (layer 2 of the member
 # system prompt — see ContextBuilder._build_member_section for the layer
 # model). Identical for every member; per-member content lives in the
@@ -575,6 +605,11 @@ def build_member_section(
             # Fail closed but never silently (owner decision in docs/decisions, cases N3 and N4).
             + (_prompt(off_key) if off_key else "")
         )
+        # The Bots this desk may hand a task to, taught only where it can hand one:
+        # the same verdict that names the ledger tools above.
+        delegates = _delegates_part(cfg, crew)
+        if delegates and ctx._member_dispatch_held(dispatch_mounted, cfg, crew_key):
+            identity.append(delegates)
 
     parts = ["\n".join(identity)]
     if not desk_withheld:

@@ -82,8 +82,9 @@ _AGENT_UNTRUSTED_TEXT_FIELDS = (
 # Agent-record fields that hold a LIST of free text, masked element by element: a
 # value the field mask would change is left out of the list rather than shown as the
 # sentinel, because a press on a conversation starter sends its text. Same ratchet as
-# the tuple above, over the ``list[str]`` fields.
-_AGENT_UNTRUSTED_TEXT_LIST_FIELDS = ("starters",)
+# the tuple above, over the ``list[str]`` fields. ``delegates_to`` holds Bot names,
+# and a name this mask would change is dropped from ``agents`` below as well.
+_AGENT_UNTRUSTED_TEXT_LIST_FIELDS = ("starters", "delegates_to")
 
 
 def _mask_agent_free_text_list(value: object) -> object:

@@ -144,11 +144,42 @@ def _lineage_names(slot_key: str, creator_key: str) -> bool:
     return bool(known) and parent == creator_key
 
 
+def _managing_thread(state: Any, slot: Any, creator_key: str) -> tuple[bool, Any]:
+    """``(handed to a Bot's thread, that thread when open)`` for *slot*.
+
+    A worker one Bot opened for another (``bot_delegation``) is created by the
+    specialist's thread and handed to the front desk's thread, which manages it. The
+    gateway writes that record (:mod:`session_managers`, a file no sandboxed process
+    can reach), so it is its own witness. A handoff to anything but a Bot's thread
+    leaves the report with the creator, as before.
+    """
+    from kiro_crew.dashboard import session_managers
+
+    manager = session_managers.holder(slot)
+    if (
+        not manager
+        or manager == creator_key
+        or not manager.startswith(members_mod.DM_SLOT_KEY_PREFIX)
+    ):
+        return False, None
+    thread = state.get_slot(manager)
+    if thread is None or thread is slot or not is_crewmate_thread(thread):
+        return True, None
+    return True, thread
+
+
 def reporting_creator(state: Any, slot: Any) -> Any:
-    """The crewmate thread *slot*'s turn end reports to, else ``None``."""
+    """The crewmate thread *slot*'s turn end reports to, else ``None``.
+
+    The thread that manages it when that is a Bot's thread other than its creator
+    (:func:`_managing_thread`); a closed one gets nothing, as a closed creator does.
+    """
     creator_key = getattr(slot, "_created_by", "") or ""
     if not isinstance(creator_key, str) or not creator_key:
         return None
+    handed, manager = _managing_thread(state, slot, creator_key)
+    if handed:
+        return manager
     witnessed = getattr(slot, "_lineage_minted", False) or getattr(
         slot, "_reports_to_creator", False
     )
