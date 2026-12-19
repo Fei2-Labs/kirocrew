@@ -33,6 +33,9 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
     from kiro_crew.config.loader import KiroCrewConfig
     from kiro_crew.dashboard.state import DashboardState
 
+#: The ``agent`` a front desk names to have ``bot.route`` pick from its list.
+AUTO_AGENT = "auto"
+
 #: What a front desk may not set on a worker it hands on, the named Bot's own: each
 #: create field, with the ``session_create`` argument the refusal names it by.
 LOCKED_FIELDS = (
@@ -53,8 +56,55 @@ class Delegation:
 
 
 def _listed(cfg: "KiroCrewConfig", front: str, requested: str) -> bool:
+    return requested in _delegates(cfg, front)
+
+
+def _delegates(cfg: "KiroCrewConfig", front: str) -> list[str]:
     entry = cfg.agents.get(front)
-    return entry is not None and requested in getattr(entry, "delegates_to", ())
+    delegates = getattr(entry, "delegates_to", None) if entry is not None else None
+    return list(delegates) if isinstance(delegates, list) else []
+
+
+async def _routed(cfg: "KiroCrewConfig", front: Any, task: tuple[str, str]) -> str:
+    """The listed Bot ``bot.route`` picks for *task*, or a refusal naming the list.
+
+    The decision point answers only with a Bot on the desk's list. No answer (the
+    point off, denied, unsampled or failed) is ``route_unavailable``; an answer below
+    its thresholds is ``route_unsure`` with the best guess. Either way the desk is
+    told the names to choose from, so it names one or asks the person.
+    """
+    from kiro_crew import members as members_mod
+    from kiro_crew.dashboard import session_control as sc
+    from kiro_crew.decisions.points import bot_route
+
+    names = [
+        n
+        for n in _delegates(cfg, front.agent)
+        if members_mod.is_configured_dispatchable_member(n, cfg)
+    ]
+    listed = ", ".join(names) or "(none)"
+    roster = [
+        bot_route.RosterEntry(name, str(getattr(cfg.agents[name], "description", "") or ""))
+        for name in names
+    ]
+    title, brief = task
+    decided = await bot_route.route(title, brief, roster, session_key=front.key)
+    if decided is None:
+        raise sc.SessionControlError(
+            f"No Bot could be picked for you here: name one of {listed} as agent, "
+            "or ask the user which one",
+            status=409,
+            code="route_unavailable",
+        )
+    await asyncio.to_thread(bot_route.record_outcome, front.key, decided)
+    if not decided.routed:
+        raise sc.SessionControlError(
+            f"It is not clear which Bot fits this task (best guess: {decided.pick}). "
+            f"Name one of {listed} as agent, or ask the user",
+            status=409,
+            code="route_unsure",
+        )
+    return decided.pick
 
 
 def _thread_key(cfg: "KiroCrewConfig", bot: str) -> str:
@@ -75,13 +125,19 @@ def _locked(asked: "dict[str, Any]") -> list[str]:
 
 
 async def resolve(
-    state: "DashboardState", caller_session_key: str, asked: "dict[str, Any]"
+    state: "DashboardState",
+    caller_session_key: str,
+    asked: "dict[str, Any]",
+    *,
+    task: tuple[str, str] = ("", ""),
 ) -> Delegation | None:
     """The hand-off *asked* makes, or ``None`` for any other create. Raises a refusal.
 
     Only a Bot's own thread hands on, and only for a name-first ``agent`` (no
-    ``agent_kind``) its owner listed. Anything else is an ordinary create and keeps
-    its own resolution, which refuses a peer Bot as it did before.
+    ``agent_kind``) its owner listed, or :data:`AUTO_AGENT`, which asks the
+    ``bot.route`` decision point to pick one from the list using *task* (title,
+    first message). Anything else is an ordinary create and keeps its own
+    resolution, which refuses a peer Bot as it did before.
     """
     from kiro_crew import members as members_mod
     from kiro_crew.config.loader import KiroCrewConfig
@@ -95,6 +151,8 @@ async def resolve(
     if front is None or not is_crewmate_thread(front) or front.agent == requested:
         return None
     cfg = await asyncio.to_thread(KiroCrewConfig.load)
+    if requested == AUTO_AGENT and _delegates(cfg, front.agent):
+        requested = await _routed(cfg, front, task)
     if not _listed(cfg, front.agent, requested):
         return None
     locked = _locked(asked)

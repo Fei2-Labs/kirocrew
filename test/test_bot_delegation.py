@@ -389,3 +389,78 @@ def test_a_dry_run_previews_the_bots_worker_and_hands_nothing(desk):
     assert "manager" not in body
     assert set(state._slots) == before
     assert session_managers.load() == {}
+
+
+def _decided(monkeypatch, *, pick="ada", p=0.9, fits=0.9, answered=True):
+    """Stand in for the decision model: ``bot.route`` answers *pick* with *p* and *fits*."""
+    from kiro_crew.decisions.points import bot_route
+    from kiro_crew.decisions.types import Answer
+
+    asked: list = []
+    recorded: list = []
+
+    async def _decide(point, state, questions, **kwargs):
+        asked.append((point, state, [q.id for q in questions], kwargs.get("session_key")))
+        if not answered:
+            return None
+        return {
+            "pick": Answer("pick", pick, p),
+            "fits": Answer("fits", fits, max(fits, 1 - fits)),
+        }
+
+    monkeypatch.setattr(bot_route.core, "decide", _decide)
+    monkeypatch.setattr(bot_route, "record_outcome", lambda key, decided: recorded.append(decided))
+    return asked, recorded
+
+
+def test_auto_hands_the_task_to_the_bot_the_model_picks(desk, monkeypatch):
+    state, front, specialist = desk
+    asked, recorded = _decided(monkeypatch)
+    delegation = asyncio.run(
+        bot_delegation.resolve(
+            state, slot_history_key(front), _asked(agent="auto"), task=("Logo", "Draw a logo")
+        )
+    )
+    assert delegation is not None and delegation.bot == "ada"
+    assert delegation.thread_key == specialist.key
+    point, sent, questions, session_key = asked[0]
+    assert point == "bot.route" and questions == ["pick", "fits"]
+    assert sent["task"] == "Logo\n\nDraw a logo"
+    assert [entry["name"] for entry in sent["roster"]] == ["ada"]
+    assert session_key == front.key
+    assert recorded and recorded[0].routed
+
+
+@pytest.mark.parametrize(
+    "p, fits",
+    [(0.4, 0.9), (0.9, 0.2)],
+    ids=["unsure-which", "none-fits"],
+)
+def test_auto_below_the_thresholds_asks_the_desk_to_name_one(desk, monkeypatch, p, fits):
+    state, front, _specialist = desk
+    _asked_, recorded = _decided(monkeypatch, p=p, fits=fits)
+    before = set(state._slots)
+    with pytest.raises(sc.SessionControlError) as refused:
+        _resolve(state, front, agent="auto")
+    assert refused.value.code == "route_unsure"
+    assert "best guess: ada" in refused.value.message and "ada" in refused.value.message
+    assert recorded and not recorded[0].routed
+    assert set(state._slots) == before
+
+
+def test_auto_without_an_answer_is_unavailable(desk, monkeypatch):
+    state, front, _specialist = desk
+    _asked_, recorded = _decided(monkeypatch, answered=False)
+    with pytest.raises(sc.SessionControlError) as refused:
+        _resolve(state, front, agent="auto")
+    assert refused.value.code == "route_unavailable"
+    assert "ada" in refused.value.message
+    assert recorded == []
+
+
+def test_auto_from_a_bot_with_no_list_is_an_ordinary_create(desk, monkeypatch, tmp_path):
+    state, front, _specialist = desk
+    _write_config(tmp_path, lambda c: c["agents"]["pixel"].update(delegates_to=[]))
+    asked, _recorded = _decided(monkeypatch)
+    assert _resolve(state, front, agent="auto") is None
+    assert asked == []
