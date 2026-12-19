@@ -351,7 +351,7 @@ when its owner says so") and
 [rfc-bot-workers-conduct](../../request-for-change/rfc-bot-workers-conduct.md).
 
 `agents.<name>.delegates_to` (default empty) is the owner's list of the Bots this
-one may hand a task to. It is written only through `PUT /api/agents/{name}`, which
+one may hand a task to, the Profile tab's **Hands tasks to** switches. It is written only through `PUT /api/agents/{name}`, which
 saves the names that are Bots and names each value left out in `warnings` (a
 non-list keeps the saved list). A hand-edited value is cleaned on load, never
 refused (`bot_delegates.clean_delegates`). It is read at each hand-off, never
