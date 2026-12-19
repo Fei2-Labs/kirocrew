@@ -414,3 +414,95 @@ def test_a_desk_on_a_harness_that_keeps_its_shell_hands_nothing_on(desk, monkeyp
     assert refused.value.code == "delegate_desk_harness"
     assert refused.value.status == 409
     assert set(state._slots) == before
+
+
+def _decided(monkeypatch, *, pick="ada", p=0.9, fits=0.9, answered=True):
+    """Stand in for the decision model: ``bot.route`` answers *pick* with *p* and *fits*."""
+    from kiro_crew.decisions.points import bot_route
+    from kiro_crew.decisions.types import Answer
+
+    asked: list = []
+    recorded: list = []
+
+    async def _decide(point, state, questions, **kwargs):
+        asked.append((point, state, [q.id for q in questions], kwargs.get("session_key")))
+        if not answered:
+            return None
+        return {
+            "pick": Answer("pick", pick, p),
+            "fits": Answer("fits", fits, max(fits, 1 - fits)),
+        }
+
+    monkeypatch.setattr(bot_route.core, "decide", _decide)
+    monkeypatch.setattr(bot_route, "record_outcome", lambda key, decided: recorded.append(decided))
+    return asked, recorded
+
+
+def test_auto_hands_the_task_to_the_bot_the_model_picks(desk, monkeypatch):
+    state, front, specialist = desk
+    asked, recorded = _decided(monkeypatch)
+    delegation = asyncio.run(
+        bot_delegation.resolve(
+            state, slot_history_key(front), _asked(agent="auto"), task=("Logo", "Draw a logo")
+        )
+    )
+    assert delegation is not None and delegation.bot == "ada"
+    assert delegation.thread_key == specialist.key
+    point, sent, questions, session_key = asked[0]
+    assert point == "bot.route" and questions == ["pick", "fits"]
+    assert sent["task"] == "Logo\n\nDraw a logo"
+    assert [entry["name"] for entry in sent["roster"]] == ["ada"]
+    assert session_key == front.key
+    assert recorded and recorded[0].routed
+
+
+@pytest.mark.parametrize(
+    "p, fits",
+    [(0.4, 0.9), (0.9, 0.2)],
+    ids=["unsure-which", "none-fits"],
+)
+def test_auto_below_the_thresholds_asks_the_desk_to_name_one(desk, monkeypatch, p, fits):
+    state, front, _specialist = desk
+    _asked_, recorded = _decided(monkeypatch, p=p, fits=fits)
+    before = set(state._slots)
+    with pytest.raises(sc.SessionControlError) as refused:
+        _resolve(state, front, agent="auto")
+    assert refused.value.code == "route_unsure"
+    assert "best guess: ada" in refused.value.message and "ada" in refused.value.message
+    assert recorded and not recorded[0].routed
+    assert set(state._slots) == before
+
+
+def test_auto_without_an_answer_is_unavailable(desk, monkeypatch):
+    state, front, _specialist = desk
+    _asked_, recorded = _decided(monkeypatch, answered=False)
+    with pytest.raises(sc.SessionControlError) as refused:
+        _resolve(state, front, agent="auto")
+    assert refused.value.code == "route_unavailable"
+    assert "ada" in refused.value.message
+    assert recorded == []
+
+
+def test_auto_from_a_bot_with_no_list_is_an_ordinary_create(desk, monkeypatch, tmp_path):
+    state, front, _specialist = desk
+    _write_config(tmp_path, lambda c: c["agents"]["pixel"].update(delegates_to=[]))
+    asked, _recorded = _decided(monkeypatch)
+    assert _resolve(state, front, agent="auto") is None
+    assert asked == []
+
+
+def test_auto_asks_nothing_when_the_create_would_be_refused(desk, monkeypatch):
+    """A locked field or a desk on a harness that keeps its shell is refused before
+    the decision model is asked."""
+    from kiro_crew import bot_desk_tools
+
+    state, front, _specialist = desk
+    asked, _recorded = _decided(monkeypatch)
+    with pytest.raises(sc.SessionControlError) as refused:
+        _resolve(state, front, agent="auto", model="some-model")
+    assert refused.value.code == "delegate_pin_locked"
+    monkeypatch.setattr(bot_desk_tools, "bot_backend", lambda cfg, name: "codex")
+    with pytest.raises(sc.SessionControlError) as refused:
+        _resolve(state, front, agent="auto")
+    assert refused.value.code == "delegate_desk_harness"
+    assert asked == []

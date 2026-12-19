@@ -556,7 +556,9 @@ async def _create(request: web.Request) -> web.Response:
         # worker of that Bot, which this Bot manages (`bot_delegation`).
         from kiro_crew.dashboard import bot_delegation
 
-        delegation = await bot_delegation.resolve(state, _read_session_key(request), asked)
+        delegation = await bot_delegation.resolve(
+            state, _read_session_key(request), asked, task=(title, first_message or "")
+        )
         result: dict[str, Any] | None
         if delegation is not None:
             result = await bot_delegation.create(

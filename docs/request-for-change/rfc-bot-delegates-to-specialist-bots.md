@@ -182,11 +182,13 @@ module `decisions/points/bot_route.py`, modelled on
   `Noul` "Does any Bot in `roster` fit this task?".
 - **Reading:** `fits` below 0.3, or a top `pick` probability below 0.5, is no
   route. A route dispatches to the picked Bot through section 5.2. No route
-  returns to the front desk `route_unsure` with the two most likely Bots, and the
-  front desk names one or asks the person.
+  returns to the front desk `route_unsure` with the best guess and the whole list
+  (a `Choice` answer carries only its winner, so there is no second-most-likely
+  Bot to name), and the front desk names one or asks the person.
 - **Records:** a CALL row by the gate and an OUTCOME row by the point (picked
   Bot, both probabilities), published to the front desk's message as a decision
-  strip (`decisions_hooks._decisions_strip_meta`), like `skills.select`.
+  strip (`decisions_hooks._decisions_strip_meta`), like `skills.select`. The
+  row is written and published now; the dashboard reader for the strip follows.
 - **Off, denied or failed:** consent off, the governance row
   (`capabilities.decisions`, `points:bot.route`) denying, or any gate refusal
   returns `None`; the dispatch then needs a named Bot, and `auto` is refused

@@ -85,6 +85,7 @@ DECISION_POINT_NAMES = (
     "memory.recall",
     "nudge.wake",
     "browser.step",
+    "bot.route",
 )
 
 #: The ONE point that has two providers, so its authority is not simply "the
