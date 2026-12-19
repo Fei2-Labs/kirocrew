@@ -22,6 +22,7 @@ import { ProfilePagePushContext } from './CrewProfilePanel'
 import { harnessManagedNoteBackend } from '../../components/chat-input/autoCompact'
 import { Row, RowGroup, RowStatic, type TONE } from './profileRow'
 import CrewStartersGroup from './CrewStartersGroup'
+import CrewDelegatesGroup from './CrewDelegatesGroup'
 
 /** The approval modes a crewmate's record may pin, in label order; YOLO is process-global. */
 const MODES = ['normal', 'trust_reads', 'trust'] as const
@@ -866,6 +867,7 @@ export default function CrewProfileSettings({ member, slotKey, waiting = false, 
         testId="crew-profile-dashboard-card-send-error"
       />
       <CrewStartersGroup member={member} name={name} onDraftChange={onStartersDraftChange} />
+      <CrewDelegatesGroup member={member} name={name} />
       {!page && notices}
     </section>
   )

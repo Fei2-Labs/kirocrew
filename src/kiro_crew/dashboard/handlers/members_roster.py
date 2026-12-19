@@ -493,6 +493,13 @@ async def _build_roster(state: DashboardState | None) -> BoardAnswer:
                 "starters": [
                     s for s in getattr(agent_cfg, "starters", None) or [] if _roster_mask(s) == s
                 ],
+                # The Bots the owner set this one to hand tasks to (``delegates_to``),
+                # for the Profile tab's switches. Bot names, masked like the starters.
+                "delegates_to": [
+                    d
+                    for d in getattr(agent_cfg, "delegates_to", None) or []
+                    if _roster_mask(d) == d
+                ],
                 # Whether the PERSON created this crewmate: the crew manager's
                 # own origin (`source == "kirocrew"`) AND a member id, which is
                 # assigned when its member memory is allocated. Both create

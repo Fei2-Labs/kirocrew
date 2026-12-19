@@ -5964,7 +5964,12 @@ value (`CrewProfileSettings.test.tsx`).
 `agents.<name>.delegates_to` (`KiroCrewAgentConfig.delegates_to`, empty by
 default) names the Bots this one may hand a task to. Only the owner writes it,
 through `PUT /api/agents/{name}`; no Bot tool does, and `GET /api/agents` withholds
-it. `bot_delegates.clean_delegates` cleans it by *drop, never refuse*: the load
+it. The owner-only `GET /api/members` row carries it (masked like the starters),
+and the Profile tab's Settings page shows it as **Hands tasks to**
+(`CrewDelegatesGroup.tsx`): one switch per other Bot the roster lists, plus any
+already on the list, each flip saving the whole list. The group reads the roster
+the Bots page already holds and fetches nothing itself, and shows nothing when
+there is no other Bot. `bot_delegates.clean_delegates` cleans it by *drop, never refuse*: the load
 keeps the shape only (a non-empty name, not the Bot itself, not `default`, not a
 repeat, at most `DELEGATES_MAX`), and the save also leaves out a name that is no
 Bot, each named by its place in `warnings`.
