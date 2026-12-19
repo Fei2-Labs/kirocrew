@@ -11593,6 +11593,7 @@
       "profile_delegates_title": "Hands tasks to",
       "profile_delegates_hint": "{{name}} can hand a task to a Bot switched on here. That Bot does it on its own model and harness, and {{name}} gets the report.",
       "profile_delegates_failed": "Could not save the list. Try again.",
+      "profile_delegates_harness_refused": "{{name}} runs on an agent harness that cannot take the shell and file writing away from its chat. Set its Agent harness to Kiro Agent or Claude Code to hand tasks on.",
       "profile_starters_left_out_one": "Saved {{count}} starter. Each line left out is listed with its reason.",
       "profile_starters_left_out_other": "Saved {{count}} starters. Each line left out is listed with its reason.",
       "profile_starters_reason_too_long": "Too long, over {{chars}} characters: {{line}}",

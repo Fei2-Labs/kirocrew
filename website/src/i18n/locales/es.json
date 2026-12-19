@@ -21391,6 +21391,7 @@
       "profile_delegates_title": "Delega tareas en",
       "profile_delegates_hint": "{{name}} puede pasar una tarea a un Bot activado aquí. Ese Bot la hace con su propio modelo y harness, y {{name}} recibe el informe.",
       "profile_delegates_failed": "No se pudo guardar la lista. Inténtalo de nuevo.",
+      "profile_delegates_harness_refused": "{{name}} usa un harness del agente que no puede quitar a su chat la shell ni la escritura de archivos. Para delegar tareas, pon su harness del agente en Kiro Agent o Claude Code.",
       "profile_starters_left_out_one": "Se guardó {{count}} iniciador. Cada línea omitida aparece con su motivo.",
       "profile_starters_left_out_many": "Se guardaron {{count}} iniciadores. Cada línea omitida aparece con su motivo.",
       "profile_starters_left_out_other": "Se guardaron {{count}} iniciadores. Cada línea omitida aparece con su motivo.",

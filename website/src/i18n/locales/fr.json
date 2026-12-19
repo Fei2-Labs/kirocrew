@@ -21391,6 +21391,7 @@
       "profile_delegates_title": "Confie des tâches à",
       "profile_delegates_hint": "{{name}} peut confier une tâche à un Bot activé ici. Ce Bot la fait avec son propre modèle et son harness, et {{name}} reçoit le compte rendu.",
       "profile_delegates_failed": "Impossible d’enregistrer la liste. Réessaie.",
+      "profile_delegates_harness_refused": "{{name}} tourne sur un harness de l’agent qui ne peut pas retirer le shell ni l’écriture de fichiers de son chat. Pour confier des tâches, règle son harness de l’agent sur Kiro Agent ou Claude Code.",
       "profile_starters_left_out_one": "{{count}} amorce enregistrée. Chaque ligne non retenue est indiquée avec son motif.",
       "profile_starters_left_out_many": "{{count}} amorces enregistrées. Chaque ligne non retenue est indiquée avec son motif.",
       "profile_starters_left_out_other": "{{count}} amorces enregistrées. Chaque ligne non retenue est indiquée avec son motif.",
