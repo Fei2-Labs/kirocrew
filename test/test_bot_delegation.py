@@ -351,6 +351,36 @@ def test_the_desk_follows_a_bot_that_works_in_its_own_workspace(desk, tmp_path):
     assert worker in reachable and specialist not in reachable
 
 
+def test_the_desk_may_bind_a_worker_it_was_handed_in_the_listed_bots_workspace(desk, tmp_path):
+    """The hand-off gives the desk the right to bind the worker to its own work-ledger
+    item; the worker runs in the listed Bot's workspace, and the bind is admitted."""
+    from aiohttp import web
+    from aiohttp.test_utils import make_mocked_request
+
+    from kiro_crew.dashboard.chat_utils import effective_session_key
+    from kiro_crew.dashboard.handlers.work_ledger_conductor import _refuse_unowned_worker
+
+    state, front, specialist = desk
+    (tmp_path / "workspace-ada").mkdir()
+
+    def own_workspace(config):
+        config["workspaces"]["ada-ws"] = {"dir": "workspace-ada"}
+        config["agents"]["ada"]["workspace"] = "ada-ws"
+
+    _edit_config(tmp_path, own_workspace)
+    specialist.workspace = "ada-ws"
+    worker = state.get_slot(_hand_off(state, front)["target"])
+    assert worker.workspace != front.workspace
+
+    app = web.Application()
+    app["state"] = state
+    request = make_mocked_request("POST", "/api/work-ledger/record", app=app)
+    assert _refuse_unowned_worker(request, effective_session_key(front), worker.key) is None
+    # The listed Bot's own thread created it but handed the bind right on.
+    refused = _refuse_unowned_worker(request, effective_session_key(specialist), worker.key)
+    assert refused is not None and refused.status == 403
+
+
 class TestDelegatedReach:
     """The workspace waiver holds for a Bot's thread on a session handed to it, only."""
 
