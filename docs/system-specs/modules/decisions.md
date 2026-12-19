@@ -26,7 +26,7 @@ Legacy `preview`, `points`, `arm`, `shadow`, and `live` values do not enable thi
 
 ## 3. Core contract
 
-`DECISION_POINT_NAMES` is the CLOSED tuple `("skills.select", "tool.risk", "message.steer", "model.route", "compaction.keep", "memory.recall", "nudge.wake", "browser.step")`: a name outside it is refused, so a point added without being listed there refuses every call rather than borrowing the section's switch. `decide(point, state, questions, session_key=...)` returns validated answers or `None`. Disabled, unknown-point, unsampled, scrubbed, timed-out, transport-error and invalid-answer paths return `None`. Cancellation propagates so a caller can abandon a pending request. `is_enabled` provides the same cheap preflight before a caller builds its candidate menu; `decide` checks the gates again. `decide` also takes `images` (`{asset_id: types.ImageAsset}`, which the state names by id) and `max_wait_s` (narrows the provider budget for one call, never widens it); `gate.provider_supports(needs)` and `gate.request_scope_granted(scope)` let a caller learn before capturing an image whether the call would refuse it. An image is sent only when the request names one of `gate.IMAGE_SCOPES` and only to a provider whose spec declares `image` (`box` for a Box question; `gate.provider_supports`): an image cannot be scrubbed the way text is. A request that needs either from a provider that does not declare it, a Box question with no image, or an image with no image scope refuses with no row and no IO. The provider receives them as `ask(state, questions, assets=...)`; every other provider keeps the two-argument call.
+`DECISION_POINT_NAMES` is the CLOSED tuple `("skills.select", "tool.risk", "message.steer", "model.route", "compaction.keep", "memory.recall", "nudge.wake", "browser.step", "bot.route")`: a name outside it is refused, so a point added without being listed there refuses every call rather than borrowing the section's switch. `decide(point, state, questions, session_key=...)` returns validated answers or `None`. Disabled, unknown-point, unsampled, scrubbed, timed-out, transport-error and invalid-answer paths return `None`. Cancellation propagates so a caller can abandon a pending request. `is_enabled` provides the same cheap preflight before a caller builds its candidate menu; `decide` checks the gates again. `decide` also takes `images` (`{asset_id: types.ImageAsset}`, which the state names by id) and `max_wait_s` (narrows the provider budget for one call, never widens it); `gate.provider_supports(needs)` and `gate.request_scope_granted(scope)` let a caller learn before capturing an image whether the call would refuse it. An image is sent only when the request names one of `gate.IMAGE_SCOPES` and only to a provider whose spec declares `image` (`box` for a Box question; `gate.provider_supports`): an image cannot be scrubbed the way text is. A request that needs either from a provider that does not declare it, a Box question with no image, or an image with no image scope refuses with no row and no IO. The provider receives them as `ask(state, questions, assets=...)`; every other provider keeps the two-argument call.
 
 **Providers.** The gate talks to a provider through one contract, `decisions/provider.py`'s `DecisionProvider`: `async ask(state, questions) -> Answers`, every answer or an exception, never a partial mapping and never a retry, with an optional `last_response_meta` the gate merges onto a success row. Everything around the call -- consent, scopes, the fleet ceiling, the scrub, the budget, the domain re-check and the log -- stays in the gate, so a provider is only a transport and a wire mapping. The gate never names an implementation: `gate._oracle` asks `provider.select(lane, endpoint=, model=)` for a `ProviderSpec` from a CLOSED registry table (adding a provider is an edit to that table, because each entry names a destination) and builds it. Each spec carries its `kind` (`hosted`, `local`, `session_llm`), its `lane` (the value stored in `decisions.nudge_wake.provider`, the dashboard's judge rows and the log), its `egress` (`third-party`, `loopback`, `session-provider`), its `authority` (`keystone`, or `session-provider` for the LLM lane, section 14), the capability row that governs it (`governance_row`: `capabilities.decisions`, or `capabilities.decisions_local` for a local preset, which only narrows), the question types it answers (`supports`: `choice`, `noul`, `score`, plus `box` and `image` on `systemone-hosted` and `systemone-sagemaker` only, since the catalog's local presets are text models), and the `timeout_window` its budget is clamped into (`gate.timeout_secs`). The spec is data and grants nothing; authorization stays where this document puts it, and the gate reads only the budget window from it. Four are registered: `systemone-hosted` and `systemone-local` on the endpoint lane, both built as `impl_systemone.SystemOneProvider` (the System One HTTP client, "Local models" above, whose hosted vendor facts -- URL, default model, vault entry, request-id header -- are the `HOSTED_TYPESAFE` profile) and told apart only by whether the configured address is the route-built address of a catalog preset -- the gate has already refused such an address whose server the runtime does not attest, and a hand-written loopback address stays hosted -- `systemone-sagemaker` on the same lane for a `sagemaker://` address (`impl_sagemaker.SageMakerOracle`, below), and `session-llm` on the LLM lane, `impl_llm.LlmProvider`. Factories import their implementation at call time, so `provider.py` puts neither `httpx` nor the session layer on a caller's import graph. Former names stay as aliases of the same objects for one release: the module `impl_jev`, `JevOracle`, `JevProtocolError`, `JevHttpError`, `LlmOracle`, `gate.LANE_JEV`, `local_models.PRESET_JEV`. The endpoint lane's stored value is still `jev` (`gate.LANE_ENDPOINT`), so every persisted spelling keeps its meaning: `decisions.nudge_wake.provider = "jev"`, the `auto:jev` chat-slot model, the feedback side `jev`, the preset id `jev`. The endpoint lane serves every point except `nudge.wake`, which can also be answered by the LLM lane (section 14).
 
@@ -846,3 +846,45 @@ one answer per listed entry. The Secrets page does not read the hosted model's k
 as in use while the config names an `edition://` address
 (`secrets_usage_readers.scan_decisions`).
 
+## 18. Hand-off routing (`bot.route`)
+
+`bot.route` picks which listed Bot a front-desk Bot hands a task to when it names
+none: a `session_create` from a Bot's own thread with `agent: "auto"`, where that
+Bot's owner listed Bots it hands tasks to (`agents.<name>.delegates_to`;
+[crew-mode](crew-mode.md), "A Bot hands a task to another Bot only when its owner
+lists it"). Its module is `decisions/points/bot_route.py`; its caller is
+`dashboard/bot_delegation.py` (`_routed`), on the create route's event loop.
+
+**State and questions.** The state is `task` (the create's title and first
+message, at most `TASK_MAX_CHARS`) and `roster` (each listed Bot that may still
+reach a model: its name and the first `ROLE_MAX_CHARS` of its owner-written
+description). Nothing else is sent, so the point needs no extra-data scope. Two
+questions: `pick`, a `Choice` over the listed names, and `fits`, a `Noul` "does any
+Bot in `roster` fit the task?".
+
+**Reading.** `fits` below `FITS_MIN` (0.3) or a `pick` probability below
+`PICK_MIN` (0.5) is no route: the create is refused `route_unsure`, naming the best
+guess and the list, and the desk names one or asks the person. A `Choice` answer
+carries only its winner, so the best guess is that one name, never a ranking. A
+cleared answer hands the task to the picked Bot exactly as if the desk had named it.
+
+**Off, denied or failed.** Consent off, `capabilities.decisions` or
+`points:bot.route` denying, an unsampled session, the scrub, the provider, the
+budget, or an answer outside the names: `route` returns `None` and the create is
+refused `route_unavailable`, naming the list. Nothing is created either way.
+
+**Records.** The gate writes the CALL row under the desk's session key.
+`record_outcome` writes the OUTCOME row (`choice`, `p`, `fits`, `routed`) and
+publishes it to the desk's next reply (`decisions.outcomes`). The dashboard does
+not draw a strip for this point yet: `decisionRecord.readDecisionRecord` draws only
+the points it knows, and declines this record.
+
+**Settings.** The Decisions card lists the point ("Hand-offs: which Bot takes a
+task"; `DECISIONS_BOT_ROUTE_POINT`).
+
+Tests: `test/test_decisions_bot_route.py` (the state, the questions, the
+thresholds, `None` for no answer, a failing gate and an empty roster, cancellation
+propagating, the outcome row written and published) and
+`test/test_bot_delegation.py` (`auto` hands the task to the picked Bot; below the
+thresholds `route_unsure`; no answer `route_unavailable`; a Bot with no list makes
+an ordinary create and asks nothing).

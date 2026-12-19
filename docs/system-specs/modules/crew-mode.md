@@ -5973,7 +5973,9 @@ The hand-off runs on the create route, before the ready-worker take
 (`dashboard/bot_delegation.py`). It applies to a `session_create` from a Bot's own
 thread (`mate_thread_wakes.is_crewmate_thread`) whose name-first `agent` (no
 `agent_kind`) is on that Bot's list; any other create keeps its own resolution,
-which refuses a peer Bot as before. The front desk may not choose what the owner
+which refuses a peer Bot as before. With `agent: "auto"` the desk names no Bot and the `bot.route` decision point
+picks one from its list ([decisions](decisions.md) section 18); no answer is refused
+`route_unavailable` and an unsure one `route_unsure`, each naming the list. The front desk may not choose what the owner
 set on the named Bot: `model`, `reasoning_effort`, `backend` or a folder it names
 (an inherited folder is not a pick) is refused `delegate_pin_locked`. The other
 refusals are `delegate_not_found` (the listed name names no Bot),
