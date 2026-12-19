@@ -168,6 +168,42 @@ def _managing_thread(state: Any, slot: Any, creator_key: str) -> tuple[bool, Any
     return True, thread
 
 
+def handing_desk(state: Any, slot: Any) -> str:
+    """The Bot whose thread *slot* was handed to (``bot_delegation``), else ``""``.
+
+    The front desk that follows a worker another Bot's thread created: the Bot name
+    of its open managing thread, read from memory only. A closed desk names none.
+    """
+    creator_key = getattr(slot, "_created_by", "") or ""
+    if not isinstance(creator_key, str) or not creator_key:
+        return ""
+    _handed, thread = _managing_thread(state, slot, creator_key)
+    return str(getattr(thread, "agent", "") or "") if thread is not None else ""
+
+
+def closed_handing_desks(keys: Any) -> dict[str, str]:
+    """``{key: desk Bot}`` for each closed worker in *keys* a Bot's thread managed.
+
+    A closed worker has no slot to read, so the record alone decides: a manager that
+    is a Bot's thread. Only a hand-off (``bot_delegation``) writes one, since no
+    session manages a Bot's thread and ``session_handoff`` cannot name it. Blocking:
+    the record file and each desk's DM binding are read from disk.
+    """
+    from kiro_crew.dashboard import session_managers
+
+    records = session_managers.load()
+    out: dict[str, str] = {}
+    for key in keys:
+        record = records.get(key)
+        manager = record.get("manager") if isinstance(record, dict) else None
+        if not isinstance(manager, str) or not manager.startswith(members_mod.DM_SLOT_KEY_PREFIX):
+            continue
+        ident = members_mod.member_identity_for_session(manager)
+        if ident:
+            out[key] = ident["name"]
+    return out
+
+
 def reporting_creator(state: Any, slot: Any) -> Any:
     """The crewmate thread *slot*'s turn end reports to, else ``None``.
 

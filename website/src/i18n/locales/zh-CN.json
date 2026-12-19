@@ -20607,6 +20607,7 @@
       "member_count_filtered_other": "显示 {{shown}} / {{n}} 个 Bot",
       "sessions_group_waiting_on_mate": "等待 {{name}}",
       "sessions_read_failed": "无法加载完整的会话列表。只显示打开的会话。",
+      "sessions_handed_from": "来自 {{name}}",
       "sessions_panel_empty": "此 Bot 还没有开启任何会话。",
       "sessions_panel_recap": "摘要",
       "sessions_panel_open_in_chat": "在聊天中打开",
