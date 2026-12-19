@@ -6005,6 +6005,11 @@ hands the worker to a Bot's thread other than its creator, and a closed desk get
 nothing, never the creator. A handoff to anything else leaves the report with the
 creator, as before. The create's answer adds `delegated_to` and `manager`, and the
 SEL records a `session_delegate` row for the desk naming the Bot and its thread.
+The worker stays on the listed Bot's Sessions tab, and its live row in the
+crew-workers answer carries `handed_to`, the desk Bot's name while that desk's
+thread is open (`mate_thread_wakes.handing_desk`, read from memory), which the row
+shows as **From <desk>** under the desk's roster label (`MateSessionsList.tsx`);
+every other row carries `""`.
 The desk is taught its list only where it can hand one on: the `conductor.delegates`
 block (`context_assembly/member.py` `_delegates_part`, each Bot's name, label and
 the start of its description) rides on the desk only, under the same

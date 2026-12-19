@@ -37,6 +37,8 @@ import { CrewShowOlder, crewWorkersPollMs, crewWorkersQueryKey, useCrewWorkersPu
 import { readCrewWorkers } from '../../lib/crewWorkersPoll'
 import { isBrowsingNow, useBrowserLiveCurrent } from '../../hooks/useBrowserLive'
 import { timeAgo } from '../../utils/timeAgo'
+import { membersRosterQuery } from '../../api/membersQuery'
+import { crewDisplayName } from '../../components/AgentSelector'
 import { sessionDisplayTitle } from '../../utils/sessionDisplayTitle'
 import { parseSourceLinkUrl } from '../../utils/pullRequestLinks'
 
@@ -196,12 +198,23 @@ export default function MateSessionsList({ root, mateName, liveSlots, slotsLoade
   )
 }
 
+/** The label of the front-desk Bot a worker was handed to, read from the roster the
+ *  Bots page already holds (never fetched here); its config name when the roster has
+ *  no row for it, and "" for a worker no desk follows. */
+function useHandedFrom(name: string | undefined): string {
+  const { data: roster } = useQuery({ ...membersRosterQuery, enabled: false })
+  if (!name) return ''
+  const row = roster?.find((r) => r.name === name)
+  return row ? crewDisplayName(row) : name
+}
+
 function MateSessionRow({ worker, onOpen, onWatch }: { worker: CrewWorker; onOpen: () => void; onWatch?: () => void }) {
   const { t } = useTranslation()
   const titleId = useId()
   const liveId = useId()
   const title = sessionDisplayTitle({ key: worker.key, title: worker.title })
   const ts = worker.last_activity ? Date.parse(worker.last_activity) : 0
+  const from = useHandedFrom(worker.handed_to)
   // Read only where the host offers Live; the Profile card's list does not.
   const browsing = isBrowsingNow(useBrowserLiveCurrent(onWatch ? worker.key : null))
   return (
@@ -211,9 +224,9 @@ function MateSessionRow({ worker, onOpen, onWatch }: { worker: CrewWorker; onOpe
         data-testid="mate-session-open">
         <span className="flex-1 min-w-0 leading-tight">
           <span id={titleId} className="block text-[13px] font-semibold truncate">{title}</span>
-          {(worker.summary || ts > 0) && (
+          {(from || worker.summary || ts > 0) && (
             <span className="block text-[11.5px] text-muted truncate">
-              {[worker.summary, ts > 0 ? timeAgo(ts) : ''].filter(Boolean).join(' · ')}
+              {[from ? t('pages.membersPage.sessions_handed_from', { name: from }) : '', worker.summary, ts > 0 ? timeAgo(ts) : ''].filter(Boolean).join(' · ')}
             </span>
           )}
         </span>
