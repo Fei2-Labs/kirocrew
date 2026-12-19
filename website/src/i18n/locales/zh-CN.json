@@ -20403,6 +20403,7 @@
       "profile_delegates_title": "可交派任务给",
       "profile_delegates_hint": "{{name}} 可以把任务交给这里打开的 Bot。该 Bot 用自己的模型和运行环境完成任务，结果报告给 {{name}}。",
       "profile_delegates_failed": "无法保存列表。请重试。",
+      "profile_delegates_harness_refused": "{{name}} 所用的代理运行环境无法从聊天中移除 Shell 和文件写入。请把它的代理运行环境设为 Kiro Agent 或 Claude Code，再交派任务。",
       "profile_starters_left_out_other": "已保存 {{count}} 条。未保留的每一行都附有原因。",
       "profile_starters_reason_too_long": "太长，超过 {{chars}} 个字符：{{line}}",
       "profile_starters_reason_repeated": "重复：{{line}}",

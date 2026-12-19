@@ -196,10 +196,13 @@ module `decisions/points/bot_route.py`, modelled on
 
 While its list is not empty, the front desk's conductor projection drops
 `execute_bash` and the file writers through a per-Bot `excludedTools` added at
-projection time, which both engines honour; the shared
-`kirocrew-mate-conductor` spec is unchanged for every other Bot. Its prompt
-states that it hands every task to a listed specialist. Reading files and the
-person's attachments stays.
+projection time; the shared `kirocrew-mate-conductor` spec is unchanged for
+every other Bot. KAS and claude honour it (`ACP_BACKENDS_BOT_DESK_TOOL_LIMITS`);
+kiro-cli, codex and pi cannot take a tool away per session, so on them the
+owner's list is refused when saved (`delegates_harness_unsupported`) rather than
+leave a desk that can still do the work, and a list that outlived a harness
+switch hands nothing on. Its prompt states that it hands every task to a listed
+specialist. Reading files and the person's attachments stays.
 
 ### 5.6 What the person sees
 

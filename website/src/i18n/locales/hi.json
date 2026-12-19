@@ -20897,6 +20897,7 @@
       "profile_delegates_title": "इन्हें काम सौंपता है",
       "profile_delegates_hint": "{{name}} यहाँ चालू किए गए Bot को काम सौंप सकता है। वह Bot उसे अपने मॉडल और हार्नेस पर करता है, और रिपोर्ट {{name}} को मिलती है।",
       "profile_delegates_failed": "सूची सेव नहीं हो सकी। फिर से कोशिश करो।",
+      "profile_delegates_harness_refused": "{{name}} ऐसे एजेंट हार्नेस पर चलता है जो उसकी चैट से शेल और फ़ाइल लिखना नहीं हटा सकता। काम सौंपने के लिए उसका एजेंट हार्नेस Kiro Agent या Claude Code पर सेट करो।",
       "profile_starters_left_out_one": "{{count}} सुझाव सहेजा गया। छोड़ी गई हर पंक्ति अपने कारण के साथ दी गई है।",
       "profile_starters_left_out_other": "{{count}} सुझाव सहेजे गए। छोड़ी गई हर पंक्ति अपने कारण के साथ दी गई है।",
       "profile_starters_reason_too_long": "बहुत लंबा, {{chars}} अक्षर से ज़्यादा: {{line}}",

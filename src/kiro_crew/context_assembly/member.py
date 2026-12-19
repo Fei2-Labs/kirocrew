@@ -606,10 +606,14 @@ def build_member_section(
             + (_prompt(off_key) if off_key else "")
         )
         # The Bots this desk may hand a task to, taught only where it can hand one:
-        # the same verdict that names the ledger tools above.
+        # the same verdict that names the ledger tools above, on a harness that runs
+        # the desk without its shell and file writers (``bot_desk_tools``).
         delegates = _delegates_part(cfg, crew)
         if delegates and ctx._member_dispatch_held(dispatch_mounted, cfg, crew_key):
-            identity.append(delegates)
+            from kiro_crew.bot_desk_tools import desk_harness_refusal
+
+            if desk_harness_refusal(cfg, crew_key) is None:
+                identity.append(delegates)
 
     parts = ["\n".join(identity)]
     if not desk_withheld:

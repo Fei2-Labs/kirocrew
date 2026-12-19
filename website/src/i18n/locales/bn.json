@@ -20897,6 +20897,7 @@
       "profile_delegates_title": "এদের কাজ দেয়",
       "profile_delegates_hint": "{{name}} এখানে চালু করা Bot-কে কাজ দিতে পারে। সেই Bot নিজের মডেল আর হার্নেসে কাজটা করে, আর রিপোর্ট পায় {{name}}।",
       "profile_delegates_failed": "তালিকা সেভ করা যায়নি। আবার চেষ্টা করো।",
+      "profile_delegates_harness_refused": "{{name}} এমন এজেন্ট হার্নেসে চলে যা তার চ্যাট থেকে শেল আর ফাইল লেখা সরাতে পারে না। কাজ দিতে তার এজেন্ট হার্নেস Kiro Agent বা Claude Code করো।",
       "profile_starters_left_out_one": "{{count}}টি প্রম্পট সংরক্ষণ করা হয়েছে। বাদ পড়া প্রতিটি লাইন তার কারণসহ দেখানো হয়েছে।",
       "profile_starters_left_out_other": "{{count}}টি প্রম্পট সংরক্ষণ করা হয়েছে। বাদ পড়া প্রতিটি লাইন তার কারণসহ দেখানো হয়েছে।",
       "profile_starters_reason_too_long": "খুব লম্বা, {{chars}}টির বেশি অক্ষর: {{line}}",

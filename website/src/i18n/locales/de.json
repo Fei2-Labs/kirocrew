@@ -20897,6 +20897,7 @@
       "profile_delegates_title": "Gibt Aufgaben ab an",
       "profile_delegates_hint": "{{name}} kann eine Aufgabe an einen hier eingeschalteten Bot abgeben. Dieser Bot erledigt sie mit seinem eigenen Modell und Harness, und {{name}} bekommt den Bericht.",
       "profile_delegates_failed": "Die Liste konnte nicht gespeichert werden. Versuche es erneut.",
+      "profile_delegates_harness_refused": "{{name}} läuft auf einem Agent-Harness, das seinem Chat Shell und Dateischreiben nicht entziehen kann. Um Aufgaben abzugeben, stelle sein Agent-Harness auf Kiro Agent oder Claude Code.",
       "profile_starters_left_out_one": "{{count}} Gesprächsstarter gespeichert. Jede weggelassene Zeile steht mit ihrem Grund in der Liste.",
       "profile_starters_left_out_other": "{{count}} Gesprächsstarter gespeichert. Jede weggelassene Zeile steht mit ihrem Grund in der Liste.",
       "profile_starters_reason_too_long": "Zu lang, über {{chars}} Zeichen: {{line}}",

@@ -178,6 +178,22 @@ ACP_BACKENDS_MATE_WORKER_NATIVE_TOOL_LIMITS = ACP_BACKENDS_MATE_WORKER_TOOL_LIMI
     {ACP_BACKEND_CLAUDE}
 )
 
+# Backends on which a front-desk Bot (one whose ``delegates_to`` lists Bots) runs
+# its own chat without the shell and the file writers (``bot_desk_tools``). The
+# desk's chat is the shared conductor plus a per-session ``excludedTools``, carried
+# over the same channels a worker's native-tool limits ride: KAS takes the whole
+# per-session definition over the wire and projects ``excludedTools``, and claude
+# withholds the matching built-ins through the session's ``tools`` option
+# (``claude_code._session_builtin_tools``). kiro-cli reads its agent off disk with
+# no per-session channel, and codex and pi hold no native-tool limit, so a Bot on
+# any of them is refused a list when its owner saves one. The channels are the
+# ones the worker captures prove: KAS
+# ``test/fixtures/acp_frames/kas/worker-kit-live.jsonl`` (``excludedTools`` in the
+# customAgents entry withheld ``shell``) and claude
+# ``test/fixtures/acp_frames/claude/worker-native-tool-limits-live.jsonl`` (the
+# ``tools`` option kept the withheld built-ins out of the model's list).
+ACP_BACKENDS_BOT_DESK_TOOL_LIMITS = ACP_BACKENDS_MATE_WORKER_NATIVE_TOOL_LIMITS
+
 # Backends that carry a crewmate WORKER's per-session spec (its kit): a spec built
 # per session from the worker base plus that crewmate's own file
 # (``mate_worker.worker_session_spec``), never one read off disk by name. KAS takes

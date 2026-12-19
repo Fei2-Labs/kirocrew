@@ -578,6 +578,8 @@ async def api_kirocrew_agent_update(request: web.Request) -> web.Response:
             "display_name": agent.display_name,
         }
         changed: list[str] = []
+        # Whether the Bot handed tasks on before this save (``delegates_to`` set).
+        desk_before: bool | None = None
         warnings: list[str] = []
         starters_answer: dict = {}
         if "kiro_agent" in body:
@@ -730,6 +732,7 @@ async def api_kirocrew_agent_update(request: web.Request) -> web.Response:
             delegates = clean_delegates(body["delegates_to"], name, known=cfg.agents.keys())
             warnings.extend(delegates.warnings)
             if isinstance(body["delegates_to"], list):
+                desk_before = bool(agent.delegates_to)
                 agent.delegates_to = delegates.kept
                 changed.append("delegates_to")
         if "display_name" in body:
@@ -883,6 +886,19 @@ async def api_kirocrew_agent_update(request: web.Request) -> web.Response:
         if "show_sessions_in_list" in body:
             agent.show_sessions_in_list = body["show_sessions_in_list"]
             changed.append("show_sessions_in_list")
+        if "delegates_to" in changed or harness_changed:
+            # A front desk's chat runs without the shell and file writers, which
+            # only some harnesses can take away (``bot_desk_tools``): a list, or a
+            # harness, that would leave a desk able to do the work is refused.
+            from kiro_crew.bot_desk_tools import desk_harness_refusal, hands_tasks_on
+
+            if hands_tasks_on(cfg, name):
+                desk_reason = await asyncio.to_thread(desk_harness_refusal, cfg, name)
+                if desk_reason:
+                    return web.json_response(
+                        {"error": desk_reason, "code": "delegates_harness_unsupported"},
+                        status=409,
+                    )
         effort_inputs_after = _effort_inputs(agent)
         # Avatar rollback applies only to ordinary failure: cancellation may
         # arrive after the drained worker published the new avatar pin. Store
@@ -1202,6 +1218,12 @@ async def api_kirocrew_agent_update(request: web.Request) -> web.Response:
     ]
     if followed:
         await follow_bot_save(request.app.get("state"), name, cfg, followed, since=follow_since)
+    if desk_before is not None and desk_before != bool(agent.delegates_to):
+        # The chat's tools follow the list: reloaded now when idle, at its turn end
+        # when busy, so a new desk loses the shell and an old one gets it back.
+        from kiro_crew.bot_desk_tools import reload_desk_chat
+
+        await reload_desk_chat(request.app.get("state"), name)
     _sel().log_api_access(
         caller=request.get("user", "dashboard"),
         operation="agent.update",

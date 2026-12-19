@@ -355,20 +355,21 @@ def _session_builtin_tools(
 ) -> tuple[str, ...] | None:
     """The claude built-ins *agent*'s session keeps (``SessionProjection.builtin_tools``).
 
-    A Bot's worker keeps the built-ins of the native tools its file does not
-    exclude. A named agent whose spec Crew does not write keeps the built-ins of
+    A Bot's worker, and a front desk's own chat (``bot_desk_tools``), keep the
+    built-ins of the native tools their spec does not exclude. A named agent whose spec Crew does not write keeps the built-ins of
     the tools its spec ``tools`` lists (``claude_agent_builtin_tools``). Either
     rides the session's ``tools`` option, which no settings file can widen, so it
     holds on a withheld array too. ``None`` for every other session, which keeps
     claude's whole preset (``tools: []`` has its own zero-tool path).
     """
     from kiro_crew.agent_sdk.spec_builtin_tools import _crew_written_agents
-    from kiro_crew.mate_worker import MATE_WORKER_AGENT
+    from kiro_crew.bot_desk_tools import desk_withholds
+    from kiro_crew.mate_worker import MATE_CONDUCTOR_AGENT, MATE_WORKER_AGENT
     from kiro_crew.members import is_crewmate_worker_session
 
     if not agent or not isinstance(spec, dict):
         return None
-    if agent == MATE_WORKER_AGENT:
+    if agent == MATE_WORKER_AGENT or (agent == MATE_CONDUCTOR_AGENT and desk_withholds(spec)):
         # Keyed on the agent, as the read that let those excludes through is.
         excluded = spec.get("excludedTools")
         if not isinstance(excluded, list):

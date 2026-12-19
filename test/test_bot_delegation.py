@@ -389,3 +389,18 @@ def test_a_dry_run_previews_the_bots_worker_and_hands_nothing(desk):
     assert "manager" not in body
     assert set(state._slots) == before
     assert session_managers.load() == {}
+
+
+def test_a_desk_on_a_harness_that_keeps_its_shell_hands_nothing_on(desk, monkeypatch):
+    """A list that outlived a harness switch: the desk could still do the work, so the
+    hand-off is refused and nothing is created (``bot_desk_tools``)."""
+    from kiro_crew import bot_desk_tools
+
+    state, front, _specialist = desk
+    monkeypatch.setattr(bot_desk_tools, "bot_backend", lambda cfg, name: "codex")
+    before = set(state._slots)
+    with pytest.raises(sc.SessionControlError) as refused:
+        _resolve(state, front)
+    assert refused.value.code == "delegate_desk_harness"
+    assert refused.value.status == 409
+    assert set(state._slots) == before
