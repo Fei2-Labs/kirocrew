@@ -200,7 +200,9 @@ claude): a native-tool exclude its built-in table covers (`shell`, `fs_write`,
 `tools` option as an allow-list of the built-ins of the native tools the worker
 keeps (`claude_worker_builtin_tools`, carried on `SessionProjection.builtin_tools`),
 so a built-in the table does not list is withheld too, and no settings file can
-add one back. The same option carries a named agent's own `tools` list outside a
+add one back. A front-desk Bot's own chat rides the same two channels to go
+without its shell and file writers (`ACP_BACKENDS_BOT_DESK_TOOL_LIMITS`, KAS and
+claude; [crew-mode](crew-mode.md), "A front desk does not do the work itself"). The same option carries a named agent's own `tools` list outside a
 Bot: an agent whose spec Crew does not write and whose list leaves out a row keeps
 only the built-ins of the rows it grants (`claude_agent_builtin_tools`, the same
 table read as an include list), so a spec that lists only `read` runs no shell or

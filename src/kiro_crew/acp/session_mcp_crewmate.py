@@ -101,16 +101,19 @@ def _crewmate_conductor_spec(
     The sibling of :func:`_crewmate_worker_spec`: the on-disk
     ``kirocrew-mate-conductor`` is the base every Bot's chat shares, and the session's
     own chat is that base plus the app servers its owner turned on for THIS Bot
-    (``bot_chat_app_tools.conductor_session_spec``; nothing with its preview off).
-    Any other agent, no session key or no spec keeps *spec*. Never narrows.
+    (``bot_chat_app_tools.conductor_session_spec``; nothing with its preview off),
+    without the shell and file writers when that Bot hands tasks on
+    (``bot_desk_tools.desk_session_spec``). Any other agent, no session key or no
+    spec keeps *spec*.
     """
     from kiro_crew.mate_worker import MATE_CONDUCTOR_AGENT
 
     if agent != MATE_CONDUCTOR_AGENT or not session_key or not isinstance(spec, dict):
         return spec
     from kiro_crew.bot_chat_app_tools import conductor_session_spec
+    from kiro_crew.bot_desk_tools import desk_session_spec
 
-    return conductor_session_spec(spec, session_key)
+    return desk_session_spec(conductor_session_spec(spec, session_key), session_key)
 
 
 def crewmate_worker_deny_rules(

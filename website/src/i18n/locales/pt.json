@@ -21391,6 +21391,7 @@
       "profile_delegates_title": "Passa tarefas para",
       "profile_delegates_hint": "{{name}} pode passar uma tarefa a um Bot ativado aqui. Esse Bot a faz com o próprio modelo e harness, e {{name}} recebe o relatório.",
       "profile_delegates_failed": "Não foi possível salvar a lista. Tente de novo.",
+      "profile_delegates_harness_refused": "{{name}} roda em um harness do agente que não consegue tirar o shell e a escrita de arquivos do chat. Para passar tarefas, defina o harness do agente como Kiro Agent ou Claude Code.",
       "profile_starters_left_out_one": "{{count}} iniciador salvo. Cada linha deixada de fora aparece com o seu motivo.",
       "profile_starters_left_out_many": "{{count}} iniciadores salvos. Cada linha deixada de fora aparece com o seu motivo.",
       "profile_starters_left_out_other": "{{count}} iniciadores salvos. Cada linha deixada de fora aparece com o seu motivo.",

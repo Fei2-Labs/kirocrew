@@ -12,6 +12,7 @@ vi.mock('../../api/client', () => ({
 
 import { api } from '../../api/client'
 import { MEMBERS_ROSTER_QUERY_KEY } from '../../api/membersQuery'
+import { ApiError } from '../../api/apiError'
 import CrewDelegatesGroup from './CrewDelegatesGroup'
 
 const update = api.updateKirocrewAgent as ReturnType<typeof vi.fn>
@@ -72,6 +73,14 @@ describe('the Bot profile Hands tasks to switches', () => {
     renderGroup([], [row('desk'), row('spec')])
     fireEvent.click(await screen.findByRole('switch', { name: 'spec' }))
     expect(await screen.findByTestId('crew-profile-delegates-error')).toBeInTheDocument()
+    expect(screen.getByRole('switch', { name: 'spec' })).toHaveAttribute('aria-checked', 'false')
+  })
+
+  it('names the harness as the fix when the gateway refuses a list for it', async () => {
+    update.mockRejectedValue(new ApiError(409, 'refused', JSON.stringify({ code: 'delegates_harness_unsupported' })))
+    renderGroup([], [row('desk'), row('spec')])
+    fireEvent.click(await screen.findByRole('switch', { name: 'spec' }))
+    expect(await screen.findByTestId('crew-profile-delegates-error')).toHaveTextContent('Set its Agent harness to Kiro Agent or Claude Code')
     expect(screen.getByRole('switch', { name: 'spec' })).toHaveAttribute('aria-checked', 'false')
   })
 })

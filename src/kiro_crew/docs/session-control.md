@@ -1347,6 +1347,7 @@ gateway-issued key counts. Refusals you should expect, by code:
 | `delegate_pin_locked` | session_create from a Bot's chat named a Bot it hands tasks to, and also `model`, `reasoning_effort`, `backend` or `folder`. That Bot runs on what the user set for it: leave them out. Nothing was created |
 | `delegate_not_found` | HTTP 404: the Bot named is on your **Hands tasks to** list, but no Bot has that name now. Ask the user to update the list |
 | `delegate_no_thread` | HTTP 409: the Bot named has no chat thread to run a worker from yet. The user opens that Bot's chat once; then hand it the task again |
+| `delegate_desk_harness` | HTTP 409: your agent harness cannot take the shell and file writing away from your chat, so you cannot hand tasks on. Tell the user to set your Agent harness to Kiro Agent or Claude Code |
 | `delegate_handoff_failed` | HTTP 409 or 500: the Bot's worker opened but could not be handed to you. It stays with that Bot, where the user can follow it; do not open another |
 | `agent_kind_requires_agent` | `agent_kind` was given without `agent`. The namespace qualifies an explicit selection, not an inherited caller agent |
 | `invalid_agent_kind` | `agent_kind` is not `template`, the one value it takes |

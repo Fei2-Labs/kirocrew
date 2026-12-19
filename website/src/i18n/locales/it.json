@@ -21391,6 +21391,7 @@
       "profile_delegates_title": "Affida compiti a",
       "profile_delegates_hint": "{{name}} può affidare un compito a un Bot attivato qui. Quel Bot lo svolge con il proprio modello e harness, e {{name}} riceve il resoconto.",
       "profile_delegates_failed": "Impossibile salvare l’elenco. Riprova.",
+      "profile_delegates_harness_refused": "{{name}} usa un harness dell’agente che non può togliere alla sua chat la shell e la scrittura di file. Per affidare compiti, imposta il suo harness dell’agente su Kiro Agent o Claude Code.",
       "profile_starters_left_out_one": "{{count}} avvio salvato. Ogni riga esclusa è elencata con il suo motivo.",
       "profile_starters_left_out_many": "{{count}} avvii salvati. Ogni riga esclusa è elencata con il suo motivo.",
       "profile_starters_left_out_other": "{{count}} avvii salvati. Ogni riga esclusa è elencata con il suo motivo.",
