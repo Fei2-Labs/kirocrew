@@ -1,5 +1,5 @@
-import { memo, useId } from 'react'
-import { ArrowRight, Check, ChevronRight, Cpu, Puzzle } from 'lucide-react'
+import { memo, useId, type ReactNode } from 'react'
+import { ArrowRight, Check, ChevronRight, Cpu, Puzzle, Waypoints } from 'lucide-react'
 
 import ErrorNotice from '../../components/ErrorNotice'
 import { fmtCompact, fmtList, fmtNumber } from '../../i18n/format'
@@ -8,8 +8,10 @@ import { useLanguageGeneration } from '../../i18n/useLanguageGeneration'
 import { DECISIONS_LIVE_POINT } from '../settings/decisionsPreview'
 import {
   isModelRecord,
+  isRouteRecord,
   type DecisionModelRecord,
   type DecisionRecord,
+  type DecisionRouteRecord,
   type DecisionStripRecord,
 } from './decisionRecord'
 import VerdictThumbs from './DecisionVerdictThumbs'
@@ -35,6 +37,44 @@ function Detail({ label, value }: { label: string; value: string }) {
       <span className="shrink-0 opacity-75">{label}</span>
       <span className="text-text tabular-nums truncate">{value}</span>
     </div>
+  )
+}
+
+/**
+ * The collapsed line of a one-decision strip, as the button that expands it.
+ *
+ * No aria-label: the line's own text names the button, and aria-expanded carries
+ * the state, the same as the skill strip's toggle. Shared by the model-routing and
+ * hand-off strips so their line reads and behaves as one control.
+ */
+function StripToggle({
+  expanded,
+  onToggle,
+  panelId,
+  testId,
+  children,
+}: {
+  expanded: boolean
+  onToggle: () => void
+  panelId: string
+  testId: string
+  children: ReactNode
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onToggle}
+      aria-expanded={expanded}
+      aria-controls={panelId}
+      className="flex-1 flex items-center gap-1.5 min-w-0 text-left hover:text-text transition-colors"
+      data-testid={testId}
+    >
+      <ChevronRight
+        className={`lucide-inline shrink-0 transition-transform ${expanded ? 'rotate-90' : ''}`}
+        aria-hidden="true"
+      />
+      {children}
+    </button>
   )
 }
 
@@ -95,20 +135,12 @@ function ModelRouteStrip({
       data-expanded={expanded}
     >
       <div className="flex items-center gap-1.5 px-2 py-1 min-w-0 text-[12px] leading-5">
-        <button
-          type="button"
-          onClick={() => setExpanded(v => !v)}
-          aria-expanded={expanded}
-          aria-controls={panelId}
-          // No aria-label: the line's own text names the button, and
-          // aria-expanded carries the state — same as the skill strip's toggle.
-          className="flex-1 flex items-center gap-1.5 min-w-0 text-left hover:text-text transition-colors"
-          data-testid="decision-strip-model-toggle"
+        <StripToggle
+          expanded={expanded}
+          onToggle={() => setExpanded(v => !v)}
+          panelId={panelId}
+          testId="decision-strip-model-toggle"
         >
-          <ChevronRight
-            className={`lucide-inline shrink-0 transition-transform ${expanded ? 'rotate-90' : ''}`}
-            aria-hidden="true"
-          />
           <Cpu className="lucide-inline shrink-0" aria-hidden="true" />
           <span className="shrink-0 font-medium text-text">
             {i18nT('pages.chat.decisionStrip.point_model_route')}{' \u00B7'}
@@ -148,7 +180,7 @@ function ModelRouteStrip({
               routed session: it is the previous turn's tier, so the caption read
               as a "default" that changes every turn. It stays on the record and in
               the expanded panel, where it is labelled for what it is. */}
-        </button>
+        </StripToggle>
         <VerdictThumbs
           turnId={record.turnId}
           side="jev"
@@ -188,6 +220,84 @@ function ModelRouteStrip({
             variant="inline"
             testId="decision-strip-model-error"
           />
+        </div>
+      )}
+    </div>
+  )
+}
+
+/**
+ * The receipt for one hand-off routing decision (`bot.route`) on a front desk's
+ * reply: which listed Bot the decision model picked, and whether that handed the
+ * task on. A pick below the thresholds says so, because the desk was then asked to
+ * name a Bot itself and the row must not read as a hand-off that happened.
+ *
+ * ONE thumbs pair, side `jev`, as the model strip: the alternative is the desk
+ * naming a Bot, not a second answer to rate. Expanding adds the two probabilities.
+ */
+function BotRouteStrip({
+  record,
+  disclosureKey,
+}: {
+  record: DecisionRouteRecord
+  disclosureKey?: string
+}) {
+  const [expanded, setExpanded] = useRowDisclosure(disclosureKey, false)
+  const panelId = useId()
+  return (
+    <div
+      className="self-center w-full max-w-full min-w-0 rounded-md ring-1 ring-inset forced-colors:border ring-border bg-card text-muted mt-1"
+      data-testid="decision-strip-route"
+      data-routed={record.routed ? 'true' : 'false'}
+      data-expanded={expanded}
+    >
+      <div className="flex items-center gap-1.5 px-2 py-1 min-w-0 text-[12px] leading-5">
+        <StripToggle
+          expanded={expanded}
+          onToggle={() => setExpanded(v => !v)}
+          panelId={panelId}
+          testId="decision-strip-route-toggle"
+        >
+          <Waypoints className="lucide-inline shrink-0" aria-hidden="true" />
+          <span className="shrink-0 font-medium text-text">
+            {i18nT('pages.chat.decisionStrip.point_bot_route')}{' \u00B7'}
+          </span>
+          <span className="truncate min-w-0" data-testid="decision-strip-route-pick">
+            <span className={record.routed ? 'text-text' : 'text-muted'}>{record.pick}</span>
+            {!record.routed && (
+              <span className="text-muted" data-testid="decision-strip-route-not-routed">
+                {' '}
+                {i18nT('pages.chat.decisionStrip.route_not_handed')}
+              </span>
+            )}
+          </span>
+          {record.p !== null && (
+            <span
+              className="shrink-0 tabular-nums"
+              title={i18nT('pages.chat.decisionStrip.confidence_title')}
+              data-testid="decision-strip-route-confidence"
+            >
+              ({confidence(record.p)})
+            </span>
+          )}
+          <span className="shrink-0 tabular-nums">
+            {i18nT('pages.chat.decisionStrip.model_latency', { ms: fmtNumber(record.latencyMs) })}
+          </span>
+        </StripToggle>
+        <VerdictThumbs
+          turnId={record.turnId}
+          side="jev"
+          label={i18nT('pages.chat.decisionStrip.rate_jev')}
+          rightLabel={i18nT('pages.chat.decisionStrip.rate_right_bot')}
+          wrongLabel={i18nT('pages.chat.decisionStrip.rate_wrong_bot')}
+        />
+      </div>
+      {expanded && (
+        <div id={panelId} className="px-2 pb-2 pt-0 text-[12px] leading-5 flex flex-col gap-1 min-w-0">
+          <Detail label={i18nT('pages.chat.decisionStrip.route_pick_label')} value={record.pick} />
+          {record.fits !== null && (
+            <Detail label={i18nT('pages.chat.decisionStrip.route_fits_label')} value={confidence(record.fits)} />
+          )}
         </div>
       )}
     </div>
@@ -240,6 +350,9 @@ const DecisionStrip = memo(function DecisionStrip({
   useLanguageGeneration()
   if (isModelRecord(record)) {
     return <ModelRouteStrip record={record} disclosureKey={disclosureKey} />
+  }
+  if (isRouteRecord(record)) {
+    return <BotRouteStrip record={record} disclosureKey={disclosureKey} />
   }
   return <SkillSelectStrip record={record} disclosureKey={disclosureKey} />
 })
