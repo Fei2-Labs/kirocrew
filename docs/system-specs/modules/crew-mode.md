@@ -5984,8 +5984,25 @@ set on the named Bot: `model`, `reasoning_effort`, `backend` or a folder it name
 refusals are `delegate_not_found` (the listed name names no Bot),
 `delegate_no_thread` (the Bot has no DM binding, or its thread cannot be loaded:
 a closed one is reopened from its transcript, as a goal check-in does, through
-`goal_reminder._load_thread`) and `creator_slot_cap_reached` (the desk is charged
-for each session it manages).
+`goal_reminder._load_thread`), `delegate_desk_harness` (the desk's own harness
+cannot take its shell and file writers away, below) and `creator_slot_cap_reached`
+(the desk is charged for each session it manages).
+
+**A front desk does not do the work itself** (`bot_desk_tools`, RFC section 5.5).
+While a Bot's list is not empty its own chat runs without `execute_bash` and
+`fs_write`: `desk_session_spec` adds them to the `excludedTools` of the conductor
+spec built for that Bot's session (the KAS start, and
+`session_mcp_crewmate._crewmate_conductor_spec` for claude), never to the shared
+`kirocrew-mate-conductor` file. KAS projects the exclude itself (`fs_write` also
+takes `str_replace` and `delete_file`); claude withholds the matching built-ins
+through the session's `tools` option (`claude_code._session_builtin_tools`, the
+worker's allow-list). Only `ACP_BACKENDS_BOT_DESK_TOOL_LIMITS` (KAS, claude) can,
+so the owner route refuses a non-empty list, or a harness change that keeps one,
+on any other harness (`delegates_harness_unsupported`, 409); clearing the list is
+never refused. A list that outlived a switch of the gateway's own harness hands
+nothing on (`delegate_desk_harness`) and is not taught to the desk. A save that
+turns a Bot into a desk, or back, reloads its live chat onto the new spec
+(`reload_desk_chat`: now when idle, at its turn end when busy), conversation kept.
 
 The worker is `create_session` with the named Bot's thread as the caller and no
 agent, which is that Bot's own worker exactly as its own dispatch opens it: its

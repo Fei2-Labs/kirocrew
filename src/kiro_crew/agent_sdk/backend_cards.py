@@ -685,6 +685,12 @@ OFF_CARD_SETS: Mapping[str, str] = {
         "claude such a worker keeps only the built-ins of the native tools it keeps, so a "
         "built-in Crew has not mapped is left out too"
     ),
+    "ACP_BACKENDS_BOT_DESK_TOOL_LIMITS": (
+        "whether a front-desk Bot's own chat runs without the shell and file writers. "
+        "On a non-member the owner's hand-off list is refused when saved with an error "
+        "naming the harness to pick, so no desk runs with them; the worker native-tool "
+        "line above names the same two harnesses"
+    ),
     "ACP_BACKENDS_SPEC_SERVERS_OFF_WIRE": (
         "which channel carries the agent spec's own servers to the session, read by the "
         "unresolved-ref detector. The servers arrive either way; a wrong membership is a "

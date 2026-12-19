@@ -15768,6 +15768,7 @@
       "profile_delegates_title": "Görev devrettiği botlar",
       "profile_delegates_hint": "{{name}}, burada açılan bir Bot'a görev devredebilir. O Bot görevi kendi modeli ve çalışma ortamında yapar, rapor {{name}} adlı bota gelir.",
       "profile_delegates_failed": "Liste kaydedilemedi. Tekrar deneyin.",
+      "profile_delegates_harness_refused": "{{name}}, sohbetinden kabuğu ve dosya yazmayı kaldıramayan bir çalışma ortamında çalışıyor. Görev devretmek için çalışma ortamını Kiro Agent veya Claude Code yapın.",
       "profile_starters_failed": "Başlatıcılar kaydedilemedi. Yeniden deneyin.",
       "profile_starters_hint": "En fazla {{max}} adet, her satıra bir tane, her biri en fazla {{chars}} karakter. Basıldığında, {{name}} ile sohbetin ilk mesajı olarak gönderilir.",
       "profile_starters_left_out_one": "{{count}} başlatıcı kaydedildi. Dışarıda bırakılan her satır nedeniyle birlikte listelenir.",

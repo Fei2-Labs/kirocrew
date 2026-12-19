@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useTranslation } from 'react-i18next'
 import { Bot } from 'lucide-react'
 import { api, type MemberRosterRow } from '../../api/client'
+import { ApiError } from '../../api/apiError'
 import { MEMBERS_ROSTER_QUERY_KEY, membersRosterQuery } from '../../api/membersQuery'
 import { Toggle } from '../../components/ui'
 import ErrorNotice from '../../components/ErrorNotice'
@@ -13,6 +14,15 @@ import { listedByDefault } from './rosterFilter'
 
 /** The reserved member every gateway has; the gateway refuses it as a delegate. */
 const RESERVED_DEFAULT_MEMBER = 'default'
+
+/** Whether *e* is the gateway refusing a list because this Bot's harness keeps its
+ *  shell and file writers (`bot_desk_tools`), so the fix is the harness, not a retry. */
+function harnessRefused(e: unknown): boolean {
+  if (!(e instanceof ApiError) || e.status !== 409) return false
+  try {
+    return JSON.parse(e.body || '{}')?.code === 'delegates_harness_unsupported'
+  } catch { return false }
+}
 
 /**
  * The Bots this Bot may hand a task to (`delegates_to`), one switch each. A Bot
@@ -74,8 +84,16 @@ export default function CrewDelegatesGroup({ member, name }: { member: MemberRos
         </div>
       </RowGroup>
       {/* No hand-off: the switch write failed and the saved list is unchanged;
-          nothing on this page is lost by staying. */}
-      <ErrorNotice message={save.isError ? t('pages.membersPage.profile_delegates_failed') : null} testId="crew-profile-delegates-error" />
+          nothing on this page is lost by staying. A refusal for the harness names
+          the setting to change instead. */}
+      <ErrorNotice
+        message={save.isError
+          ? t(harnessRefused(save.error)
+            ? 'pages.membersPage.profile_delegates_harness_refused'
+            : 'pages.membersPage.profile_delegates_failed', { name })
+          : null}
+        testId="crew-profile-delegates-error"
+      />
     </>
   )
 }

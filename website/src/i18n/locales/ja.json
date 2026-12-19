@@ -20403,6 +20403,7 @@
       "profile_delegates_title": "タスクを任せる相手",
       "profile_delegates_hint": "{{name}} はここでオンにした Bot にタスクを任せられます。その Bot は自分のモデルとハーネスで作業し、報告は {{name}} に届きます。",
       "profile_delegates_failed": "リストを保存できませんでした。もう一度お試しください。",
+      "profile_delegates_harness_refused": "{{name}} のエージェントハーネスでは、チャットからシェルとファイル書き込みを外せません。タスクを任せるには、エージェントハーネスを Kiro Agent か Claude Code にしてください。",
       "profile_starters_left_out_other": "{{count}} 件を保存しました。除外した行は、それぞれ理由とともに表示しています。",
       "profile_starters_reason_too_long": "長すぎます（{{chars}} 文字超）：{{line}}",
       "profile_starters_reason_repeated": "重複：{{line}}",

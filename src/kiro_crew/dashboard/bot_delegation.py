@@ -104,6 +104,13 @@ async def resolve(
             "leave them out to hand it the task",
             code="delegate_pin_locked",
         )
+    from kiro_crew.bot_desk_tools import desk_harness_refusal
+
+    # A desk whose harness cannot take its shell and file writers away (a list that
+    # outlived a harness switch) hands nothing on: it could still do the work itself.
+    desk_reason = await asyncio.to_thread(desk_harness_refusal, cfg, front.agent)
+    if desk_reason:
+        raise sc.SessionControlError(desk_reason, status=409, code="delegate_desk_harness")
     if not members_mod.is_configured_dispatchable_member(requested, cfg):
         raise sc.SessionControlError(
             f"{requested} is on your list, but no Bot here has that name",
