@@ -6900,6 +6900,7 @@
       "member_count_filtered_other": "{{shown}} of {{n}} bots",
       "sessions_group_waiting_on_mate": "Waiting on {{name}}",
       "sessions_read_failed": "Could not load the full session list. Showing the open sessions.",
+      "sessions_handed_from": "From {{name}}",
       "sessions_panel_empty": "This Bot has not started any sessions yet.",
       "sessions_panel_recap": "Recap",
       "sessions_panel_open_in_chat": "Open in chat",

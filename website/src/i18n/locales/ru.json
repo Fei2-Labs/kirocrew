@@ -22095,6 +22095,7 @@
       "member_count_filtered_other": "Bot: {{shown}} из {{n}}",
       "sessions_group_waiting_on_mate": "Ждёт {{name}}",
       "sessions_read_failed": "Не удалось загрузить полный список сеансов. Показаны открытые сеансы.",
+      "sessions_handed_from": "От {{name}}",
       "sessions_panel_empty": "Этот Bot ещё не начал ни одного сеанса.",
       "sessions_panel_recap": "Сводка",
       "sessions_panel_open_in_chat": "Открыть в чате",

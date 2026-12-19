@@ -1055,6 +1055,9 @@ export interface CrewWorker {
   /** Its direct dispatcher by the lineage the server walks (the parent edge,
    *  `created_by`, the saved creator): the root, a sub-conductor's key, or "". */
   dispatched_by?: string
+  /** The front-desk Bot that follows this worker of another Bot (`bot_delegation`),
+   *  by its config name; absent or empty for any other worker. */
+  handed_to?: string
   /** Set when remote dispatch placed the worker on another crew: that crew's
    *  display name (else its instance id). Its `key` names no local session, so
    *  the row offers no open, steer or approval. Absent on a local worker. */

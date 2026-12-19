@@ -21598,6 +21598,7 @@
       "member_count_filtered_other": "{{shown}} de {{n}} Bots",
       "sessions_group_waiting_on_mate": "Aguardando {{name}}",
       "sessions_read_failed": "Não foi possível carregar a lista completa de sessões. Mostrando as sessões abertas.",
+      "sessions_handed_from": "De {{name}}",
       "sessions_panel_empty": "Este Bot ainda não iniciou nenhuma sessão.",
       "sessions_panel_recap": "Resumo",
       "sessions_panel_open_in_chat": "Abrir no chat",

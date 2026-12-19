@@ -62,6 +62,7 @@ from kiro_crew.dashboard.handlers.crew_worker_status import (  # noqa: F401
     _status,
 )
 from kiro_crew.dashboard.handlers.members import _deny_app_caller
+from kiro_crew.dashboard.mate_thread_wakes import closed_handing_desks, handing_desk
 from kiro_crew.dashboard.session_activity import session_activity
 from kiro_crew.dashboard.slot_projection import summary_rows
 from kiro_crew.dashboard.slot_row_memo import is_posted_note_row
@@ -866,6 +867,8 @@ async def api_crew_workers(request: web.Request) -> web.Response:
                 "created_by": str(row.get("created_by") or ""),
                 "dispatched_by": _dispatcher_of(row),
                 "approval": _approval_of(row),
+                # The front desk that follows this worker of another Bot, or "".
+                "handed_to": handing_desk(state, live_slot) if live_slot is not None else "",
             }
         )
     # Kept whatever their age: the leads of live workers, and closed workers whose
@@ -877,6 +880,7 @@ async def api_crew_workers(request: web.Request) -> web.Response:
     closed_meta = await asyncio.to_thread(
         _cached_closed_titles, cache, state, [*shown, root] if root_closed else shown, live_keys
     )
+    closed_desks = await asyncio.to_thread(closed_handing_desks, shown)
     for key in shown:
         item, line = items.get(key, NO_LEDGER)[:2]
         title, agent = closed_meta.get(key, ("", ""))
@@ -893,6 +897,7 @@ async def api_crew_workers(request: web.Request) -> web.Response:
                 "summary": line,
                 "created_by": "",
                 "dispatched_by": parents.get(key, "") or "",
+                "handed_to": closed_desks.get(key, ""),
             }
         )
     remote = [(key, facts) for key, facts in items.items() if facts.crew]

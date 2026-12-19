@@ -25,7 +25,11 @@ from kiro_crew.dashboard import session_control as sc
 from kiro_crew.dashboard import session_managers
 from kiro_crew.dashboard.chat_utils import slot_history_key
 from kiro_crew.dashboard.handlers import session_control as handlers_sc
-from kiro_crew.dashboard.mate_thread_wakes import reporting_creator
+from kiro_crew.dashboard.mate_thread_wakes import (
+    closed_handing_desks,
+    handing_desk,
+    reporting_creator,
+)
 from kiro_crew.mate_worker import MATE_CONDUCTOR_AGENT, MATE_WORKER_AGENT
 
 
@@ -187,6 +191,10 @@ def test_the_workers_report_goes_to_the_desk(desk):
     worker = state.get_slot(_hand_off(state, front)["target"])
 
     assert reporting_creator(state, worker) is front
+    # The specialist's Sessions list names the desk the worker was handed to.
+    assert handing_desk(state, worker) == "pixel"
+    # Once closed, the record alone still names it; a worker no desk manages does not.
+    assert closed_handing_desks([worker.key, "chat-unknown"]) == {worker.key: "pixel"}
     # A desk that is not open gets nothing, and the report does not fall back to the
     # Bot that did not ask for the work.
     state._slots.pop(front.key)
@@ -201,6 +209,8 @@ def test_a_bots_own_worker_still_reports_to_its_own_thread(desk):
     worker = state.get_slot(created["target"])
     assert session_managers.holder(worker) == specialist.key
     assert reporting_creator(state, worker) is specialist
+    # No desk follows a Bot's own worker.
+    assert handing_desk(state, worker) == ""
 
 
 @pytest.mark.parametrize(
