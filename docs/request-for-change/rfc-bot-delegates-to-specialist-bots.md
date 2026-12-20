@@ -187,8 +187,7 @@ module `decisions/points/bot_route.py`, modelled on
   Bot to name), and the front desk names one or asks the person.
 - **Records:** a CALL row by the gate and an OUTCOME row by the point (picked
   Bot, both probabilities), published to the front desk's message as a decision
-  strip (`decisions_hooks._decisions_strip_meta`), like `skills.select`. The
-  row is written and published now; the dashboard reader for the strip follows.
+  strip (`decisions_hooks._decisions_strip_meta`), like `skills.select`.
 - **Off, denied or failed:** consent off, the governance row
   (`capabilities.decisions`, `points:bot.route`) denying, or any gate refusal
   returns `None`; the dispatch then needs a named Bot, and `auto` is refused

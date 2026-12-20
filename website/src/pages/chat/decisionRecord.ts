@@ -49,6 +49,7 @@
 import type { DecisionFeedbackSide, DecisionVerdictValue } from '../../api/client'
 import type { ChatMessage } from '../../types'
 import {
+  DECISIONS_BOT_ROUTE_POINT,
   DECISIONS_COMPACTION_POINT,
   DECISIONS_LIVE_POINT,
   DECISIONS_MEMORY_POINT,
@@ -153,12 +154,67 @@ export interface DecisionModelRecord {
   error: string | null
 }
 
-/** Either decision, as the strip receives it. */
-export type DecisionRecord = DecisionStripRecord | DecisionModelRecord
+/**
+ * One hand-off routing decision (`bot.route`), as the strip prints it: which listed
+ * Bot the decision model picked for a front desk's task, and whether that cleared
+ * the point's thresholds and handed the task on.
+ */
+export interface DecisionRouteRecord {
+  /** Identifies the turn this decision belongs to; the feedback POST's subject. */
+  turnId: string
+  /** Always `bot.route`. */
+  point: typeof DECISIONS_BOT_ROUTE_POINT
+  /** The Bot the model picked from the desk's list. */
+  pick: string
+  /** The model's confidence in that pick, or `null` when the answer carried none. */
+  p: number | null
+  /** The probability that any listed Bot fits the task, or `null`. */
+  fits: number | null
+  /** Whether the pick cleared the thresholds and the task was handed on. */
+  routed: boolean
+  /** How long the decision took, in whole milliseconds. */
+  latencyMs: number
+}
+
+/** Any decision this strip draws, as it receives it. */
+export type DecisionRecord = DecisionStripRecord | DecisionModelRecord | DecisionRouteRecord
 
 /** Whether *record* is a model-routing decision rather than a skill selection. */
 export function isModelRecord(record: DecisionRecord): record is DecisionModelRecord {
   return record.point === DECISIONS_MODEL_POINT
+}
+
+/** Whether *record* is a hand-off routing decision. */
+export function isRouteRecord(record: DecisionRecord): record is DecisionRouteRecord {
+  return record.point === DECISIONS_BOT_ROUTE_POINT
+}
+
+/** A probability in 0..1, or `null` for anything else. */
+function asProbability(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 1 ? value : null
+}
+
+/**
+ * Validate one raw hand-off routing record. `null` means "draw nothing".
+ *
+ * `pick` is required: it IS the answer. `routed` is read as exactly `true`, so a
+ * row that does not say the task was handed on never claims it was.
+ */
+export function readRouteRecord(raw: unknown): DecisionRouteRecord | null {
+  const root = asRecord(raw)
+  if (!root) return null
+  const turnId = typeof root.turn_id === 'string' ? root.turn_id : ''
+  const pick = typeof root.choice === 'string' ? root.choice.trim() : ''
+  if (!turnId || !pick) return null
+  return {
+    turnId,
+    point: DECISIONS_BOT_ROUTE_POINT,
+    pick,
+    p: asProbability(root.p),
+    fits: asProbability(root.fits),
+    routed: root.routed === true,
+    latencyMs: asCount(root.latency_ms),
+  }
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -646,6 +702,7 @@ export function readDecisionRecord(raw: unknown): DecisionRecord | null {
   if (!root) return null
   const point = typeof root.point === 'string' && root.point ? root.point : DECISIONS_LIVE_POINT
   if (point === DECISIONS_MODEL_POINT) return readModelRecord(root)
+  if (point === DECISIONS_BOT_ROUTE_POINT) return readRouteRecord(root)
   if (point !== DECISIONS_LIVE_POINT) return null
   return readDecisionStrip(root)
 }
