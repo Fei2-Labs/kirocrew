@@ -445,6 +445,35 @@ divergences:
       A sync that takes upstream's dependabot.yml drops the limit; the pin test
       fails, re-add the line.
 
+  - id: bot-delegates-to-specialist-bots
+    what: |
+      A front-desk Bot hands tasks to Bots its owner lists
+      (`agents.<name>.delegates_to`, `bot_delegates.py`): the hand-off on the
+      create route (`dashboard/bot_delegation.py`), the desk as the worker's
+      manager and the workspace waivers it needs (`caller_access._delegated_reach`,
+      `target_authorization`, `work_ledger_conductor._handed_to_desk`), the
+      reports routed to the desk (`mate_thread_wakes.reporting_creator`,
+      `handing_desk`), the desk without its shell and file writers
+      (`bot_desk_tools.py`, `ACP_BACKENDS_BOT_DESK_TOOL_LIMITS`, the KAS start and
+      `session_mcp_crewmate._crewmate_conductor_spec`, `claude_code._session_builtin_tools`),
+      the `bot.route` decision point (`decisions/points/bot_route.py`, `bot.route`
+      in `gate.DECISION_POINT_NAMES`), and the dashboard: the Profile picker
+      (`CrewDelegatesGroup.tsx`), the "From <desk>" mark (`MateSessionsList.tsx`,
+      `handed_to` on the crew-workers row) and the strip (`DecisionStrip.tsx`
+      `BotRouteStrip`).
+    why: |
+      Fork-only feature (#175; PRs #179, #181-#184, #186, #187). Upstream has none
+      of it, so a sync that takes upstream's side of any file above drops one
+      half while the rest still imports: a desk that hands work on but keeps its
+      shell, a picker whose saves are refused, a `bot.route` call the gate
+      refuses as an unknown point.
+    pinned_by: "test/test_bot_delegation.py, test/test_bot_delegates_config.py, test/test_bot_desk_tools.py, test/test_decisions_bot_route.py, test/test_decisions_gate.py, website/src/pages/members/CrewDelegatesGroup.test.tsx, website/src/test/DecisionStripRoute.test.tsx"
+    decided: 2026-12-20
+    note: |
+      After a sync, run the pinned tests and check that `bot.route` is still in
+      `DECISION_POINT_NAMES` and that `ACP_BACKENDS_BOT_DESK_TOOL_LIMITS` is still
+      classified in `check_harness_parity.py` and `backend_cards.py`.
+
   - id: real-adapter-session-handoff-byte-ceilings
     what: |
       `test/real_adapters/harness_probe/expectations.json` carries exact
