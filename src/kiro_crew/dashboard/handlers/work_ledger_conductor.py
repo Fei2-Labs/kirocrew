@@ -969,6 +969,22 @@ def _close_warning(state: DashboardState, worker_session_key: str) -> str:
     )
 
 
+def _handed_to_desk(conductor_slot: Any, worker_slot: Any, conductor_slot_key: str) -> bool:
+    """Whether *worker_slot* is a worker another Bot's thread created and handed to
+    this conductor, a front desk's thread (``dashboard.bot_delegation``).
+
+    Such a worker runs in the listed Bot's workspace by design, and the desk holds
+    the right to bind it (the hand-off writes ``bind=True``), so the workspace wall
+    is waived for the bind as the session fence waives it for the verbs a hand-off
+    moves (``caller_access._delegated_reach``). The caller has already checked that
+    this conductor holds the bind right.
+    """
+    from kiro_crew.dashboard.mate_thread_wakes import is_crewmate_thread
+
+    creator = str(getattr(worker_slot, "_created_by", "") or "")
+    return bool(creator) and creator != conductor_slot_key and is_crewmate_thread(conductor_slot)
+
+
 def _refuse_unowned_worker(
     request: web.Request, conductor_key: str, worker_session_key: Any
 ) -> web.Response | None:
@@ -990,6 +1006,8 @@ def _refuse_unowned_worker(
     ``authorize_target`` already refuses across). A ``session_handoff`` with
     ``bind=true`` moves that right: while it stands, the manager it named is the
     only conductor admitted (:func:`session_managers.bind_holder`), the creator not.
+    A front desk's thread holding that right binds a worker it was handed in the
+    listed Bot's workspace (:func:`_handed_to_desk`).
 
     Returns a refusal, or ``None`` when the bind may proceed.
     """
@@ -1047,7 +1065,7 @@ def _refuse_unowned_worker(
     if conductor_slot is not None:
         mine = str(getattr(conductor_slot, "workspace", "default") or "default")
         theirs = str(getattr(slot, "workspace", "default") or "default")
-        if mine != theirs:
+        if mine != theirs and not _handed_to_desk(conductor_slot, slot, conductor_slot_key):
             _audit(
                 conductor_key,
                 "work_ledger_record",

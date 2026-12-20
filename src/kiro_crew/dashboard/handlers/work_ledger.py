@@ -107,6 +107,7 @@ if TYPE_CHECKING:  # every owner-defined name in _EXPORTS, for type checkers and
         _dispatch_guidance,
         _ensure,
         _forward_remote_decide,
+        _handed_to_desk,
         _is_code_channel_worker,
         _record_conductor_retire,
         _record_conductor_write,

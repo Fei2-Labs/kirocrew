@@ -6014,7 +6014,9 @@ files the worker under the named Bot, where the person can open and take it
 over, and the creator's verbs (`set_model`, rename, fork) stay with it. Before the
 answer returns, `session_managers.write` (under `HANDOFF_LOCK`) makes the desk the
 worker's manager, with the right to bind it to the desk's work-ledger items
-(`bind_holder`), so the route's first message, sent as the desk, already finds it
+(`bind_holder`; the bind's ownership check waives the workspace wall for a desk's
+thread on a worker it was handed, `work_ledger_conductor._handed_to_desk`), so the
+route's first message, sent as the desk, already finds it
 reachable; the session-tree edge is not moved. The desk reaches the worker for the
 verbs a handoff moves (`HANDOFF_WIDENED_OPERATIONS`), in the listed Bot's workspace
 too: every Bot gets a workspace of its own by default, so `authorize_target` and the
