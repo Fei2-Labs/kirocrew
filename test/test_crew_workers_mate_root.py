@@ -401,3 +401,49 @@ async def test_a_steer_under_a_root_that_is_no_mate_is_still_counted(monkeypatch
     crew_mode._known_mate_roots.add(MATE)
     await crew_workers.person_steer(SimpleNamespace(), MATE, "m1", "hi", rows=[])
     assert counted == [True]
+
+
+@pytest.mark.asyncio
+async def test_a_desk_lists_the_workers_it_handed_to_another_bot(_open_gate, monkeypatch):
+    """A front desk's list also carries the workers it handed to another Bot
+    (``mate_thread_wakes.handed_out``), open and closed, each naming that Bot, with
+    the desk's own ledger item; the other Bot's tree keeps them too."""
+    rows = [
+        *_MATE_TREE,
+        _row("dm-bo", agent="bo", agent_kind="member", mode=DM_SLOT_MODE),
+        _row("h1", created_by="dm-bo", title="Design the logo", running=True),
+    ]
+    monkeypatch.setattr(
+        _open_gate,
+        "handed_out",
+        lambda state, root: {"h1": "bo", "hc": "bo"} if root == MATE else {},
+    )
+    monkeypatch.setattr(
+        _open_gate,
+        "_ledger_items",
+        lambda root: (
+            {"h1": _open_gate.LedgerFacts("it_2", "Logo sketched")} if root == MATE else {}
+        ),
+    )
+    monkeypatch.setattr(
+        _open_gate, "_closed_titles", lambda state, keys: {k: ("Old task", "") for k in keys}
+    )
+    # As the record reads both: the desk manages them, live and closed.
+    monkeypatch.setattr(_open_gate, "handing_desk", lambda state, slot: "ada")
+    monkeypatch.setattr(
+        _open_gate, "closed_handing_desks", lambda keys: {k: "ada" for k in keys if k == "hc"}
+    )
+    live = {"h1": object()}
+    resp = await _open_gate.api_crew_workers(_req("GET", _state(rows, live), {"slot": MATE}))
+    assert resp.status == 200, resp.text
+    by_key = {w["key"]: w for w in json.loads(resp.text)["workers"]}
+    assert by_key["h1"]["delegated_to"] == "bo"
+    # The desk handed it out: its own list does not also say it came from the desk.
+    assert by_key["h1"]["handed_to"] == "" and by_key["hc"]["handed_to"] == ""
+    assert by_key["h1"]["ledger_item"] == "it_2"
+    assert by_key["hc"]["delegated_to"] == "bo" and by_key["hc"]["status"] == "closed"
+    assert by_key["m1"]["delegated_to"] == ""
+    # The Bot it was handed to still lists it as its own, with no "to" mark.
+    resp = await _open_gate.api_crew_workers(_req("GET", _state(rows, live), {"slot": "dm-bo"}))
+    bo = {w["key"]: w for w in json.loads(resp.text)["workers"]}
+    assert "h1" in bo and bo["h1"]["delegated_to"] == "" and bo["h1"]["handed_to"] == "ada"

@@ -204,6 +204,42 @@ def closed_handing_desks(keys: Any) -> dict[str, str]:
     return out
 
 
+def handed_out(state: Any, desk_key: str) -> dict[str, str]:
+    """``{worker key: its Bot}`` for every worker *desk_key*'s thread handed to another Bot.
+
+    The desk's side of :func:`handing_desk`: each manager record naming the desk
+    whose worker another Bot's thread created (``bot_delegation`` writes no other
+    such record), open or closed. The Bot is that creator thread's: read off the
+    open slot, else off the closed worker's saved metadata and the creator's DM
+    binding. Blocking: the record file, transcript metadata and DM bindings are
+    read from disk.
+    """
+    from kiro_crew.dashboard import session_managers
+
+    log = getattr(state, "conversation_log", None)
+    out: dict[str, str] = {}
+    for key in session_managers.managed_by(desk_key):
+        slot = state.get_slot(key)
+        creator = str(getattr(slot, "_created_by", "") or "") if slot is not None else ""
+        if slot is None and log is not None:
+            try:
+                meta = log.get_metadata(f"dashboard:{key}") or {}
+            except Exception:  # noqa: BLE001 - an unreadable worker is left out
+                meta = {}
+            creator = str(meta.get("created_by", "") or "")
+        if not creator or creator == desk_key:
+            continue
+        thread = state.get_slot(creator)
+        if thread is not None and is_crewmate_thread(thread):
+            bot = str(getattr(thread, "agent", "") or "")
+        else:
+            ident = members_mod.member_identity_for_session(creator)
+            bot = ident["name"] if ident else ""
+        if bot:
+            out[key] = bot
+    return out
+
+
 def reporting_creator(state: Any, slot: Any) -> Any:
     """The crewmate thread *slot*'s turn end reports to, else ``None``.
 

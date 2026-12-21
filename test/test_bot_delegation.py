@@ -27,6 +27,7 @@ from kiro_crew.dashboard.chat_utils import slot_history_key
 from kiro_crew.dashboard.handlers import session_control as handlers_sc
 from kiro_crew.dashboard.mate_thread_wakes import (
     closed_handing_desks,
+    handed_out,
     handing_desk,
     reporting_creator,
 )
@@ -195,6 +196,9 @@ def test_the_workers_report_goes_to_the_desk(desk):
     assert handing_desk(state, worker) == "pixel"
     # Once closed, the record alone still names it; a worker no desk manages does not.
     assert closed_handing_desks([worker.key, "chat-unknown"]) == {worker.key: "pixel"}
+    # The desk's side: it handed this worker to ada.
+    assert handed_out(state, front.key) == {worker.key: "ada"}
+    assert handed_out(state, _specialist.key) == {}
     # A desk that is not open gets nothing, and the report does not fall back to the
     # Bot that did not ask for the work.
     state._slots.pop(front.key)

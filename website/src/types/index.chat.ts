@@ -1058,6 +1058,9 @@ export interface CrewWorker {
   /** The front-desk Bot that follows this worker of another Bot (`bot_delegation`),
    *  by its config name; absent or empty for any other worker. */
   handed_to?: string
+  /** On a front desk's own list: the Bot it handed this worker to (`bot_delegation`),
+   *  by its config name; absent or empty for any other worker. */
+  delegated_to?: string
   /** Set when remote dispatch placed the worker on another crew: that crew's
    *  display name (else its instance id). Its `key` names no local session, so
    *  the row offers no open, steer or approval. Absent on a local worker. */

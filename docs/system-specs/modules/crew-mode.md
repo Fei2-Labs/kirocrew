@@ -6035,7 +6035,13 @@ The worker stays on the listed Bot's Sessions tab, and its live row in the
 crew-workers answer carries `handed_to`, the desk Bot's name while that desk's
 thread is open (`mate_thread_wakes.handing_desk`, read from memory), which the row
 shows as **From <desk>** under the desk's roster label (`MateSessionsList.tsx`);
-every other row carries `""`.
+every other row carries `""`. The desk's own Sessions tab lists the same worker: on a
+mate root's crew-workers answer, the workers the root handed to another Bot
+(`mate_thread_wakes.handed_out`, its manager records whose worker another Bot's
+thread created, open and closed) are added to its own, each with `delegated_to`
+naming that Bot and the desk's own ledger item and progress line, and the row
+reads **To <Bot>**; a click opens the session. Every other row carries
+`delegated_to: ""`.
 The desk is taught its list only where it can hand one on: the `conductor.delegates`
 block (`context_assembly/member.py` `_delegates_part`, each Bot's name, label and
 the start of its description) rides on the desk only, under the same

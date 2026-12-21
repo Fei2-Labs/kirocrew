@@ -21114,6 +21114,7 @@
       "sessions_group_waiting_on_mate": "{{name}}-এর অপেক্ষায়",
       "sessions_read_failed": "সম্পূর্ণ সেশন তালিকা লোড করা যায়নি। খোলা সেশনগুলো দেখানো হচ্ছে।",
       "sessions_handed_from": "{{name}} থেকে",
+      "sessions_handed_to": "{{name}}-কে",
       "sessions_panel_empty": "এই Bot এখনও কোনো সেশন শুরু করেনি।",
       "sessions_panel_recap": "সারসংক্ষেপ",
       "sessions_panel_open_in_chat": "চ্যাটে খুলুন",

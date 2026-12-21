@@ -62,7 +62,7 @@ from kiro_crew.dashboard.handlers.crew_worker_status import (  # noqa: F401
     _status,
 )
 from kiro_crew.dashboard.handlers.members import _deny_app_caller
-from kiro_crew.dashboard.mate_thread_wakes import closed_handing_desks, handing_desk
+from kiro_crew.dashboard.mate_thread_wakes import closed_handing_desks, handed_out, handing_desk
 from kiro_crew.dashboard.session_activity import session_activity
 from kiro_crew.dashboard.slot_projection import summary_rows
 from kiro_crew.dashboard.slot_row_memo import is_posted_note_row
@@ -837,6 +837,18 @@ async def api_crew_workers(request: web.Request) -> web.Response:
     # the live rows (status, title, line) are this read's own.
     cache = _root_cache(root)
     closed, parents = _closed_and_parents(cache, root, live_keys)
+    # A front desk's thread also lists the workers it handed to another Bot: they sit
+    # in that Bot's tree, but the desk manages them and binds them to its own ledger.
+    handed: dict[str, str] = {}
+    if kind == ROOT_KIND_MATE:
+        handed = await asyncio.to_thread(handed_out, state, root)
+        if handed:
+            own = {str(row.get("key")) for row in live}
+            live = [
+                *live,
+                *(row for row in rows if row.get("key") in handed and row.get("key") not in own),
+            ]
+            closed = [*closed, *(k for k in handed if k not in live_keys and k not in closed)]
     items = await asyncio.to_thread(
         _cached_crew_ledger_items,
         cache,
@@ -868,7 +880,15 @@ async def api_crew_workers(request: web.Request) -> web.Response:
                 "dispatched_by": _dispatcher_of(row),
                 "approval": _approval_of(row),
                 # The front desk that follows this worker of another Bot, or "".
-                "handed_to": handing_desk(state, live_slot) if live_slot is not None else "",
+                # On the desk's own list the worker is its own hand-off: it carries
+                # ``delegated_to`` instead.
+                "handed_to": (
+                    handing_desk(state, live_slot)
+                    if live_slot is not None and key not in handed
+                    else ""
+                ),
+                # On the desk's own list: the Bot this worker was handed to, or "".
+                "delegated_to": handed.get(key, ""),
             }
         )
     # Kept whatever their age: the leads of live workers, and closed workers whose
@@ -876,6 +896,7 @@ async def api_crew_workers(request: web.Request) -> web.Response:
     # awaiting acceptance included.
     keep = [_dispatcher_of(row) for row in live]
     keep += [k for k in closed if items.get(k, NO_LEDGER).item and not items[k].terminal]
+    keep += [k for k in handed if k in closed]
     shown = _closed_page(closed, closed_limit, parents, keep)
     closed_meta = await asyncio.to_thread(
         _cached_closed_titles, cache, state, [*shown, root] if root_closed else shown, live_keys
@@ -897,7 +918,8 @@ async def api_crew_workers(request: web.Request) -> web.Response:
                 "summary": line,
                 "created_by": "",
                 "dispatched_by": parents.get(key, "") or "",
-                "handed_to": closed_desks.get(key, ""),
+                "handed_to": "" if key in handed else closed_desks.get(key, ""),
+                "delegated_to": handed.get(key, ""),
             }
         )
     remote = [(key, facts) for key, facts in items.items() if facts.crew]

@@ -458,9 +458,10 @@ divergences:
       `session_mcp_crewmate._crewmate_conductor_spec`, `claude_code._session_builtin_tools`),
       the `bot.route` decision point (`decisions/points/bot_route.py`, `bot.route`
       in `gate.DECISION_POINT_NAMES`), and the dashboard: the Profile picker
-      (`CrewDelegatesGroup.tsx`), the "From <desk>" mark (`MateSessionsList.tsx`,
-      `handed_to` on the crew-workers row) and the strip (`DecisionStrip.tsx`
-      `BotRouteStrip`).
+      (`CrewDelegatesGroup.tsx`), the "From <desk>" and "To <Bot>" marks
+      (`MateSessionsList.tsx`; `handed_to` and `delegated_to` on the
+      crew-workers row, `mate_thread_wakes.handed_out`) and the strip
+      (`DecisionStrip.tsx` `BotRouteStrip`).
     why: |
       Fork-only feature (#175; PRs #179, #181-#184, #186, #187). Upstream has none
       of it, so a sync that takes upstream's side of any file above drops one

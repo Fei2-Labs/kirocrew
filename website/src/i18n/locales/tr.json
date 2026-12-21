@@ -15876,6 +15876,7 @@
       "sessions_panel_reopen": "Oturumu yeniden aç",
       "sessions_read_failed": "Oturum listesinin tamamı yüklenemedi. Açık oturumlar gösteriliyor.",
       "sessions_handed_from": "{{name}} gönderdi",
+      "sessions_handed_to": "{{name}} adlı bota",
       "slug_collision": "Bu bot, kısa adını “{{name}}” ile paylaşıyor ve o botun sohbeti bu kısa adı zaten kullanıyor. Yeniden adlandırma kısa adı değiştirmez; bu yüzden “{{self}}” adlı botu silin ve kısa adı farklı olan bir adla yeniden oluşturun. “{{name}}” adlı botu silmeyin.",
       "sort_filter_members": "Botları sırala ve filtrele",
       "sort_recent": "Son etkinlik",

@@ -20617,6 +20617,7 @@
       "sessions_group_waiting_on_mate": "{{name}} 응답 대기 중",
       "sessions_read_failed": "전체 세션 목록을 불러오지 못했습니다. 열린 세션을 표시합니다.",
       "sessions_handed_from": "{{name}}에게서",
+      "sessions_handed_to": "{{name}}에게",
       "sessions_panel_empty": "이 Bot은 아직 세션을 시작하지 않았습니다.",
       "sessions_panel_recap": "요약",
       "sessions_panel_open_in_chat": "채팅에서 열기",
