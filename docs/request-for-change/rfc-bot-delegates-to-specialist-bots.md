@@ -212,7 +212,9 @@ specialist. Reading files and the person's attachments stays.
 - Profile tab of a specialist: the description field is labelled as what the
   router reads.
 - The specialist's Sessions tab lists the delegated sessions with **From
-  <front desk>**; the front desk's ledger rows link to them.
+  <front desk>**, and the front desk's own Sessions tab lists them with **To
+  <specialist>** and the desk's ledger progress line, where a click opens the
+  session.
 - The front desk's message shows the `bot.route` decision strip when a decision
   model routed the task.
 

@@ -119,6 +119,24 @@ describe('MateSessionsList', () => {
     expect(screen.getAllByText(/^From /)).toHaveLength(1)
   })
 
+  it('names the Bot a desk handed a worker to, under its roster label', async () => {
+    crewWorkers.mockResolvedValue({ root: MATE, workers: [
+      worker('d1', { title: 'Logo for the launch', delegated_to: 'designer' }),
+      worker('own', { title: 'Own task' }),
+    ] })
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    qc.setQueryData(['kirocrew-agents', 'members-roster'], [{ name: 'designer', display_name: 'Designer' }])
+    render(
+      <QueryClientProvider client={qc}>
+        <Provider store={createTestStore()}>
+          <MateSessionsList root={MATE} mateName="Ada" liveSlots={[]} slotsLoaded empty={null} onOpen={() => {}} />
+        </Provider>
+      </QueryClientProvider>,
+    )
+    expect(await screen.findByText('To Designer')).toBeTruthy()
+    expect(screen.getAllByText(/^To /)).toHaveLength(1)
+  })
+
   it('shows the empty state when the mate has no session', async () => {
     crewWorkers.mockResolvedValue({ root: MATE, workers: [] })
     mount()

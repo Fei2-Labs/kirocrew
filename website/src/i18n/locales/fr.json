@@ -21611,6 +21611,7 @@
       "sessions_group_waiting_on_mate": "En attente de {{name}}",
       "sessions_read_failed": "Impossible de charger la liste complète des sessions. Les sessions ouvertes sont affichées.",
       "sessions_handed_from": "De {{name}}",
+      "sessions_handed_to": "Pour {{name}}",
       "sessions_panel_empty": "Ce Bot n’a encore démarré aucune session.",
       "sessions_panel_recap": "Récapitulatif",
       "sessions_panel_open_in_chat": "Ouvrir dans le chat",

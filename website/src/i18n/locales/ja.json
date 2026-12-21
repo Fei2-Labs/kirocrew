@@ -20617,6 +20617,7 @@
       "sessions_group_waiting_on_mate": "{{name}} の返答待ち",
       "sessions_read_failed": "セッションの一覧をすべて読み込めませんでした。開いているセッションを表示しています。",
       "sessions_handed_from": "{{name}} から",
+      "sessions_handed_to": "{{name}} へ",
       "sessions_panel_empty": "この Bot はまだセッションを開始していません。",
       "sessions_panel_recap": "要約",
       "sessions_panel_open_in_chat": "チャットで開く",
