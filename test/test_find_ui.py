@@ -300,6 +300,10 @@ def test_a_zh_answer_found_by_a_term_is_labelled_in_chinese() -> None:
                 ("怎么分屏", "zh-CN", "setting:chat.split-view-session-grid"),
                 ("hide a bot from the sidebar", "en", "members.bot-sessions-switch"),
                 ("在侧边栏隐藏这个 bot", "zh-CN", "members.bot-sessions-switch"),
+                # The group's own title, in two shipped languages.
+                ("Hands tasks to", "en", "members.delegates-switch"),
+                ("可交派任务给", "zh-CN", "members.delegates-switch"),
+                ("hand a task to another bot", "en", "members.delegates-switch"),
                 (
                     "How do I turn off the recurring 'Goal / Needs you / Doing' message?",
                     "en",

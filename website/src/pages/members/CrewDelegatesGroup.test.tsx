@@ -34,6 +34,7 @@ function renderGroup(delegates: string[] | undefined, roster: MemberRosterRow[])
 
 beforeEach(() => {
   vi.clearAllMocks()
+  update.mockReset()
   update.mockResolvedValue({ ok: true })
 })
 
@@ -82,5 +83,19 @@ describe('the Bot profile Hands tasks to switches', () => {
     fireEvent.click(await screen.findByRole('switch', { name: 'spec' }))
     expect(await screen.findByTestId('crew-profile-delegates-error')).toHaveTextContent('Set its Agent harness to Kiro Agent or Claude Code')
     expect(screen.getByRole('switch', { name: 'spec' })).toHaveAttribute('aria-checked', 'false')
+  })
+  it('shows what the gateway left out of a save that still succeeded, until the next flip', async () => {
+    const leftOut = 'delegates_to entry 17 is past the limit of 16; it was left out'
+    update.mockResolvedValueOnce({ ok: true, warnings: [leftOut] })
+    renderGroup([], [row('desk'), row('spec'), row('release')])
+    fireEvent.click(await screen.findByRole('switch', { name: 'spec' }))
+    expect(await screen.findByTestId('crew-profile-delegates-left-out')).toHaveTextContent(leftOut)
+    fireEvent.click(screen.getByRole('switch', { name: 'release' }))
+    await waitFor(() => expect(screen.queryByTestId('crew-profile-delegates-left-out')).toBeNull())
+  })
+
+  it('marks each switch as the find_ui location for the group', async () => {
+    renderGroup([], [row('desk'), row('spec')])
+    expect(await screen.findByRole('switch', { name: 'spec' })).toHaveAttribute('data-ui-location', 'members.delegates-switch')
   })
 })
