@@ -355,6 +355,31 @@ export const LOCATIONS = {
       ],
     }],
   },
+  // The Settings page's "Hands tasks to" group (CrewDelegatesGroup): one switch per
+  // other Bot this Bot may hand a task to. Each switch is labelled with a Bot's name,
+  // so it is described rather than quoted, and the group's own title is searchable
+  // through `aliasKeys` in every shipped catalog.
+  'members.delegates-switch': {
+    kind: 'toggle',
+    label: { from: 'description', attr: 'label', key: 'uiLocations.description.members_delegates_switch' },
+    aliasKeys: ['pages.membersPage.profile_delegates_title'],
+    terms: {
+      en: [
+        'hand a task to another bot', 'let a bot delegate to another bot', 'which bots this bot can hand tasks to',
+        'bot delegates', 'delegate to a bot', 'front desk bot workers',
+      ],
+      'zh-CN': ['把任务交给另一个 bot', '让 bot 把任务交派给其他 bot', '这个 bot 能把任务交给谁', '交派任务'],
+    },
+    placements: [{
+      ...ON_PAGE, entry: 'content',
+      requires: [
+        { kind: 'condition', id: 'crewmate_selected' },
+        { kind: 'shown_by', location: 'members.edit', when: 'crewmate_profile_closed' },
+        { kind: 'shown_by', location: 'members.profile-tab', when: 'crewmate_profile_tab_closed' },
+        { kind: 'shown_by', location: 'members.settings', when: 'crewmate_settings_closed' },
+      ],
+    }],
+  },
   // The side panel's opener. Drawn while the panel is hidden (always, as an
   // overlay); while the docked panel is open its contents are already on screen.
   'members.details': {

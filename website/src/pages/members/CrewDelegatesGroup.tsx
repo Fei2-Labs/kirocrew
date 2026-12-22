@@ -1,4 +1,4 @@
-import { useMemo } from 'react'
+import { useMemo, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useTranslation } from 'react-i18next'
 import { Bot } from 'lucide-react'
@@ -11,6 +11,7 @@ import { crewDisplayName } from '../../components/AgentSelector'
 import { compareText } from '../../i18n/format'
 import { RowGroup, RowStatic } from './profileRow'
 import { listedByDefault } from './rosterFilter'
+import { uiLocation } from '../../uiLocations/uiLocation'
 
 /** The reserved member every gateway has; the gateway refuses it as a delegate. */
 const RESERVED_DEFAULT_MEMBER = 'default'
@@ -51,8 +52,14 @@ export default function CrewDelegatesGroup({ member, name }: { member: MemberRos
       .sort((a, b) => compareText(a.label, b.label))
   }, [roster, member.name, saved])
 
+  // What the last save left out, as the gateway worded it (`warnings`): a save that
+  // drops an entry still succeeds, so without this the switch just turns back off.
+  const [leftOut, setLeftOut] = useState<string[]>([])
   const save = useMutation({
-    mutationFn: (delegates_to: string[]) => api.updateKirocrewAgent(member.name, { delegates_to }),
+    mutationFn: (delegates_to: string[]): Promise<{ warnings?: string[] }> =>
+      api.updateKirocrewAgent(member.name, { delegates_to }),
+    onMutate: () => setLeftOut([]),
+    onSuccess: (r) => setLeftOut(r?.warnings ?? []),
     onSettled: () => queryClient.invalidateQueries({ queryKey: MEMBERS_ROSTER_QUERY_KEY }),
   })
 
@@ -78,11 +85,19 @@ export default function CrewDelegatesGroup({ member, name }: { member: MemberRos
                 onChange={(on) => flip(bot.name, on)}
                 disabled={save.isPending}
                 label={bot.label}
+                {...uiLocation('members.delegates-switch')}
               />
             </RowStatic>
           ))}
         </div>
       </RowGroup>
+      {/* Not an ErrorNotice: the save succeeded, so it wears the warn status, the
+          way the crew form shows the same field (crewFields). */}
+      {leftOut.length > 0 && (
+        <div className="px-3.5 pt-1.5 text-[12px] leading-snug text-warn-text" role="status" data-testid="crew-profile-delegates-left-out">
+          {leftOut.map((w) => <p key={w}>{w}</p>)}
+        </div>
+      )}
       {/* No hand-off: the switch write failed and the saved list is unchanged;
           nothing on this page is lost by staying. A refusal for the harness names
           the setting to change instead. */}
