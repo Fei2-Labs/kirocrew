@@ -24,6 +24,7 @@ handoff moves (``caller_access._delegated_reach``).
 from __future__ import annotations
 
 import asyncio
+import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -32,6 +33,8 @@ from kiro_crew.dashboard.mate_thread_wakes import is_crewmate_thread
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from kiro_crew.config.loader import KiroCrewConfig
     from kiro_crew.dashboard.state import DashboardState
+
+logger = logging.getLogger(__name__)
 
 #: The ``agent`` a front desk names to have ``bot.route`` pick from its list.
 AUTO_AGENT = "auto"
@@ -145,14 +148,20 @@ async def resolve(
 
     requested = asked.get("agent") or ""
     if not isinstance(requested, str) or not requested or asked.get("agent_kind"):
+        logger.info("no bot hand-off: the create names no agent, or an agent_kind")
         return None
     front_key = sc.caller_slot_key(state, caller_session_key)
     front = state.get_slot(front_key) if front_key else None
-    if front is None or not is_crewmate_thread(front) or front.agent == requested:
+    if front is None or not is_crewmate_thread(front):
+        logger.info("no bot hand-off to %r: the caller is not a Bot's own thread", requested)
+        return None
+    if front.agent == requested:
+        logger.info("no bot hand-off to %r: the caller is that Bot", requested)
         return None
     cfg = await asyncio.to_thread(KiroCrewConfig.load)
     auto = requested == AUTO_AGENT and bool(_delegates(cfg, front.agent))
     if not auto and not _listed(cfg, front.agent, requested):
+        logger.info("no bot hand-off to %r: not on %r's delegates_to list", requested, front.agent)
         return None
     locked = _locked(asked)
     if locked:

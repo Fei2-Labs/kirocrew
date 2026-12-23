@@ -115,6 +115,12 @@ def test_a_dispatch_without_a_folder_touches_no_folder() -> None:
     assert f"worker_session_key={_WORKER}" in out
 
 
+def test_the_success_reply_names_the_bot_the_item_was_handed_to() -> None:
+    created = {"target": _WORKER, "title": "t", "delegated_to": "ada", "manager": "member-pixel"}
+    out, _ = _call("work_dispatch", dict(_ARGS), _routes(**{_CREATE: created}))
+    assert "delegated_to=`ada` manager=`member-pixel`" in out
+
+
 def test_the_success_reply_carries_the_worker_capabilities_lines() -> None:
     routes = _routes(
         **{

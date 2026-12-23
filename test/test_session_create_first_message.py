@@ -259,6 +259,19 @@ def test_the_tool_without_message_still_says_the_session_is_empty():
     assert "It is empty and waiting" in out
 
 
+def test_the_tool_names_the_bot_a_create_was_handed_to():
+    handed = {"delegated_to": "ada", "manager": "member-pixel"}
+    ctx = SimpleNamespace(
+        client=_Client({"target": "chat-7", "title": "w", **handed}), caller_key="chat-1"
+    )
+    out = mcp_dashboard_session_runs._run_session_create({"title": "w", "agent": "ada"}, ctx)
+    assert "delegated_to=`ada` manager=`member-pixel`" in out
+
+    ctx.client = _Client({"target": "chat-7", "title": "w"})
+    out = mcp_dashboard_session_runs._run_session_create({"title": "w"}, ctx)
+    assert "delegated_to" not in out
+
+
 _CREATE = "@kirocrew-dashboard/session_create"
 # Bound before the autouse fixture stubs it, so a test can read a real spec.
 _REAL_APPROVALS = handlers_sc._caller_auto_approvals
