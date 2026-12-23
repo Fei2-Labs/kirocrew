@@ -6029,7 +6029,9 @@ creator's verbs stay behind the wall. The desk gets the worker's reports:
 `mate_thread_wakes.reporting_creator` names the managing thread when a record
 hands the worker to a Bot's thread other than its creator, and a closed desk gets
 nothing, never the creator. A handoff to anything else leaves the report with the
-creator, as before. The create's answer adds `delegated_to` and `manager`, and the
+creator, as before. The create's answer adds `delegated_to` and `manager`, the
+`session_create` and `work_dispatch` text replies print both
+(`mcp_dashboard_session_runs._delegated_line`), and the
 SEL records a `session_delegate` row for the desk naming the Bot and its thread.
 The worker stays on the listed Bot's Sessions tab, and its live row in the
 crew-workers answer carries `handed_to`, the desk Bot's name while that desk's

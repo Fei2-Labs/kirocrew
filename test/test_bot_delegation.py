@@ -424,6 +424,24 @@ class TestDelegatedReach:
         assert not self._reach(*self._slots(monkeypatch, mode="chat"))
 
 
+@pytest.mark.parametrize(
+    ("caller", "overrides", "reason"),
+    [
+        (1, {"agent": ""}, "names no agent"),
+        (1, {"agent_kind": "template"}, "or an agent_kind"),
+        (0, {}, "not a Bot's own thread"),
+        (1, {"agent": "pixel"}, "the caller is that Bot"),
+        (2, {"agent": "pixel"}, "delegates_to list"),
+    ],
+)
+def test_an_ordinary_create_logs_why_it_is_no_hand_off(desk, caplog, caller, overrides, reason):
+    state = desk[0]
+    slot = desk[caller] if caller else state.get_or_create_slot("chat-plain")
+    with caplog.at_level("INFO", logger=bot_delegation.__name__):
+        assert _resolve(state, slot, **overrides) is None
+    assert reason in caplog.text
+
+
 def test_a_dry_run_previews_the_bots_worker_and_hands_nothing(desk):
     state, front, _specialist = desk
     before = set(state._slots)

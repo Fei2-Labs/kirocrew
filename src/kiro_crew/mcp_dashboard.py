@@ -329,6 +329,7 @@ from kiro_crew.mcp_dashboard_session_runs import (  # noqa: E402, F401
     _create_refusal_remedy,
     _create_session,
     _Created,
+    _delegated_line,
     _dispatch_cleanup,
     _dispatch_failed,
     _dispatch_outcome,

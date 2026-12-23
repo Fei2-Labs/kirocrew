@@ -463,7 +463,10 @@ def _run_session_create(args: dict[str, Any], ctx: ToolContext) -> str:
         on_model += f", triggering only {', '.join(f'`{k}`' for k in resp['skills'])}"
     if resp.get("context_withheld"):
         on_model += f", without {' and '.join(resp['context_withheld'])}"
-    opened = f"\U0001f195 Opened `{resp.get('target')}` ({resp.get('title')}){filed}{on_model}.{made_note} "
+    opened = (
+        f"\U0001f195 Opened `{resp.get('target')}` ({resp.get('title')}){filed}{on_model}."
+        f"{_delegated_line(resp)}{made_note} "
+    )
     guidance = str(resp.get("guidance") or "")
     if guidance:
         # A code channel's conductor: it cannot read the worker's transcript, so
@@ -494,6 +497,13 @@ def _run_session_create(args: dict[str, Any], ctx: ToolContext) -> str:
         + reply_line(resp)
         + _worker_capabilities_line(resp)
     )
+
+
+def _delegated_line(resp: dict[str, Any]) -> str:
+    """Which Bot the create handed the task to and who manages it, when it was a hand-off."""
+    if not resp.get("delegated_to"):
+        return ""
+    return f" delegated_to=`{resp['delegated_to']}` manager=`{resp.get('manager')}`."
 
 
 def _first_message_line(
@@ -1693,7 +1703,7 @@ def _run_work_dispatch(args: dict[str, Any], ctx: ToolContext) -> str:
     caps = _worker_capabilities_line(sent) or _worker_capabilities_line(created)
     return redact(
         f"\U0001f4cc Dispatched item `{item_id}` to `{target}`{filed}: created, opened, "
-        f"bound, and seeded ({delivery}).{opened.made_note}\n"
+        f"bound, and seeded ({delivery}).{_delegated_line(created)}{opened.made_note}\n"
         f"item_id={item_id} worker_session_key={target}" + reply_line(bound) + caps
     )
 
