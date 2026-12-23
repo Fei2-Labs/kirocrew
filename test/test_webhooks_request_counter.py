@@ -311,7 +311,7 @@ def test_every_counted_refusal_names_a_declared_member():
         assert value in webhooks.METRIC_OUTCOMES
         seen.append(value)
 
-    assert len(seen) == 21, f"expected 21 counted refusals, found {len(seen)}"
+    assert len(seen) == 22, f"expected 22 counted refusals, found {len(seen)}"
     # Every refusal member is reached by some branch: a declared member no
     # branch emits would be a documented series that can never appear.
     assert set(seen) == webhooks.METRIC_REFUSAL_OUTCOMES | {webhooks.OUTCOME_UNAUTHORIZED}

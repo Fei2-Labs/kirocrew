@@ -241,6 +241,21 @@ describe('selected source detail', () => {
     await waitFor(() => expect(updateWebhookToken).toHaveBeenCalledWith('wht_review', { agent: 'oncall' }))
   })
 
+  it('offers the Bots beside the agents and pins a source to one by its name', async () => {
+    updateWebhookToken.mockResolvedValue({ ok: true })
+    mount({
+      ...POPULATED,
+      // `oncall` is also an installed agent: the server runs the agent, so the
+      // picker lists it once, as the agent.
+      bots: [{ name: 'ceo', display_name: 'CEO' }, { name: 'oncall', display_name: 'Pager Bot' }],
+    })
+    await openSource()
+    fireEvent.click(screen.getByLabelText('Switch agent'))
+    expect(screen.queryByRole('option', { name: /Pager Bot/ })).toBeNull()
+    fireEvent.click(await screen.findByRole('option', { name: /CEO/ }))
+    await waitFor(() => expect(updateWebhookToken).toHaveBeenCalledWith('wht_review', { agent: 'ceo' }))
+  })
+
   it('pauses one source without touching the global switch', async () => {
     updateWebhookToken.mockResolvedValue({ ok: true })
     mount(POPULATED)

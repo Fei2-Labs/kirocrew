@@ -15,6 +15,7 @@ never imports the facade.
 from __future__ import annotations
 
 import asyncio
+import logging
 from pathlib import Path
 
 from aiohttp import web
@@ -24,6 +25,8 @@ from kiro_crew.agent_discovery import list_agents
 from kiro_crew.config.loader import KiroCrewConfig
 from kiro_crew.context_assembly.markers import neutralize_restored_context_frame
 from kiro_crew.execution_context import ExecutionContext
+
+logger = logging.getLogger("kiro_crew.dashboard.handlers.hooks")
 
 # ── Webhook Hooks (OpenClaw-style /hooks/agent) ──
 
@@ -221,22 +224,29 @@ def _with_restored_context(saved_context: str, message: str) -> str:
     )
 
 
-def _load_hook_execution(session_key: str) -> ExecutionContext:
-    """Capture a registration's identity without consulting current member labels."""
-    from kiro_crew.execution_context import capture_session_execution, execution_from_record
+def _registered_hook_execution(session_key: str) -> ExecutionContext | None:
+    """The identity ``register_hook`` recorded for *session_key*, or ``None``. Blocking."""
+    from kiro_crew.execution_context import execution_from_record
     from kiro_crew.user_json import loads_user_json
 
     path = _hook_store_path()
-    if path.exists():
-        raw = loads_user_json(path.read_text(encoding="utf-8"))
-        if not isinstance(raw, dict):
-            raise ValueError("Hook registration is malformed")
-        row = raw.get(session_key.removeprefix(_HOOK_SESSION_PREFIX))
-        if isinstance(row, dict) and "execution_context" in row:
-            execution = execution_from_record(row)
-        else:
-            execution = capture_session_execution(session_key)
-    else:
+    if not path.exists():
+        return None
+    raw = loads_user_json(path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError("Hook registration is malformed")
+    row = raw.get(session_key.removeprefix(_HOOK_SESSION_PREFIX))
+    if isinstance(row, dict) and "execution_context" in row:
+        return execution_from_record(row)
+    return None
+
+
+def _load_hook_execution(session_key: str) -> ExecutionContext:
+    """Capture a registration's identity without consulting current member labels."""
+    from kiro_crew.execution_context import capture_session_execution
+
+    execution = _registered_hook_execution(session_key)
+    if execution is None:
         execution = capture_session_execution(session_key)
     if execution.memory_mode != "persistent":
         raise ValueError("Hook registration is disabled for this session mode")
@@ -307,6 +317,43 @@ def _legacy_hook_token() -> str:
 def _installed_agent_names() -> set[str]:
     """Return currently dispatchable global agent names (blocking filesystem read)."""
     return {agent.name for agent in list_agents()}
+
+
+def _bot_destination(name: str) -> ExecutionContext | None:
+    """The identity a webhook source pinned to Bot *name* runs as, or ``None``. Blocking.
+
+    ``None`` when *name* is no Bot (a crew member with its own memory or chat,
+    ``is_bot_own_execution``) or the Bot cannot be resolved now, so a source
+    whose Bot was deleted fails closed. An installed agent of the same name is
+    checked first by every caller and wins, so a source pinned to that agent
+    keeps running it.
+    """
+    from kiro_crew.execution_context import is_bot_own_execution, resolve_member_execution
+    from kiro_crew.members import is_configured_dispatchable_member
+
+    try:
+        config = KiroCrewConfig.load()
+        if not is_configured_dispatchable_member(name, config):
+            return None
+        execution = resolve_member_execution(config, name)
+        return execution if is_bot_own_execution(execution, config) else None
+    except Exception:  # noqa: BLE001 - an unresolvable Bot is no destination
+        logger.info("webhook destination %r did not resolve to a Bot", name, exc_info=True)
+        return None
+
+
+def _webhook_bots() -> list[dict[str, str]]:
+    """Every Bot a webhook source may be pinned to, by name, with its label. Blocking."""
+    try:
+        agents = dict(KiroCrewConfig.load().agents)
+    except Exception:  # noqa: BLE001 - the picker then offers agents only
+        logger.warning("webhook Bot destinations could not be listed", exc_info=True)
+        return []
+    return [
+        {"name": name, "display_name": str(getattr(agents[name], "display_name", "") or "")}
+        for name in sorted(agents)
+        if _bot_destination(name) is not None
+    ]
 
 
 async def _json_object(

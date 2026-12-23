@@ -129,6 +129,7 @@ def test_the_owners_log_under_the_facade_name() -> None:
         if "logger" in vars(sys.modules[owner])
     }
     assert set(loggers) == {
+        "kiro_crew.dashboard.handlers.hooks_webhook_intake",
         "kiro_crew.dashboard.handlers.hooks_scripts",
         "kiro_crew.dashboard.handlers.hooks_webhooks",
     }

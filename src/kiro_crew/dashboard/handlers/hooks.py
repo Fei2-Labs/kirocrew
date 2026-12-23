@@ -58,6 +58,7 @@ from kiro_crew.dashboard.handlers.hooks_webhook_intake import (
     _HOOK_SESSION_PREFIX,
     _HOOK_TIMEOUT_DEFAULT,
     _HOOK_TIMEOUT_MAX,
+    _bot_destination,
     _hook_credential,
     _hook_inflight_sessions,
     _hook_semaphore,
@@ -66,6 +67,7 @@ from kiro_crew.dashboard.handlers.hooks_webhook_intake import (
     _load_hook_context,
     _load_hook_execution,
     _read_hook_body,
+    _registered_hook_execution,
     _verify_hook_signature,
     _verify_hook_token,
     _with_restored_context,
@@ -540,6 +542,9 @@ async def api_hooks_agent(request: web.Request) -> web.Response:
             status=409,
         )
     agent = mapped_agent or requested_agent
+    # A source pinned to a Bot runs as that Bot: its memory, template and approval
+    # posture (`_bot_destination`). An installed agent of the same name wins.
+    bot_execution: ExecutionContext | None = None
     if mapped_agent:
         try:
             installed_agents = await asyncio.to_thread(_installed_agent_names)
@@ -562,6 +567,8 @@ async def api_hooks_agent(request: web.Request) -> web.Response:
                 status=503,
             )
         if mapped_agent not in installed_agents:
+            bot_execution = await asyncio.to_thread(_bot_destination, mapped_agent)
+        if mapped_agent not in installed_agents and bot_execution is None:
             _sel().log_api_access(
                 caller=source,
                 operation="hooks.agent",
@@ -649,7 +656,11 @@ async def api_hooks_agent(request: web.Request) -> web.Response:
     permit_acquired = False
     try:
         try:
-            execution = await asyncio.to_thread(_load_hook_execution, session_key)
+            registered: ExecutionContext | None = None
+            if bot_execution is None:
+                execution = await asyncio.to_thread(_load_hook_execution, session_key)
+            else:
+                registered = await asyncio.to_thread(_registered_hook_execution, session_key)
         except (OSError, ValueError):
             _hook_inflight_sessions.discard(session_key)
             webhooks.count_request(webhooks.METRIC_OUTCOME_UNAVAILABLE)
@@ -657,6 +668,33 @@ async def api_hooks_agent(request: web.Request) -> web.Response:
                 {"error": "hook execution identity is unavailable", "code": "memory_unavailable"},
                 status=503,
             )
+        if bot_execution is not None:
+            if registered is not None and (
+                registered.member_id != bot_execution.member_id
+                or registered.store != bot_execution.store
+            ):
+                # The key was registered by another identity: its saved context
+                # must not reach this Bot's turn, nor this Bot run on its key.
+                _hook_inflight_sessions.discard(session_key)
+                _sel().log_api_access(
+                    caller=source,
+                    operation="hooks.agent",
+                    outcome="denied",
+                    source="webhook",
+                    resources=f"token:{token_id};agent:{mapped_agent}",
+                    error="sessionKey is registered to another identity",
+                )
+                webhooks.count_request(webhooks.METRIC_OUTCOME_REJECTED_BODY)
+                return web.json_response(
+                    {
+                        "error": "this sessionKey belongs to another agent or Bot",
+                        "code": "session_identity_conflict",
+                    },
+                    status=409,
+                )
+            execution = bot_execution
+            # No template override: the turn runs on the Bot's own, as its record says.
+            agent = None
         # With a positive count acquire completes synchronously; the key was
         # already claimed above even if a test double or future implementation
         # makes this await yield.
@@ -1534,6 +1572,7 @@ if TYPE_CHECKING:  # every owner-defined name in _EXPORTS, for type checkers and
         _read_hook_registrations,
         _read_json_file,
         _reset_hook_inflight,
+        _webhook_bots,
     )
     from kiro_crew.dashboard.handlers.hooks_webhooks import (  # noqa: F401
         _T,
