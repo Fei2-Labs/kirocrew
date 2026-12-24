@@ -1612,6 +1612,13 @@ _PERMITTED_STORE_IMPORTERS = frozenset(
         # supplied. It is also not model-reachable: no MCP tool routes to it,
         # because the deletion it performs is irreversible.
         "ledger_sweep.py",
+        # The Crew API's read-only board routes (``crew_api_boards``). No agent
+        # session reaches them: the caller is the machine OWNER, by the owner gate,
+        # or an app whose verified credential holds ``work:read``, and the boards it
+        # may read come from the server-resolved grant's Bot range, never from the
+        # request. It enumerates the store's directories, writes nothing, and answers
+        # no session key (a keyed-hash board id, workers named by their Bot).
+        "dashboard/crew_api_boards.py",
         # ``resource_status``'s per-worker rows (rfc-host-memory-guard.md §5.3). The
         # caller is the session ``member_request_scope`` ATTESTED on the agent route,
         # the board read is that session's own (``ledger_key`` of the attested key,

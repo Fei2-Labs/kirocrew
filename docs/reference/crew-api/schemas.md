@@ -96,6 +96,25 @@ Type: `markdown`, `html`, `widget`, `svg`, `json`, `text`.
 | `last_id` | string or null | no |  |
 | `has_more` | boolean | yes |  |
 
+## Board
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `id` | string | yes |  |
+| `object` | `board` | yes |  |
+| `goal` | string or null | no |  |
+| `lead` | string | yes | Bot id of the lead. No session key is answered. |
+| `channel` | string or null | no |  |
+| `items` | object | no | The number of items in each WorkItemState. |
+
+## BoardList
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `object` | `list` | yes |  |
+| `data` | array of [Board](schemas.md#board) | yes |  |
+| `has_more` | boolean | yes |  |
+
 ## Bot
 
 Roster and status, these fields only. It is the cut-down view apps get of the Owner tier's BotRosterRow (GET /v1/crew/owner/bots): only id, name, description, avatar, status and has_goal, and only the grant's Bot range. Private chat (including the last line), briefing, rules, conversations and private memory are never here, and no Public operation returns them.
@@ -279,6 +298,12 @@ Filtered by the caller's permissions; a delegated credential sees only the agent
 | `limits` | object | no |  |
 | `quota` | [Quota](schemas.md#quota) | no |  |
 | `retention_days` | integer (1 to 365) | no | This crew's retention in days (30 by default). It decides how far back cursors, stream resumption and files reach. |
+
+## ChannelCursor
+
+Opaque cursor of a channel or board stream. It holds how far each writer (a gateway, gw_ id) was read, so it keeps its shape when more than one gateway writes. Clients never parse it; they send it back as since. Planned.
+
+Type: string.
 
 ## ChatInstance
 
@@ -1340,6 +1365,53 @@ Type: `turn.completed`, `approval.requested`, `grant.revoked`.
 | `first_id` | string or null | no |  |
 | `last_id` | string or null | no |  |
 | `has_more` | boolean | yes |  |
+
+## WorkEvent
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `event_id` | string | yes |  |
+| `type` | string | yes |  |
+| `board` | string | yes |  |
+| `item` | string or null | no |  |
+| `cursor` | [ChannelCursor](schemas.md#channelcursor) | yes | Opaque cursor of a channel or board stream. It holds how far each writer (a gateway, gw_ id) was read, so it keeps its shape when more than one gateway writes. Clients never parse it; they send it back as since. Planned. |
+| `created_at` | integer | yes |  |
+| `data` | object | no |  |
+
+## WorkItem
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `id` | string | yes |  |
+| `object` | `work.item` | yes |  |
+| `board` | string | yes |  |
+| `title` | string | yes |  |
+| `acceptance` | object | no | The item's acceptance condition, as the lead wrote it. |
+| `state` | [WorkItemState](schemas.md#workitemstate) | yes |  |
+| `worker` | string or null | no | Bot id or mem_ id of the bound worker; never a session key. |
+| `status` | [WorkReportStatus](schemas.md#workreportstatus) or null | no |  |
+| `summary` | string or null | no |  |
+| `artifacts` | object | no |  |
+| `pr` | integer or null | no |  |
+| `decision` | string or null | no |  |
+| `verdict` | string or null | no |  |
+| `history` | array of [WorkEvent](schemas.md#workevent) | no | Only on GET of one item. |
+
+## WorkItemList
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `object` | `list` | yes |  |
+| `data` | array of [WorkItem](schemas.md#workitem) | yes |  |
+| `has_more` | boolean | yes |  |
+
+## WorkItemState
+
+Type: `open`, `accepted`, `rejected`, `abandoned`.
+
+## WorkReportStatus
+
+Type: `progress`, `done`, `blocked`, `question`.
 
 ## WorkflowRun
 

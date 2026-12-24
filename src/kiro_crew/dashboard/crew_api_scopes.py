@@ -139,6 +139,10 @@ ROUTES: Final[Mapping[tuple[str, str], RouteScope]] = {
     ("GET", "/v1/crew/bots/{bot_id}/goals"): _pub("bots:read"),
     ("GET", "/v1/crew/bots/{bot_id}/reports"): _pub("bots:read"),
     ("POST", "/v1/crew/bots/{bot_id}/wake"): _pub("bots:wake"),
+    ("GET", "/v1/crew/boards"): _pub("work:read"),
+    ("GET", "/v1/crew/boards/{board_id}"): _pub("work:read"),
+    ("GET", "/v1/crew/boards/{board_id}/items"): _pub("work:read"),
+    ("GET", "/v1/crew/boards/{board_id}/items/{item_id}"): _pub("work:read"),
     ("GET", crew_api_chat_names.PATH): _pub(crew_api_chat_names.SCOPE),
     # No scope yet: the machine owner alone reads a chat's items.
     ("GET", crew_api_chat_names.ITEMS_PATH): _pub(),

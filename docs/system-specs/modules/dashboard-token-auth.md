@@ -681,6 +681,9 @@ On a Crew API path (every `/v1/` path except the frozen `POST /v1/chat/completio
      `POST /v1/crew/bots/{bot_id}/wake` (`crew_api_bot_wake`), which wakes a Bot
      of its grant's range with a ref alone for a credential that holds
      `bots:wake`, and
+     `GET /v1/crew/boards` and its three reads (`crew_api_boards`), which read
+     the work-ledger boards a Bot of its grant's range leads for a credential
+     that holds `work:read`, and
      `GET /v1/crew/chats` (`crew_api_chats`), which lists the user's chats as
      metadata to a credential that holds `chats:list`, and
      `POST /v1/crew/knowledge/search` (`crew_api_knowledge`), which searches the

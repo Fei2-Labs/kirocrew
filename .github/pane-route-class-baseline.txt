@@ -276,6 +276,10 @@ GET /v1/crew/artifacts/{artifact_id}
 GET /v1/crew/artifacts/{artifact_id}/comments
 GET /v1/crew/artifacts/{artifact_id}/versions
 GET /v1/crew/approvals/{approval_id}
+GET /v1/crew/boards
+GET /v1/crew/boards/{board_id}
+GET /v1/crew/boards/{board_id}/items
+GET /v1/crew/boards/{board_id}/items/{item_id}
 GET /v1/crew/bots
 GET /v1/crew/bots/{bot_id}/goals
 GET /v1/crew/bots/{bot_id}/reports

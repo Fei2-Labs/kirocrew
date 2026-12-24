@@ -580,6 +580,15 @@ ROUTES: Final[dict[tuple[str, str], RouteAccess]] = {
     ("GET", "/v1/crew/bots/{bot_id}/reports"): RouteAccess(
         "crew_api.bots.reports.resolve", PREVIEW
     ),
+    # The work-ledger boards, read only (crew_api_boards): a verified app credential
+    # that holds work:read reads the boards a Bot in its grant's range leads, the
+    # machine owner every board a Bot leads. Contract test: test_crew_api_boards.py.
+    ("GET", "/v1/crew/boards"): RouteAccess("crew_api.boards.list", PREVIEW),
+    ("GET", "/v1/crew/boards/{board_id}"): RouteAccess("crew_api.boards.read", PREVIEW),
+    ("GET", "/v1/crew/boards/{board_id}/items"): RouteAccess("crew_api.boards.items.list", PREVIEW),
+    ("GET", "/v1/crew/boards/{board_id}/items/{item_id}"): RouteAccess(
+        "crew_api.boards.items.read", PREVIEW
+    ),
     # Wake one of those Bots with a ref alone (crew_api_bot_wake): a verified app
     # credential that holds bots:wake wakes a Bot in its grant's range, the machine
     # owner any Bot. Starts a turn. Contract test: test_crew_api_bot_wake.py.

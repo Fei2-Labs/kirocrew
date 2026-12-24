@@ -36,6 +36,8 @@ secret for a token, and the owner makes that grant with ``POST /v1/crew/owner/gr
 machine owner every Bot (``crew_api_bots``). ``/v1/crew/bots/{bot_id}/goals`` and
 ``/v1/crew/bots/{bot_id}/reports`` read one of those Bots (``crew_api_bot_goals``), and
 ``/v1/crew/bots/{bot_id}/wake`` wakes one (``crew_api_bot_wake``).
+``/v1/crew/boards`` and its three reads serve the work-ledger boards those Bots lead,
+read only (``crew_api_boards``).
 ``/v1/crew/artifacts`` creates and lists artifacts and ``/v1/crew/artifacts/{artifact_id}``
 reads one, for the machine owner and for an app credential, which sees only what its
 own grant created (``crew_api_artifacts``). ``PATCH`` and ``DELETE`` of one artifact and
@@ -77,6 +79,12 @@ from kiro_crew.dashboard.crew_api_artifacts import (
     api_artifact_create,
     api_artifact_list,
     api_artifact_read,
+)
+from kiro_crew.dashboard.crew_api_boards import (
+    api_board,
+    api_board_item,
+    api_board_items,
+    api_boards,
 )
 from kiro_crew.dashboard.crew_api_bot_goals import api_bot_goals, api_bot_reports
 from kiro_crew.dashboard.crew_api_bot_wake import api_bot_wake, lose_running_wakes
@@ -204,6 +212,10 @@ def register(app: web.Application) -> None:
     app.router.add_get("/v1/crew/bots/{bot_id}/goals", api_bot_goals)
     app.router.add_get("/v1/crew/bots/{bot_id}/reports", api_bot_reports)
     app.router.add_post("/v1/crew/bots/{bot_id}/wake", api_bot_wake)
+    app.router.add_get("/v1/crew/boards", api_boards)
+    app.router.add_get("/v1/crew/boards/{board_id}", api_board)
+    app.router.add_get("/v1/crew/boards/{board_id}/items", api_board_items)
+    app.router.add_get("/v1/crew/boards/{board_id}/items/{item_id}", api_board_item)
     app.router.add_get(CHATS_PATH, api_chats)
     app.router.add_get(CHAT_ITEMS_PATH, api_chat_items)
     app.router.add_get("/v1/crew/artifacts", api_artifact_list)

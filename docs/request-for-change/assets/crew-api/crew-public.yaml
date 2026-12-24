@@ -74,6 +74,8 @@ tags:
   description: Bot
 - name: chats
   description: The user's chats
+- name: work
+  description: Work-ledger boards (planned)
 - name: memory
   description: Memory
 - name: models
@@ -4567,6 +4569,292 @@ paths:
         100 from the connection that delivers the request, a failure is answered 429 `rate_limited` with
         `Retry-After` (the numbers are proposals); a correct secret is still served. The answer has no
         `crew_endpoint`. The token is honoured on the entry port only.'
+  /v1/crew/boards:
+    get:
+      operationId: get_v1_crew_boards
+      summary: List boards
+      tags:
+      - work
+      security:
+      - delegatedCredential:
+        - work:read
+      - firstPartySession: []
+      parameters:
+      - $ref: ./components.yaml#/components/parameters/CrewApiVersion
+      - $ref: ./components.yaml#/components/parameters/RequestId
+      - $ref: ./components.yaml#/components/parameters/After
+      - $ref: ./components.yaml#/components/parameters/Limit
+      responses:
+        '200':
+          description: Success
+          headers:
+            X-Request-Id:
+              $ref: ./components.yaml#/components/headers/X-Request-Id
+            Crew-API-Version:
+              $ref: ./components.yaml#/components/headers/Crew-API-Version
+            X-Crew-Quota-Limit:
+              $ref: ./components.yaml#/components/headers/X-Crew-Quota-Limit
+            X-Crew-Quota-Remaining:
+              $ref: ./components.yaml#/components/headers/X-Crew-Quota-Remaining
+            X-Crew-Quota-Reset:
+              $ref: ./components.yaml#/components/headers/X-Crew-Quota-Reset
+          content:
+            application/json:
+              schema:
+                $ref: ./components.yaml#/components/schemas/BoardList
+        '400':
+          $ref: ./components.yaml#/components/responses/BadRequest
+        '401':
+          $ref: ./components.yaml#/components/responses/Unauthorized
+        '403':
+          $ref: ./components.yaml#/components/responses/Forbidden
+        '404':
+          $ref: ./components.yaml#/components/responses/NotFound
+        '429':
+          $ref: ./components.yaml#/components/responses/TooManyRequests
+        '500':
+          $ref: ./components.yaml#/components/responses/InternalError
+        '503':
+          $ref: ./components.yaml#/components/responses/InstanceUnavailable
+      x-crew-tier: public
+      x-crew-scope: work:read
+      x-crew-phase: '2'
+      x-crew-status: available
+      x-crew-available-to:
+      - owner
+      - app
+      x-crew-not-served-yet:
+        response-headers:
+        - X-Crew-Quota-Limit
+        - X-Crew-Quota-Remaining
+        - X-Crew-Quota-Reset
+      x-crew-reuses:
+      - None; new work.
+      description: 'The boards the caller may read: the owner''s every board, a lead Bot''s own, and for an app the
+        boards linked to channels it is a member of. Planned: the gateway does not serve it yet. It opens the work
+        ledger that /api/work-ledger/* serves to MCP tools today; the record stays the work/recorded rows of the crew
+        log. A Bot calls the MCP tool work_ledger_read, which runs the same handler and the same check.'
+  /v1/crew/boards/{board_id}:
+    get:
+      operationId: get_v1_crew_boards_board_id
+      summary: Read a board
+      tags:
+      - work
+      security:
+      - delegatedCredential:
+        - work:read
+      - firstPartySession: []
+      parameters:
+      - $ref: ./components.yaml#/components/parameters/CrewApiVersion
+      - $ref: ./components.yaml#/components/parameters/RequestId
+      - name: board_id
+        in: path
+        required: true
+        description: board_ id; a board the caller may not read is 404.
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Success
+          headers:
+            X-Request-Id:
+              $ref: ./components.yaml#/components/headers/X-Request-Id
+            Crew-API-Version:
+              $ref: ./components.yaml#/components/headers/Crew-API-Version
+            X-Crew-Quota-Limit:
+              $ref: ./components.yaml#/components/headers/X-Crew-Quota-Limit
+            X-Crew-Quota-Remaining:
+              $ref: ./components.yaml#/components/headers/X-Crew-Quota-Remaining
+            X-Crew-Quota-Reset:
+              $ref: ./components.yaml#/components/headers/X-Crew-Quota-Reset
+          content:
+            application/json:
+              schema:
+                $ref: ./components.yaml#/components/schemas/Board
+        '400':
+          $ref: ./components.yaml#/components/responses/BadRequest
+        '401':
+          $ref: ./components.yaml#/components/responses/Unauthorized
+        '403':
+          $ref: ./components.yaml#/components/responses/Forbidden
+        '404':
+          $ref: ./components.yaml#/components/responses/NotFound
+        '429':
+          $ref: ./components.yaml#/components/responses/TooManyRequests
+        '500':
+          $ref: ./components.yaml#/components/responses/InternalError
+        '503':
+          $ref: ./components.yaml#/components/responses/InstanceUnavailable
+      x-crew-tier: public
+      x-crew-scope: work:read
+      x-crew-phase: '2'
+      x-crew-status: available
+      x-crew-available-to:
+      - owner
+      - app
+      x-crew-not-served-yet:
+        response-headers:
+        - X-Crew-Quota-Limit
+        - X-Crew-Quota-Remaining
+        - X-Crew-Quota-Reset
+      x-crew-reuses:
+      - None; new work.
+      description: 'Its goal, lead, linked channel and the count of items in each state. No session key is answered.
+        Planned: the gateway does not serve it yet. It opens the work ledger that /api/work-ledger/* serves to MCP
+        tools today; the record stays the work/recorded rows of the crew log. A Bot calls the MCP tool work_ledger_read,
+        which runs the same handler and the same check.'
+  /v1/crew/boards/{board_id}/items:
+    get:
+      operationId: get_v1_crew_boards_board_id_items
+      summary: List a board's items
+      tags:
+      - work
+      security:
+      - delegatedCredential:
+        - work:read
+      - firstPartySession: []
+      parameters:
+      - $ref: ./components.yaml#/components/parameters/CrewApiVersion
+      - $ref: ./components.yaml#/components/parameters/RequestId
+      - name: board_id
+        in: path
+        required: true
+        description: board_ id; a board the caller may not read is 404.
+        schema:
+          type: string
+      - name: state
+        in: query
+        required: false
+        description: Only items in this state.
+        schema:
+          $ref: ./components.yaml#/components/schemas/WorkItemState
+      - $ref: ./components.yaml#/components/parameters/After
+      - $ref: ./components.yaml#/components/parameters/Limit
+      responses:
+        '200':
+          description: Success
+          headers:
+            X-Request-Id:
+              $ref: ./components.yaml#/components/headers/X-Request-Id
+            Crew-API-Version:
+              $ref: ./components.yaml#/components/headers/Crew-API-Version
+            X-Crew-Quota-Limit:
+              $ref: ./components.yaml#/components/headers/X-Crew-Quota-Limit
+            X-Crew-Quota-Remaining:
+              $ref: ./components.yaml#/components/headers/X-Crew-Quota-Remaining
+            X-Crew-Quota-Reset:
+              $ref: ./components.yaml#/components/headers/X-Crew-Quota-Reset
+          content:
+            application/json:
+              schema:
+                $ref: ./components.yaml#/components/schemas/WorkItemList
+        '400':
+          $ref: ./components.yaml#/components/responses/BadRequest
+        '401':
+          $ref: ./components.yaml#/components/responses/Unauthorized
+        '403':
+          $ref: ./components.yaml#/components/responses/Forbidden
+        '404':
+          $ref: ./components.yaml#/components/responses/NotFound
+        '429':
+          $ref: ./components.yaml#/components/responses/TooManyRequests
+        '500':
+          $ref: ./components.yaml#/components/responses/InternalError
+        '503':
+          $ref: ./components.yaml#/components/responses/InstanceUnavailable
+      x-crew-tier: public
+      x-crew-scope: work:read
+      x-crew-phase: '2'
+      x-crew-status: available
+      x-crew-available-to:
+      - owner
+      - app
+      x-crew-not-served-yet:
+        response-headers:
+        - X-Crew-Quota-Limit
+        - X-Crew-Quota-Remaining
+        - X-Crew-Quota-Reset
+      x-crew-reuses:
+      - None; new work.
+      description: 'A worker Bot lists only the item it is bound to. The worker is named by member id or Bot, never
+        by session key. Planned: the gateway does not serve it yet. It opens the work ledger that /api/work-ledger/*
+        serves to MCP tools today; the record stays the work/recorded rows of the crew log. A Bot calls the MCP tool
+        work_ledger_read, which runs the same handler and the same check.'
+  /v1/crew/boards/{board_id}/items/{item_id}:
+    get:
+      operationId: get_v1_crew_boards_board_id_items_item_id
+      summary: Read an item and its history
+      tags:
+      - work
+      security:
+      - delegatedCredential:
+        - work:read
+      - firstPartySession: []
+      parameters:
+      - $ref: ./components.yaml#/components/parameters/CrewApiVersion
+      - $ref: ./components.yaml#/components/parameters/RequestId
+      - name: board_id
+        in: path
+        required: true
+        description: board_ id; a board the caller may not read is 404.
+        schema:
+          type: string
+      - name: item_id
+        in: path
+        required: true
+        description: it_ id of an item on this board.
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Success
+          headers:
+            X-Request-Id:
+              $ref: ./components.yaml#/components/headers/X-Request-Id
+            Crew-API-Version:
+              $ref: ./components.yaml#/components/headers/Crew-API-Version
+            X-Crew-Quota-Limit:
+              $ref: ./components.yaml#/components/headers/X-Crew-Quota-Limit
+            X-Crew-Quota-Remaining:
+              $ref: ./components.yaml#/components/headers/X-Crew-Quota-Remaining
+            X-Crew-Quota-Reset:
+              $ref: ./components.yaml#/components/headers/X-Crew-Quota-Reset
+          content:
+            application/json:
+              schema:
+                $ref: ./components.yaml#/components/schemas/WorkItem
+        '400':
+          $ref: ./components.yaml#/components/responses/BadRequest
+        '401':
+          $ref: ./components.yaml#/components/responses/Unauthorized
+        '403':
+          $ref: ./components.yaml#/components/responses/Forbidden
+        '404':
+          $ref: ./components.yaml#/components/responses/NotFound
+        '429':
+          $ref: ./components.yaml#/components/responses/TooManyRequests
+        '500':
+          $ref: ./components.yaml#/components/responses/InternalError
+        '503':
+          $ref: ./components.yaml#/components/responses/InstanceUnavailable
+      x-crew-tier: public
+      x-crew-scope: work:read
+      x-crew-phase: '2'
+      x-crew-status: available
+      x-crew-available-to:
+      - owner
+      - app
+      x-crew-not-served-yet:
+        response-headers:
+        - X-Crew-Quota-Limit
+        - X-Crew-Quota-Remaining
+        - X-Crew-Quota-Reset
+      x-crew-reuses:
+      - None; new work.
+      description: 'A worker Bot reads only the item it is bound to. Planned: the gateway does not serve it yet. It
+        opens the work ledger that /api/work-ledger/* serves to MCP tools today; the record stays the work/recorded
+        rows of the crew log. A Bot calls the MCP tool work_ledger_read / work_brief, which runs the same handler
+        and the same check.'
 components:
   securitySchemes:
     delegatedCredential:
@@ -4631,6 +4919,7 @@ x-crew-scopes:
     App, with the person''s gh login; the App gets the exit code and the redacted output, never the token. Only
     a grant of kind installed holds it, with the entitlement github.run (proposed amendment, 2026-12-12; it rests
     on the sentence a maintainer accepted on 2026-12-10, as recorded in #50485)'
+  work:read: Read the work-ledger boards linked to channels this grant is a member of, their items and events (planned)
 x-crew-owner-only-scopes:
 - approvals:answer
 - grants:manage

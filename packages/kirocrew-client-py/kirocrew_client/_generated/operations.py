@@ -190,6 +190,46 @@ OPERATIONS: dict[str, Operation] = {
         "available",
         None,
     ),
+    "list_boards": Operation(
+        "listBoards",
+        "get_v1_crew_boards",
+        "GET",
+        "/v1/crew/boards",
+        "public",
+        "2",
+        "available",
+        None,
+    ),
+    "get_board": Operation(
+        "getBoard",
+        "get_v1_crew_boards_board_id",
+        "GET",
+        "/v1/crew/boards/{board_id}",
+        "public",
+        "2",
+        "available",
+        None,
+    ),
+    "list_board_items": Operation(
+        "listBoardItems",
+        "get_v1_crew_boards_board_id_items",
+        "GET",
+        "/v1/crew/boards/{board_id}/items",
+        "public",
+        "2",
+        "available",
+        None,
+    ),
+    "get_board_item": Operation(
+        "getBoardItem",
+        "get_v1_crew_boards_board_id_items_item_id",
+        "GET",
+        "/v1/crew/boards/{board_id}/items/{item_id}",
+        "public",
+        "2",
+        "available",
+        None,
+    ),
     "list_bots": Operation(
         "listBots", "get_v1_crew_bots", "GET", "/v1/crew/bots", "public", "1b", "available", None
     ),
@@ -1007,6 +1047,147 @@ def list_artifact_versions(
         body_kind=None,
         auth=["bearer"],
         ok={200: m.ArtifactVersionList},
+        errors={
+            400: m.Error,
+            401: m.Error,
+            403: m.Error,
+            404: m.Error,
+            429: m.Error,
+            500: m.Error,
+            503: m.Error,
+        },
+    )
+    return result
+
+
+def list_boards(
+    t: Transport,
+    *,
+    crew_api_version: str | None = None,
+    x_request_id: str | None = None,
+    after: str | None = None,
+    limit: int | None = None,
+) -> m.BoardList:
+    """List boards
+
+    The boards the caller may read: the owner's every board, a lead Bot's own, and for an app the boards linked to channels it is a member of. Planned: the gateway does not serve it yet. It opens the work ledger that /api/work-ledger/* serves to MCP tools today; the record stays the work/recorded rows of the crew log. A Bot calls the MCP tool work_ledger_read, which runs the same handler and the same check.
+    """
+    result: m.BoardList = t.call(
+        "GET",
+        "/v1/crew/boards",
+        path_params={},
+        query={"after": after, "limit": limit},
+        headers={"Crew-API-Version": crew_api_version, "X-Request-Id": x_request_id},
+        body=None,
+        body_kind=None,
+        auth=["bearer"],
+        ok={200: m.BoardList},
+        errors={
+            400: m.Error,
+            401: m.Error,
+            403: m.Error,
+            404: m.Error,
+            429: m.Error,
+            500: m.Error,
+            503: m.Error,
+        },
+    )
+    return result
+
+
+def get_board(
+    t: Transport,
+    board_id: str,
+    *,
+    crew_api_version: str | None = None,
+    x_request_id: str | None = None,
+) -> m.Board:
+    """Read a board
+
+    Its goal, lead, linked channel and the count of items in each state. No session key is answered. Planned: the gateway does not serve it yet. It opens the work ledger that /api/work-ledger/* serves to MCP tools today; the record stays the work/recorded rows of the crew log. A Bot calls the MCP tool work_ledger_read, which runs the same handler and the same check.
+    """
+    result: m.Board = t.call(
+        "GET",
+        "/v1/crew/boards/{board_id}",
+        path_params={"board_id": board_id},
+        query={},
+        headers={"Crew-API-Version": crew_api_version, "X-Request-Id": x_request_id},
+        body=None,
+        body_kind=None,
+        auth=["bearer"],
+        ok={200: m.Board},
+        errors={
+            400: m.Error,
+            401: m.Error,
+            403: m.Error,
+            404: m.Error,
+            429: m.Error,
+            500: m.Error,
+            503: m.Error,
+        },
+    )
+    return result
+
+
+def list_board_items(
+    t: Transport,
+    board_id: str,
+    *,
+    crew_api_version: str | None = None,
+    x_request_id: str | None = None,
+    state: Literal["open", "accepted", "rejected", "abandoned"] | None = None,
+    after: str | None = None,
+    limit: int | None = None,
+) -> m.WorkItemList:
+    """List a board's items
+
+    A worker Bot lists only the item it is bound to. The worker is named by member id or Bot, never by session key. Planned: the gateway does not serve it yet. It opens the work ledger that /api/work-ledger/* serves to MCP tools today; the record stays the work/recorded rows of the crew log. A Bot calls the MCP tool work_ledger_read, which runs the same handler and the same check.
+    """
+    result: m.WorkItemList = t.call(
+        "GET",
+        "/v1/crew/boards/{board_id}/items",
+        path_params={"board_id": board_id},
+        query={"state": state, "after": after, "limit": limit},
+        headers={"Crew-API-Version": crew_api_version, "X-Request-Id": x_request_id},
+        body=None,
+        body_kind=None,
+        auth=["bearer"],
+        ok={200: m.WorkItemList},
+        errors={
+            400: m.Error,
+            401: m.Error,
+            403: m.Error,
+            404: m.Error,
+            429: m.Error,
+            500: m.Error,
+            503: m.Error,
+        },
+    )
+    return result
+
+
+def get_board_item(
+    t: Transport,
+    board_id: str,
+    item_id: str,
+    *,
+    crew_api_version: str | None = None,
+    x_request_id: str | None = None,
+) -> m.WorkItem:
+    """Read an item and its history
+
+    A worker Bot reads only the item it is bound to. Planned: the gateway does not serve it yet. It opens the work ledger that /api/work-ledger/* serves to MCP tools today; the record stays the work/recorded rows of the crew log. A Bot calls the MCP tool work_ledger_read / work_brief, which runs the same handler and the same check.
+    """
+    result: m.WorkItem = t.call(
+        "GET",
+        "/v1/crew/boards/{board_id}/items/{item_id}",
+        path_params={"board_id": board_id, "item_id": item_id},
+        query={},
+        headers={"Crew-API-Version": crew_api_version, "X-Request-Id": x_request_id},
+        body=None,
+        body_kind=None,
+        auth=["bearer"],
+        ok={200: m.WorkItem},
         errors={
             400: m.Error,
             401: m.Error,
