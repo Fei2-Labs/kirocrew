@@ -1619,6 +1619,13 @@ _PERMITTED_STORE_IMPORTERS = frozenset(
         # request. It enumerates the store's directories, writes nothing, and answers
         # no session key (a keyed-hash board id, workers named by their Bot).
         "dashboard/crew_api_boards.py",
+        # Webhook intake (``webhook_crew_intake``). The caller is an authenticated
+        # webhook source, and the board is the one its STORED row names: the pinned
+        # Bot's own thread, resolved by the gateway from that Bot's DM binding, never
+        # from the body. Its one write goes through the conductor commit-and-record
+        # route path; it reads the store only to find the item a reserved intake row
+        # already filed (by the intake id the gateway minted) and the title cap.
+        "dashboard/handlers/webhook_crew_intake.py",
         # ``resource_status``'s per-worker rows (rfc-host-memory-guard.md §5.3). The
         # caller is the session ``member_request_scope`` ATTESTED on the agent route,
         # the board read is that session's own (``ledger_key`` of the attested key,
