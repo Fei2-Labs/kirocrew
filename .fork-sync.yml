@@ -475,6 +475,45 @@ divergences:
       `DECISION_POINT_NAMES` and that `ACP_BACKENDS_BOT_DESK_TOOL_LIMITS` is still
       classified in `check_harness_parity.py` and `backend_cards.py`.
 
+  - id: crew-api-work-boards
+    what: |
+      The four read operations of the Crew API's work tag, served on upstream's
+      planned contract: `GET /v1/crew/boards`, `/boards/{board_id}`,
+      `/boards/{board_id}/items` and `/boards/{board_id}/items/{item_id}`, scope
+      `work:read`. Files: `src/kiro_crew/dashboard/crew_api_boards.py` and
+      `test/test_crew_api_boards.py` (fork-only); one row each in
+      `crew_api_auth.py` (`OWNER_ONLY_PUBLIC_ROUTES`, `APP_SERVED_ROUTES`),
+      `crew_api_scopes.py` (`ROUTES`), `route_access.py`, `routes/crew_api.py`,
+      `local_authorization.py` (`SCOPES` gains `work:read`), the store-importer
+      seam in `test/test_work_ledger.py`, the pane relay baseline, the Crew API
+      contract cases and the regenerated SDK clients; the four `get`
+      operations, the `work` tag, the `work:read` scope line and the schemas
+      `WorkItemState`, `WorkReportStatus`, `Board`, `BoardList`, `WorkItem`,
+      `WorkItemList`, `WorkEvent`, `ChannelCursor`, copied verbatim from
+      upstream into `docs/request-for-change/assets/crew-api/crew-public.yaml`
+      and `components.yaml`, with the fork's `x-crew-status`,
+      `x-crew-available-to` and `x-crew-not-served-yet` marks added; the
+      generated `docs/reference/crew-api/` pages.
+    why: |
+      Upstream specified these operations (kirodotdev/KiroCrew issue 54417,
+      PR 54422, merged 2026-12-17) and serves none of them yet; the fork needs
+      the reads now (#208). The one known difference is visibility: upstream
+      shows an app the boards of channels it is a member of; the fork has no
+      channels, so an app sees the boards whose lead is a Bot in its grant's
+      range (`crew_api_boards._lead`). `WorkItem.history` is not answered.
+    pinned_by: "test/test_crew_api_boards.py, test/test_crew_api_scopes.py, test/test_crew_api_status_marks.py, test/test_crew_api_reference.py"
+    decided: 2026-12-24
+    note: |
+      Policy: upstream_wins once upstream serves these routes. Until then keep
+      the fork's files and take upstream's spec text for these operations as
+      is, so both sides keep the same lines. To switch:
+      1. Take upstream's handlers, scope rows and spec; delete
+         `crew_api_boards.py`, its test, its route registration, its rows and
+         this entry.
+      2. Run the Crew API contract tests against upstream's routes.
+      3. Check visibility: under upstream's channel rule an existing grant may
+         see an empty list until it joins the right channels.
+
   - id: real-adapter-session-handoff-byte-ceilings
     what: |
       `test/real_adapters/harness_probe/expectations.json` carries exact

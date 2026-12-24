@@ -107,6 +107,10 @@ OWNER_ONLY_PUBLIC_ROUTES = {
     # which can write to the artifact's record.
     "/v1/crew/bots/{bot_id}/reports": "crew_api.bots.reports.resolve",
     "/v1/crew/bots/{bot_id}/wake": "crew_api.bots.wake",
+    "/v1/crew/boards": "crew_api.boards.list",
+    "/v1/crew/boards/{board_id}": "crew_api.boards.read",
+    "/v1/crew/boards/{board_id}/items": "crew_api.boards.items.list",
+    "/v1/crew/boards/{board_id}/items/{item_id}": "crew_api.boards.items.read",
     crew_api_chat_names.PATH: "crew_api.chats.list",
     # The machine owner alone: no app is served it (not in APP_SERVED_ROUTES).
     crew_api_chat_names.ITEMS_PATH: "crew_api.chats.items.list",
@@ -146,6 +150,10 @@ APP_SERVED_ROUTES: Final = frozenset(
         ("GET", "/v1/crew/bots/{bot_id}/goals"),
         ("GET", "/v1/crew/bots/{bot_id}/reports"),
         ("POST", "/v1/crew/bots/{bot_id}/wake"),
+        ("GET", "/v1/crew/boards"),
+        ("GET", "/v1/crew/boards/{board_id}"),
+        ("GET", "/v1/crew/boards/{board_id}/items"),
+        ("GET", "/v1/crew/boards/{board_id}/items/{item_id}"),
         ("GET", crew_api_chat_names.PATH),
         ("GET", "/v1/crew/capabilities"),
         ("GET", "/v1/crew/info"),

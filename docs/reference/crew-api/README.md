@@ -68,6 +68,10 @@ Endpoints an app calls with a credential the user granted it.
 | [`DELETE /v1/files/{file_id}`](public-files.md#delete-v1filesfile_id) | Delete a file this grant uploaded | Planned | stable |
 | [`GET /v1/crew/grant`](public-crew.md#get-v1crewgrant) | Read the app's own grant | Available now: owner and apps | preview |
 | [`POST /v1/crew/token`](public-crew.md#post-v1crewtoken) | Trade an entry grant's client id and secret for an access token | Available now: apps only | preview |
+| [`GET /v1/crew/boards`](public-work.md#get-v1crewboards) | List boards | Available now: owner and apps | stable |
+| [`GET /v1/crew/boards/{board_id}`](public-work.md#get-v1crewboardsboard_id) | Read a board | Available now: owner and apps | stable |
+| [`GET /v1/crew/boards/{board_id}/items`](public-work.md#get-v1crewboardsboard_iditems) | List a board's items | Available now: owner and apps | stable |
+| [`GET /v1/crew/boards/{board_id}/items/{item_id}`](public-work.md#get-v1crewboardsboard_iditemsitem_id) | Read an item and its history | Available now: owner and apps | stable |
 
 ## Owner endpoints
 

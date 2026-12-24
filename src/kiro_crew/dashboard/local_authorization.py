@@ -104,6 +104,7 @@ SCOPES: tuple[str, ...] = (
     "bots:chat",
     "bots:read",
     "bots:wake",
+    "work:read",
     "artifacts:read",
     "artifacts:write",
     crew_api_chat_names.SCOPE,
