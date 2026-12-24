@@ -31,6 +31,7 @@ from kiro_crew.dashboard.handlers.hooks_webhook_intake import (
     _HOOK_SESSION_PREFIX,
     _HOOK_TIMEOUT_DEFAULT,
     _HOOK_TIMEOUT_MAX,
+    _bot_destination,
     _hook_semaphore,
     _hook_store_path,
     _installed_agent_names,
@@ -38,6 +39,7 @@ from kiro_crew.dashboard.handlers.hooks_webhook_intake import (
     _legacy_hook_token,
     _read_hook_registrations,
     _read_json_file,
+    _webhook_bots,
 )
 from kiro_crew.security import redact_credentials, redact_exfiltration_urls
 from kiro_crew.validation import sanitize_string
@@ -73,7 +75,7 @@ def _commit_pinned_token(agent: str, commit: Callable[[], _T]) -> _T:
     # this directory, so creating it is never a surprise.
     agents_dir.mkdir(parents=True, exist_ok=True)
     with agents_spec_lock(agents_dir):
-        if agent not in _installed_agent_names():
+        if agent not in _installed_agent_names() and _bot_destination(agent) is None:
             raise _DestinationAgentGone(agent)
         return commit()
 
@@ -292,7 +294,7 @@ async def api_webhooks_switch(request: web.Request) -> web.Response:
     return web.json_response({"ok": True, "switch_on": stored})
 
 
-def _webhooks_snapshot() -> tuple[list[dict], bool, list[dict], list[dict]]:
+def _webhooks_snapshot() -> tuple[list[dict], bool, list[dict], list[dict], list[dict[str, str]]]:
     """Read every webhook store the dashboard view needs, in one call.
 
     Sync on purpose: the caller runs it via ``asyncio.to_thread`` so the file
@@ -305,6 +307,7 @@ def _webhooks_snapshot() -> tuple[list[dict], bool, list[dict], list[dict]]:
         store.is_switch_on(),
         _list_hook_contexts(),
         _public_runs(webhooks.run_store().list_runs()),
+        _webhook_bots(),
     )
 
 
@@ -320,7 +323,7 @@ async def api_webhooks(request: web.Request) -> web.Response:
     # would each be a context switch, and a snapshot taken under one call is also
     # internally consistent rather than interleaved with a concurrent token edit.
     try:
-        tokens, switch_on, contexts, runs = await asyncio.to_thread(_webhooks_snapshot)
+        tokens, switch_on, contexts, runs, bots = await asyncio.to_thread(_webhooks_snapshot)
     except webhooks.WebhookStoreUnreadable as exc:
         # Reads refuse rather than reporting an empty store, so the page gets a
         # named error it can show instead of an unhandled 500 that looks like a
@@ -347,6 +350,9 @@ async def api_webhooks(request: web.Request) -> web.Response:
             "signature_window_seconds": webhooks.SIGNATURE_WINDOW_SECONDS,
         },
         "tokens": tokens,
+        # Bots a source may be pinned to besides the installed agents; an
+        # installed agent of the same name wins (`_bot_destination`).
+        "bots": bots,
         "contexts": contexts,
         "runs": runs,
     }
@@ -416,7 +422,7 @@ async def api_webhook_token_create(request: web.Request) -> web.Response:
             },
             status=503,
         )
-    if agent not in installed_agents:
+    if agent not in installed_agents and (await asyncio.to_thread(_bot_destination, agent)) is None:
         return web.json_response(
             {
                 "error": "destination agent is not installed",
@@ -527,7 +533,10 @@ async def api_webhook_token_update(request: web.Request) -> web.Response:
                 },
                 status=503,
             )
-        if agent not in installed_agents:
+        if (
+            agent not in installed_agents
+            and (await asyncio.to_thread(_bot_destination, agent)) is None
+        ):
             return web.json_response(
                 {
                     "error": "destination agent is not installed",
@@ -698,7 +707,7 @@ async def api_webhook_test(request: web.Request) -> web.Response:
             },
             status=503,
         )
-    if agent not in installed_agents:
+    if agent not in installed_agents and (await asyncio.to_thread(_bot_destination, agent)) is None:
         return web.json_response(
             {
                 "error": "the webhook source destination agent is not installed",

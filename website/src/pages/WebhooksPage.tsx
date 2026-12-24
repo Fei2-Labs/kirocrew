@@ -473,7 +473,25 @@ export default function WebhooksPage() {
     },
     retry: false,
   })
-  const agents = agentsQuery.data ?? []
+  // Installed agents, then the Bots a source may also be pinned to. An agent
+  // and a Bot can share a name; the server runs the agent, so the Bot is left out.
+  const agents = useMemo(() => {
+    const installed = agentsQuery.data ?? []
+    const taken = new Set(installed.map(agent => agent.name))
+    const bots: KiroCrewAgent[] = (view.bots ?? [])
+      .filter(bot => !taken.has(bot.name))
+      .map(bot => ({
+        name: bot.name,
+        display_name: bot.display_name,
+        kiro_agent: '',
+        workspace: '',
+        memory_store: '',
+        description: '',
+        source: 'kirocrew',
+        selection_kind: 'member',
+      }))
+    return [...installed, ...bots]
+  }, [agentsQuery.data, view.bots])
   // A roster that failed to LOAD must not look like an install with no agents,
   // so the failure is rendered at page level (below), with its own Retry.
   // queryReadFailed, not `isError`: with no roster cached a Retry clears `error`

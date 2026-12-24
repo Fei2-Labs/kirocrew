@@ -89,6 +89,9 @@ export interface WebhooksView {
     signature_window_seconds: number
   }
   tokens: WebhookTokenEntry[]
+  /** Bots a source may be pinned to besides the installed agents; a turn for
+   *  such a source runs as that Bot. Optional: older servers omit it. */
+  bots?: { name: string; display_name: string }[]
   contexts: WebhookContextEntry[]
   runs: WebhookRunRecord[]
 }

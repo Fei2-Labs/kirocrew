@@ -29,13 +29,20 @@ left rail lists sources only; selecting one shows its routing, shared connection
 request example, signing policy, enabled/paused state, and activity. The separate
 **Activity** tab holds registered contexts and recent runs.
 
-Every newly created source must select an installed destination agent. That
-mapping is operator-owned:
+Every newly created source must select a destination: an installed agent, or a
+Bot (a crew member with its own memory or chat, such as `ceo`). The Webhooks page
+lists both; the management API takes either name as `agent`, and the listing
+answers the Bots under `bots`. When an installed agent and a Bot share a name,
+the agent wins. A source pinned to a Bot runs each turn as that Bot: its memory,
+template and approval posture. The turn is ephemeral like any webhook turn: it
+does not join the Bot's chat thread or work ledger. A `sessionKey` that
+`register_hook` recorded for another identity is refused with `409` and
+`code: "session_identity_conflict"`. That mapping is operator-owned:
 
 - the mapped agent is used when the request omits `agent`;
 - a matching body `agent` is accepted, but a different one is rejected with
   `409` and `code: "agent_conflict"`;
-- if the mapped agent is later deleted, calls fail closed with `409` and
+- if the mapped agent or Bot is later deleted, calls fail closed with `409` and
   `code: "destination_agent_unavailable"` rather than falling back;
 - pausing one source returns `503` with `code: "source_disabled"` after bearer
   authentication but before the request body is read. Other sources and the
@@ -149,7 +156,8 @@ as the rest of the gateway reads a bearer; the token itself must match exactly.
 | `401` | `{"error": "…"}` | Signing failure on a token that requires signatures: `X-KiroCrew-Timestamp` or `X-KiroCrew-Signature` missing, timestamp unparseable or more than 300 seconds from now, digest mismatch, or a signature already seen inside the window (replay). Each cause has its own `error` string. |
 | `403` | plain-text forbidden response | The host or CSRF Origin middleware rejected the request before the handler. A non-loopback request without an allowed `Origin` is one cause. |
 | `409` | `{"code": "agent_conflict", …}` | The request body names an agent different from the source's operator-owned destination. |
-| `409` | `{"code": "destination_agent_unavailable", …}` | The mapped destination agent is no longer installed. |
+| `409` | `{"code": "destination_agent_unavailable", …}` | The mapped destination agent is no longer installed, or its Bot no longer exists. |
+| `409` | `{"code": "session_identity_conflict", …}` | The source is pinned to a Bot and `register_hook` recorded this `sessionKey` for another identity. |
 | `409` | `{"code": "session_busy", …}` | A turn with the same `sessionKey` is still running. |
 | `413` | `{"error": "request body exceeds 262144 bytes"}` | The raw request body is larger than the endpoint-local 256 KiB limit. Fixed-length and chunked bodies are both bounded before JSON parsing. |
 | `429` | `{"error": "hook capacity reached (6)"}` | All six concurrent slots are in use. Retry with backoff. |
