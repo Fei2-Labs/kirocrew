@@ -131,14 +131,19 @@ if TYPE_CHECKING:  # every owner-defined name in _EXPORTS, for type checkers and
         release_on_handoff,
     )
     from kiro_crew.dashboard.handlers.work_ledger_handback import (  # noqa: F401
+        _DESK_HANDOFF_ACCEPTANCE,
+        _DESK_HANDOFF_OPERATION,
         _HANDBACK_OPERATION,
         SendHandback,
         _awaits_answer,
         _handback_decision,
         _read_waiting_item,
+        _refusal_fields,
         _report_identity,
+        _track_handoff,
         logger,
         read_send_handback,
+        record_desk_handoff,
         stamp_send_handback,
     )
     from kiro_crew.dashboard.handlers.work_ledger_read import (  # noqa: F401

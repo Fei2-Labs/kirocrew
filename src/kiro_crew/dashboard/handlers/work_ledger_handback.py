@@ -1,8 +1,9 @@
-"""Stamping the hand-back a conductor's ``session_send`` makes to a waiting worker.
+"""The ledger writes the gateway makes itself beside a conductor's session call.
 
-The waiting item a send would answer, read before delivery and identified by the
-report it answers, and the ``decide`` stamp written through the conductor's
-commit-and-record path once the message is delivered.
+The hand-back a ``session_send`` makes to a waiting worker: the item it would answer,
+read before delivery and identified by the report it answers, and the ``decide`` stamp
+written once the message is delivered. And the item a front desk's hand-off is tracked
+as (:func:`record_desk_handoff`). Both go through the conductor's commit-and-record path.
 
 Served through :mod:`kiro_crew.dashboard.handlers.work_ledger`, which callers and tests
 import and patch; this module never imports it.
@@ -18,13 +19,17 @@ from typing import Any
 
 from aiohttp import web
 
-from kiro_crew import session_ledger, work_ledger
+from kiro_crew import conductor_patrol, session_ledger, work_ledger
 from kiro_crew.crew_log import emit as crew_log_emit
-from kiro_crew.dashboard.handlers.work_ledger_conductor import _record_conductor_write
+from kiro_crew.dashboard import session_managers
+from kiro_crew.dashboard.handlers.work_ledger_conductor import (
+    _record_conductor_write,
+    _refuse_unowned_worker,
+)
 from kiro_crew.dashboard.handlers.work_ledger_recording import _acting_unit
 from kiro_crew.dashboard.handlers.work_ledger_refusals import _refuse_400
 from kiro_crew.dashboard.state import DashboardState
-from kiro_crew.validation import sanitize_string
+from kiro_crew.validation import WORK_LEDGER_RECORD_SCHEMA, sanitize_string, validate_tool_args
 
 logger = logging.getLogger("kiro_crew.dashboard.handlers.work_ledger")
 
@@ -238,3 +243,106 @@ async def stamp_send_handback(
         logger.warning("session_send hand-back stamp failed for %s", item_id, exc_info=True)
         return False
     return response.status == 200
+
+
+#: The audit name of the writes :func:`record_desk_handoff` makes.
+_DESK_HANDOFF_OPERATION = "session_delegate_track"
+
+#: The bar of an item the gateway opened for a hand-off. Its ``kind`` is a placeholder,
+#: so ``accept_eval`` never judges it until the desk writes a real one
+#: (``action=accept``); ``note`` is what the worker reads in ``work_brief``.
+_DESK_HANDOFF_ACCEPTANCE: dict[str, str] = {
+    "kind": "TBD",
+    "note": "Your first message is the whole task: meet the done conditions it states.",
+}
+
+
+def _refusal_fields(response: web.Response) -> dict[str, Any]:
+    body = json.loads(response.text or "{}")
+    return {
+        "work_item_error": {
+            "error": str(body.get("error") or "the ledger write was refused"),
+            "code": str(body.get("code") or "ledger_write_failed"),
+        }
+    }
+
+
+async def record_desk_handoff(
+    request: web.Request, state: DashboardState, *, desk: str, target: str, title: str, message: str
+) -> dict[str, Any]:
+    """Track the task a front desk hands on in its first message, bound to its worker.
+
+    Called by the create route between a hand-off (``dashboard.bot_delegation``) and
+    the delivery of its first message, so the worker is bound before its first turn
+    reads ``work_brief``. Only a hand-off that carries its message comes here: a desk
+    that opens the worker empty creates, binds and seeds the item itself. *desk* is
+    the front desk Bot's name; the caller is its thread, already resolved by the route.
+
+    Answers the fields the create's reply gains: ``work_item``, the item's id, or
+    ``work_item_error``, or nothing when the desk's chat holds no ledger tools and so
+    could never close an item. Never raises: the worker is open and handed over, so a
+    task that could not be tracked is reported, never undone.
+    """
+    from kiro_crew import member_mate_tools
+
+    try:
+        if not await asyncio.to_thread(member_mate_tools.member_has_ledger_tools, desk):
+            return {}
+        return await _track_handoff(request, state, target, " ".join((title or message).split()))
+    except Exception:  # noqa: BLE001 - bookkeeping never fails a hand-off
+        logger.warning("desk hand-off to %s could not be tracked", target, exc_info=True)
+        return {
+            "work_item_error": {
+                "error": "the ledger could not be written",
+                "code": "ledger_write_failed",
+            }
+        }
+
+
+async def _track_handoff(
+    request: web.Request, state: DashboardState, target: str, title: str
+) -> dict[str, Any]:
+    caller_sk = request.headers.get("X-Session-Key", "")
+    key = session_ledger.ledger_key(caller_sk)
+    unit, refusal = _acting_unit(state, key, _DESK_HANDOFF_OPERATION, target)
+    if refusal is not None:
+        return _refusal_fields(refusal)
+    assert unit is not None
+
+    async def _write(action: str, attested: str = "", **fields: Any) -> web.Response:
+        cleaned = validate_tool_args({"action": action, **fields}, WORK_LEDGER_RECORD_SCHEMA)
+        return await _record_conductor_write(
+            state,
+            key,
+            unit,
+            action,
+            crew_log_emit.safe_work_fields(cleaned),
+            operation=_DESK_HANDOFF_OPERATION,
+            attested_caller=attested,
+            caller_sk=caller_sk,
+        )
+
+    await asyncio.to_thread(session_managers.load)
+    attested = await conductor_patrol.attested_caller_slot(request, state)
+    # Held from the create, which may open the desk's ledger, through the bind, as the
+    # record route holds it for each.
+    async with session_managers.HANDOFF_LOCK:
+        refusal = _refuse_unowned_worker(request, key, target)
+        if refusal is not None:
+            return _refusal_fields(refusal)
+        created = await _write(
+            "create",
+            title=title[: work_ledger.MAX_TITLE_CHARS],
+            acceptance=dict(_DESK_HANDOFF_ACCEPTANCE),
+        )
+        if created.status != 200:
+            return _refusal_fields(created)
+        item_id = str(json.loads(created.text or "{}")["item"]["item_id"])
+        bound = await _write("bind", attested, item_id=item_id, worker_session_key=target)
+        if bound.status != 200:
+            # An open item no worker holds would read as work in flight.
+            await _write(
+                "close", item_id=item_id, state="abandoned", decision="its worker was not bound"
+            )
+            return _refusal_fields(bound)
+    return {"work_item": item_id}

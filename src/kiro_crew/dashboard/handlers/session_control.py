@@ -600,6 +600,26 @@ async def _create(request: web.Request) -> web.Response:
         # Moved by agent.acp_failover, as a spawn is: the caller asked for one
         # harness and the session runs on another vendor's, so the reply says so.
         result = {**result, "failover_from": failover_from}
+    if (
+        delegation is not None
+        and first_message is not None
+        and not dry_run
+        and isinstance(result, dict)
+    ):
+        # Before the first message, so the worker is bound when its first turn asks for
+        # its item. A task that could not be tracked is still handed on, and says so.
+        desk_slot = state.get_slot(delegation.front_key)
+        result = {
+            **result,
+            **await work_ledger_routes.record_desk_handoff(
+                request,
+                state,
+                desk=str(getattr(desk_slot, "agent", "") or ""),
+                target=str(result.get("target") or ""),
+                title=title,
+                message=first_message,
+            ),
+        }
     if first_message is not None and not dry_run and isinstance(result, dict):
         result = {
             **result,

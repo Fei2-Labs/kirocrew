@@ -6033,6 +6033,19 @@ creator, as before. The create's answer adds `delegated_to` and `manager`, the
 `session_create` and `work_dispatch` text replies print both
 (`mcp_dashboard_session_runs._delegated_line`), and the
 SEL records a `session_delegate` row for the desk naming the Bot and its thread.
+A hand-off that carries its first message is tracked by the gateway itself
+(`work_ledger_handback.record_desk_handoff`, called by the create route before the
+message is delivered): under `HANDOFF_LOCK` it creates an item in the desk's ledger,
+opening the ledger when there is none, and binds the worker, so the worker's first
+`work_brief` answers its item. The item's `title` is the create's title, else the
+message's first characters; its `acceptance` is a `TBD` placeholder that points at the
+first message and that `accept_eval` skips until the desk writes a real bar with
+`action=accept`. The answer adds `work_item`, or `work_item_error` when a write was
+refused: the task is handed on either way, and an item whose bind failed is closed
+`abandoned`. A create with no `message` makes no item (the desk creates, binds and
+seeds it, as for its own worker), and neither does a desk whose chat holds no ledger
+tools (`member_mate_tools.member_has_ledger_tools`), which could not close one.
+The desk is told so by `conductor.delegates_tracked`.
 The worker stays on the listed Bot's Sessions tab, and its live row in the
 crew-workers answer carries `handed_to`, the desk Bot's name while that desk's
 thread is open (`mate_thread_wakes.handing_desk`, read from memory), which the row

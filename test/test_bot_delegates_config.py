@@ -223,6 +223,14 @@ def test_the_desk_is_taught_the_list_only_where_it_can_hand_on(
     )
     assert ("[BOTS YOU HAND TASKS TO]" in text) is shown
     assert ("- design: Draws the UI." in text) is shown
+    # The hand-off's exception to the dispatch steps rides with the list, where the
+    # ledger tools are.
+    assert ("is recorded for you as an item in your work ledger" in text) is shown
+    monkeypatch.setattr(member_mate_tools, "binding_ledger_off_reason", lambda _b: "config")
+    text = member.build_member_section(
+        "Atlas", include_briefing=False, dispatch_mounted=mounted, desk_withheld=withheld
+    )
+    assert "is recorded for you as an item in your work ledger" not in text
 
 
 @pytest.mark.asyncio

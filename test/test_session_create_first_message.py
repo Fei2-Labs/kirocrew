@@ -267,6 +267,15 @@ def test_the_tool_names_the_bot_a_create_was_handed_to():
     out = mcp_dashboard_session_runs._run_session_create({"title": "w", "agent": "ada"}, ctx)
     assert "delegated_to=`ada` manager=`member-pixel`" in out
 
+    ctx.client = _Client({"target": "chat-7", "title": "w", **handed, "work_item": "it_0000abcd"})
+    out = mcp_dashboard_session_runs._run_session_create({"title": "w", "agent": "ada"}, ctx)
+    assert "Tracked as item `it_0000abcd`" in out
+
+    failed = {"error": "the board is full", "code": "item_cap_exceeded"}
+    ctx.client = _Client({"target": "chat-7", "title": "w", **handed, "work_item_error": failed})
+    out = mcp_dashboard_session_runs._run_session_create({"title": "w", "agent": "ada"}, ctx)
+    assert "NOT tracked on your work ledger: the board is full (item_cap_exceeded)" in out
+
     ctx.client = _Client({"target": "chat-7", "title": "w"})
     out = mcp_dashboard_session_runs._run_session_create({"title": "w"}, ctx)
     assert "delegated_to" not in out
