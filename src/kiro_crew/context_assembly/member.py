@@ -613,7 +613,10 @@ def build_member_section(
             from kiro_crew.bot_desk_tools import desk_harness_refusal
 
             if desk_harness_refusal(cfg, crew_key) is None:
-                identity.append(delegates)
+                tracked = tracking == "conductor.tracking_ledger"
+                identity.append(
+                    delegates + (_prompt("conductor.delegates_tracked") if tracked else "")
+                )
 
     parts = ["\n".join(identity)]
     if not desk_withheld:

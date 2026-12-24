@@ -142,7 +142,8 @@ cap:
   person can open and take it over, and the creator's verbs stay there.
 - The task is recorded in the front desk's work ledger like any dispatch
   (decision `2026-11-06-every-task-a-bot-dispatches-goes-into-its-work-ledger.md`);
-  the manager record carries the right to bind it.
+  the manager record carries the right to bind it. A hand-off that carries its first
+  message is recorded and bound by the gateway, before the message is delivered.
 - Reports go to the desk: `mate_thread_wakes.reporting_creator` names the
   managing thread when the record hands the worker to a Bot's thread other than
   its creator. A closed desk gets nothing, never the specialist, which did not

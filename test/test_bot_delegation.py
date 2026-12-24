@@ -20,6 +20,7 @@ from member_memory_helpers import forget_declared_stores, write_member_home
 from test_mate_worker_dispatch import _fresh_create_budget  # noqa: F401
 
 from kiro_crew.config import loader
+from kiro_crew.crew_log import emit as crew_log_emit
 from kiro_crew.dashboard import bot_delegation
 from kiro_crew.dashboard import session_control as sc
 from kiro_crew.dashboard import session_managers
@@ -32,6 +33,9 @@ from kiro_crew.dashboard.mate_thread_wakes import (
     reporting_creator,
 )
 from kiro_crew.mate_worker import MATE_CONDUCTOR_AGENT, MATE_WORKER_AGENT
+
+#: Bound before any fixture stubs it, so one test can append for real.
+_REAL_ON_WORK_RECORDED = crew_log_emit.on_work_recorded
 
 
 def _write_config(tmp_path, mutate=None):
@@ -558,3 +562,152 @@ def test_auto_asks_nothing_when_the_create_would_be_refused(desk, monkeypatch):
         _resolve(state, front, agent="auto")
     assert refused.value.code == "delegate_desk_harness"
     assert asked == []
+
+
+# ── the desk's work ledger ───────────────────────────────────────────────────
+
+
+@pytest.fixture
+def tracked(desk, monkeypatch):
+    """:func:`desk` with the ledger tools mounted, a crew-log unit and a stubbed
+    delivery that notes what the worker was bound to when its message arrived."""
+    from kiro_crew import member_mate_tools, session_ledger, work_ledger
+    from kiro_crew.dashboard.handlers import work_ledger as routes
+
+    state, front, _specialist = desk
+    seen = {"recorded": [], "bound_at_delivery": None}
+    monkeypatch.setattr(member_mate_tools, "member_has_ledger_tools", lambda name: name == "pixel")
+    monkeypatch.setattr(routes, "unit_for_session_key", lambda _sessions, _key: "unit-desk")
+    monkeypatch.setattr(routes.crew_log_emit, "enabled", lambda: True)
+    monkeypatch.setattr(
+        routes.crew_log_emit,
+        "on_work_recorded",
+        lambda _unit, entry: seen["recorded"].append(entry["action"]) or True,
+    )
+
+    async def _deliver(_state, *, target, **_kw):
+        seen["bound_at_delivery"] = work_ledger.read_binding(session_ledger.ledger_key(target))
+        return {"started": True}
+
+    async def _allowed(*_a, **_k):
+        return None
+
+    monkeypatch.setattr(sc, "send_to_target", _deliver)
+    monkeypatch.setattr(handlers_sc, "_refuse_unprompted_seed", _allowed)
+    return state, front, seen
+
+
+def _desk_items(front):
+    from kiro_crew import session_ledger, work_ledger
+
+    return work_ledger.list_work_items(session_ledger.ledger_key(slot_history_key(front)))
+
+
+def test_a_task_handed_on_in_its_message_is_an_item_bound_before_the_worker_starts(tracked):
+    state, front, seen = tracked
+    status, body = _route_create(
+        state, front, {"title": "Draw the logo", "agent": "ada", "message": "Draw it in blue."}
+    )
+    assert status == 200, body
+    [item] = _desk_items(front)
+    assert body["work_item"] == item.item_id
+    assert (item.title, item.state, item.worker_session_key) == (
+        "Draw the logo",
+        "open",
+        body["target"],
+    )
+    assert seen["bound_at_delivery"][1] == item.item_id
+    assert seen["recorded"] == ["create", "bind"]
+    # A placeholder bar: nothing judges the item until the desk writes a real one.
+    from kiro_crew import work_ledger
+
+    assert work_ledger.accept_batch([item])["items"] == []
+
+
+def test_without_a_title_the_item_is_named_by_the_message(tracked):
+    state, front, _seen = tracked
+    status, body = _route_create(state, front, {"agent": "ada", "message": "Draw\nit " + "x" * 400})
+    assert status == 200, body
+    [item] = _desk_items(front)
+    assert item.title.startswith("Draw it x") and len(item.title) == 200
+
+
+def test_a_hand_off_without_its_message_leaves_the_item_to_the_desk(tracked):
+    state, front, _seen = tracked
+    body = _hand_off(state, front)
+    assert "work_item" not in body and "work_item_error" not in body
+    assert _desk_items(front) == []
+
+
+def test_a_desk_without_the_ledger_tools_gets_no_item_it_could_not_close(tracked, monkeypatch):
+    from kiro_crew import member_mate_tools
+
+    state, front, _seen = tracked
+    monkeypatch.setattr(member_mate_tools, "member_has_ledger_tools", lambda _name: False)
+    status, body = _route_create(state, front, {"agent": "ada", "message": "Draw it."})
+    assert status == 200 and body["delivery"] == {"started": True}
+    assert "work_item" not in body and "work_item_error" not in body
+    assert _desk_items(front) == []
+
+
+@pytest.mark.parametrize("fails_on", ["create", "bind"])
+def test_a_task_that_cannot_be_tracked_is_still_handed_on_and_says_so(
+    tracked, monkeypatch, fails_on
+):
+    from kiro_crew.dashboard.handlers import work_ledger as routes
+    from kiro_crew.work_ledger import WorkLedgerError
+
+    state, front, _seen = tracked
+    real = routes._write
+
+    def _write(key, action, cleaned):
+        if action == fails_on:
+            raise WorkLedgerError("the board is full", code="item_cap_exceeded")
+        return real(key, action, cleaned)
+
+    monkeypatch.setattr(routes, "_write", _write)
+    status, body = _route_create(state, front, {"agent": "ada", "message": "Draw it."})
+    assert status == 200, body
+    assert body["delivery"] == {"started": True}
+    assert "work_item" not in body
+    assert body["work_item_error"]["code"] == "item_cap_exceeded"
+    # An item whose worker was not bound does not stay open as work in flight.
+    assert [item.state for item in _desk_items(front)] == (
+        ["abandoned"] if fails_on == "bind" else []
+    )
+
+
+def test_the_tracked_task_reaches_the_crew_log_the_worker_and_the_desks_board(tracked, monkeypatch):
+    """No stubbed append: the entries land in the desk's own log, the worker's brief
+    answers the item, and the Crew API lists it open on a board the desk leads."""
+    from kiro_crew import crew_log as lg
+    from kiro_crew import session_ledger, work_ledger
+    from kiro_crew.crew_log import CrewLog
+    from kiro_crew.dashboard import crew_api_boards as boards
+    from kiro_crew.dashboard.handlers import work_ledger as routes
+
+    state, front, _seen = tracked
+    slot = session_ledger.ledger_key(slot_history_key(front))
+    CrewLog.create(lg.KIND_SESSION, "unit-desk", owner="owner", agent="pixel", slot=slot)
+
+    # ``tracked`` stubs the append on the module; this puts the real one back.
+    monkeypatch.setattr(routes.crew_log_emit, "on_work_recorded", _REAL_ON_WORK_RECORDED)
+    status, body = _route_create(
+        state, front, {"title": "Draw the logo", "agent": "ada", "message": "Draw it in blue."}
+    )
+    assert status == 200 and "work_item_error" not in body, body
+
+    text = "".join(
+        path.read_text(encoding="utf-8")
+        for path in (work_ledger._work_ledger_root().parent / "crew-log").rglob("*.jsonl")
+    )
+    assert body["work_item"] in text
+    conductor, item_id = work_ledger.read_binding(session_ledger.ledger_key(body["target"]))
+    brief = work_ledger.read_work_brief(conductor, item_id)
+    assert (conductor, brief["title"]) == (slot, "Draw the logo")
+    assert "first message" in brief["acceptance"]["note"]
+
+    [board] = boards._list_boards(None, None, 100)[0]
+    assert (board["lead"], board["items"]["open"]) == ("pixel", 1)
+    [row] = boards._list_items(None, board["id"], "open", None, 100)[0]
+    assert (row["id"], row["worker"]) == (item_id, "ada")

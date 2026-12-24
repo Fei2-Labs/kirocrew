@@ -500,10 +500,23 @@ def _run_session_create(args: dict[str, Any], ctx: ToolContext) -> str:
 
 
 def _delegated_line(resp: dict[str, Any]) -> str:
-    """Which Bot the create handed the task to and who manages it, when it was a hand-off."""
+    """Which Bot the create handed the task to, who manages it and the item that tracks
+    it, when it was a hand-off."""
     if not resp.get("delegated_to"):
         return ""
-    return f" delegated_to=`{resp['delegated_to']}` manager=`{resp.get('manager')}`."
+    line = f" delegated_to=`{resp['delegated_to']}` manager=`{resp.get('manager')}`."
+    if resp.get("work_item"):
+        line += (
+            f" Tracked as item `{resp['work_item']}`, already bound to it: set its bar with "
+            "work_ledger_record action=accept, and do not create another item for this task."
+        )
+    failed = resp.get("work_item_error")
+    if isinstance(failed, dict):
+        line += (
+            f" The task is NOT tracked on your work ledger: {failed.get('error')} "
+            f"({failed.get('code')})."
+        )
+    return line
 
 
 def _first_message_line(
