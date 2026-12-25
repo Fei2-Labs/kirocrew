@@ -1607,6 +1607,13 @@ Full-suite throughput and the five-minute goal require remote evidence, not an
 extrapolation from shard count. Full-run coverage combines ordinary shards with
 the required hosted IPv6 artifact.
 
+The full Linux suite keeps the main structured-redaction stream module on
+shard 1. Its held-value seeded tests and dropped-line pairing seeded tests
+live in separate modules pinned to shards 3 and 5, respectively. macOS reads
+the same pins, and Windows assigns the new files by path hash until it has
+measured pins for them. The next pin refresh can rebalance the modules using
+their own recorded times.
+
 The Linux coverage command retains the `kiro_crew` package-name boundary. It
 additionally selects only the AWS Control crew packaging directory: it contains
 source already included in that boundary's reports, but synthetic builder module
