@@ -1942,6 +1942,46 @@ divergences:
       route through `needs.changes.outputs.windows_runner`, whose resolver
       already falls back to `windows-latest` outside the org.
 
+  - id: local-irreversible-deletes-fail-closed
+    what: |
+      Issue #167. `security/soft_confirm_local.py` (the `local-rm-recursive-home`
+      and `local-find-delete-home` rows, `FAIL_CLOSED_ROW_IDS`), the Docker rows
+      and `docker`/`docker-compose` defaults in `security/soft_confirm_catalog.json`
+      and their examples, and in `security/soft_confirm.py`: `_build(local=)`,
+      `_local_hit`, the `cd` tracking in `_match`, the uncached rm/find read,
+      `Row.label`, `HOLD_UNDER_YOLO_KEY`, `OffState.hold_under_yolo`,
+      `yolo_answers_local`, `always_withheld`, `fail_closed_hit`,
+      `held_with_nobody`, the docker `_VALUE_FLAGS`, the generic HIGH_RISK_LINE and
+      HELD_PHRASE, and `fails_closed` on the unattended audit row. The `yolo=`
+      argument of `person_ask.needs_person`/`held_phrases` and every caller that
+      passes it (`tool_permission`, `messaging/driver.py`, `channel.py`,
+      `slack/handler_runtime/permission_ladder.py`,
+      `slack/gateway_runtime/turn_approvals.py`,
+      `dashboard/chat_turn/tool_approval.py`); the card's withheld Always allow
+      (`dashboard/chat_turn/permission_prompt.py`); the owner route
+      `PATCH /api/security/soft-confirm-yolo-hold` (`soft_confirm_rows.py`,
+      `routes/system.py`, `route_access.py`, the pane baseline line); the key in
+      `loosening_provenance._SECURITY_KEYS` and `SecurityPanelConfigPending.tsx`;
+      the Settings switch (`SecurityPanelSoftConfirm.tsx`, `api/client/security.ts`,
+      two `softConfirm.yolo_hold_*` catalog keys); the timed-out-command and move
+      bullet in `config/prompt.md`; the decision entry and the security spec section.
+    why: |
+      Upstream has no such rows: a timed-out copy followed by `rm -rf` of a home
+      directory and a `docker volume prune` ran with no confirmation (#167). The
+      owner chose that YOLO keeps its 2026-12-12 meaning by default and an
+      owner-only setting makes these rows ask under YOLO too; with nobody to ask
+      they are refused. A sync that takes upstream's side of `soft_confirm.py`,
+      `person_ask.py` or a caller drops the `yolo=` plumbing while the module
+      still imports: a cron run would then run these rows again silently.
+    pinned_by: "test/test_soft_confirm_local.py, test/test_soft_confirm.py::test_every_row_has_examples, test/test_soft_confirm.py::test_catalog_rows_are_well_formed"
+    decided: 2026-12-25
+    note: |
+      After a sync, run test_soft_confirm_local.py and grep every
+      `needs_person(`/`held_phrases(` caller: a new upstream caller with nobody to
+      ask needs no change (the default holds), but a new caller under YOLO must
+      pass `yolo=`. If upstream renames the soft-confirm card's catalog line or the
+      Settings section, keep the local rows in whatever upstream ships.
+
 toolchain:
   python: ".venv/bin/python3"
   node: "npm"

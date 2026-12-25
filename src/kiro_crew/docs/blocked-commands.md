@@ -488,6 +488,37 @@ again.
 Only commands typed through a CLI are seen; SDK calls (boto3, Terraform, CDK) are
 not.
 
+## Local deletes that ask first
+
+The same list holds local commands whose data cannot be brought back:
+
+- a recursive delete (`rm -r`, `rm -rf`, `find … -delete`, `find … -exec rm`) of a
+  folder under your home folder, outside the agent's own working area;
+- `docker system|volume|image|container|builder|buildx|network prune` and
+  `docker compose down -v` (or `docker-compose down -v`).
+
+The agent's working area never asks: scratch and temp folders (`/tmp`,
+`~/.cache`, the session's own scratch folder), anything below the top of a git repository or in
+a linked worktree, and build output such as `node_modules`, `dist`, `build` or
+`.venv`. A relative path with no `cd` before it on the same line is read as inside
+the agent's working folder.
+
+- In Normal and Trust modes these wait on the same high-risk card.
+- A run with nobody to ask (a cron job, the task runner, a webhook or headless
+  run, a workflow step, an app's unattended worker) **refuses** them and tells the
+  agent a person must run or confirm the command. Cloud rows keep running there.
+- YOLO runs them with no card, unless you turn on **Settings > Security >
+  Irreversible cloud commands > Ask for local deletes under YOLO too**. With it on
+  they ask a person under YOLO too, `agent.dangerously_skip_permissions` included,
+  are refused wherever nobody can be asked, and their card offers no **Always
+  allow**: turn a row off here instead. Only you, the machine owner, can change
+  it; an agent cannot (the file is read-only to it, and a hand edit waits as a
+  pending security change until you apply it).
+
+This reads the command line, so it does not see a delete inside a script, an
+interpreter (`python -c`), `xargs`, a variable other than `HOME`, `git clean` or
+`rsync --delete`.
+
 ## Related
 
 - [configuration.md](configuration.md) — sandbox modes and config reference

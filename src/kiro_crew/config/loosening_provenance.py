@@ -1237,6 +1237,7 @@ _SECURITY_KEYS: dict[str, tuple[str, ...]] = {
         "soft_confirm_off_all",
         "soft_confirm_on_ids",
         "soft_confirm_allows",
+        "soft_confirm_local_hold_under_yolo",
     ),
     # ``virtual_desktop`` runs apps outside the sandbox on a gateway with no screen.
     LEAF_COMPUTER_USE: ("enabled", "virtual_desktop"),

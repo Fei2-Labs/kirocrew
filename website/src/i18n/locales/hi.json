@@ -19179,7 +19179,9 @@
           "allow_exact": "केवल यही पूरा कमांड",
           "allow_root": "कोई भी आर्गुमेंट",
           "remove_allow": "हटाओ",
-          "remove_allow_label": "“{{command}}” की अनुमति हटाओ"
+          "remove_allow_label": "“{{command}}” की अनुमति हटाओ",
+          "yolo_hold_label": "YOLO में भी स्थानीय डिलीट के लिए पूछना",
+          "yolo_hold_hint": "तुम्हारे होम फ़ोल्डर में रिकर्सिव डिलीट, Docker prune और compose down -v, YOLO में भी किसी व्यक्ति से पूछते हैं। पूछने के लिए कोई न हो तो इन्हें मना कर दिया जाता है। इनके कार्ड में \"हमेशा अनुमति दो\" नहीं होता; इसके बजाय यहाँ पंक्ति बंद करो।"
         },
         "allow_external_handoff_desc": "{{productName}} के बाहर चल रहे एजेंट (Claude Code, OpenClaw, Codex) यहाँ ऐसा सत्र शुरू कर सकते हैं जिसे देखा और आगे बढ़ाया जा सके।",
         "allow_external_handoff_title": "अन्य एजेंट को काम सौंपने दो",

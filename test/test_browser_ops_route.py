@@ -13,6 +13,7 @@ stream follows the daemon's current tab.
 from __future__ import annotations
 
 import asyncio
+import importlib
 import json
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -26,6 +27,8 @@ from kiro_crew.browser_harness import ops as harness_ops
 from kiro_crew.browser_harness import windows
 from kiro_crew.dashboard.handlers import browser_ops as mod
 from kiro_crew.testing.wait import await_until, until_parked
+
+_SUPERVISOR_MODULE = "kiro_crew.browser_harness.supervisor"
 
 
 @pytest.fixture(autouse=True)
@@ -74,6 +77,19 @@ def _install(monkeypatch: pytest.MonkeyPatch, supervisor: Any) -> None:
         return supervisor
 
     monkeypatch.setattr(mod, "_supervisor", _sup)
+
+
+def _fake_supervisor_module(monkeypatch: pytest.MonkeyPatch, fake: Any) -> None:
+    """Answer ``_supervisor``'s import with *fake*, and no other name: ``mod.importlib`` is
+    the process-wide module, and the teardown floor imports through it before this unwinds."""
+    real = importlib.import_module
+
+    def _import(name: str, package: str | None = None) -> Any:
+        if name == _SUPERVISOR_MODULE:
+            return fake
+        return real(name, package)
+
+    monkeypatch.setattr(mod.importlib, "import_module", _import)
 
 
 def _no_stream(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str]]:
@@ -532,7 +548,7 @@ async def test_waiting_allow_reaches_the_card_while_ensure_runs(
     sup = _Sup()
     fake_mod = types.SimpleNamespace(WAITING_ALLOW="waiting_allow", get_supervisor=lambda home: sup)
     monkeypatch.setattr(harness_ops, "browsing_available", lambda home: True)
-    monkeypatch.setattr(mod.importlib, "import_module", lambda name: fake_mod)
+    _fake_supervisor_module(monkeypatch, fake_mod)
     monkeypatch.setattr(mod, "_ENSURE_POLL_S", 0.001)
     hub = hub_mod.LiveHub()
     got = await mod._supervisor(hub, "k")
@@ -1557,7 +1573,7 @@ async def test_status_is_read_off_the_event_loop(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr(mod, "_ENSURE_POLL_S", 0.001)
     monkeypatch.setattr(mod, "ENSURE_TIMEOUT_S", 0.02)
     fake_mod = MagicMock(get_supervisor=lambda home: sup, WAITING_ALLOW="waiting_allow")
-    monkeypatch.setattr(mod.importlib, "import_module", lambda name: fake_mod)
+    _fake_supervisor_module(monkeypatch, fake_mod)
     with pytest.raises(TimeoutError):
         await mod._supervisor(hub_mod.get_live_hub(), "k")
     await mod.follow_current_tab(hub_mod.get_live_hub(), "k", sup)

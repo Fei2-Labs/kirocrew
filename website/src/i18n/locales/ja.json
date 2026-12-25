@@ -18711,7 +18711,9 @@
           "allow_exact": "このコマンドそのもの",
           "allow_root": "引数は問わない",
           "remove_allow": "削除",
-          "remove_allow_label": "「{{command}}」の許可を削除"
+          "remove_allow_label": "「{{command}}」の許可を削除",
+          "yolo_hold_label": "YOLO でもローカル削除を確認する",
+          "yolo_hold_hint": "ホームフォルダー内の再帰的な削除、Docker prune、compose down -v は YOLO でも人に確認します。確認できる人がいなければ拒否されます。カードには「常に許可」が出ないので、代わりにここで行をオフにしてください。"
         },
         "allow_external_handoff_desc": "{{productName}} の外で動くエージェント（Claude Code、OpenClaw、Codex）が、ここに閲覧・継続できるセッションを作れるようにします。",
         "allow_external_handoff_title": "他のエージェントからの引き継ぎを許可",

@@ -1519,7 +1519,9 @@ async def _stream_task(
                 # limit, and YOLO and channel trust a plan handoff or a first AWS use
                 # held for nothing else, as their sweep of the waiting card does
                 # (``held_past_trust``).
-                _person_phrases = await person_ask.held_phrases(event, soft_confirm=not _yolo)
+                _person_phrases = await person_ask.held_phrases(
+                    event, soft_confirm=not _yolo, yolo=_yolo
+                )
                 _person_held = bool(person_ask.held_past_trust(_person_phrases))
                 _bot_rules = await asyncio.to_thread(
                     mate_held_rules.held_for,

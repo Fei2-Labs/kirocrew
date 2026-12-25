@@ -23,7 +23,8 @@ crewmate is set to another agent than the thread runs
 (:func:`offer_rebind_notice`), then what the user did with the crewmate's
 cards and commands (:func:`queue_user_action`,
 :mod:`kiro_crew.dashboard.mate_user_actions`) as one ``[User action]`` turn,
-then the reports, then the refs installed apps sent while the thread was busy
+then the webhook requests the gateway filed as the crewmate's work items
+(:func:`queue_webhook_intake`) as one ``[Webhook intake]`` turn, then the reports, then the refs installed apps sent while the thread was busy
 (:func:`app_wakes`, written by :mod:`kiro_crew.dashboard.app_bot_wake`) as one
 turn with crew-log actor ``app``, so app wakes never hold a report back.
 After a person's Stop (:func:`hold_after_stop`) the flush starts nothing until
@@ -47,6 +48,12 @@ logger = logging.getLogger(__name__)
 
 #: The envelope a worker report opens with.
 WORKER_REPORT_PREFIX = "[Worker report]"
+
+#: The envelope a webhook intake wake opens with (:func:`queue_webhook_intake`).
+WEBHOOK_INTAKE_PREFIX = "[Webhook intake]"
+
+#: Filed webhook requests one thread holds before the oldest is not told.
+MAX_PENDING_INTAKES = 32
 
 #: How much of a worker's reply one report carries.
 MAX_REPORT_CHARS = 4000
@@ -684,6 +691,52 @@ def queue_user_action(state: Any, key: str, line: str, *, once: bool = False) ->
     return True
 
 
+def _intakes(state: Any) -> dict[str, list[tuple[str, str]]]:
+    """Each thread's webhook requests filed as items and not yet told: (item id, source)."""
+    queued = getattr(state, "_mate_webhook_intakes", None)
+    if not isinstance(queued, dict):
+        queued = {}
+        state._mate_webhook_intakes = queued
+    return queued
+
+
+def queue_webhook_intake(state: Any, key: str, item_id: str, source: str) -> bool:
+    """Tell crewmate thread *key* that a webhook request was filed as *item_id*.
+
+    Written by :mod:`kiro_crew.dashboard.handlers.webhook_crew_intake`. Delivered with
+    every other item queued by then as one hidden ``[Webhook intake]`` turn once the
+    thread is idle (:func:`_flush`), after the user's actions and before the worker
+    reports. *source* is the owner's label for the webhook source; nothing the
+    request sent is part of the wake. Held in memory: the item itself is the durable
+    record. At most ``MAX_PENDING_INTAKES`` wait; past it the oldest is not told,
+    and its item stays on the ledger.
+    """
+    slot = state.get_slot(key)
+    if slot is None or not is_crewmate_thread(slot) or not item_id:
+        return False
+    items = _intakes(state).setdefault(key, [])
+    if any(held == item_id for held, _source in items):
+        return True
+    items.append((item_id, source))
+    del items[:-MAX_PENDING_INTAKES]
+    schedule_flush(state, key)
+    return True
+
+
+def intake_prompt(items: list[tuple[str, str]]) -> str:
+    """The hidden turn that tells a crewmate which webhook requests became its items."""
+    listed = "\n".join(
+        crewmate_prompts.fill("webhook_intake.item", item_id=item_id, source=source)
+        for item_id, source in items
+    )
+    return (
+        WEBHOOK_INTAKE_PREFIX
+        + " "
+        + _PREAMBLE
+        + crewmate_prompts.fill("webhook_intake.wake", items=listed)
+    )
+
+
 def _notice_checked(state: Any) -> set[str]:
     checked = getattr(state, "_mate_notice_checked", None)
     if not isinstance(checked, set):
@@ -835,6 +888,7 @@ async def _flush(state: Any, key: str) -> None:
             and (
                 _pending(state).get(key)
                 or _user_actions(state).get(key)
+                or _intakes(state).get(key)
                 or key in _notices(state)
                 or key in _kept_notices(state)
                 or key in _rebind_notices(state)
@@ -854,11 +908,13 @@ async def _flush(state: Any, key: str) -> None:
         reports = _pending(state).get(key)
         apps = app_wakes(state).get(key)
         actions = _user_actions(state).get(key)
+        intakes = _intakes(state).get(key)
         owed = (
             key in _notices(state)
             or key in _kept_notices(state)
             or key in _rebind_notices(state)
             or bool(apps)
+            or bool(intakes)
         )
         if not (reports or owed or actions) or slot is None or not is_crewmate_thread(slot):
             # Nothing to say, or the thread is gone: what is pending stays, and
@@ -919,6 +975,19 @@ async def _flush(state: Any, key: str) -> None:
                 human_seen=False,
             )
             logger.info("user action note started on %s (%d line(s))", key, len(actions))
+            continue
+        if _idle(slot) and intakes:
+            # A webhook request filed as an item: its own turn, before any worker
+            # report. The wake names the item; the Bot reads the request from it.
+            _intakes(state).pop(key, None)
+            dispatch_hidden_turn(
+                state,
+                slot,
+                with_language(intake_prompt(intakes), language, in_thread=True),
+                human_seen=False,
+                sound_automation=True,
+            )
+            logger.info("webhook intake started on %s (%d item(s))", key, len(intakes))
             continue
         if _idle(slot) and apps and not reports:
             # Waiting reports go first (below), so a steady run of app wakes
@@ -1011,7 +1080,13 @@ async def _flush(state: Any, key: str) -> None:
         # turn-end tail schedules app wakes before that turn has released the
         # slot, so both wait for the turn to end; the other notices wait for a
         # later turn end to schedule them again.
-        if not reports and not apps and not actions and key not in _rebind_notices(state):
+        if (
+            not reports
+            and not apps
+            and not actions
+            and not intakes
+            and key not in _rebind_notices(state)
+        ):
             return
         if reports and _idle(slot) and not language_read:
             # The thread went idle during the reads above: the next pass reads the tag.

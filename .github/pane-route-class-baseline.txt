@@ -335,6 +335,7 @@ PATCH /api/knowledge/items/{id}
 PATCH /api/knowledge/sources/{id}
 PATCH /api/memory/provider/items/{id}
 PATCH /api/security/soft-confirm-allows
+PATCH /api/security/soft-confirm-yolo-hold
 PATCH /api/security/workflow-policy
 PATCH /v1/crew/artifacts/{artifact_id}
 PATCH /v1/crew/chats/{chat_id}

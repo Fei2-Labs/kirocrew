@@ -18,6 +18,7 @@ import { AlertTriangle } from 'lucide-react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { retryPolicy } from '../../api/queryClient'
 import { Btn, Input, PanelSectionHeader, Toggle } from '../../components/ui'
+import InfoTip from '../../components/InfoTip'
 import Modal from '../../components/Modal'
 import { SettingsCard, SettingsSection } from '../../components/settings'
 import { api, type SoftConfirmAllow, type SoftConfirmData, type SoftConfirmRow } from '../../api/client'
@@ -97,7 +98,11 @@ function SoftConfirmCard() {
     mutationFn: ({ scope, rule, words }: SoftConfirmAllow) => api.removeSoftConfirmAllow({ scope, rule, words }),
     onSuccess: next => qc.setQueryData(QUERY_KEY, next),
   })
-  const busy = toggle.isPending || all.isPending || removeAllow.isPending
+  const yoloHold = useMutation({
+    mutationFn: (enabled: boolean) => api.setSoftConfirmYoloHold(enabled),
+    onSuccess: next => qc.setQueryData(QUERY_KEY, next),
+  })
+  const busy = toggle.isPending || all.isPending || removeAllow.isPending || yoloHold.isPending
   const allOff = !isError && !!data?.all_off
   const rows = useMemo(() => (isError ? [] : data?.rows ?? []), [data, isError])
   const allows = isError ? [] : data?.allows ?? []
@@ -125,11 +130,26 @@ function SoftConfirmCard() {
       <ErrorNotice
         variant="inline"
         askAgent
-        message={toggle.isError || all.isError || removeAllow.isError ? i18nT('pages.settings.securityPanel.softConfirm.write_failed') : null}
-        onDismiss={() => { toggle.reset(); all.reset(); removeAllow.reset() }}
+        message={toggle.isError || all.isError || removeAllow.isError || yoloHold.isError ? i18nT('pages.settings.securityPanel.softConfirm.write_failed') : null}
+        onDismiss={() => { toggle.reset(); all.reset(); removeAllow.reset(); yoloHold.reset() }}
       />
       {data && !isError && (
         <div className="flex flex-col gap-4">
+          {/* data-setting-label: deep-link anchor for the manual registry entry
+              security.ask-for-local-deletes-under-yolo-too. */}
+          <div className="flex items-center justify-between gap-3" data-testid="soft-confirm-yolo-hold" data-setting-label={i18nT('pages.settings.securityPanel.softConfirm.yolo_hold_label')}>
+            <span className="flex items-center gap-1 min-w-0">
+              <label htmlFor="soft-confirm-yolo-hold" className="text-[13px] text-text cursor-pointer">{i18nT('pages.settings.securityPanel.softConfirm.yolo_hold_label')}</label>
+              <InfoTip text={i18nT('pages.settings.securityPanel.softConfirm.yolo_hold_hint')} />
+            </span>
+            <Toggle
+              id="soft-confirm-yolo-hold"
+              checked={!!data.local_hold_under_yolo}
+              disabled={busy}
+              onChange={next => yoloHold.mutate(next)}
+              label={i18nT('pages.settings.securityPanel.softConfirm.yolo_hold_label')}
+            />
+          </div>
           <div className="flex justify-end">
             {allOff
               ? <Btn disabled={busy} onClick={() => all.mutate(true)}>{i18nT('pages.settings.securityPanel.softConfirm.turn_all_on')}</Btn>

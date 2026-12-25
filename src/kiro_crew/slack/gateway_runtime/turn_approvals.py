@@ -321,8 +321,13 @@ def _interactive_approval(
         # An earlier yes to a cloud service counts while a mode answers. On none, each such
         # command asks and says why.
         _allowed = session_approvals.cloud_services(_mode_slot if _on_trust else None)
+        # A background source (cron, task runner, app, loop) has nobody to ask, so a
+        # fail-closed soft-confirm row is refused there whatever YOLO says.
         _person_term = await person_ask.needs_person(
-            event, soft_confirm=not (_unattended or _yolo_live), allowed=_allowed
+            event,
+            soft_confirm=not (_unattended or _yolo_live),
+            yolo=_yolo_live and not is_background,
+            allowed=_allowed,
         )
         if _unattended:
             await _soft_confirm.audit_unattended(

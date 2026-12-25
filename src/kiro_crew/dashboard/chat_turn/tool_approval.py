@@ -694,11 +694,14 @@ async def _decide_permission_request(turn: _ChatTurn, event) -> Literal[_Flow.CO
     # ``ask`` rule on a KAS web term; the AWS access tool's first use of an identity,
     # which a mode answers; or a cloud command that cannot be undone
     # (``security.soft_confirm``), outside YOLO and a service allowed for the session. An
-    # app's unattended slot runs that one as before, audited.
+    # app's unattended slot runs that one as before, audited. A fail-closed row (a
+    # recursive delete under home, a Docker prune) is held with nobody to ask too, and
+    # under YOLO when the owner made it ask there.
     turn._session_allowed = session_approvals.cloud_services(slot) if _mode else frozenset()
     _term = await person_ask.needs_person(
         event,
         soft_confirm=not slot.unattended and turn._grant != "yolo",
+        yolo=turn._grant == "yolo",
         allowed=turn._session_allowed,
     )
     person_ask.answered_by_mode(event, _mode)

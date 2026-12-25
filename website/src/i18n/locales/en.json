@@ -8941,7 +8941,9 @@
           "allow_exact": "This exact command",
           "allow_root": "Any arguments",
           "remove_allow": "Remove",
-          "remove_allow_label": "Remove the allow for “{{command}}”"
+          "remove_allow_label": "Remove the allow for “{{command}}”",
+          "yolo_hold_label": "Ask for local deletes under YOLO too",
+          "yolo_hold_hint": "Recursive deletes under your home folder, Docker prune and compose down -v ask a person even under YOLO. With nobody to ask, they are refused. Their cards offer no Always allow; turn a row off here instead."
         }
       },
       "shortcutsPanel": {

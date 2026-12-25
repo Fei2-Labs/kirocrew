@@ -18711,7 +18711,9 @@
           "allow_exact": "이 명령 그대로만",
           "allow_root": "모든 인수",
           "remove_allow": "제거",
-          "remove_allow_label": "‘{{command}}’ 허용 제거"
+          "remove_allow_label": "‘{{command}}’ 허용 제거",
+          "yolo_hold_label": "YOLO에서도 로컬 삭제 확인",
+          "yolo_hold_hint": "홈 폴더 안의 재귀 삭제, Docker prune, compose down -v는 YOLO에서도 사람에게 확인합니다. 물어볼 사람이 없으면 거부됩니다. 카드에 '항상 허용'이 없으니 여기서 행을 끄세요."
         },
         "allow_external_handoff_desc": "{{productName}} 밖에서 실행되는 에이전트(Claude Code, OpenClaw, Codex)가 여기에서 보고 이어갈 수 있는 세션을 시작하도록 허용합니다.",
         "allow_external_handoff_title": "다른 에이전트의 작업 인계 허용",

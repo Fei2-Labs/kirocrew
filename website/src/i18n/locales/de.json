@@ -19179,7 +19179,9 @@
           "allow_exact": "Genau dieser Befehl",
           "allow_root": "Beliebige Argumente",
           "remove_allow": "Entfernen",
-          "remove_allow_label": "Erlaubnis für „{{command}}“ entfernen"
+          "remove_allow_label": "Erlaubnis für „{{command}}“ entfernen",
+          "yolo_hold_label": "Lokale Löschbefehle auch unter YOLO erfragen",
+          "yolo_hold_hint": "Rekursives Löschen in deinem Home-Ordner, Docker prune und compose down -v fragen auch unter YOLO eine Person. Ist niemand da, werden sie abgelehnt. Die Karten dazu bieten kein „Immer erlauben“; schalte stattdessen hier eine Zeile aus."
         },
         "allow_external_handoff_desc": "Erlaubt einem Agenten außerhalb von {{productName}} — Claude Code, OpenClaw, Codex — hier eine Sitzung zu starten, die du verfolgen und fortsetzen kannst.",
         "allow_external_handoff_title": "Übergaben von anderen Agenten zulassen",

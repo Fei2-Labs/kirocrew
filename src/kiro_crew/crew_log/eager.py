@@ -1375,7 +1375,14 @@ def retire_for_tests() -> "BaseException | None":
     # the append path's dependencies on the gateway's boot path.
     from kiro_crew.crew_log import emit
 
-    emit.flush()
+    # A drain that RAISES is a failed drain, not a reason to skip the stop: the worker
+    # would outlive the pin, and the floor calling this would raise before fixture
+    # finalization. Stop anyway and return the error.
+    drain_error: "Exception | None" = None
+    try:
+        emit.flush()
+    except Exception as exc:  # noqa: BLE001 - reported to the caller, never swallowed
+        drain_error = exc
     # Fence BEFORE the stop, not after it. The drain above enqueues the wakes already
     # owed while the home is still pinned; once it returns, every FURTHER wake is a leak.
     # Setting the latch here -- rather than in a ``finally`` after ``stop_for_tests``
@@ -1397,7 +1404,7 @@ def retire_for_tests() -> "BaseException | None":
     primes = sys.modules.get("kiro_crew.crew_log.slot_prime")
     if primes is not None:
         primes.reset_for_tests()
-    return None
+    return drain_error
 
 
 def resume_for_tests() -> None:

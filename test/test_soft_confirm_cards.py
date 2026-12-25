@@ -27,7 +27,7 @@ from kiro_crew.security import soft_confirm
 #: A row of the shipped catalog, and a read the catalog leaves alone.
 _HELD = "aws s3 rb s3://made-up-bucket --force"
 _ORDINARY = "aws s3 ls"
-_LINE = "High risk: this cloud command cannot be undone."
+_LINE = "High risk: this command cannot be undone."
 
 
 @pytest.fixture(autouse=True)

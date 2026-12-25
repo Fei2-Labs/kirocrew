@@ -18711,7 +18711,9 @@
           "allow_exact": "仅此完整命令",
           "allow_root": "任意参数",
           "remove_allow": "移除",
-          "remove_allow_label": "移除对“{{command}}”的允许"
+          "remove_allow_label": "移除对“{{command}}”的允许",
+          "yolo_hold_label": "YOLO 下也询问本地删除",
+          "yolo_hold_hint": "主文件夹内的递归删除、Docker prune 和 compose down -v 即使在 YOLO 下也会询问一个人。没有人可询问时会被拒绝。它们的卡片不提供“始终允许”；请改为在这里关闭对应行。"
         },
         "allow_external_handoff_desc": "让 {{productName}} 之外的 agent —— Claude Code、OpenClaw、Codex —— 在这里开一个你能看到并继续的会话。",
         "allow_external_handoff_title": "允许其他 agent 交接任务",

@@ -456,6 +456,7 @@ export const SETTINGS_KEYWORDS: Record<string, string[]> = {
   'security.redact-credentials': ['redaction', 'hide secrets', 'mask tokens', 'redacted links', 'turn off redaction', 'censor passwords'],
   'security.stop-the-agent-from-editing-its-own-permission-rules': ['kiro-cli', 'permissions.yaml', 'permission rules', 'protect_kiro_permission_rules', 'changing its own permission rules'],
   'security.trust-every-third-party-app': ['apps', 'third party', 'auto approve apps', 'trust'],
+  'security.ask-for-local-deletes-under-yolo-too': ['rm -rf', 'docker prune', 'delete home folder', 'recursive delete', 'ask before deleting', 'yolo deletes', 'compose down volumes'],
   'security.trust-this-machine-s-tailnet-name': ['lan', 'network', 'remote', 'expose', 'tailscale', 'origin', 'tailscale name', 'open from another device', 'lan access', 'trusted origin'],
   'security.your-custom-denies': ['my deny rules', 'custom deny regex', 'block a command', 'deny pattern'],
 

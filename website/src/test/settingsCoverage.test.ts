@@ -395,10 +395,11 @@ const WAIVED_BARE_CONTROLS: Record<string, { counts: BareCounts; reason: string 
     reason: "a confirm-modal ack (setting a deny rule's stop to Off); the stop itself is a per-rule table row (manual: security.denied-commands)",
   },
   'SecurityPanelSoftConfirm.tsx': {
-    counts: { Toggle: 1, Input: 1 },
+    counts: { Toggle: 2, Input: 1 },
     reason:
       'one switch per catalog row, a data-driven list (the section title is the indexed anchor), ' +
-      'and the Input is the row filter',
+      'the owner\'s "ask for local deletes under YOLO too" switch ' +
+      '(manual: security.ask-for-local-deletes-under-yolo-too), and the Input is the row filter',
   },
   'SecurityPanelTailnet.tsx': {
     counts: { Toggle: 1 },

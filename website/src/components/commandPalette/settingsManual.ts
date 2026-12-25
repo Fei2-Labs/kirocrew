@@ -208,6 +208,16 @@ export const SETTINGS_MANUAL: ManualSettingEntry[] = [
     params: { section: 'tailnet' },
   },
   {
+    // The owner's switch at the top of the soft_confirm section
+    // (SecurityPanelSoftConfirm.tsx): local deletes ask under YOLO too.
+    id: 'security.ask-for-local-deletes-under-yolo-too',
+    labelKey: 'pages.settings.securityPanel.softConfirm.yolo_hold_label',
+    tab: 'security',
+    type: 'toggle',
+    occurrence: 1,
+    params: { section: 'soft_confirm' },
+  },
+  {
     id: 'security.denied-commands',
     labelKey: 'pages.settings.securityPanel.denied_commands',
     tab: 'security',

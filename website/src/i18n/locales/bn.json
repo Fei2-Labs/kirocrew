@@ -19179,7 +19179,9 @@
           "allow_exact": "শুধু এই পুরো কমান্ড",
           "allow_root": "যেকোনো আর্গুমেন্ট",
           "remove_allow": "সরান",
-          "remove_allow_label": "“{{command}}”-এর অনুমতি সরান"
+          "remove_allow_label": "“{{command}}”-এর অনুমতি সরান",
+          "yolo_hold_label": "YOLO-তেও লোকাল মুছে ফেলার আগে জিজ্ঞাসা",
+          "yolo_hold_hint": "তোমার হোম ফোল্ডারে রিকার্সিভ মুছে ফেলা, Docker prune এবং compose down -v, YOLO-তেও একজন মানুষকে জিজ্ঞাসা করে। জিজ্ঞাসা করার কেউ না থাকলে প্রত্যাখ্যান করা হয়। এদের কার্ডে \"সবসময় অনুমতি দাও\" থাকে না; এর বদলে এখানে সারিটি বন্ধ করো।"
         },
         "allow_external_handoff_desc": "{{productName}}-এর বাইরে চলা এজেন্ট (Claude Code, OpenClaw, Codex) এখানে এমন একটি সেশন শুরু করতে পারবে যা তুমি দেখতে ও চালিয়ে নিতে পারবে।",
         "allow_external_handoff_title": "অন্য এজেন্টকে কাজ হস্তান্তর করতে দিন",

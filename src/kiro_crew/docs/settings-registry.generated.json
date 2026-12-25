@@ -2870,6 +2870,13 @@
       "guidable": false
     },
     {
+      "id": "security.ask-for-local-deletes-under-yolo-too",
+      "label": "Ask for local deletes under YOLO too",
+      "tab": "security",
+      "route": "/settings/security/soft_confirm?highlight=security.ask-for-local-deletes-under-yolo-too",
+      "guidable": false
+    },
+    {
       "id": "security.ask-me-before-running-tools-set-to-auto-approve-in-a-tool-server-s-settings",
       "label": "Ask me before running tools set to auto-approve in a tool server's settings",
       "tab": "security",

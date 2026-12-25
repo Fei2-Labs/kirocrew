@@ -39,6 +39,8 @@ export interface SoftConfirmData {
   all_off: boolean
   /** The narrower allows the owner made from a card; absent reads as none. */
   allows?: SoftConfirmAllow[]
+  /** The owner's opt-in: the local delete and Docker rows ask under YOLO too; absent reads as off. */
+  local_hold_under_yolo?: boolean
 }
 
 /** A built-in denied-command rule as returned by GET /api/security/denied-commands. */
@@ -661,6 +663,8 @@ export function createSecurityEndpoints({ get, post, put, del, patch, j, jfetch:
       patch('/api/security/soft-confirm-allows', { add }).then(j) as Promise<SoftConfirmData>,
     removeSoftConfirmAllow: (remove: { scope: SoftConfirmAllowScope; rule: string; words: string[] }) =>
       patch('/api/security/soft-confirm-allows', { remove }).then(j) as Promise<SoftConfirmData>,
+    setSoftConfirmYoloHold: (enabled: boolean) =>
+      patch('/api/security/soft-confirm-yolo-hold', { enabled }).then(j) as Promise<SoftConfirmData>,
     toggleBuiltinDeniedCommand: (id: string, enabled: boolean) =>
       patch('/api/security/denied-commands/builtins/' + encodeURIComponent(id), { enabled }).then(j) as Promise<DeniedCommandsData>,
     /** Move the named rules to *scope*; with no ids, every rule with a stop. */

@@ -55,6 +55,8 @@ _SPA_CALLS_DENIED_BY_DECISION: frozenset[Route] = frozenset(
         ("POST", "/api/security/config-pending/{leaf}/discard"),
         # A narrower soft-confirm allow is the machine owner's own write.
         ("PATCH", "/api/security/soft-confirm-allows"),
+        # Whether the local delete rows ask under YOLO too is the machine owner's own write.
+        ("PATCH", "/api/security/soft-confirm-yolo-hold"),
         # The Computer Use live view's two routes, described above.
         ("POST", "/api/computer-use/live/visibility"),
         ("POST", "/api/computer-use/live/ack"),

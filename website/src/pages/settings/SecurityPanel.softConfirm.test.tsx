@@ -22,6 +22,7 @@ vi.mock('../../api/client', async () => ({
     setSoftConfirmRow: vi.fn(),
     setSoftConfirmAll: vi.fn(),
     removeSoftConfirmAllow: vi.fn(),
+    setSoftConfirmYoloHold: vi.fn(),
   },
 }))
 
@@ -63,6 +64,17 @@ describe('SecurityPanel - irreversible cloud commands', () => {
     fireEvent.click(within(off).getByRole('switch'))
     await waitFor(() => expect(api.setSoftConfirmRow).toHaveBeenCalledWith('az-group-irreversible', true))
     await waitFor(() => expect(screen.queryByTestId('soft-confirm-off')).not.toBeInTheDocument())
+  })
+
+  it('turns on asking for local deletes under YOLO with its own switch', async () => {
+    mocked(api.setSoftConfirmYoloHold).mockResolvedValue({ rows: [S3], all_off: false, local_hold_under_yolo: true })
+    await render({ rows: [S3], all_off: false, local_hold_under_yolo: false })
+    const hold = within(screen.getByTestId('soft-confirm-yolo-hold')).getByRole('switch')
+    expect(hold).toHaveAttribute('aria-checked', 'false')
+    fireEvent.click(hold)
+    await waitFor(() => expect(api.setSoftConfirmYoloHold).toHaveBeenCalledWith(true))
+    await waitFor(() => expect(within(screen.getByTestId('soft-confirm-yolo-hold')).getByRole('switch')).toHaveAttribute('aria-checked', 'true'))
+    expect(api.setSoftConfirmRow).not.toHaveBeenCalled()
   })
 
   it('filters the full list by command text', async () => {

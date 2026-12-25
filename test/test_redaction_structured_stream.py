@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import random
 from collections.abc import Callable
-from typing import Any
 
 import pytest
 from redaction_structured_cases import (
@@ -29,6 +28,20 @@ from redaction_structured_cases import (
     secret_cases,
     session_token,
     synth,
+)
+from redaction_structured_stream_helpers import (
+    _CHUNK_MAX,
+    _ENTRIES,
+    _HELD_LEADS,
+    _OWNED_LEADS,
+    _entry_masks,
+    _fed,
+    _held_back,
+    _held_value,
+    _new_stream,
+    _pieces,
+    _random_chunks,
+    _stream_run,
 )
 
 from kiro_crew import security
@@ -155,48 +168,6 @@ def test_a_mask_run_fed_in_pieces_is_not_held_past_its_bound(unit: str) -> None:
         longest = max(longest, len(s._pending))  # noqa: SLF001
     s.flush()
     assert longest < 20_000
-
-
-_HELD_LEADS = [
-    "Cookie: session=",
-    "X-Api-Key: ",
-    "Authorization: Basic ",
-    "curl -u admin:",
-    "mysql -p",
-    "machine h login u password ",
-    'mysql --password="',
-    "docker login -p '",
-]
-_ENTRIES = ["structured", "production"]
-_ALNUM = "abcdefghijkLMNOP0123456789"
-#: The longest chunk the held-value tests feed: a value of 4096 + this many characters
-#: is still running past the bound at some chunk end, so it is always dropped.
-_CHUNK_MAX = 900
-
-
-def _held_value(n: int, rng: random.Random | None = None) -> str:
-    rng = rng or random.Random(n)
-    return "".join(rng.choice(_ALNUM) for _ in range(n))
-
-
-def _new_stream(entry: str) -> Any:
-    import kiro_crew.security as production
-
-    return StreamRedactor() if entry == "structured" else production.StreamRedactor()
-
-
-def _held_back(s: Any) -> int:
-    """Characters a stream holds back."""
-    return len(s._pending if isinstance(s, StreamRedactor) else s._buf)
-
-
-def _fed(entry: str, chunks: list[str]) -> str:
-    s = _new_stream(entry)
-    return "".join(s.feed(c) for c in chunks) + s.flush()
-
-
-def _pieces(text: str, size: int) -> list[str]:
-    return [text[i : i + size] for i in range(0, len(text), size)]
 
 
 def _shows(out: str, value: str) -> bool:
@@ -366,129 +337,6 @@ def test_a_secret_after_a_held_value_is_never_sent(entry: str, text: str, secret
         assert secret not in _fed(entry, chunks), [len(c) for c in chunks[:3]]
 
 
-#: Leads whose value the production stream's older pass reads too (a Bearer value, a
-#: JWT-shaped value, a token parameter): its own ceiling drops them, as on main.
-_OWNED_LEADS = [
-    "Authorization: Bearer ",
-    "X-Api-Key: " + jwt().split(".")[0] + ".",
-    "Cookie: a=" + _held_value(30) + "&token=",
-]
-
-
-def _fuzz_line(rng: random.Random, secrets: list[str], dropped: list[str]) -> str:
-    """One command or header line. Every credential value on it is short (the whole
-    line stays inside the stream's look-behind, where stream and whole text agree) or
-    long enough to be dropped at the bound; a value in between, and a value the older
-    pass owns, is followed only by secrets that need no label on the line."""
-
-    def secret() -> str:
-        secrets.append(_held_value(rng.randrange(20, 40), rng))
-        return secrets[-1]
-
-    def value(quoted: bool) -> tuple[str, bool]:
-        n = rng.choice(
-            [6, 40, 150, 2500, 4090, 4095, 4096, 4097, 4200, 5000, 5003, 5100, 7000, 17_000]
-        )
-        text = _held_value(n, rng)
-        if quoted and n > 40 and rng.random() < 0.7:
-            at = rng.choice([3, 3, n // 2])
-            text = text[:at] + rng.choice([" curl ", " /bin/curl ", "|curl|", " a b "]) + text[at:]
-        return text, n <= 150 or n >= 4096 + _CHUNK_MAX
-
-    free = [
-        lambda: f"password={secret()}",
-        lambda: f"{github_classic(seed=rng.randrange(99))[:4]}{secret()}{_held_value(6, rng)}",
-        lambda: "plain words",
-    ]
-    scoped = [
-        lambda: f"-u user:{secret()}",
-        lambda: f"| curl -u user:{secret()}",
-        lambda: f"; session_id={secret()}; theme=dark",
-        lambda: f"--password={secret()}",
-    ]
-    lead = rng.choice(
-        [
-            "Cookie: a=",
-            "X-Api-Key: ",
-            "Authorization: Basic ",
-            "curl -u user:",
-            f"env VAR={_held_value(rng.choice([4, 900, 2300, 2300]), rng)} curl -u user:",
-            f"env VAR={_held_value(2300, rng)} curl -u user:",
-            "mysql -p",
-            "mysql --password=",
-            "mysql --password=",
-            "docker login -p ",
-            *_OWNED_LEADS,
-        ]
-    )
-    quote = rng.choice(["", '"', "'"]) if lead.endswith(("password=", "-p ")) else ""
-    held, exact = value(bool(quote))
-    exact = exact and lead not in _OWNED_LEADS
-    if exact and len(held) > 4096:
-        dropped.append(held)
-    lead, held = lead + quote, held + quote
-    tail = [rng.choice(scoped if exact else free)() for _ in range(rng.randrange(1, 4))]
-    return " ".join([lead + held, *tail])
-
-
-def _random_chunks(rng: random.Random, text: str, at: int, end: int) -> list[str]:
-    chunks = []
-    while at < end:
-        size = rng.choice([1, 7, 64, 64, 300, 300, _CHUNK_MAX, _CHUNK_MAX])
-        chunks.append(text[at : min(end, at + rng.randrange(1, size + 1))])
-        at += len(chunks[-1])
-    return chunks
-
-
-def _stream_run(entry: str, chunks: list[str]) -> tuple[str, int]:
-    """The stream's output for *chunks*, and the most characters it held back."""
-    s = _new_stream(entry)
-    out, longest = "", 0
-    for chunk in chunks:
-        out += s.feed(chunk)
-        longest = max(longest, _held_back(s))
-    return out + s.flush(), longest
-
-
-@pytest.mark.parametrize("entry", _ENTRIES)
-@pytest.mark.parametrize("seed", range(60))
-def test_a_stream_sends_no_secret_the_whole_text_masks_after_a_held_value(
-    entry: str, seed: int
-) -> None:
-    # Differential, 25 texts a seed: random lines, values on both sides of the bound
-    # and far past it, random chunks.
-    rng = random.Random(seed)
-    for _ in range(25):
-        secrets: list[str] = []
-        dropped: list[str] = []
-        lines = [_fuzz_line(rng, secrets, dropped) for _ in range(rng.randrange(1, 4))]
-        text = "".join(line + "\n" for line in lines)
-        whole = redact(text)[0]
-        chunks, at = [], 0
-        if dropped and rng.random() < 0.4:
-            # One chunk up to a point past the bound inside the first dropped value.
-            at = text.index(dropped[0]) + rng.randrange(4096, len(dropped[0]))
-            chunks.append(text[:at])
-        chunks += _random_chunks(rng, text, at, len(text))
-        out, longest = _stream_run(entry, chunks)
-        assert longest <= 4096 + 2 * _CHUNK_MAX + CONTEXT
-        for value in secrets:
-            if value not in whole:
-                assert value not in out, (seed, text[:200], [len(c) for c in chunks[:4]])
-
-
-_BLANK_FILL = [" ", "\t", "\u00a0", "\u3000"]
-_IGNORABLE_FILL = ["\u200b", "\u2060", "\ufeff", "\u00ad", "\u200d"]
-
-
-def _entry_masks(entry: str, text: str, secret: str) -> bool:
-    """Whether *entry*'s own whole-text redaction masks *secret*."""
-    import kiro_crew.security as production
-
-    whole = redact(text)[0] if entry == "structured" else production.redact(text)
-    return secret not in whole
-
-
 def _paired_next_line() -> list[tuple[str, str, str]]:
     """``(id, text, secret)``: text a dropped line ends in, a run longer than the
     look-behind that the whole text reads through, and its credential on the next line."""
@@ -589,69 +437,6 @@ def test_a_run_after_a_kept_scheme_is_sent_not_held(entry: str) -> None:
         assert _held_back(s) <= 64
     out += s.feed(last) + s.flush()
     assert basic not in out and out.count(" ") >= 50_000
-
-
-def _fill(rng: random.Random, kinds: str) -> str:
-    """A run the whole text reads through: blanks (``b``), default-ignorable characters
-    (``i``), the two mixed (``m``), or none, on both sides of the look-behind's length."""
-    n = rng.choice([0, 0, 1, 10, 64, 65, 300, 900, CONTEXT, 1100, 1500, 6000])
-    kind = rng.choice(kinds)
-    if kind == "b":
-        return rng.choice(_BLANK_FILL) * n
-    if kind == "i":
-        return rng.choice(_IGNORABLE_FILL) * n
-    return ((rng.choice(_IGNORABLE_FILL) + rng.choice(_BLANK_FILL)) * n)[:n] if kind == "m" else ""
-
-
-def _fuzz_paired(rng: random.Random) -> tuple[str, str, str]:
-    """``(text, secret, held)``: a value past the bound, then on its line text a later
-    value is read with, a line break, and that value, with runs between them."""
-    held = _held_value(rng.choice([5000, 5100, 7000, 17_000]), rng)
-    kind = rng.choice(["scheme", "scheme", "pair", "netrc"])
-    if kind == "scheme":
-        name = rng.choice(
-            ["Authorization", "Proxy-Authorization", "authorization", "X-Authorization"]
-        )
-        secret = session_token(rng.choice([40, 64, 200]), seed=rng.randrange(99))
-        pairing = name + _fill(rng, "-bm") + rng.choice([":", ":", "=", '":']) + _fill(rng, "-bim")
-        pairing += rng.choice(["Basic", "Bearer", "basic"]) + _fill(rng, "-bim")
-        after = _fill(rng, "-bi") + secret
-    elif kind == "pair":
-        secret = aws_secret(seed=rng.randrange(99))
-        pairing = f"id {aws_key_id()}" + _fill(rng, "-bim")
-        after = _fill(rng, "-i") + rng.choice(["key ", "", "secret: "]) + secret
-    else:
-        secret = "s3cr" + session_token(28, seed=rng.randrange(99))
-        pairing = "machine example.com" + _fill(rng, "-i") + " login bob" + _fill(rng, "-bim")
-        after = _fill(rng, "-i") + "password " + secret
-    lead = rng.choice([lead for lead in _HELD_LEADS if not lead.startswith("Authorization")])
-    line = f"{lead}{held} {rng.choice(['', '', 'note ', 'x' * 700 + ' '])}{pairing}"
-    text = line + rng.choice(["\n", "\n", "\r\n", "\n\n", "\r", "\n\r\n"]) + after + "\n"
-    return text + "plain words " * rng.randrange(1, 40) + "\n", secret, held
-
-
-@pytest.mark.parametrize("entry", _ENTRIES)
-@pytest.mark.parametrize("seed", range(40))
-def test_a_stream_sends_no_secret_the_whole_text_pairs_with_a_dropped_line(
-    entry: str, seed: int
-) -> None:
-    # Differential, 10 texts a seed, each fed four ways.
-    rng = random.Random(seed)
-    for _ in range(10):
-        text, secret, held = _fuzz_paired(rng)
-        at = text.index(held) + rng.randrange(4096 + 1, len(held))
-        ways = [
-            [text[:at], text[at:]],
-            _pieces(text, _CHUNK_MAX),
-            _pieces(text, 64),
-            [text[:at], *_random_chunks(rng, text, at, len(text))],
-        ]
-        if not _entry_masks(entry, text, secret):
-            continue
-        for way, chunks in enumerate(ways):
-            out, longest = _stream_run(entry, chunks)
-            assert secret not in out, (seed, way, text[len(held) :][:120])
-            assert longest <= 4096 + 2 * _CHUNK_MAX + CONTEXT, (seed, way)
 
 
 def _fuzz_block(rng: random.Random) -> tuple[str, int, int]:

@@ -530,12 +530,17 @@ async def settle(ask: Ask, policy: Policy) -> Settled:
     # no grant answers a call it covers; YOLO, an earlier yes to that limit in the chat,
     # or a person can. A call no rule may approve (``person_ask``: an LTS organisation's
     # ``ask`` on a KAS web call, the AWS access tool, a Kiro Agent plan handoff) is held
-    # the same way, and the followed chat's mode answers the last two.
+    # the same way, and the followed chat's mode answers the last two. A fail-closed
+    # soft-confirm row (a recursive delete under home, a Docker prune) is held even
+    # where no soft-confirm row asks, unless a live YOLO answers it.
     from kiro_crew import person_ask
 
     mode = _mode_of(policy)
     phrases = await person_ask.held_phrases(
-        ask.event, soft_confirm=_soft_asks(ask, policy, low), allowed=_allowed_services(policy)
+        ask.event,
+        soft_confirm=_soft_asks(ask, policy, low),
+        yolo=_yolo_live() or mode == "yolo",
+        allowed=_allowed_services(policy),
     )
     if mode:
         phrases = person_ask.held_past_trust(phrases)
@@ -619,7 +624,12 @@ async def _deny_rule_pass(ask: Ask, policy: Policy, refusal: Refusal) -> Settled
     responder = _first_attended(policy.responders)
     if limits and responder is None:
         return None
-    if person_ask.held_past_trust(await person_ask.held_phrases(ask.event, soft_confirm=False)):
+    # A person who answered the override card answered the call; otherwise a
+    # fail-closed soft-confirm row still holds it unless YOLO answers it.
+    _fail_closed_yolo = ask.deny_waived_by_person or _yolo_live() or _mode_of(policy) == "yolo"
+    if person_ask.held_past_trust(
+        await person_ask.held_phrases(ask.event, soft_confirm=False, yolo=_fail_closed_yolo)
+    ):
         return None
     ask.deny_limits = tuple(limits)
     again: Refusal | Hit | None = refusal
@@ -699,6 +709,13 @@ async def _limits_on(ask: Ask, policy: Policy, mode: str) -> list[str]:
         return mate_held_rules.past_yolo(limits)
     kinds = _kept_kinds(policy)
     return [limit for limit in limits if limit_kind(limit) not in kinds]
+
+
+def _yolo_live() -> bool:
+    """Whether a live YOLO grant (ad-hoc or declared) reaches this ladder's calls."""
+    from kiro_crew.safety_override import safety_override
+
+    return safety_override().is_active()
 
 
 def _soft_asks(ask: Ask, policy: Policy, low: bool) -> bool:

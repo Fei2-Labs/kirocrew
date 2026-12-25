@@ -210,6 +210,9 @@
     "vitest": "^4.1.12"
   },
   "overrides": {
+    "jsdom": {
+      "parse5": "$parse5"
+    },
     "@aws-sdk/types": "3.973.6",
     "@humanfs/core": "0.19.1",
     "@humanfs/node": "0.16.7",

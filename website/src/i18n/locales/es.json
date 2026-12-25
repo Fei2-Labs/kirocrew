@@ -19647,7 +19647,9 @@
           "allow_exact": "Este comando exacto",
           "allow_root": "Cualquier argumento",
           "remove_allow": "Quitar",
-          "remove_allow_label": "Quitar el permiso de “{{command}}”"
+          "remove_allow_label": "Quitar el permiso de “{{command}}”",
+          "yolo_hold_label": "Preguntar por borrados locales también en YOLO",
+          "yolo_hold_hint": "Los borrados recursivos en tu carpeta personal, Docker prune y compose down -v preguntan a una persona incluso en YOLO. Si no hay nadie a quien preguntar, se rechazan. Sus tarjetas no ofrecen «Permitir siempre»; desactiva una fila aquí."
         },
         "allow_external_handoff_desc": "Permite que un agente ajeno a {{productName}} —Claude Code, OpenClaw, Codex— inicie aquí una sesión que puedas seguir y continuar.",
         "allow_external_handoff_title": "Permitir que otros agentes deleguen trabajo",

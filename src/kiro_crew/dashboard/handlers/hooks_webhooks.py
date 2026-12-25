@@ -414,6 +414,11 @@ async def api_webhook_token_create(request: web.Request) -> web.Response:
             },
             status=400,
         )
+    intake = body.get("intake", False)
+    if not isinstance(intake, bool):
+        return web.json_response(
+            {"error": "intake must be a boolean", "code": "intake_not_a_boolean"}, status=400
+        )
     agent = body.get("agent")
     if not isinstance(agent, str) or not agent.strip():
         return web.json_response(
@@ -447,6 +452,7 @@ async def api_webhook_token_create(request: web.Request) -> web.Response:
                 body.get("label", ""),
                 require_signature=require_signature,
                 agent=agent,
+                intake=intake,
             ),
         )
     except _DestinationAgentGone:
@@ -471,7 +477,10 @@ async def api_webhook_token_create(request: web.Request) -> web.Response:
         operation="webhooks.token_create",
         outcome="success",
         source="dashboard",
-        resources=f"token:{entry['id']}:{entry['label']}:agent={agent}:signed={require_signature}",
+        resources=(
+            f"token:{entry['id']}:{entry['label']}:agent={agent}"
+            f":signed={require_signature}:intake={intake}"
+        ),
     )
     payload: dict[str, object] = {"ok": True, "token": raw, "entry": entry}
     if signing_secret:
@@ -514,12 +523,12 @@ async def api_webhook_token_update(request: web.Request) -> web.Response:
     if body_error is not None:
         return body_error
     assert body is not None  # (dict, None) on success
-    allowed = {"agent", "enabled", "label"}
+    allowed = {"agent", "enabled", "intake", "label"}
     unknown = sorted(set(body) - allowed)
     if unknown or not body:
         return web.json_response(
             {
-                "error": "patch may only contain agent, enabled, or label",
+                "error": "patch may only contain agent, enabled, intake, or label",
                 "code": "invalid_source_patch",
             },
             status=400,
@@ -559,6 +568,10 @@ async def api_webhook_token_update(request: web.Request) -> web.Response:
         return web.json_response(
             {"error": "enabled must be a boolean", "code": "enabled_not_a_boolean"}, status=400
         )
+    if "intake" in body and not isinstance(body["intake"], bool):
+        return web.json_response(
+            {"error": "intake must be a boolean", "code": "intake_not_a_boolean"}, status=400
+        )
     if "label" in body and not isinstance(body["label"], str):
         return web.json_response(
             {"error": "label must be a string", "code": "label_not_a_string"}, status=400
@@ -570,6 +583,7 @@ async def api_webhook_token_update(request: web.Request) -> web.Response:
             agent=agent,
             enabled=body.get("enabled") if "enabled" in body else None,
             label=body.get("label") if "label" in body else None,
+            intake=body.get("intake") if "intake" in body else None,
         )
 
     try:

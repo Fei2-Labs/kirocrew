@@ -561,6 +561,8 @@ class WebhookTokenStore:
             # their legacy caller-selected routing behavior.
             "agent": str(entry.get("agent") or ""),
             "enabled": entry.get("enabled", True) is not False,
+            # Off unless the owner turned it on: only a literal true files work.
+            "intake": entry.get("intake") is True,
         }
 
     def public_entries(self, legacy_token: str = "") -> list[dict[str, Any]]:
@@ -633,7 +635,7 @@ class WebhookTokenStore:
         write_json_atomic(self.path, data)
 
     def create(
-        self, label: str, require_signature: bool = True, agent: str = ""
+        self, label: str, require_signature: bool = True, agent: str = "", intake: bool = False
     ) -> tuple[str, str, dict[str, Any]]:
         """Mint a token. Returns ``(raw_secret, signing_secret, public_entry)``.
 
@@ -647,6 +649,8 @@ class WebhookTokenStore:
         if not isinstance(agent, str):
             raise WebhookError("agent must be a string")
         clean_agent = agent.strip()
+        if not isinstance(intake, bool):
+            raise WebhookError("intake must be a boolean")
         raw = TOKEN_PREFIX + secrets.token_urlsafe(32)[:TOKEN_ENTROPY_CHARS]
         signing_secret = (
             SIGNING_SECRET_PREFIX + secrets.token_urlsafe(32)[:SIGNING_SECRET_ENTROPY_CHARS]
@@ -665,6 +669,7 @@ class WebhookTokenStore:
             "signing_secret": signing_secret,
             "agent": clean_agent,
             "enabled": True,
+            "intake": intake,
         }
         path = self.path
         with locked(path):
@@ -686,6 +691,7 @@ class WebhookTokenStore:
         agent: str | None = None,
         enabled: bool | None = None,
         label: str | None = None,
+        intake: bool | None = None,
     ) -> dict[str, Any] | None:
         """Update operator-owned source fields and return its public shape.
 
@@ -696,6 +702,8 @@ class WebhookTokenStore:
             raise WebhookError("agent must be a string")
         if enabled is not None and not isinstance(enabled, bool):
             raise WebhookError("enabled must be a boolean")
+        if intake is not None and not isinstance(intake, bool):
+            raise WebhookError("intake must be a boolean")
         clean_label = sanitize_label(label) if label is not None else None
         clean_agent = agent.strip() if agent is not None else None
 
@@ -712,6 +720,8 @@ class WebhookTokenStore:
                     entry["agent"] = clean_agent
                 if enabled is not None:
                     entry["enabled"] = enabled
+                if intake is not None:
+                    entry["intake"] = intake
                 updated = entry
                 break
             if updated is None:
@@ -772,9 +782,7 @@ class WebhookTokenStore:
                     try:
                         self.stamp_used(token_id)
                     except OSError:
-                        logger.warning(
-                            "webhook token last_used_at stamp failed", exc_info=True
-                        )
+                        logger.warning("webhook token last_used_at stamp failed", exc_info=True)
                 return token_id
         if legacy_token and hmac.compare_digest(
             candidate.encode("utf-8", "surrogatepass"),
@@ -900,7 +908,7 @@ def verify_signature(
     candidate = str(signature).strip()
     if not candidate.startswith(SIGNATURE_SCHEME):
         return SIG_ERR_MALFORMED
-    provided = candidate[len(SIGNATURE_SCHEME):].lower()
+    provided = candidate[len(SIGNATURE_SCHEME) :].lower()
     if not provided or any(c not in "0123456789abcdef" for c in provided):
         return SIG_ERR_MALFORMED
     expected = _expected_digest(secret, sent_raw, body)
@@ -1056,9 +1064,9 @@ def run_store() -> WebhookRunStore:
 # security boundary — the boundary is the 190-bit token compared with
 # hmac.compare_digest. Persisting it would add a disk write to every rejected
 # request, which is the opposite of what a flood needs.
-_AUTH_FAIL_LIMIT = 10          # failures per source within the window
-_AUTH_FAIL_WINDOW = 60.0       # seconds
-_AUTH_FAIL_BLOCK = 300.0       # how long a tripped source stays blocked
+_AUTH_FAIL_LIMIT = 10  # failures per source within the window
+_AUTH_FAIL_WINDOW = 60.0  # seconds
+_AUTH_FAIL_BLOCK = 300.0  # how long a tripped source stays blocked
 _AUTH_FAIL_MAX_SOURCES = 1024  # bound the dict so a spoofed-IP flood cannot grow it
 
 # source -> (failure count, window start, blocked-until)
@@ -1082,7 +1090,8 @@ def record_auth_failure(source: str, now: float | None = None) -> bool:
         # Drop entries whose window and block have both lapsed. If everything is
         # live, drop the oldest window so the dict stays bounded either way.
         stale = [
-            k for k, (_c, started, blocked) in _auth_failures.items()
+            k
+            for k, (_c, started, blocked) in _auth_failures.items()
             if blocked <= now and started + _AUTH_FAIL_WINDOW <= now
         ]
         for k in stale:

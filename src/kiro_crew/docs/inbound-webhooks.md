@@ -35,7 +35,9 @@ lists both; the management API takes either name as `agent`, and the listing
 answers the Bots under `bots`. When an installed agent and a Bot share a name,
 the agent wins. A source pinned to a Bot runs each turn as that Bot: its memory,
 template and approval posture. The turn is ephemeral like any webhook turn: it
-does not join the Bot's chat thread or work ledger. A `sessionKey` that
+does not join the Bot's chat thread or work ledger, unless the source is set to
+file its requests as work ([Filing requests as a Bot's work](#filing-requests-as-a-bots-work)).
+A `sessionKey` that
 `register_hook` recorded for another identity is refused with `409` and
 `code: "session_identity_conflict"`. That mapping is operator-owned:
 
@@ -56,15 +58,15 @@ bearer authentication.
 
 ```text
 GET    /api/webhooks
-POST   /api/webhooks/tokens              {label, agent, require_signature?}
-PATCH  /api/webhooks/tokens/{token_id}   {agent?, enabled?, label?}
+POST   /api/webhooks/tokens              {label, agent, require_signature?, intake?}
+PATCH  /api/webhooks/tokens/{token_id}   {agent?, enabled?, intake?, label?}
 DELETE /api/webhooks/tokens/{token_id}
 DELETE /api/webhooks/contexts/{hook_id}
 POST   /api/webhooks/switch              {enabled}
 POST   /api/webhooks/test                {agent?, message?}
 ```
 
-`PATCH` rejects every field except `agent`, `enabled`, and `label`; credentials
+`PATCH` rejects every field except `agent`, `enabled`, `intake`, and `label`; credentials
 and signing policy are immutable. Mint a replacement source to rotate either
 secret or change signing policy, preserving one-time secret reveal. The legacy
 `hooks.webhook_token` entry remains read-only and cannot be patched or deleted
@@ -74,6 +76,43 @@ Persisted rows created before source routing load as `agent: ""` and
 `enabled: true`. They retain the historical caller/default routing behavior
 until an operator assigns a destination. The legacy config credential has the
 same unmapped compatibility behavior and remains bearer-only.
+
+## Filing requests as a Bot's work
+
+A webhook turn has no person to approve a tool call, so a Bot reached by webhook
+cannot hand the request to a worker or write it down, and the request is gone when
+its `hook:` session ends. Set `intake: true` on a source pinned to a Bot to keep it:
+before the turn runs, Kiro Crew files the request as one open item on the Bot's work
+ledger (the ledger of its own chat) and wakes that chat. The Bot then picks the item
+up there, with its own tools and your approvals, and hands it on like any other item.
+The Webhooks page does not show this switch yet; set it through the `PATCH` route.
+
+- **What the request decides.** Only the text. Whether it is filed and on whose
+  ledger come from the source's stored settings, never from the body; a body
+  `intake`, `target` or other unknown field is ignored. The item's title is the
+  source's label and `name` (or the start of `message`), and its `acceptance`
+  keeps up to 8,000 characters of `message` as `request`, with a placeholder bar
+  nothing judges until the Bot sets a real one. The Bot's wake names the item and
+  the source, never the request's text, and tells it that text is data, not your
+  instruction.
+- **What it grants.** Nothing. The webhook turn still refuses every tool call no
+  hook rule auto-approves, Bash included, and the Bot's chat asks you as it always
+  does.
+- **Redelivery.** Send a `deliveryId` (1-128 letters, digits or `._:@/+=-`, starting
+  with a letter or digit; inside the signed body) to make a retry safe: a second
+  request from the same source with the same `deliveryId` files nothing, runs no
+  turn, and answers `200` with `"status": "duplicate"` and the first item. Kiro
+  Crew remembers the last 1,000 filed requests. Without a `deliveryId` every request
+  is filed.
+- **When it cannot be filed.** No turn runs and nothing is kept, so the sender can
+  retry: `409 intake_no_thread` (the Bot has no chat yet), `409
+  intake_no_ledger_tools` (its chat has no work ledger tools), `503` with the
+  ledger's refusal code (for example `item_cap_exceeded`), or `503
+  intake_unavailable`.
+
+A filed request's answer adds `"intake": {"status": "filed", "id": "whi_…",
+"work_item": "w-…"}`. The item id is how another system finds the item again, for
+example through the Crew API's work-ledger boards (`GET /v1/crew/boards/…`).
 
 ## The fire-and-forget contract
 
@@ -138,6 +177,7 @@ This unsigned request works only with a bearer-only source (`require_signature: 
 | `agent` | string | source destination | Optional compatibility field. For a mapped source it must be omitted or exactly match the operator-owned destination; a conflict is `409 agent_conflict`. Unmapped historical and legacy credentials retain caller/default routing. |
 | `deliver` | boolean or truthy/falsy value | `true` | When false, the turn runs and is logged but nothing is pushed to you. A string `true`/`false`/`1`/`0`/`yes`/`no`/`on`/`off` (any case, surrounding space ignored) reads as that bool; any other value uses Python truthiness. |
 | `timeoutSeconds` | integer-coercible value | `599` | Converted with `int()`, then clamped to the range 60–3593. Values outside it are silently clamped, not rejected; a value `int()` rejects is a 400. |
+| `deliveryId` | string | none | Read only for a source set to `intake`: the sender's id for this event, so a redelivery files nothing new. See [Filing requests as a Bot's work](#filing-requests-as-a-bots-work). |
 | `wait` | integer-coercible value | none | Seconds to hold the request for the answer, at most 300. Honoured only while `hooks.return_answer` is on; see [Waiting for the answer](#waiting-for-the-answer). Never a 400: a value that cannot be honoured is dropped and named in `warning`. |
 
 The `Authorization: Bearer <token>` header is the documented form. The scheme
@@ -150,8 +190,9 @@ as the rest of the gateway reads a bearer; the token itself must match exactly.
 | Status | Body | Cause |
 |---|---|---|
 | `200` | `{"status": "accepted", "sessionKey": "…"}` | Turn queued. |
+| `200` | `{"status": "duplicate", "intake": {…}}` | A source set to `intake` already filed this `deliveryId`; no turn runs. |
 | `200` | `{"status": "completed", "outcome": "…", "answer": "…", …}` | The call sent `wait`, `hooks.return_answer` is on, and the run ended inside the wait. A `timeout` or `error` run carries no `answer`. |
-| `400` | `{"error": "…"}` | Malformed JSON, empty `message`, message over 49,999 chars, `sessionKey` without the `hook:` prefix, or a `timeoutSeconds` value that `int()` rejects. |
+| `400` | `{"error": "…"}` | Malformed JSON, empty `message`, message over 49,999 chars, `sessionKey` without the `hook:` prefix, a `timeoutSeconds` value that `int()` rejects, or (for a source set to `intake`) a malformed `deliveryId` (`delivery_id_invalid`). |
 | `401` | `{"error": "unauthorized"}` | No matching token — including the case where no token has been configured at all. |
 | `401` | `{"error": "…"}` | Signing failure on a token that requires signatures: `X-KiroCrew-Timestamp` or `X-KiroCrew-Signature` missing, timestamp unparseable or more than 300 seconds from now, digest mismatch, or a signature already seen inside the window (replay). Each cause has its own `error` string. |
 | `403` | plain-text forbidden response | The host or CSRF Origin middleware rejected the request before the handler. A non-loopback request without an allowed `Origin` is one cause. |
@@ -159,6 +200,7 @@ as the rest of the gateway reads a bearer; the token itself must match exactly.
 | `409` | `{"code": "destination_agent_unavailable", …}` | The mapped destination agent is no longer installed, or its Bot no longer exists. |
 | `409` | `{"code": "session_identity_conflict", …}` | The source is pinned to a Bot and `register_hook` recorded this `sessionKey` for another identity. |
 | `409` | `{"code": "session_busy", …}` | A turn with the same `sessionKey` is still running. |
+| `409` | `{"code": "intake_no_thread"}` / `{"code": "intake_no_ledger_tools"}` | The source files requests as work, and its Bot has no chat yet, or no work ledger tools. Nothing was filed and no turn ran. |
 | `413` | `{"error": "request body exceeds 262144 bytes"}` | The raw request body is larger than the endpoint-local 256 KiB limit. Fixed-length and chunked bodies are both bounded before JSON parsing. |
 | `429` | `{"error": "hook capacity reached (6)"}` | All six concurrent slots are in use. Retry with backoff. |
 | `429` | `{"error": "too many failed attempts"}` | This source sent 10 failed authentications — bad tokens or bad signatures — within a minute, and is blocked for five. |
@@ -166,6 +208,7 @@ as the rest of the gateway reads a bearer; the token itself must match exactly.
 | `503` | `{"code": "source_disabled", …}` | This authenticated source is paused. Returned before its body is read. |
 | `503` | `{"code": "webhooks_unavailable", …}` | The webhook credential store cannot be read. |
 | `503` | `{"code": "agent_discovery_unavailable", …}` | A mapped destination agent could not be verified. |
+| `503` | `{"code": "…", "intake": {…}}` | The source files requests as work and the Bot's ledger refused the item (its code, such as `item_cap_exceeded`) or could not be written (`intake_unavailable`). Nothing was filed and no turn ran; retry. |
 
 Note that the accept response is `200`, not `201` or `202`.
 
