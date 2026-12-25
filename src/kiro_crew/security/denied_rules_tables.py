@@ -108,40 +108,55 @@ _GIT_PUBLISH_UNGATED_RULE_IDS: frozenset[str] = frozenset(
     {"git-publish-push-brace-expansion-refspec"}
 )
 
-# Catalog rules whose ENFORCEMENT is an always-on floor that no opt-out reaches.
-# This is the one explicit id in ``_GIT_PUBLISH_UNGATED_RULE_IDS``, NOT the whole
+# The catalog rules the always-on environment-credential check
+# (``denied_rules._check_env_credential_access``) runs by id, whatever the opt-out
+# state. Held here, beside the floor set, so the check and the Settings lock read
+# one tuple and cannot name different rules.
+_ENV_CRED_SHARED_RULE_IDS: tuple[str, ...] = (
+    "credential-exfil-env-grep-aws",
+    "credential-exfil-env-awk-sed-aws",
+    "credential-exfil-printenv-aws",
+)
+
+# Catalog rules whose ENFORCEMENT is an always-on floor that no opt-out reaches:
+# the one explicit id in ``_GIT_PUBLISH_UNGATED_RULE_IDS`` (NOT the whole
 # git-publish category: every other git-publish row is gated per row by the floor
-# and stays opt-out-able.
-_FLOOR_ENFORCED_RULE_IDS: frozenset[str] = _GIT_PUBLISH_UNGATED_RULE_IDS
+# and stays opt-out-able) and the rules the environment-credential check shares.
+_FLOOR_ENFORCED_RULE_IDS: frozenset[str] = _GIT_PUBLISH_UNGATED_RULE_IDS | frozenset(
+    _ENV_CRED_SHARED_RULE_IDS
+)
 
 
 def floor_enforced_builtin_command_ids() -> frozenset[str]:
     """Built-in rule ids enforced by an always-on floor (not opt-out-able).
 
     These rules exist in the catalog for display parity, but their enforcement
-    is the ungated anti-obfuscation branch of the verb-anchored git-publish floor
-    (``_is_git_publish`` / ``_is_push_to_protected_branch``), evaluated before the configurable
-    tiers, which consults no PER-RULE opt-out state (the floor's other git-publish rows are
-    gated per row).  It has exactly one switch, and it is not a rule id: the
-    keystone ``workflow_policy.json`` can place the whole floor in
-    repository-governed mode (``_git_publication_floor_applies``), which is an
-    operator decision on a file the agent can neither read nor write.
-    Persisting one of these ids into ``disabled_ids`` changes nothing — the Settings
-    surface must render them locked/forced-on and the toggle API must reject a disable, or
-    the opt-out is a silent no-op (UI reports success, the floor still denies).
+    consults no PER-RULE opt-out state: the ungated anti-obfuscation branch of the
+    verb-anchored git-publish floor (``_is_git_publish`` /
+    ``_is_push_to_protected_branch``), and the environment-credential check
+    (``_check_env_credential_access``), which runs its shared rules by id.  Both
+    run before the configurable tiers.  The git-publish floor has exactly one
+    switch, and it is not a rule id: the keystone ``workflow_policy.json`` can
+    place it in repository-governed mode (``_git_publication_floor_applies``),
+    which is an operator decision on a file the agent can neither read nor write.
+    The environment-credential check has no switch.  Persisting one of these ids
+    into ``disabled_ids`` changes nothing — the Settings surface must render them
+    locked/forced-on and the toggle API must reject a disable, or the opt-out is a
+    silent no-op (UI reports success, the floor still denies).
 
     DISPLAY/API accessor only: nothing in the enforcement path reads it, so it
     cannot weaken the floor.  Safe to call from any thread.
 
-    Empty in repository-governed mode, and that is the point: with the floor stood
-    down there is nothing forced on, so rendering these rows as locked would tell
-    the operator the opposite of what the gate will do.  Read through the same
-    predicate the enforcement path uses, so the two cannot disagree about the mode.
+    The git-publish ids drop out in repository-governed mode, and that is the
+    point: with that floor stood down they are not forced on, so rendering them
+    as locked would tell the operator the opposite of what the gate will do.
+    Read through the same predicate the enforcement path uses, so the two cannot
+    disagree about the mode.  The environment-credential ids stay in every mode.
     """
     from kiro_crew.security import _git_publication_floor_applies
 
     if not _git_publication_floor_applies():
-        return frozenset()
+        return _FLOOR_ENFORCED_RULE_IDS - _GIT_PUBLISH_UNGATED_RULE_IDS
     return _FLOOR_ENFORCED_RULE_IDS
 
 

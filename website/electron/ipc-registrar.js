@@ -21,6 +21,7 @@ const { makeUpdaterLogger } = require("./update-logger");
 const { createUpdateArm } = require("./runtime/update/update-arm");
 const { createGatewayArm } = require("./runtime/update/gateway-arm");
 const overnight = require("./runtime/update/overnight");
+const installRetry = require("./runtime/update/install-retry");
 const { isRelaunching } = require("./relaunch-intent");
 const { detectWsl2 } = require("./wsl-detection");
 const { crashNoticeSummary } = require("./crash-collector");
@@ -70,6 +71,8 @@ function createIpcRegistrar({
   // only to redeem an external-terminal grant at this shell's own gateway.
   readInternalSecret = () => "",
   fetchFn = (url, init) => fetch(url, init),
+  // The same for a request that carries the internal secret (gateway-socket.js).
+  gatewayFetchFn = fetchFn,
   // The update channel this build must follow, "" when Settings decides (an oss
   // build). See runtime/update/policy-channel.js.
   getRequiredChannel = requiredUpdateChannelFor(),
@@ -82,6 +85,13 @@ function createIpcRegistrar({
   // the user armed an update (best effort; see runtime/update/gateway-arm.js).
   fetchGatewayAuth = null,
   cookieHeader = null,
+  // The desktop pets' screen-capture setting, {get, set} (pet-content-protection.js).
+  petContentProtection = null,
+  // Whether the OS is ending the session (powerMonitor `shutdown`), for the updater.
+  isOsSessionEnding = () => false,
+  // The install window (runtime/update/install-splash.js). Optional: absent, a
+  // quit-time install shows no window of its own.
+  installSplash = null,
 } = {}) {
   if (!electron) throw new Error("createIpcRegistrar: electron is required");
   if (!store) throw new Error("createIpcRegistrar: store is required");
@@ -254,6 +264,24 @@ function createIpcRegistrar({
     state.suppressed += 1;
   }
 
+  // Windows that show the local dashboard without being dashboard windows (a
+  // panel a shell owner opens on the dashboard's own origin and session). The
+  // gate resolves such a sender to its window, so the same three checks apply
+  // to it; any other sender still resolves to no window and is refused.
+  const admittedSurfaces = new WeakMap();
+  function admitLocalSurface(webContents, win) {
+    if (!webContents || typeof webContents !== "object" || !win) return () => {};
+    admittedSurfaces.set(webContents, win);
+    return () => {
+      if (admittedSurfaces.get(webContents) === win) admittedSurfaces.delete(webContents);
+    };
+  }
+  const gateWindowFor = (sender) => (
+    windows.windowForWebContents(sender)
+    || (sender && typeof sender === "object" ? admittedSurfaces.get(sender) : null)
+    || null
+  );
+
   // Shared local-dashboard gate — used by both registerShell() and
   // registerUpdater() so the contract test finds a single spelling.
   // See the comment block inside registerShell() for the full rationale.
@@ -269,7 +297,7 @@ function createIpcRegistrar({
       );
       throw new Error(`${channel} is restricted to the local dashboard`);
     }
-    const owner = windows.windowForWebContents(event.sender);
+    const owner = gateWindowFor(event.sender);
     if (!windows.security.isGatewayLocalForWindow(owner)) {
       logGateRejection(
         event.sender,
@@ -362,6 +390,7 @@ function createIpcRegistrar({
       get externalTerminal() { return externalTerminal; },
       get fetchFn() { return fetchFn; },
       get gateway() { return gateway; },
+      get gatewayFetchFn() { return gatewayFetchFn; },
       get ipcMain() { return ipcMain; },
       get isEndpointId() { return isEndpointId; },
       get isLocalGatewayEnabled() { return isLocalGatewayEnabled; },
@@ -371,6 +400,7 @@ function createIpcRegistrar({
       get nativeLoggingStatus() { return nativeLoggingStatus; },
       get normalizeBounds() { return normalizeBounds; },
       get parseRecordedHotkey() { return parseRecordedHotkey; },
+      get petContentProtection() { return petContentProtection; },
       get pickFolder() { return pickFolder; },
       get PANE_ASSETS_PREFIX() { return PANE_ASSETS_PREFIX; },
       get purgeableOrigin() { return purgeableOrigin; },
@@ -433,18 +463,27 @@ function createIpcRegistrar({
    * or gateway.connect(). preload exposes updateAPI immediately, so a slow or
    * failed boot must not leave a visible button with no IPC handler behind it.
    */
+  const isMainGatewayLocal = () => windows.security.isGatewayLocalForWindow(windows.getMainWindow()) === true;
   // Only the gateway this app spawned is judged by this app's version: locality
   // proves nothing (another installation's gateway, or a tunnel, can answer on
   // loopback), so the kernel must name our own child as the listener.
   const isOwnGateway = async () => {
     try {
-      return windows.security.isGatewayLocalForWindow(windows.getMainWindow()) === true
+      return isMainGatewayLocal()
         && typeof gateway.ownsLocalListener === "function"
         && (await gateway.ownsLocalListener()) === true;
     } catch { return false; }
   };
-  const gatewayArm = createGatewayArm({ backendUrl, fetchGatewayAuth, cookieHeader, log: makeUpdaterLogger(log) });
-  const overnightGateway = { isOwn: isOwnGateway, readSetting: () => gatewayArm.overnightSetting() };
+  // The switch read sends a borrowed session cookie over Chromium's stack, as the window's own requests do.
+  const sessionFetch = electron.net && typeof electron.net.fetch === "function"
+    ? (url, init) => electron.net.fetch(url, init)
+    : null;
+  const gatewayArm = createGatewayArm({
+    backendUrl, fetchGatewayAuth, cookieHeader, cookieFetchImpl: sessionFetch, log: makeUpdaterLogger(log),
+  });
+  // The switch is read from the main window's gateway while it is on this
+  // computer, whether this app started it or not.
+  const overnightGateway = { isOwn: isOwnGateway, isLocal: isMainGatewayLocal, readSetting: () => gatewayArm.overnightSetting() };
   // No automatic download until the gateway's switch is read; see createPreferenceGate.
   const preferenceGate = overnight.createPreferenceGate({
     store,
@@ -502,6 +541,15 @@ function createIpcRegistrar({
           reopenCrewCompanionAfterUpdate();
         },
         onUpdateState: broadcastUpdateState,
+        isOsSessionEnding,
+        // macOS: an install that did not land is tried again at the next start.
+        onInstallStarting: (install) => installRetry.noteInstall(store, install),
+        // Only when no dashboard window is in front of the person: an open one
+        // shows the update card's stages instead.
+        showInstallWindow: (version) => {
+          const win = windows.getMainWindow();
+          if (installSplash && !(win && !win.isDestroyed() && win.isVisible())) installSplash.show(version);
+        },
         log: makeUpdaterLogger(log),
       });
     } catch (error) {
@@ -527,6 +575,7 @@ function createIpcRegistrar({
       ...updater.getInfo(),
       disabled: updater.disabled, policyGoverned,
       overnightFailed: overnight.failedVersion(store),
+      installRetryFailed: installRetry.failedTarget(store, app.getVersion()),
     });
 
     // One-way notification from the renderer: the gateway status reported that
@@ -699,11 +748,16 @@ function createIpcRegistrar({
     });
     // The switch itself is the gateway's overnight_update, which the dashboard
     // writes; the app only re-reads it here, so it has one writer.
-    ipcMain.handle("update:set-auto-download", async (_event, enabled) => {
+    ipcMain.handle("update:set-auto-download", async (event, enabled) => {
       if (typeof enabled !== "boolean") {
         return { ok: false, error: `invalid value: ${typeof enabled}` };
       }
-      const isLocal = () => windows.security.isGatewayLocalForWindow(windows.getMainWindow()) === true;
+      // Only the main window's gateway is this app's: a remote crew's window, or
+      // one showing another port, sends a switch that is not this app's.
+      let origin = "";
+      try { origin = new URL(event.senderFrame.url).origin; } catch { /* torn-down frame */ }
+      const isLocal = () => origin === backendUrl && isMainGatewayLocal()
+        && windows.security.isGatewayLocalForWindow(gateWindowFor(event.sender)) === true;
       await overnight.savePreference({ store, gateway: overnightGateway, enabled, isLocal, log: makeUpdaterLogger(log) });
       if (overnight.overnightPreference(store)) updater.check();
       return { ok: true, info: updaterInfo() };
@@ -722,6 +776,12 @@ function createIpcRegistrar({
           log: makeUpdaterLogger(log),
         }).start();
       } catch (error) { log("overnight update init failed: " + ((error && error.stack) || error)); }
+    } else {
+      // No overnight cycle runs without an updater that can schedule one, but last
+      // night's record still settles before the gateway starts and takes its notice.
+      try {
+        overnight.settleLastNight({ store, currentVersion: app.getVersion(), log: makeUpdaterLogger(log) });
+      } catch (error) { log("overnight record settle failed: " + ((error && error.stack) || error)); }
     }
 
     updaterRegistered = true;
@@ -731,6 +791,7 @@ function createIpcRegistrar({
   return Object.freeze({
     registerShell,
     assertLocalDashboard,
+    admitLocalSurface,
     bindGlobalHotkey,
     unregisterGlobalHotkey,
     registerUpdater,

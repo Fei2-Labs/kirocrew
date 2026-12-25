@@ -101,19 +101,24 @@ def _crewmate_conductor_spec(
     The sibling of :func:`_crewmate_worker_spec`: the on-disk
     ``kirocrew-mate-conductor`` is the base every Bot's chat shares, and the session's
     own chat is that base plus the app servers its owner turned on for THIS Bot
-    (``bot_chat_app_tools.conductor_session_spec``; nothing with its preview off),
-    without the shell and file writers when that Bot hands tasks on
-    (``bot_desk_tools.desk_session_spec``). Any other agent, no session key or no
-    spec keeps *spec*.
+    (``bot_chat_app_tools.conductor_session_spec``; nothing with its preview off) and
+    the channel servers granted to it (``channel_host.bot_grant``). A Bot's own chat
+    on any other agent but the worker's gets its channel servers alone
+    (``bot_grant.granted_chat_spec``), since the app servers' decision covers the
+    conductor only. Either goes without the shell and file writers when that Bot
+    hands tasks on (``bot_desk_tools.desk_session_spec``). No session key or no spec
+    keeps *spec*.
     """
-    from kiro_crew.mate_worker import MATE_CONDUCTOR_AGENT
+    from kiro_crew.mate_worker import MATE_CONDUCTOR_AGENT, MATE_WORKER_AGENT
 
-    if agent != MATE_CONDUCTOR_AGENT or not session_key or not isinstance(spec, dict):
+    if agent == MATE_WORKER_AGENT or not session_key or not isinstance(spec, dict):
         return spec
-    from kiro_crew.bot_chat_app_tools import conductor_session_spec
     from kiro_crew.bot_desk_tools import desk_session_spec
+    from kiro_crew.channel_host.bot_grant import bot_chat_spec, granted_chat_spec
 
-    return desk_session_spec(conductor_session_spec(spec, session_key), session_key)
+    if agent == MATE_CONDUCTOR_AGENT:
+        return desk_session_spec(bot_chat_spec(spec, session_key), session_key)
+    return desk_session_spec(granted_chat_spec(spec, session_key), session_key)
 
 
 def crewmate_worker_deny_rules(

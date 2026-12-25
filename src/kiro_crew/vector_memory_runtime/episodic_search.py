@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING
 from kiro_crew import memory_recall_filters as recall_filters
 from kiro_crew import memory_record_metadata as record_meta
 from kiro_crew import memory_v2
+from kiro_crew.context_assembly.markers import neutralize_semantic_frame
 from kiro_crew.embeddings import PRIORITY_INTERACTIVE, stop_if_abandoned
 from kiro_crew.memory_index import recall_rows as _index_rows
 from kiro_crew.vector_memory_runtime import count_cache as _count_cache
@@ -207,20 +208,11 @@ def search_episodic(
         )
     if recall_query is not None:
         # The V1 search takes the store lock itself around each read, so only the
-        # space check runs under it here, as on V2 above.
+        # space check runs under it here, as on V2 above. The search below then
+        # runs by the query's vector, inside the one timed call that reached here.
         with store._db_lock:
             store._check_recall_query(recall_query)
-        return store.search_episodic(
-            recall_query.vector,
-            query_text,
-            limit,
-            mmr,
-            tag_filter,
-            relevance_filter,
-            conversation_id=conversation_id,
-            session_affinity=session_affinity,
-            recency_boost=recency_boost,
-        )
+        query_embedding = recall_query.vector
     if store.algorithm_version == "v2":
         return store._search_episodic_v2(
             query_embedding,
@@ -1007,7 +999,9 @@ def get_episodic_context(
     kept: list[str] = []
     total = 0
     for i, r in enumerate(results, 1):
-        text = r["text"][:EPISODIC_BLOCK_TEXT_CHARS]
+        # Scrubbed after the cut and before the cap is measured: an episode cannot
+        # close this block or the memory block that holds it.
+        text = neutralize_semantic_frame(r["text"][:EPISODIC_BLOCK_TEXT_CHARS])
         line = f"{i}. {text}"
         if store.algorithm_version == "v2":
             line = f"{i}. [memory:{r['id']}] {text}"

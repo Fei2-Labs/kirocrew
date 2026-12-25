@@ -94,6 +94,7 @@ POOL_DECISIONS: frozenset[str] = frozenset(
         "bypass_resume",
         "bypass_stateless",
         "bypass_member",
+        "bypass_desktop_agent",
         "bypass_app_launch",
         "bypass_restricted_context",
         "bypass_member_context",
@@ -108,6 +109,8 @@ POOL_DECISIONS: frozenset[str] = frozenset(
         "bypass_subagent_mcp",
         "bypass_parent_denies",
         "bypass_session_masks",
+        "bypass_spawn_policy",
+        "bypass_kas_jobs",
         "bypass_model_at_launch",
         "bypass_required_run",
         "disabled",
@@ -285,11 +288,13 @@ _POST_COMPACT_RESET_PCT = 95.0
 
 
 class _CompactCallback(Protocol):
-    # Mirrors ``session_compaction.CompactCallback`` exactly, including ``outcome``:
-    # this facade re-declares the shape so callers need not import the coordinator,
-    # and a narrower copy here makes the two disagree about what a registration must
-    # accept. ``outcome`` says WHICH arm ran (compacted or recycled): both count as
-    # ``success``, and a surface must not announce a summary after a recycle.
+    # Mirrors ``session_compaction.CompactCallback`` exactly, including ``outcome``
+    # and ``method``: this facade re-declares the shape so callers need not import
+    # the coordinator, and a narrower copy here makes the two disagree about what a
+    # registration must accept. ``outcome`` says WHICH arm ran (compacted or
+    # recycled): both count as ``success``, and a surface must not announce a
+    # summary after a recycle. ``method`` names the compaction method that ran (a
+    # rotation or ``native``), which the notice needs for the same reason.
     async def __call__(  # noqa: E704
         self,
         key: str,
@@ -297,6 +302,7 @@ class _CompactCallback(Protocol):
         *,
         success: bool,
         outcome: str = COMPACT_OUTCOME_COMPACTED,
+        method: str,
     ) -> None: ...
 
 
@@ -344,7 +350,8 @@ _BG_BLIND_RECYCLE_PROMPTS = 40  # unconditional backstop: recycle after 40 promp
 # does not bump the agents-dir mtime.
 _AGENT_MODEL_CACHE_TTL = 30.0
 
-# Persistent session keys — never expired by idle cleanup
+# Persistent session keys: no RSS recycle, and no idle expiry except ``_bg`` where
+# it starts on first use (``session_parts.sweeps._idle_kept_keys``)
 _PERSISTENT_KEYS = frozenset({BACKGROUND_KEY, HEARTBEAT_KEY})
 
 
