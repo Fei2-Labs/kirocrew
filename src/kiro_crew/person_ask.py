@@ -4,9 +4,12 @@ Three sources, asked together so a caller has one question to ask:
 
 * an organisation's ``ask`` on a KAS call (``web_ask_rule``);
 * a call of the AWS access tool (``aws_vend.hold``);
-* a cloud CLI command that cannot be undone (``security.soft_confirm``), only when
-  the caller passes ``soft_confirm=True``: a caller that can show a card and is not
-  under YOLO. A caller with nobody to ask leaves it off, so the call runs as before.
+* a command that cannot be undone (``security.soft_confirm``): a cloud CLI row only
+  when the caller passes ``soft_confirm=True`` (a caller that can show a card and is
+  not under YOLO), so with nobody to ask it runs as before; a fail-closed row (a
+  recursive delete under home, a Docker prune: ``soft_confirm_local``) also when
+  the caller passes ``soft_confirm=False``, unless it passes ``yolo=True``, so with
+  nobody to ask it is refused.
 
 Every place that can answer a permission request without a person asks this
 module beside the held Bot limits (``mate_held_rules.held_for``). A call named
@@ -31,25 +34,33 @@ from kiro_crew.security import soft_confirm as _soft
 CARD_META_KEY = web_ask_rule.CARD_META_KEY
 
 
-async def needs_person(event: Any, *, soft_confirm: bool = False) -> str:
+async def _soft_term(event: Any, soft_confirm: bool, yolo: bool) -> str:
+    if soft_confirm:
+        return await _soft.held(event)
+    return await _soft.held_with_nobody(event, yolo=yolo)
+
+
+async def needs_person(event: Any, *, soft_confirm: bool = False, yolo: bool = False) -> str:
     """Why a person must approve *event* (the web, AWS or soft-confirm term), or ``""``.
 
     One term per request: the first source that holds the call names it, so one
-    card asks once.
+    card asks once. With ``soft_confirm=False`` a fail-closed soft-confirm row (a
+    recursive delete under home, a Docker prune) is still held unless *yolo* says a
+    live YOLO reaches this call (``soft_confirm.held_with_nobody``).
     """
     return (
         web_ask_rule.needs_person(event)
         or await aws_hold.first_use(event)
-        or (await _soft.held(event) if soft_confirm else "")
+        or await _soft_term(event, soft_confirm, yolo)
     )
 
 
-async def held_phrases(event: Any, *, soft_confirm: bool = False) -> list[str]:
+async def held_phrases(event: Any, *, soft_confirm: bool = False, yolo: bool = False) -> list[str]:
     """*event*'s :func:`needs_person` answer as held limits; ``[]`` when nobody must approve."""
     phrases = web_ask_rule.held_phrases(event)
     if await aws_hold.first_use(event):
         phrases = [*phrases, aws_hold.HELD_PHRASE]
-    elif soft_confirm and await _soft.held(event):
+    elif await _soft_term(event, soft_confirm, yolo):
         phrases = [*phrases, _soft.HELD_PHRASE]
     return phrases
 

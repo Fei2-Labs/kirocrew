@@ -44,14 +44,16 @@ from dataclasses import dataclass
 from importlib import resources
 from typing import Any
 
+from . import soft_confirm_local as _local
+
 logger = logging.getLogger(__name__)
 
 #: What ``person_ask.needs_person`` answers for a held call.
 TERM = "soft_confirm"
 #: The held limit as a prompt or a refusal words it.
-HELD_PHRASE = "this cloud command cannot be undone, so a person confirms it once"
+HELD_PHRASE = "this command cannot be undone, so only a person may run it or confirm it"
 #: The high-risk line every card for a held call shows.
-HIGH_RISK_LINE = "High risk: this cloud command cannot be undone."
+HIGH_RISK_LINE = "High risk: this command cannot be undone."
 CARD_NOTICE = f"{HIGH_RISK_LINE} Allow once applies to this one call only."
 #: The keystone ``denied_commands.json`` key holding the rows the owner turned off.
 OFF_IDS_KEY = "soft_confirm_off_ids"
@@ -61,6 +63,10 @@ OFF_ALL_KEY = "soft_confirm_off_all"
 ON_IDS_KEY = "soft_confirm_on_ids"
 #: The owner's narrower allows: ``{"scope", "rule", "words"}`` entries.
 ALLOWS_KEY = "soft_confirm_allows"
+#: The owner's opt-in that makes the fail-closed rows (``soft_confirm_local``) ask a
+#: person under YOLO too, the declared ``agent.dangerously_skip_permissions``
+#: included. Off unless set; only the owner's Settings switch writes it.
+HOLD_UNDER_YOLO_KEY = "soft_confirm_local_hold_under_yolo"
 #: This exact command (the program and its arguments, global value options dropped).
 SCOPE_EXACT = "exact"
 #: This root command (program, service, verb) with any arguments.
@@ -97,6 +103,16 @@ _VALUE_FLAGS: dict[str, frozenset[str]] = {
     "aliyun": frozenset(
         "--profile -p --region --language --version --output -o --cli-query --cli-output"
         " --cli-input-json --cli-sign-version".split()
+    ),
+    # docker's global options, then compose's (``docker compose -f x.yml down -v``).
+    "docker": frozenset(
+        "-H --host -c --context --config -l --log-level --tlscacert --tlscert --tlskey"
+        " -f --file -p --project-name --env-file --profile --project-directory --ansi"
+        " --progress --parallel".split()
+    ),
+    "docker-compose": frozenset(
+        "-f --file -p --project-name --env-file --profile --project-directory --ansi"
+        " --progress --parallel".split()
     ),
 }
 #: The only global value options an exact allow ignores: they pick the account,
@@ -160,6 +176,9 @@ class Row:
     require_flags: tuple[str, ...]
     why: str
     source: str
+    #: How Settings names the row's commands, when the words alone cannot say
+    #: (a local row, ``soft_confirm_local.ROW_LABELS``); ``""`` for a catalog row.
+    label: str = ""
 
 
 @dataclass(frozen=True)
@@ -220,6 +239,7 @@ def _row(raw: Any) -> Row | None:
         require_flags=_strings(raw.get("require_flags")),
         why=str(raw.get("why") or ""),
         source=str(raw.get("source") or ""),
+        label=_local.ROW_LABELS.get(rid, ""),
     )
 
 
@@ -247,11 +267,17 @@ def _with_defaults(raw: Any, defaults: Any) -> Any:
     return {**filled, **raw}
 
 
-def _build(document: Any) -> _Catalog:
+def _build(document: Any, *, local: bool = False) -> _Catalog:
     raw_rows = document.get("rows") if isinstance(document, dict) else None
     defaults = document.get("defaults") if isinstance(document, dict) else None
     rows: list[Row] = []
-    for raw in raw_rows if isinstance(raw_rows, list) else []:
+    # The local rows are decided in code (``soft_confirm_local``), so they ship with
+    # the module rather than the document: an unreadable catalog still holds them.
+    listed = [
+        *(raw_rows if isinstance(raw_rows, list) else []),
+        *(_local.ROW_DOCS if local else ()),
+    ]
+    for raw in listed:
         row = _row(_with_defaults(raw, defaults))
         if row is None:
             logger.warning("soft confirm: a catalog row is malformed and was skipped")
@@ -281,10 +307,10 @@ def catalog() -> _Catalog:
     """The shipped catalog, read once; an unreadable file holds no row."""
     try:
         text = resources.files("kiro_crew.security").joinpath(_CATALOG_FILE).read_text("utf-8")
-        return _build(json.loads(text))
+        return _build(json.loads(text), local=True)
     except (OSError, ValueError):
-        logger.warning("soft confirm: the catalog could not be read; no command is held")
-        return _build({})
+        logger.warning("soft confirm: the catalog could not be read; only the local rows hold")
+        return _build({}, local=True)
 
 
 def reset_cache() -> None:
@@ -509,7 +535,18 @@ def _pinnable(lone: bool, cmd: Any, cli: str, depth: int) -> bool:
     return all(_PLAIN_WORD.fullmatch(r) and not _names_input(cli, r) for r in raws)
 
 
-def _match(command: str, depth: int) -> list[Hit]:
+#: Programs that change the working directory a later ``rm``/``find`` target is read against.
+_CD = frozenset({"cd", "pushd"})
+
+
+def _local_hit(cat: _Catalog, cli: str, args: list[str], cwd: str | None) -> Hit | None:
+    """The local row (``soft_confirm_local``) *cli* with *args* in *cwd* runs, as a hit."""
+    rid = _local.held_row(cli, args, cwd)
+    row = next((r for r in cat.rows if r.id == rid), None) if rid else None
+    return Hit(row, (row.cli, *row.verbs[0]), (cli, *args)) if row is not None else None
+
+
+def _match(command: str, depth: int, cwd: str | None = None) -> list[Hit]:
     from . import shell_commands
     from .shell_normalizer_walk import _fold_line_continuations
 
@@ -526,9 +563,16 @@ def _match(command: str, depth: int) -> list[Hit]:
         if cli in _SHELLS:
             payload = _shell_payload(args)
             if payload is not None and depth < _MAX_NESTING:
-                rows.extend(_match(payload, depth + 1))
+                rows.extend(_match(payload, depth + 1, cwd))
             continue
-        row = _row_for(cat, cli, args) if cli else None
+        if cli in _CD:
+            # A later relative target is read where this ``cd`` lands (None: unknown).
+            cwd = _local.next_cwd(args, cwd)
+            continue
+        if cli in ("rm", "find"):
+            row = _local_hit(cat, cli, args, cwd)
+        else:
+            row = _row_for(cat, cli, args) if cli else None
         if row is not None:
             if not _pinnable(lone, cmd, cli, depth):
                 # The words read are not what runs, so they pin no exact allow.
@@ -544,7 +588,9 @@ def matching_hits(command: str) -> tuple[Hit, ...]:
     cache, so the cache holds at most 512 entries of that size; a longer one is
     read again on each call.
     """
-    if len(command) > _CACHED_COMMAND_LEN:
+    if len(command) > _CACHED_COMMAND_LEN or _local.PREFILTER.search(command):
+        # A local row's answer depends on the filesystem and the home directory,
+        # not the words alone, so a line naming ``rm`` or ``find`` is read fresh.
         return _read_rows(command)
     return _cached_rows(command)
 
@@ -590,6 +636,8 @@ class OffState:
     on_ids: frozenset[str]
     #: ``(scope, rule id, words)`` of each narrower allow (:data:`ALLOWS_KEY`).
     allows: frozenset[tuple[str, str, tuple[str, ...]]] = frozenset()
+    #: :data:`HOLD_UNDER_YOLO_KEY`: the fail-closed rows ask under YOLO too.
+    hold_under_yolo: bool = False
 
     def is_off(self, row_id: str) -> bool:
         return row_id not in self.on_ids if self.all_off else row_id in self.off_ids
@@ -676,6 +724,7 @@ def off_state() -> OffState:
         allows=frozenset(
             (e["scope"], e["rule"], tuple(e["words"])) for e in allow_entries(state.get(ALLOWS_KEY))
         ),
+        hold_under_yolo=_coerce_bool(state.get(HOLD_UNDER_YOLO_KEY, False), default=False),
     )
 
 
@@ -738,6 +787,64 @@ async def held(event: Any) -> str:
     return TERM if await _held_row(event) is not None else ""
 
 
+def yolo_answers_local(off: OffState | None = None) -> bool:
+    """Whether a live YOLO answers a fail-closed row (``soft_confirm_local.FAIL_CLOSED_ROW_IDS``).
+
+    The one place that decides it. By default YOLO, the declared
+    ``agent.dangerously_skip_permissions`` included, runs these rows with no card, as
+    it runs every soft-confirm row. The owner's :data:`HOLD_UNDER_YOLO_KEY` makes
+    them ask a person under YOLO too (``docs/system-specs/modules/security.md``,
+    "Local irreversible deletes fail closed").
+    Reads the keystone when *off* is not given.
+    """
+    return not (off if off is not None else off_state()).hold_under_yolo
+
+
+def always_withheld(row_id: str, off: OffState | None = None) -> bool:
+    """Whether a card holding *row_id* offers no Always allow.
+
+    With :data:`HOLD_UNDER_YOLO_KEY` on, a fail-closed row is turned off or narrowed
+    only in Settings, where the owner sees the protection they are switching off;
+    the card offers Allow once and Reject. Reads the keystone when *off* is not given.
+    """
+    if row_id not in _local.FAIL_CLOSED_ROW_IDS:
+        return False
+    return not yolo_answers_local(off)
+
+
+def fail_closed_hit(event: Any, *, yolo: bool) -> Hit | None:
+    """The first fail-closed hit *event* runs that no grant may answer, or None.
+
+    A hit the owner let run (its row off, or a narrower allow) is not one; under a
+    live YOLO (*yolo*) none is, unless :func:`yolo_answers_local` says the owner made
+    these rows ask under YOLO too. Reads the keystone.
+    """
+    command = event_command(event)
+    hits = [h for h in matching_hits(command) if h.row.id in _local.FAIL_CLOSED_ROW_IDS]
+    if not hits:
+        return None
+    off = off_state()
+    if yolo and yolo_answers_local(off):
+        return None
+    return next((hit for hit in hits if not off.lets_run(hit)), None)
+
+
+async def held_with_nobody(event: Any, *, yolo: bool) -> str:
+    """:data:`TERM` when *event* runs a fail-closed row that no grant may answer here.
+
+    Asked where the caller does not hold soft-confirm rows (``soft_confirm=False``):
+    a surface with nobody to ask, or one under YOLO. A fail-closed row is held there
+    too, so the surface's own held path applies (no rung approves it, and with no
+    approver the call is refused) unless *yolo* says a live YOLO reaches this call
+    and :func:`yolo_answers_local` lets YOLO answer it (:func:`fail_closed_hit`).
+    Reads off the event loop.
+    """
+    if not await asyncio.to_thread(_may_match, event):
+        return ""
+    hit = await asyncio.to_thread(functools.partial(fail_closed_hit, event, yolo=yolo))
+    return TERM if hit is not None else ""
+
+
 async def card_mark(event: Any) -> dict[str, str]:
     """The card fields naming the held row, so the card can offer Always allow."""
     row = await _held_row(event)
@@ -746,6 +853,8 @@ async def card_mark(event: Any) -> dict[str, str]:
 
 def rule_label(row: Row) -> str:
     """Every command *row* covers, as Settings lists them (``aws s3 rb, rm``)."""
+    if row.label:
+        return row.label
     verbs = [" ".join(v) for v in row.verbs] + ([f"{row.verb_prefix}*"] if row.verb_prefix else [])
     return " ".join([row.cli, *row.service, ", ".join(verbs)])
 
@@ -795,7 +904,13 @@ async def audit_unattended(event: Any, *, session_key: str, agent: str, surface:
             tool_kind=str(getattr(event, "tool_kind", "") or ""),
             outcome=UNATTENDED_OUTCOME,
             request_id=getattr(event, "request_id", "") or "",
-            metadata={"rule": row.id, "surface": surface},
+            # A fail-closed row runs here only when YOLO answered it; otherwise the
+            # surface refuses it (``held_with_nobody``) and its refusal is audited too.
+            metadata={
+                "rule": row.id,
+                "surface": surface,
+                "fails_closed": row.id in _local.FAIL_CLOSED_ROW_IDS,
+            },
         )
     except Exception:  # noqa: BLE001 -- the row is a record, the call runs as before
         logger.warning("soft confirm: the unattended audit row was not written", exc_info=True)

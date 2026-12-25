@@ -229,8 +229,13 @@ def _interactive_approval(
         from kiro_crew.security.soft_confirm import person_drives
 
         _unattended = is_background or (source == "subagent" and not person_drives(_root_key))
-        _soft = not (_unattended or safety_override().is_active() or self._approval_mode == "yolo")
-        _web_ask = await person_ask.needs_person(event, soft_confirm=_soft)
+        _yolo = safety_override().is_active() or self._approval_mode == "yolo"
+        _soft = not (_unattended or _yolo)
+        # A background source (cron, task runner, app, loop) has nobody to ask, so a
+        # fail-closed row is refused there whatever YOLO says.
+        _web_ask = await person_ask.needs_person(
+            event, soft_confirm=_soft, yolo=_yolo and not is_background
+        )
         if _unattended:
             from kiro_crew.security import soft_confirm as _soft_confirm
 

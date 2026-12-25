@@ -507,7 +507,9 @@ async def settle(ask: Ask, policy: Policy) -> Settled:
         or await asyncio.to_thread(
             mate_held_rules.held_for, ask.event, session_key=ask.session_key, agent=ask.agent
         )
-    ) + await person_ask.held_phrases(ask.event, soft_confirm=_soft_asks(ask, policy, low))
+    ) + await person_ask.held_phrases(
+        ask.event, soft_confirm=_soft_asks(ask, policy, low), yolo=_yolo_live()
+    )
     if not _soft_asks(ask, policy, low):
         # A cloud command that cannot be undone that this surface does not hold
         # (unattended, not opted in, or under YOLO) runs as before and leaves an
@@ -571,7 +573,11 @@ async def _deny_rule_pass(ask: Ask, policy: Policy, refusal: Refusal) -> Settled
         mate_held_rules.held_for, ask.event, session_key=ask.session_key, agent=ask.agent
     ):
         return None
-    if await person_ask.held_phrases(ask.event, soft_confirm=False):
+    # A person who answered the override card answered the call; otherwise a
+    # fail-closed soft-confirm row still holds it unless YOLO answers it.
+    if await person_ask.held_phrases(
+        ask.event, soft_confirm=False, yolo=ask.deny_waived_by_person or _yolo_live()
+    ):
         return None
     keys = await policy.deny_pass(ask, refusal)
     if not keys:
@@ -604,6 +610,13 @@ async def bail(ask: Ask, policy: Policy, why: BailReason) -> Settled:
     turn for a deny notice to correct.
     """
     return await _refuse(ask, policy, Refusal.teardown(why))
+
+
+def _yolo_live() -> bool:
+    """Whether a live YOLO grant (ad-hoc or declared) reaches this ladder's calls."""
+    from kiro_crew.safety_override import safety_override
+
+    return safety_override().is_active()
 
 
 def _soft_asks(ask: Ask, policy: Policy, low: bool) -> bool:

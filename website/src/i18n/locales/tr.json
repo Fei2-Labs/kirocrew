@@ -20544,7 +20544,9 @@
           "allow_exact": "Bu komutun tam hali",
           "allow_root": "Her bağımsız değişken",
           "remove_allow": "Kaldır",
-          "remove_allow_label": "“{{command}}” için izni kaldır"
+          "remove_allow_label": "“{{command}}” için izni kaldır",
+          "yolo_hold_label": "Yerel silmeleri YOLO'da da sor",
+          "yolo_hold_hint": "Ana klasörünüzdeki özyinelemeli silmeler, Docker prune ve compose down -v YOLO'da bile bir kişiye sorar. Sorulacak kimse yoksa reddedilir. Kartları \"Her zaman izin ver\" sunmaz; bunun yerine burada bir satırı kapatın."
         },
         "sort_patterns_a_z": "A'dan Z'ye sırala",
         "ssh_agent_allow": "SSH aracısına izin ver",

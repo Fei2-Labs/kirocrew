@@ -54,7 +54,12 @@ def _snapshot() -> dict:
         }
         for scope, rule, words in sorted(off.allows)
     ]
-    return {"rows": rows, "all_off": off.all_off, "allows": allows}
+    return {
+        "rows": rows,
+        "all_off": off.all_off,
+        "allows": allows,
+        "local_hold_under_yolo": off.hold_under_yolo,
+    }
 
 
 def _id_list(denied_state: dict, key: str) -> list[str]:
@@ -152,6 +157,44 @@ async def api_soft_confirm_all(request: web.Request) -> web.Response:
     if err is not None:
         return err
     _audit(request, operation=op, outcome="ok", resources=f"all={enabled}")
+    return web.json_response(await _run_off_loop(_snapshot))
+
+
+async def api_soft_confirm_yolo_hold(request: web.Request) -> web.Response:
+    """PATCH /api/security/soft-confirm-yolo-hold: ``{enabled: bool}``.
+
+    Sets the owner's opt-in that makes the fail-closed rows (a recursive delete under
+    home, a Docker prune or ``compose down -v``) ask a person under YOLO too, the
+    declared ``agent.dangerously_skip_permissions`` included
+    (``soft_confirm.HOLD_UNDER_YOLO_KEY``). The machine owner only: a Shared Crew
+    teammate, an app token and a relayed instance pane get 403 ``owner_only``.
+    """
+    from kiro_crew.dashboard.handlers._shared import require_owner_dashboard_request
+    from kiro_crew.dashboard.handlers.security import _apply_mutation
+    from kiro_crew.dashboard.handlers.source_providers import is_host_owner_dashboard_request
+    from kiro_crew.dashboard.instance_pane_marker import relayed_by_pane
+
+    op = "security.soft_confirm.yolo_hold"
+    denied = await require_owner_dashboard_request(request, op)
+    if denied is not None:
+        return denied
+    if not is_host_owner_dashboard_request(request) or relayed_by_pane(request):
+        return _bad(request, op, "owner_only", "only the machine owner can change this", 403)
+    try:
+        body = await request.json()
+    except Exception:
+        return _bad(request, op, "invalid_json", "invalid JSON")
+    enabled = body.get("enabled") if isinstance(body, dict) else None
+    if not isinstance(enabled, bool):
+        return _bad(request, op, "bad_type", "enabled must be a boolean")
+
+    def _mutate(denied_state: dict) -> None:
+        denied_state[soft_confirm.HOLD_UNDER_YOLO_KEY] = enabled
+
+    err = await _apply_mutation(request, op, _mutate)
+    if err is not None:
+        return err
+    _audit(request, operation=op, outcome="ok", resources=f"local_hold_under_yolo={enabled}")
     return web.json_response(await _run_off_loop(_snapshot))
 
 

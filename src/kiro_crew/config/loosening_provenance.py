@@ -1175,6 +1175,7 @@ _SECURITY_KEYS: dict[str, tuple[str, ...]] = {
         "soft_confirm_off_all",
         "soft_confirm_on_ids",
         "soft_confirm_allows",
+        "soft_confirm_local_hold_under_yolo",
     ),
     LEAF_COMPUTER_USE: ("enabled",),
 }

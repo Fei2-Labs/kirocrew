@@ -24,7 +24,7 @@ from kiro_crew.dashboard.handlers.soft_confirm_rows import (
     api_soft_confirm_list,
     api_soft_confirm_toggle,
 )
-from kiro_crew.security import soft_confirm
+from kiro_crew.security import soft_confirm, soft_confirm_local
 
 _REPO_CATALOG = Path(soft_confirm.__file__).with_name("soft_confirm_catalog.json")
 _EXAMPLES = Path(__file__).parent / "fixtures" / "soft_confirm_catalog_examples.json"
@@ -82,12 +82,15 @@ def test_an_excluded_flag_turns_every_example_off() -> None:
 
 def test_every_row_has_examples() -> None:
     rows = json.loads(_EXAMPLES.read_text(encoding="utf-8"))["rows"]
-    assert {row["id"] for row in rows} == {row.id for row in soft_confirm.catalog().rows}
+    # The local rows depend on where a path is, so test_soft_confirm_local.py covers them.
+    local = set(soft_confirm_local.LOCAL_ROW_IDS)
+    assert {row["id"] for row in rows} == {r.id for r in soft_confirm.catalog().rows} - local
     assert all(row["match"] and row["nomatch"] for row in rows)
 
 
 def test_catalog_rows_are_well_formed() -> None:
-    raw = _rows(_REPO_CATALOG)
+    # The document's rows plus the local rows decided in code (``soft_confirm_local``).
+    raw = _rows(_REPO_CATALOG) + list(soft_confirm_local.ROW_DOCS)
     rows = soft_confirm.catalog().rows
     assert len(rows) == len(raw)
     assert len({row.id for row in rows}) == len(raw)
@@ -269,7 +272,11 @@ async def test_unattended_writes_one_audit_row_and_does_not_refuse() -> None:
     log.log_tool_invocation.assert_called_once()
     kwargs = log.log_tool_invocation.call_args.kwargs
     assert kwargs["outcome"] == soft_confirm.UNATTENDED_OUTCOME
-    assert kwargs["metadata"] == {"rule": "aws-s3-rm-rb", "surface": "headless"}
+    assert kwargs["metadata"] == {
+        "rule": "aws-s3-rm-rb",
+        "surface": "headless",
+        "fails_closed": False,
+    }
 
 
 # ── the Settings route ──
@@ -576,7 +583,9 @@ async def test_a_held_workflow_step_rejudged_after_mode_changes_writes_one_row()
         for call in log.log_tool_invocation.call_args_list
         if call.kwargs.get("outcome") == soft_confirm.UNATTENDED_OUTCOME
     ]
-    assert [row["metadata"] for row in rows] == [{"rule": "aws-s3-rm-rb", "surface": "workflow"}]
+    assert [row["metadata"] for row in rows] == [
+        {"rule": "aws-s3-rm-rb", "surface": "workflow", "fails_closed": False}
+    ]
 
 
 @pytest.mark.parametrize(
