@@ -141,7 +141,7 @@
     "lucide-react": "1.7.0",
     "mdast-util-to-hast": "13.2.1",
     "mermaid": "11.16.1",
-    "parse5": "7.3.0",
+    "parse5": "8.1.1",
     "react": "^18.3.1",
     "react-compiler-runtime": "1.0.0",
     "react-dom": "^18.3.1",
@@ -210,6 +210,9 @@
     "vitest": "^4.1.12"
   },
   "overrides": {
+    "jsdom": {
+      "parse5": "$parse5"
+    },
     "@aws-sdk/types": "3.973.6",
     "@humanfs/core": "0.19.1",
     "@humanfs/node": "0.16.7",
