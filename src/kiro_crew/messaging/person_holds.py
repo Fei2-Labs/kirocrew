@@ -44,10 +44,13 @@ async def holds_on(driver: Any, event: Any) -> list[str]:
         session_key=driver.audit_session_key,
         agent=driver.audit_agent,
     )
-    if yolo_answers(driver):
+    yolo = yolo_answers(driver)
+    if yolo:
         limits = mate_held_rules.past_yolo(limits)
     asks = driver._soft_confirm_asks()
-    return list(limits) + await person_ask.held_phrases(event, soft_confirm=asks)
+    # A fail-closed soft-confirm row (a recursive delete under home, a Docker prune)
+    # is held where no soft-confirm row asks too, unless that live YOLO answers it.
+    return list(limits) + await person_ask.held_phrases(event, soft_confirm=asks, yolo=yolo)
 
 
 def left_to_person(held: list[str], *, owners_mode: bool) -> list[str]:

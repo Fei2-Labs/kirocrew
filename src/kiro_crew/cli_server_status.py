@@ -103,8 +103,9 @@ def _status(args: argparse.Namespace) -> None:
     # Read from the package at call time, as ``cli_server_update`` does: the mirror routes
     # no dunder, so a module-scope copy here would be a ``__version__`` no facade patch reaches.
     from kiro_crew import __version__ as cli_version
+    from kiro_crew import fork_version
 
-    print(f"Kiro Crew v{cli_version} 👻\n")
+    print(f"Kiro Crew v{fork_version.full_version(cli_version)} 👻\n")
     print(f"  Uptime:      {data.get('uptime', '—')}")
     print(f"  Sessions:    {data.get('sessions', 0)}")
     if data.get("session_map_writes_refused"):

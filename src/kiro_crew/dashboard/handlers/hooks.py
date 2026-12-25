@@ -97,6 +97,7 @@ from kiro_crew.tracing import surfaces as trace_surfaces
 
 logger = logging.getLogger(__name__)
 
+
 def _clip_clusters(text: str, limit: int) -> str:
     """*text* cut to at most *limit* characters, never inside an emoji or combining cluster.
 

@@ -408,7 +408,7 @@ def _version_key(value: str) -> tuple[tuple[int, ...], int, int, int, int] | Non
     Release tuples are NOT padded here — comparing keys of different arity is the
     caller's job (:func:`_is_newer`), because padding depends on both sides.
     """
-    text = str(value or "").strip()
+    text = strip_local(str(value or ""))
     if not text:
         return None
     match = _PEP440_RE.fullmatch(text)

@@ -29,7 +29,14 @@ from types import SimpleNamespace
 
 import pytest
 
-from kiro_crew import platform_compat, sandbox, sandbox_run_dir, sandbox_spawn, sandbox_windows
+from kiro_crew import (
+    platform_compat,
+    sandbox,
+    sandbox_argv,
+    sandbox_run_dir,
+    sandbox_spawn,
+    sandbox_windows,
+)
 from kiro_crew import sandbox_windows_launcher as launcher
 from kiro_crew.acp import launch as launch_mod
 from kiro_crew.acp._dispatch_parts import permission_requests

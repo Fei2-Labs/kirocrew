@@ -50,7 +50,6 @@ from kiro_crew.acp.client import (
     resolve_usable_model,
 )
 from kiro_crew.acp.types import ACP_BACKEND_CLAUDE, ACP_BACKEND_OPENCODE
-from kiro_crew.acp.types import ACP_BACKEND_CLAUDE
 from kiro_crew.mcp_gateway import agent_socket
 
 _POSIX_ONLY = pytest.mark.skipif(

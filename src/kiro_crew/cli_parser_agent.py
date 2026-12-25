@@ -736,7 +736,7 @@ Examples:
 Requires external handoff to be ON (Settings > Security > Rules); it is off by
 default. The new session runs under the approval grants already in place.
 """,
-        formatter_class=_fmt,
+        formatter_class=_examples_formatter,
     )
     handoff_parser.add_argument("prompt", help="The work item, stated standalone")
     handoff_parser.add_argument(

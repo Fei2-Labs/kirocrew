@@ -30,7 +30,7 @@ logger = logging.getLogger("kiro_crew.env")
 #   ELF/Mach-O binary in the spawn chain, the sandbox wrapper included.
 # * The ``PYTHON`` namespace matters because Kiro Crew's Linux sandbox launcher
 #   IS a Python process: ``sandbox.namespace_argv`` returns
-#   ``[<interpreter>, "-I", "-S", <generated script>, *argv]`` (sandbox_argv.py; under
+#   ``[<interpreter>, "-I", "-S", "-B", <generated script>, *argv]`` (sandbox_argv.py; under
 #   a dynamic loader ``<interpreter>`` is the loader, its options and Python), and
 #   that interpreter starts with the env we hand ``Popen``. A declared
 #   ``PYTHONPATH`` carrying ``sitecustomize.py`` — or a shadowing ``os.py`` —

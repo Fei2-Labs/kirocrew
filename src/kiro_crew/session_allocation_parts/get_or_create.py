@@ -799,27 +799,10 @@ async def _get_or_create_impl(
             **claim,
         )
 
-    # FORK CROSSOVER (upstream has no equivalent). A caller may name a
-    # backend that is NOT the configured one
-    # -- a dedicated child on its parent's harness, a Settings change mid-run.
-    # Two things then have to change together: the factory must be told to
-    # build that backend (``backend_override``, the direct factory's own
-    # per-call pick), and the configured harness's own model pin must NOT be
-    # inherited across the namespace boundary, or the child is handed a model
-    # its harness never served.
-    # Namespace scoping alone cannot object here: a harness that has
-    # advertised nothing is silent, and silence is not a refusal
-    # (see model_scope) -- which is exactly the crossover case.
-    configured_backend = getattr(owner, "acp_backend", "")
-    if not isinstance(configured_backend, str):
-        configured_backend = ""
-    effective_backend = extra_factory_kwargs.get("acp_backend", configured_backend)
-    if not isinstance(effective_backend, str):
-        effective_backend = configured_backend
-    inherits_config_model = effective_backend == configured_backend
-    if not inherits_config_model:
-        extra_factory_kwargs["inherit_config_model"] = False
-        extra_factory_kwargs.setdefault("backend_override", effective_backend)
+    # Fork: a backend that is not the configured one (``backend_crossover``).
+    from kiro_crew.session_allocation_parts.backend_crossover import apply_backend_crossover
+
+    configured_backend = apply_backend_crossover(owner, extra_factory_kwargs)
 
     resume_sid: str | None = None
     # A rewind's (source sid, fork point): restores history like a resume, so

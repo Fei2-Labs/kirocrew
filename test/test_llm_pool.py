@@ -1101,7 +1101,9 @@ class TestAcpWorkerZeroToolConfirmation:
         first.spec_zero_tools = False
         with (
             patch("pathlib.Path.home", return_value=tmp_path),
-            patch("kiro_crew.knowledge.llm_pool.create_acp_worker_client", side_effect=[first]) as mk,
+            patch(
+                "kiro_crew.knowledge.llm_pool.create_acp_worker_client", side_effect=[first]
+            ) as mk,
             caplog.at_level("WARNING", logger="kiro_crew.knowledge.llm_pool"),
         ):
             worker = AcpWorker(acp_backend=ACP_BACKEND_OPENCODE)

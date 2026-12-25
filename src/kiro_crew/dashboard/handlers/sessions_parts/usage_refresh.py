@@ -60,6 +60,7 @@ from kiro_crew.dashboard.handlers.sessions_parts.usage_scrape import (
     _unavailable_reason,
     _whoami_agreement,
     _wrap_argv_usage_scrape,
+    usage_billed_elsewhere,
 )
 from kiro_crew.dashboard.handlers.sessions_parts.vault_usage import _vault_owns_usage
 from kiro_crew.dashboard.kiro_readiness import (
@@ -1447,6 +1448,8 @@ async def api_sessions_usage(request: web.Request) -> web.Response:
     account_moved = await _note_account(request) and not vault_owned
     if account_moved:
         _drop_for_account_change()
+    if usage_billed_elsewhere(request.app["state"]):
+        return web.json_response({"usage": {"available": False}})
     # Payload and the fingerprint it was published under, taken in one step (no
     # await between them, and _publish_usage writes both without yielding), so
     # the foreign check below judges exactly what this response serves.
