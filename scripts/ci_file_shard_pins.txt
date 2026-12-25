@@ -6699,6 +6699,8 @@
 5 test/test_redaction_structured_names.py
 5 test/test_redaction_structured_scaling.py
 1 test/test_redaction_structured_stream.py
+5 test/test_redaction_structured_stream_dropped_line.py
+3 test/test_redaction_structured_stream_held_values.py
 2 test/test_redaction_tiers.py
 7 test/test_redaction_urls_value_only.py
 1 test/test_redos_guard_scaling.py
