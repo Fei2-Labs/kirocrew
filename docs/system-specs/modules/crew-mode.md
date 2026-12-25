@@ -6046,6 +6046,18 @@ refused: the task is handed on either way, and an item whose bind failed is clos
 seeds it, as for its own worker), and neither does a desk whose chat holds no ledger
 tools (`member_mate_tools.member_has_ledger_tools`), which could not close one.
 The desk is told so by `conductor.delegates_tracked`.
+A webhook source pinned to a Bot and set to `intake` puts work on that Bot's own
+thread's ledger the same way, without a worker: the gateway creates an unbound item
+(`webhook_crew_intake.file_request`, operation `webhook_intake`; see the Webhook Hooks
+entry of [learn-cron-dashboard](learn-cron-dashboard.md)) and queues a `[Webhook
+intake]` wake (`mate_thread_wakes.queue_webhook_intake`, prompt
+`webhook_intake.wake`), delivered by the thread's flush after `[User action]` and
+before worker reports. The wake names the item and the source's label, never the
+request's text, and tells the Bot to hand it on as an existing item:
+`session_create` with no `message` (so `record_desk_handoff` makes no second item),
+`work_ledger_record action=bind`, then `session_send`. The wake is held in memory;
+the item is the durable record, which the thread's next turn, its patrol and its
+heartbeat see.
 The worker stays on the listed Bot's Sessions tab, and its live row in the
 crew-workers answer carries `handed_to`, the desk Bot's name while that desk's
 thread is open (`mate_thread_wakes.handing_desk`, read from memory), which the row
