@@ -1530,11 +1530,12 @@ async def _stream_task(
                 _yolo = bool(is_yolo and is_yolo()) and safety_override().is_cli_launch is not True
                 from kiro_crew import mate_held_rules, person_ask
 
-                # A moved Bot's limit its worker could not carry exactly
-                # (``mate_held_rules``), or a call only a person may approve
-                # (``person_ask``): neither YOLO, channel trust nor a trusted
-                # command answers a call it covers; it reaches the card.
-                _web_phrases = await person_ask.held_phrases(event, soft_confirm=not _yolo)
+                # A moved Bot's limit its worker could not carry exactly (``mate_held_rules``),
+                # or a call only a person may approve (``person_ask``): neither YOLO, channel
+                # trust nor a trusted command answers a call it covers; it reaches the card.
+                _web_phrases = await person_ask.held_phrases(
+                    event, soft_confirm=not _yolo, yolo=_yolo
+                )
                 _web_held = bool(_web_phrases)
                 _held = (
                     bool(

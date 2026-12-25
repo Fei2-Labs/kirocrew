@@ -1,0 +1,2 @@
++392
+The local irreversible-delete rows (soft_confirm_local.py) and the fail-closed and owner YOLO-hold plumbing in soft_confirm.py: a recursive delete under home, a Docker prune and compose down -v ask a person, and are refused with nobody to ask.

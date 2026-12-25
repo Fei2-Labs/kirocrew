@@ -19237,7 +19237,9 @@
           "allow_exact": "Questo comando esatto",
           "allow_root": "Qualsiasi argomento",
           "remove_allow": "Rimuovi",
-          "remove_allow_label": "Rimuovi il consenso per «{{command}}»"
+          "remove_allow_label": "Rimuovi il consenso per «{{command}}»",
+          "yolo_hold_label": "Chiedi per le eliminazioni locali anche in YOLO",
+          "yolo_hold_hint": "Le eliminazioni ricorsive nella cartella home, Docker prune e compose down -v chiedono a una persona anche in YOLO. Se non c’è nessuno a cui chiedere, vengono rifiutate. Le loro schede non offrono «Consenti sempre»; disattiva invece una riga qui."
         },
         "allow_external_handoff_desc": "Permette a un agente esterno a {{productName}} — Claude Code, OpenClaw, Codex — di avviare qui una sessione che puoi seguire e proseguire.",
         "allow_external_handoff_title": "Consenti ad altri agenti di passare il lavoro",

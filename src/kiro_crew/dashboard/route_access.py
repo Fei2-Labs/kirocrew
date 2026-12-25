@@ -72,6 +72,10 @@ ROUTES: Final[dict[tuple[str, str], RouteAccess]] = {
     ("PATCH", "/api/security/soft-confirm-allows"): RouteAccess(
         "security.soft_confirm.allow", UNSTABLE
     ),
+    # The machine owner only: whether the local irreversible-delete rows ask under YOLO.
+    ("PATCH", "/api/security/soft-confirm-yolo-hold"): RouteAccess(
+        "security.soft_confirm.yolo_hold", UNSTABLE
+    ),
     # A pod's own gateway process on this gateway's unix socket, while the
     # pod_host_sign_in preview is on (handlers/pod_host_sign_in.py).
     ("POST", "/api/pods/host-sign-in/token"): RouteAccess("pods.host_sign_in.token", PREVIEW),

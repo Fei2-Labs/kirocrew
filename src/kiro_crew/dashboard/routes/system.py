@@ -34,6 +34,7 @@ from kiro_crew.dashboard.handlers.soft_confirm_rows import (
     api_soft_confirm_allows,
     api_soft_confirm_list,
     api_soft_confirm_toggle,
+    api_soft_confirm_yolo_hold,
 )
 from kiro_crew.dashboard.handlers.tunnel import api_tunnel_status
 from kiro_crew.dashboard.token_auth_paths import AGENT_HOOK_STATUS_PATH
@@ -211,6 +212,7 @@ def register(app: web.Application) -> None:
     app.router.add_patch("/api/security/soft-confirm/{id}", api_soft_confirm_toggle)
     app.router.add_patch("/api/security/soft-confirm-all", api_soft_confirm_all)
     app.router.add_patch("/api/security/soft-confirm-allows", api_soft_confirm_allows)
+    app.router.add_patch("/api/security/soft-confirm-yolo-hold", api_soft_confirm_yolo_hold)
     app.router.add_patch(
         "/api/security/denied-commands/disable-all", handlers.api_denied_commands_disable_all
     )

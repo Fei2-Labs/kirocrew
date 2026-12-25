@@ -710,11 +710,13 @@ async def _decide_permission_request(turn: _ChatTurn, event) -> Literal[_Flow.CO
     from kiro_crew.security import soft_confirm as _soft_confirm
 
     _nobody = slot.unattended or bool(getattr(turn, "_directive_self_wake", False))
-    _soft = not _nobody and not (
-        state.is_yolo_active()
-        and state.yolo_reaches(slot, channel_origin=turn._directive_channel_origin)
+    _yolo = state.is_yolo_active() and state.yolo_reaches(
+        slot, channel_origin=turn._directive_channel_origin
     )
-    _web_ask = await person_ask.needs_person(event, soft_confirm=_soft)
+    _soft = not _nobody and not _yolo
+    # A fail-closed row (a recursive delete under home, a Docker prune) is held
+    # with nobody to ask too, and under YOLO when the owner made it ask there.
+    _web_ask = await person_ask.needs_person(event, soft_confirm=_soft, yolo=bool(_yolo))
     turn._web_ask = _web_ask
     if _nobody:
         await _soft_confirm.audit_unattended(

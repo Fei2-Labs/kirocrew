@@ -19237,7 +19237,9 @@
           "allow_exact": "Cette commande exacte",
           "allow_root": "N'importe quels arguments",
           "remove_allow": "Retirer",
-          "remove_allow_label": "Retirer l'autorisation de « {{command}} »"
+          "remove_allow_label": "Retirer l'autorisation de « {{command}} »",
+          "yolo_hold_label": "Demander aussi en YOLO pour les suppressions locales",
+          "yolo_hold_hint": "Les suppressions récursives dans ton dossier personnel, Docker prune et compose down -v demandent à une personne même en YOLO. Sans personne à qui demander, elles sont refusées. Leurs cartes n’offrent pas « Toujours autoriser » ; désactive plutôt une ligne ici."
         },
         "allow_external_handoff_desc": "Permet à un agent extérieur à {{productName}} — Claude Code, OpenClaw, Codex — de lancer ici une session que tu peux suivre et poursuivre.",
         "allow_external_handoff_title": "Autoriser les autres agents à transmettre du travail",

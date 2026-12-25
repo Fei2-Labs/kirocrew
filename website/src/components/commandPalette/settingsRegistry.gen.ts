@@ -4088,6 +4088,17 @@ export const SETTINGS_REGISTRY: SettingEntry[] =
     "description": "Authenticates coding-activity sync when WakaTime is enabled."
   },
   {
+    "id": "security.ask-for-local-deletes-under-yolo-too",
+    "labelKey": "pages.settings.securityPanel.softConfirm.yolo_hold_label",
+    "tab": "security",
+    "type": "toggle",
+    "occurrence": 1,
+    "params": {
+      "section": "soft_confirm"
+    },
+    "label": "Ask for local deletes under YOLO too"
+  },
+  {
     "id": "security.ask-me-before-running-tools-set-to-auto-approve-in-a-tool-server-s-settings",
     "labelKey": "pages.settings.securityPanel.safetySwitches.ask_label",
     "tab": "security",

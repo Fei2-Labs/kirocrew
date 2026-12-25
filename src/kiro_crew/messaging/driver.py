@@ -1472,11 +1472,12 @@ class TurnDriver:
                 # A held Bot limit (``mate_held_rules``), or a call only a person
                 # may approve (``person_ask``): only a person
                 # approves it; with no decider ``_approve`` refuses it.
+                yolo = self.soft_confirm_yolo is not None and bool(self.soft_confirm_yolo())
                 _held = list(
                     await asyncio.to_thread(
                         held_for, event, session_key=self.audit_session_key, agent=self.audit_agent
                     )
-                ) + await held_phrases(event, soft_confirm=self._soft_confirm_asks())
+                ) + await held_phrases(event, soft_confirm=self._soft_confirm_asks(), yolo=yolo)
                 if not self._soft_confirm_asks():
                     from kiro_crew.security import soft_confirm
 

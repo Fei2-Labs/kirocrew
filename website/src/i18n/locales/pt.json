@@ -19237,7 +19237,9 @@
           "allow_exact": "Este comando exato",
           "allow_root": "Quaisquer argumentos",
           "remove_allow": "Remover",
-          "remove_allow_label": "Remover a permissão de “{{command}}”"
+          "remove_allow_label": "Remover a permissão de “{{command}}”",
+          "yolo_hold_label": "Perguntar sobre exclusões locais também no YOLO",
+          "yolo_hold_hint": "Exclusões recursivas na sua pasta pessoal, Docker prune e compose down -v perguntam a uma pessoa mesmo no YOLO. Sem ninguém para perguntar, são recusadas. Os cartões delas não oferecem “Sempre permitir”; desative uma linha aqui."
         },
         "allow_external_handoff_desc": "Permite que um agente fora do {{productName}} — Claude Code, OpenClaw, Codex — inicie aqui uma sessão que você pode acompanhar e continuar.",
         "allow_external_handoff_title": "Permitir que outros agentes passem trabalho",

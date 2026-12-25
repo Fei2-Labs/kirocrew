@@ -4716,6 +4716,74 @@ me, native crew) steps aside and the call reaches the approval card. Decision:
   A hand edit of the key is a security change on the Settings pending card
   (`loosening_provenance._SECURITY_KEYS`, `SecurityPanelConfigPending.tsx`).
 
+### Local irreversible deletes fail closed (`security/soft_confirm_local.py`)
+
+Decision:
+`docs/decisions/2026-12-25-local-irreversible-deletes-ask-a-person-and-refuse-with-nobody-to-ask.md`
+(issue #167). Fork-only; `.fork-sync.yml` names it.
+
+- **Rows.** Two rows are decided in code because whether a delete can be undone
+  depends on where its target is: `local-rm-recursive-home` (`rm` with `-r`, `-R` or
+  `--recursive`) and `local-find-delete-home` (`find` with `-delete`, or an
+  `-exec`/`-execdir`/`-ok`/`-okdir` running `rm`). `soft_confirm_local.ROW_DOCS`
+  adds them to `catalog()` (never to the JSON document, and an unreadable catalog
+  still holds them), so Settings lists them, a card names them and the root allow
+  stores `rm -r` / `find -delete`. Three Docker rows live in the JSON catalog:
+  `docker-prune` (`system`, `volume`, `image`, `container`, `builder`, `buildx`,
+  `network` prune), `docker-compose-down-volumes` and
+  `docker-compose-v1-down-volumes` (`down` with `-v`/`--volumes`). The five are
+  `soft_confirm_local.FAIL_CLOSED_ROW_IDS`.
+- **When a delete is held.** The same reader as every row (`_match`: wrappers such
+  as `sudo` and `env`, `sh -c` payloads, lists and pipes, heredoc bodies as data).
+  A `cd`/`pushd` earlier on the line sets the directory a later relative target is
+  read against. A target is expanded (`~`, `$HOME`, `${HOME}`; any other variable or
+  substitution is unknown and not held), every directory above it is resolved
+  through symlinks, and the last name is kept unless it ends in `/` (`rm` removes a
+  link, not its target). It is held when it lands on the home folder or under it
+  and is not the agent's working area: a scratch or temp tree (`/tmp`, `/var/tmp`,
+  `~/.cache`, `$TMPDIR`, `$KIROCREW_SCRATCH`, the managed scratch root), a path below
+  the top of a git work tree whose top is under home but is not home itself, a
+  linked worktree (a `.git` file), or a build-output name (`node_modules`, `dist`,
+  `build`, `target`, `.venv` and the like) below home. A relative target with no
+  `cd` on the line is read as inside the agent's working directory, which the gate
+  does not know, and is not held. A line naming `rm` or `find` is not cached: the
+  answer depends on the filesystem.
+- **Who is asked.** `person_ask.needs_person`/`held_phrases` take `yolo`: with
+  `soft_confirm=False` (nobody to ask, or YOLO) a fail-closed row is still held
+  (`soft_confirm.held_with_nobody`) unless `yolo` is true and
+  `soft_confirm.yolo_answers_local()` lets YOLO answer it. Held means the surface's
+  existing held path: no rung approves it and a surface with no approver refuses it
+  with "this command cannot be undone, so only a person may run it or confirm it".
+  Each surface passes its own YOLO check: the dashboard turn (`yolo_reaches`), the
+  relay (`safety_override` or the gateway's `yolo` mode, never for a background
+  source), Slack (`is_yolo_mode`), channels and the messaging driver
+  (`soft_confirm_yolo`), and the `tool_permission` ladder (`safety_override`; a
+  person's own override-card answer counts as answered). The unattended ladders
+  (`llm_helpers` headless and cron, KAS workflow steps, the heartbeat, an app's
+  unattended turn) pass none, so they refuse. A dashboard wake nobody drives gets
+  the card, which is declined when the approval timeout ends.
+- **The owner's setting.** `soft_confirm_local_hold_under_yolo`
+  (`soft_confirm.HOLD_UNDER_YOLO_KEY`) in the keystone `denied_commands.json`, off
+  unless set: `yolo_answers_local()` is false, so these rows ask a person under YOLO
+  too, the declared `agent.dangerously_skip_permissions` included, and are refused
+  wherever nobody can be asked. Written only by `PATCH
+  /api/security/soft-confirm-yolo-hold` (`{"enabled": bool}`; the machine owner
+  only: a teammate, an app token and a relayed pane get 403) from the Settings
+  switch "Ask for local deletes under YOLO too"; `GET /api/security/soft-confirm`
+  reports it as `local_hold_under_yolo`. The file is read-only in every sandbox and
+  a hand edit is a pending security change (`loosening_provenance._SECURITY_KEYS`)
+  until the owner applies it from Settings or `kirocrew config pending`. While it is
+  on, a card for one of these rows offers no Always allow
+  (`soft_confirm.always_withheld`): Allow once and Reject only, and a row is turned
+  off in Settings. A row the owner turned off, or a narrower allow, still lets it
+  run everywhere, and Turn all off reaches these rows too.
+- **Not covered.** A text gate cannot see a delete inside a script, an interpreter
+  (`python -c`, `perl -e`), `xargs`, a variable other than `HOME`, a substitution,
+  `git clean`, `rsync --delete`, `podman`, or a harness that runs a shell call with
+  no permission request. The sandbox and the agent guidance in `config/prompt.md`
+  (a timed-out command was killed; copy, verify per file, then delete) are the
+  other layers.
+
 ### Denied Commands (`security/` + `hooks.py`)
 
 First-class `DeniedCommandRule` records in `BUILTIN_DENIED_RULES` (`security/`) block destructive and credential-exfiltrating operations. Each carries a stable `id`, a Python regex `pattern`, a `category`, a human `description`, and an optional agent-facing refusal `note`. They are enforced **only** at Kiro Crew's own `hooks.py` PreToolUse gate (`HookManager.on_tool_call` → the `deny-rules` row of `GATE_TIERS` → `PolicyAuthority.is_denied`), never by kiro-cli. They are no longer a raw `deniedCommands` array injected into a kiro agent JSON, so there is no `execute_bash`/`shell` tool-settings copy and no project-dir `agents/defaults.json` override for them. Built-ins are **default-ON but user-DISABLEABLE** from Settings → Security (see "Denied-command rules, opt-out state, and read-only auto-approve" below). Patterns for deployment-specific credential-vending CLIs are NOT in this catalog: a composed edition contributes those itself, either as an un-weakenable `SecurityOverlay` pattern or as a user-disableable rule through the `denied_rules` seam.

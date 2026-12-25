@@ -421,11 +421,20 @@ async def _on_permission_prompt(
             # would be read as a refusal there (``deny_override.override_decision``).
             perm_meta.update(await person_ask.soft_card_mark(turn._web_ask, event))
         from kiro_crew.dashboard.deny_override import slot_is_owners, turn_is_owners
+        from kiro_crew.security import soft_confirm as _soft_confirm
 
-        if "soft_confirm" in perm_meta and slot_is_owners(slot) and turn_is_owners(slot):
+        if (
+            "soft_confirm" in perm_meta
+            and slot_is_owners(slot)
+            and turn_is_owners(slot)
+            # With the owner's "ask under YOLO too" on, a fail-closed row is turned
+            # off only in Settings, where the owner sees what they switch off.
+            and not await asyncio.to_thread(
+                _soft_confirm.always_withheld, perm_meta["soft_confirm"]
+            )
+        ):
             # Always allow writes the owner's keystone: only the owner's own chat offers it.
             perm_meta["soft_confirm_always"] = "1"
-            from kiro_crew.security import soft_confirm as _soft_confirm
 
             _tiers = await _soft_confirm.tier_labels(event)
             if _tiers.pop("soft_confirm", "") != perm_meta["soft_confirm"]:
