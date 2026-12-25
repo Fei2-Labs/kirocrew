@@ -175,7 +175,11 @@ def test_the_classification_reads_no_module_at_import_time(monkeypatch) -> None:
         calls.append(name)
         raise AssertionError(f"classification imported {name}")
 
-    monkeypatch.setattr(mcp_discovery.importlib, "import_module", _tracking_import)
-    for name in list(_MANAGED_SERVER_TOOL_MODULES) + ["slack-mcp"]:
-        managed_server_is_session_bound(name)
+    # Scoped to the calls under test: ``mcp_discovery.importlib`` is the process-wide
+    # ``importlib``, and a fake that refuses every name must be gone before the teardown
+    # floor imports anything.
+    with monkeypatch.context() as patch:
+        patch.setattr(mcp_discovery.importlib, "import_module", _tracking_import)
+        for name in list(_MANAGED_SERVER_TOOL_MODULES) + ["slack-mcp"]:
+            managed_server_is_session_bound(name)
     assert calls == []
