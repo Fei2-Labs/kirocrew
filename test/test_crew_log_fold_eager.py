@@ -1004,6 +1004,29 @@ def test_a_wake_after_retirement_starts_no_worker_until_the_next_test_resumes():
     ), "the fence outlived the resume, so this process would fold nothing eagerly again"
 
 
+def test_a_drain_that_raises_still_stops_and_fences_and_is_returned():
+    """A raising drain is a failed drain: retirement stops anyway and RETURNS the error.
+
+    Its caller is the teardown floor, which runs before fixture finalization. A raise there
+    skipped every fixture behind it, so one test that faked ``importlib.import_module`` for
+    every name broke the drain, kept its patch, and errored every later test on the worker.
+    """
+    eager.resume_for_tests()
+    eager.note_commit(SESSION, "work/recorded", 1, board=WORK_SLOT)
+    assert eager._worker is not None, "the test needs a live worker to retire"
+    boom = AttributeError("the relay feed is not a module")
+
+    with unittest.mock.patch("kiro_crew.crew_log.emit.flush", side_effect=boom):
+        got = eager.retire_for_tests()
+
+    assert got is boom, f"the drain's error was not handed back to the floor: {got!r}"
+    assert eager._worker is None, "a raising drain left the fold worker running"
+    assert eager._retired.is_set(), "a raising drain left the gap after the stop unfenced"
+
+    eager.resume_for_tests()
+    eager.stop_for_tests()
+
+
 def test_a_late_wake_during_the_stop_starts_no_worker():
     """The fence covers the stop window, not just after it.
 
