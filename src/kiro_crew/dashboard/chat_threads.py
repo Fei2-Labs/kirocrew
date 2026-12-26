@@ -51,6 +51,7 @@ from kiro_crew.dashboard.chat_utils import (
 from kiro_crew.dashboard.handlers._shared import read_bounded_json
 from kiro_crew.dashboard.request_priority import owner_start_priority
 from kiro_crew.dashboard.side_readonly_spec import ReadOnlySpecError, publish_readonly_spec
+from kiro_crew.dashboard.side_turn_usage import persist_side_turn_usage
 from kiro_crew.dashboard.slot_ownership import deny_app_slot_access, slot_not_found
 from kiro_crew.dashboard.state import DashboardState, _ChatSlot
 from kiro_crew.dashboard.ws import broadcast_thread_reply
@@ -115,6 +116,13 @@ THREAD_INSTRUCTIONS = (
     "the way a reply in a chat thread reads."
 )
 
+#: Why the main chat, said with every redirect: without it a user reads the
+#: refusal as a setting they failed to find.
+_MAIN_CHAT_REASON = (
+    " Say why when you do: the thread panel has no approval prompt, so a thread "
+    "can't make changes by design, and no setting turns that on."
+)
+
 THREAD_BOUNDARY_PROMPT = (
     "This thread is read-only: lookups work here, but changes don't. Reading "
     "files, searching, fetching pages and read-only shell commands run without "
@@ -124,7 +132,7 @@ THREAD_BOUNDARY_PROMPT = (
     "shell commands that modify anything, and MCP tools are refused here, even "
     "when the user asks for them. Never claim that a tool is unconfigured or "
     "suggest enabling it. If the user wants a change made, tell them to ask in "
-    "the main chat."
+    "the main chat." + _MAIN_CHAT_REASON
 )
 
 #: The read-only boundary for a thread session with no shell tool (claude, which
@@ -136,7 +144,7 @@ THREAD_BOUNDARY_PROMPT_NO_SHELL = (
     "here. Writing or editing files, running commands, and MCP tools are "
     "refused here, even when the user asks for them. Never claim that a tool is "
     "unconfigured or suggest enabling it. If the user wants a change made, tell "
-    "them to ask in the main chat."
+    "them to ask in the main chat." + _MAIN_CHAT_REASON
 )
 
 #: The read-only boundary for a thread session that can list folders and view
@@ -149,7 +157,7 @@ THREAD_BOUNDARY_PROMPT_LISTING = (
     "files, running commands, and MCP tools are refused here, even when the "
     "user asks for them. Never claim that a tool is unconfigured or suggest "
     "enabling it. If the user wants a change made, tell them to ask in the "
-    "main chat."
+    "main chat." + _MAIN_CHAT_REASON
 )
 
 #: The read-only boundary for a thread session whose one tool reads a file's text
@@ -161,7 +169,7 @@ THREAD_BOUNDARY_PROMPT_FILE_READS = (
     "running commands, fetching pages, and MCP tools are refused here, even when "
     "the user asks for them. Never claim that a tool is unconfigured or suggest "
     "enabling it. If the user wants a change made, tell them to ask in the main "
-    "chat."
+    "chat." + _MAIN_CHAT_REASON
 )
 
 THREAD_BOUNDARY_PROMPT_NO_TOOLS = (
@@ -174,8 +182,8 @@ THREAD_BOUNDARY_PROMPT_NO_TOOLS = (
 #: The visible fallback when the model produced no text -- the same boundary the
 #: prompt states, in the user's vocabulary.
 _NO_TEXT_FALLBACK_TOOLS = (
-    "This thread is read-only: lookups work here, but changes don't. "
-    "Ask in the main chat to take action."
+    "This thread is read-only: lookups work here, but changes don't, because a "
+    "thread has no approval prompt. Ask in the main chat to take action."
 )
 _NO_TEXT_FALLBACK_NO_TOOLS = (
     "This thread can't use tools on this agent backend. Ask in the main chat to take action."
@@ -1234,26 +1242,27 @@ async def _thread_turn_body(
             file_reads_available=not goose_thread,
             searches_available=not strands_thread,
         )
+        turn_t0 = time.monotonic()
         try:
+            streamed = await stream_and_collect(
+                provider,
+                message,
+                approval_policy=approval_policy,
+                hooks=hooks,
+                session_key=session_key,
+                agent=slot_agent or "kirocrew",
+                app=slot._app or "",
+                on_chunk=_on_chunk,
+                # The spec PreToolUse hooks, asked first as on a Side Chat turn.
+                spec_hooks=SessionSpecGate(provider, session_key),
+            )
+            # Billed before the answer is stored, so a cancel during the write is an interruption.
+            await persist_side_turn_usage(provider, session_key, slot, kiro_agent, turn_t0)
             # The main chat's credential pass: the text is ``redact(raw)`` byte for
             # byte (both splice one plan), with the record each placeholder needs.
             # A line that only quotes a directive tool's marker is protocol, not the answer.
             response_text, redactions, reveals = _redact_answer(
-                slot,
-                strip_quoted_markers(
-                    await stream_and_collect(
-                        provider,
-                        message,
-                        approval_policy=approval_policy,
-                        hooks=hooks,
-                        session_key=session_key,
-                        agent=slot_agent or "kirocrew",
-                        app=slot._app or "",
-                        on_chunk=_on_chunk,
-                        # The spec PreToolUse hooks, asked first as on a Side Chat turn.
-                        spec_hooks=SessionSpecGate(provider, session_key),
-                    )
-                ),
+                slot, strip_quoted_markers(streamed)
             )
         except PromptBusyExhaustedError:
             logger.warning("Thread turn aborted (prompt busy): slot=%s mid=%s", slot.key, mid)

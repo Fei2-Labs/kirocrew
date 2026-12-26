@@ -73,6 +73,7 @@ from kiro_crew.config.memory_sections import (
     SkillsConfig,
     _coerce_embedding_provider,
     _read_auto_add_documents,
+    consolidation_selection_mode_from,
     dream_mode_from,
     extraction_instructions_from,
     fact_origin_gate_mode_from,
@@ -104,6 +105,7 @@ from kiro_crew.config.sections import (
     SWEEP_CHUNK_BUDGET_MAX,
     THRESHOLD_PCT_MIN,
     CodeChannelDefaultsConfig,
+    ComputerUseDesktopAgentConfig,
     ComputerUseLiveConfig,
     DiscordConfig,
     FeishuConfig,
@@ -135,6 +137,8 @@ from kiro_crew.config.sections import (
     shared_user_ids,
 )
 from kiro_crew.config.service_sections import (
+    CRON_MAX_WORKERS_MAX,
+    CRON_MAX_WORKERS_MIN,
     CronConfig,
     CronHistoryConfig,
     HeartbeatConfig,
@@ -144,6 +148,7 @@ from kiro_crew.config.service_sections import (
     TaskRunnerConfig,
     WatchdogConfig,
     WorkLedgerConfig,
+    normalize_low_battery_pct,
     normalize_on_battery,
 )
 from kiro_crew.effort import is_valid_effort
@@ -177,8 +182,8 @@ def _build_taskrunner_config(taskrunner_data: dict) -> TaskRunnerConfig:
     section = SectionReader(TaskRunnerConfig, taskrunner_data)
     argv = section.get("test_command")
     return TaskRunnerConfig(
-        # Only a literal false turns it off: Task Runner shipped on.
-        enabled=section.get("enabled") is not False,
+        # Only a literal true turns it on: Task Runner ships off on a new install.
+        enabled=section.get("enabled") is True,
         max_parallel_steps=section.get("max_parallel_steps"),
         workspace_dir=str(section.get("workspace_dir")),
         # All or nothing: dropping one bad element would run a different command.
@@ -217,7 +222,12 @@ def _build_messaging_config(messaging_data: dict) -> MessagingConfig:
 
 def _build_cron_config(cron_data: dict) -> CronConfig:
     section = SectionReader(CronConfig, cron_data)
-    return CronConfig(sign_in_notice=section.read("sign_in_notice", _safe_bool))
+    return CronConfig(
+        sign_in_notice=section.read("sign_in_notice", _safe_bool),
+        max_workers=section.read(
+            "max_workers", _safe_int, CRON_MAX_WORKERS_MIN, CRON_MAX_WORKERS_MAX
+        ),
+    )
 
 
 def _build_cron_history_config(cron_history_data: dict) -> CronHistoryConfig:
@@ -254,7 +264,10 @@ def _build_monitoring_config(data: dict, prefer_structured_arming: bool) -> Moni
 
 def _build_power_config(power_data: dict) -> PowerConfig:
     section = SectionReader(PowerConfig, power_data)
-    return PowerConfig(on_battery=normalize_on_battery(section.get("on_battery")))
+    return PowerConfig(
+        on_battery=normalize_on_battery(section.get("on_battery")),
+        low_battery_pct=normalize_low_battery_pct(section.get("low_battery_pct")),
+    )
 
 
 def _build_watchdog_config(watchdog_data: dict) -> WatchdogConfig:
@@ -447,6 +460,9 @@ def _build_memory_config(memory_data: dict) -> MemoryConfig:
         member_lesson_dedup=member_lesson_dedup_mode_from(section.get("member_lesson_dedup")),
         relevance_rule=relevance_rule_mode_from(section.get("relevance_rule")),
         dream=dream_mode_from(section.get("dream")),
+        consolidation_selection=consolidation_selection_mode_from(
+            section.get("consolidation_selection")
+        ),
         inject_memory=section.read("inject_memory", _safe_bool),
         inject_lessons=section.read("inject_lessons", _safe_bool),
         inject_lessons_per_turn=inject_lessons_per_turn_mode_from(
@@ -864,6 +880,9 @@ def _build_computer_use_config(computer_use_data: dict) -> ComputerUseConfig:
         # Default False for the same reason: an unreadable value sends the whole tree.
         refresh_diff=section.read("refresh_diff", _safe_bool),
         live=ComputerUseLiveConfig.from_raw(computer_use_data.get("live")),
+        desktop_agent=ComputerUseDesktopAgentConfig.from_raw(
+            computer_use_data.get("desktop_agent")
+        ),
     )
 
 

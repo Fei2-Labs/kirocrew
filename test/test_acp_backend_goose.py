@@ -25,6 +25,8 @@ from kiro_crew.acp.client import AcpClient
 from kiro_crew.acp.codex import Verdict
 from kiro_crew.acp.types import (
     ACP_BACKEND_GOOSE,
+    ACP_BACKEND_PI,
+    ACP_BACKEND_STRANDS,
     ACP_BACKENDS_INTERNAL_SANDBOX,
     ACP_BACKENDS_KNOWN,
     ACP_BACKENDS_SESSION_SHARING,
@@ -84,18 +86,13 @@ class TestGooseDescriptor:
         """`goose acp` is served by the goose binary, not a separate package."""
         assert backends.descriptor_for(ACP_BACKEND_GOOSE).install_command == ""
 
-    def test_native_resume_is_unavailable_as_the_handshake_reports(self) -> None:
-        """Confirmed on the wire against goose 1.46.0, not guessed.
-
-        Its ``initialize`` advertises ``sessionCapabilities`` of ``list`` and
-        ``close`` only — no ``resume`` and no ``fork``, where claude offers both.
-        The descriptor level has to match what the adapter actually serves, because
-        a resume attempted against an adapter that cannot do it fails mid-session
-        rather than at selection.
-        """
+    def test_native_resume_is_supported_on_the_measured_restore(self) -> None:
+        """Measured, not advertised: upstream's real-adapter smoke ``resume`` restores
+        a closed goose session by id in a new process and requires the earlier
+        prompt in the history the model is sent, at the pinned goose."""
         assert (
             backends.level(ACP_BACKEND_GOOSE, backends.CAP_NATIVE_RESUME)
-            is backends.Level.UNAVAILABLE
+            is backends.Level.SUPPORTED
         )
 
     def test_goose_profiles_work_differently_but_tool_search_is_absent(self) -> None:
@@ -203,68 +200,97 @@ def unverified(monkeypatch) -> str:
     return descriptor.id
 
 
-@pytest.mark.asyncio
-async def test_goose_skips_session_load_when_native_resume_is_unavailable(
-    tmp_path: Path,
-) -> None:
-    """A handshake that advertises loadSession must still not attempt load.
+_GOOSE_MODES = {"currentModeId": "approve", "availableModes": [{"id": "auto"}, {"id": "approve"}]}
 
-    goose 1.47 advertises loadSession and session/load can succeed, but
-    transcript restore is unmeasured. Crew skips load so spawn_continue
-    fail-closes on ``resumed is False`` with a named reason instead of
-    starting a blank child.
+
+async def _resume_once(tmp_path: Path, backend: str, *, refuse_load: bool = False):
+    """Drive ``_initialize_session`` for a restore of ``prior-sid`` on *backend*.
+
+    The handshake advertises ``loadSession``. The session responses carry goose's
+    modes block, which its routing read-back requires on every session response;
+    every other harness ignores it. With *refuse_load* the harness answers
+    ``session/load`` with an error.
     """
-    client = AcpClient(agent="kirocrew", work_dir=str(tmp_path), acp_backend=ACP_BACKEND_GOOSE)
+    from kiro_crew.acp.client import AcpError
+
+    client = AcpClient(agent="kirocrew", work_dir=str(tmp_path), acp_backend=backend)
     proc = MagicMock()
     proc.returncode = None
     proc.stdin = MagicMock()
     proc.stdin.write = MagicMock()
     proc.stdin.drain = AsyncMock()
     client._process = proc
-    client._resume_session_id = "goose-sid"
+    client._resume_session_id = "prior-sid"
     sent: list[str] = []
 
     async def fake_send(method: str, params: dict) -> int:
         sent.append(method)
         return len(sent)
 
-    async def fake_wait(
-        req_id: int,
-        timeout: float = 50.0,
-        *,
-        method: str = "",
-        expected_mcp: object = None,
-    ) -> dict:
+    async def fake_wait(req_id: int, timeout: float = 50.0, *, method: str = "", expected_mcp=None):
         if req_id == 1:
             return {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}
-        # The modes block is REQUIRED on a goose session response. Upstream's
-        # ``_verify_goose_routing`` reads the resolved mode back off this very
-        # response and refuses an omitted block as INDETERMINATE -- deliberately,
-        # per its own pin ``test_a_response_with_no_modes_block_refuses_rather_
-        # than_passing``: goose always reports one, so its absence means the
-        # response is not the shape that read was verified against. This fixture
-        # predates that read-back (the fork had only the set_mode pin), so it
-        # omitted the block; supplying the measured shape is what keeps this test
-        # about SESSION LOAD rather than about the routing refusal.
-        return {
-            "sessionId": "fresh-goose",
-            "modes": {
-                "currentModeId": "approve",
-                "availableModes": [{"id": "auto"}, {"id": "approve"}],
-            },
-        }
+        if sent[req_id - 1] == METHOD_SESSION_LOAD:
+            if refuse_load:
+                raise AcpError("session not found")
+            return {"modes": _GOOSE_MODES}
+        return {"sessionId": "fresh-sid", "modes": _GOOSE_MODES}
 
     client._send_request = AsyncMock(side_effect=fake_send)
     client._wait_for_response = AsyncMock(side_effect=fake_wait)
     client._drain_notifications = AsyncMock()
     client._session_mcp_servers = MagicMock(return_value=[])
-
     await client._initialize_session()
+    return client, sent
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend", [ACP_BACKEND_GOOSE, ACP_BACKEND_PI])
+async def test_a_harness_with_measured_native_resume_restores_through_session_load(
+    tmp_path: Path, backend: str
+) -> None:
+    """goose and pi restore a closed session's transcript through ``session/load``.
+
+    Measured by upstream's real-adapter smoke ``resume`` (a new process restores
+    the session by id and the model is sent the earlier prompt), so the fork's
+    gate (``.fork-sync.yml`` client-native-resume-capability-gate) lets the RPC go.
+    """
+    client, sent = await _resume_once(tmp_path, backend)
+
+    assert METHOD_SESSION_LOAD in sent
+    assert METHOD_SESSION_NEW not in sent
+    assert client._resumed is True
+    assert client._session_id == "prior-sid"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend", [ACP_BACKEND_GOOSE, ACP_BACKEND_PI])
+async def test_a_refused_session_load_falls_back_to_a_new_session(
+    tmp_path: Path, backend: str
+) -> None:
+    """A failed restore starts a new session with ``resumed`` False, which is what
+    turns Crew's own transcript replay on for the next prompt."""
+    client, sent = await _resume_once(tmp_path, backend, refuse_load=True)
+
+    assert METHOD_SESSION_LOAD in sent
+    assert sent[-1] == METHOD_SESSION_NEW
+    assert client._resumed is False
+    assert client._session_id == "fresh-sid"
+
+
+@pytest.mark.asyncio
+async def test_strands_skips_session_load_without_verified_native_resume(
+    tmp_path: Path,
+) -> None:
+    """strands runs upstream's resume smoke without its history check, so a load
+    that succeeds is not proof the transcript came back. Crew skips the RPC and
+    keeps its own replay (``resumed`` False) rather than risk a blank session."""
+    client, sent = await _resume_once(tmp_path, ACP_BACKEND_STRANDS)
 
     assert METHOD_SESSION_LOAD not in sent
     assert METHOD_SESSION_NEW in sent
     assert client._resumed is False
-    assert client._session_id == "fresh-goose"
+    assert client._session_id == "fresh-sid"
 
 
 @pytest.mark.asyncio
@@ -313,8 +339,10 @@ async def test_unverified_adapter_skips_session_load_even_when_advertised(
     assert client._session_id == "fresh-unverified"
 
 
-def test_goose_resume_is_disabled_until_transcript_restore_is_verified() -> None:
-    """An advertised loadSession method alone does not establish resume support."""
+def test_native_resume_follows_the_measured_restore_only() -> None:
+    """goose and pi have a measured transcript restore; strands, whose smoke runs
+    resume without the history check, does not, so its gate stays shut."""
+    assert backends.level(ACP_BACKEND_PI, backends.CAP_NATIVE_RESUME) is backends.Level.SUPPORTED
     assert (
-        backends.level(ACP_BACKEND_GOOSE, backends.CAP_NATIVE_RESUME) is backends.Level.UNAVAILABLE
+        backends.level(ACP_BACKEND_STRANDS, backends.CAP_NATIVE_RESUME) is backends.Level.UNVERIFIED
     )

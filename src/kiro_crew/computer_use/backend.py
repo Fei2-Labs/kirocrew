@@ -337,8 +337,8 @@ class ComputerUseBackend(abc.ABC):
         raise and never move the pointer.
 
         The default refuses with ``unsupported``, so a backend that does not stream
-        (the upstream driver, a remote executor, the Linux drivers) refuses by
-        inheritance and the stream ends for it.
+        (the upstream driver, a remote executor) refuses by inheritance and the stream
+        ends for it.
         """
         # Imported here: the MCP servers load this module before their tool list, under a
         # fixed module budget (test_mcp_listing_import_budget), and only the stream asks.
@@ -354,20 +354,44 @@ class ComputerUseBackend(abc.ABC):
         """
         return None
 
+    def live_streams_here(self) -> bool:
+        """Whether :meth:`live_frame` can return a frame in this session.
+
+        Read with the live view's start facts, before any stream opens: it opens and
+        sends nothing, and it must never raise. ``False`` means no stream opens and each
+        watching panel is told ``unsupported`` once, where every tick would only refuse.
+        The default is True; a backend that keeps the inherited :meth:`live_frame` is
+        found by that instead. The native Linux driver answers False on routes other
+        than ``x``.
+        """
+        return True
+
     def session_refusal(self) -> "str | None":
         """Why no call can run in this process's desktop session, or ``None``.
 
-        The dispatch chokepoint asks it of every backend, for every tool but
-        ``computer_end_turn``, right after the keystone enable and before the app is
-        resolved, so a refusal here comes before any window list, tree walk, capture
-        or input. It must never raise. A non-``None`` answer is the whole refusal,
-        returned to the model as final prose, so it names no desktop content. The
-        default is no refusal. The native Windows and macOS drivers answer it; the
-        native Linux driver and the upstream driver keep the default and refuse a
-        session they cannot drive inside each of their own calls, before they list a
-        window.
+        A read: it never starts or changes anything, so a caller that only observes,
+        such as the live view, may ask it. It must never raise. A non-``None`` answer
+        is the whole refusal, returned to the model as final prose, so it names no
+        desktop content. The default is no refusal. The native Windows and macOS
+        drivers answer it, and so does the native Linux driver while the keystone asks
+        for the private desktop. The upstream driver answers it for the live view only.
+        Otherwise the native Linux driver and the upstream driver refuse a session they
+        cannot drive inside each of their own calls, before they list a window; ``service.session_refusal`` adds the private desktop's offer
+        before either.
         """
         return None
+
+    def session_refusal_for_call(self) -> "str | None":
+        """:meth:`session_refusal` for the tool call about to run; it may start a desktop.
+
+        Only the dispatch chokepoint asks it, of every backend, for every tool but
+        ``computer_end_turn``, right after the keystone enable and before the app is
+        resolved, so a refusal here comes before any window list, tree walk, capture
+        or input. It must never raise. The default is :meth:`session_refusal`; the
+        native Linux driver starts the private desktop here while the keystone asks for
+        it, and tells the first call after a stop that it stopped.
+        """
+        return self.session_refusal()
 
     def frontmost(self, app: AppRef) -> "bool | None":
         """Whether *app* is the app the user's keystrokes go to, or ``None`` when unknown.

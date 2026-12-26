@@ -8,8 +8,9 @@ git, npm, or pip. All filesystem work happens under ``tmp_path`` with
 
 This module holds the build step: ``_run_app_build``'s command selection and execution.
 The other helpers are covered by its siblings ``test_apps_registry_coverage_gates.py``,
-``_manifests.py``, ``_provenance.py``, ``_install.py`` and ``_characterization.py``, and
-the desktop refusal for a root ``pyproject.toml`` or ``setup.py`` by ``_desktop_refusal.py``.
+``_manifests.py``, ``_provenance.py``, ``_install.py`` and ``_characterization.py``, the
+desktop refusal for a root ``pyproject.toml`` or ``setup.py`` by ``_desktop_refusal.py``,
+and the pip constraints the build passes by ``_build_ranges.py``.
 """
 
 from __future__ import annotations
@@ -20,6 +21,7 @@ import os
 import re
 import sys
 from pathlib import Path
+from unittest.mock import ANY
 
 import pytest
 from apps_registry_coverage_helpers import _explicit_registry_execution_admission  # noqa: F401
@@ -150,7 +152,9 @@ class TestRunAppBuild:
         (tmp_path / "requirements.txt").write_text("pytest\n", encoding="utf-8")
         spawned = _fake_sandbox(monkeypatch, [_FakeProc(returncode=0)])
         assert await registry._run_app_build(tmp_path, "demo", [], manifest=AppManifest.from_dict({}), self_managed=False) == {"ok": True}
-        assert spawned == [[sys.executable, "-s", "-m", "pip", "install", "-r", "requirements.txt"]]
+        assert spawned == [
+            [sys.executable, "-s", "-m", "pip", "install", "-c", ANY, "-r", "requirements.txt"]
+        ]
 
     @pytest.mark.asyncio
     async def test_pyproject_installs_the_project(
@@ -160,7 +164,7 @@ class TestRunAppBuild:
         (tmp_path / "requirements.txt").write_text("pytest\n", encoding="utf-8")
         spawned = _fake_sandbox(monkeypatch, [_FakeProc(returncode=0)])
         assert await registry._run_app_build(tmp_path, "demo", [], manifest=AppManifest.from_dict({}), self_managed=False) == {"ok": True}
-        assert spawned == [[sys.executable, "-s", "-m", "pip", "install", "."]]
+        assert spawned == [[sys.executable, "-s", "-m", "pip", "install", "-c", ANY, "."]]
 
     @pytest.mark.asyncio
     async def test_setup_py_installs_the_project(
@@ -169,7 +173,7 @@ class TestRunAppBuild:
         (tmp_path / "setup.py").write_text("from setuptools import setup\n", encoding="utf-8")
         spawned = _fake_sandbox(monkeypatch, [_FakeProc(returncode=0)])
         assert await registry._run_app_build(tmp_path, "demo", [], manifest=AppManifest.from_dict({}), self_managed=False) == {"ok": True}
-        assert spawned == [[sys.executable, "-s", "-m", "pip", "install", "."]]
+        assert spawned == [[sys.executable, "-s", "-m", "pip", "install", "-c", ANY, "."]]
 
     @pytest.mark.asyncio
     async def test_missing_path_pip_does_not_skip_the_python_build(
@@ -181,7 +185,7 @@ class TestRunAppBuild:
         monkeypatch.setattr(registry.shutil, "which", lambda name: None)
         spawned = _fake_sandbox(monkeypatch, [_FakeProc(returncode=0)])
         assert await registry._run_app_build(tmp_path, "demo", [], manifest=AppManifest.from_dict({}), self_managed=False) == {"ok": True}
-        assert spawned == [[sys.executable, "-s", "-m", "pip", "install", "."]]
+        assert spawned == [[sys.executable, "-s", "-m", "pip", "install", "-c", ANY, "."]]
 
     @pytest.mark.asyncio
     async def test_desktop_bundled_interpreter_never_runs_pip(self, tmp_path, monkeypatch):
@@ -1517,7 +1521,9 @@ class TestRunAppBuild:
             tmp_path, "demo", [], manifest=_asgi_backend(), self_managed=False
         )
         assert result == {"ok": True}
-        assert spawned == [[sys.executable, "-s", "-m", "pip", "install", "-r", "requirements.txt"]]
+        assert spawned == [
+            [sys.executable, "-s", "-m", "pip", "install", "-c", ANY, "-r", "requirements.txt"]
+        ]
 
     @pytest.mark.asyncio
     async def test_build_output_is_streamed_into_the_log(self, tmp_path, monkeypatch):
@@ -1563,3 +1569,32 @@ class TestRunAppBuild:
         assert result["ok"] is False
         assert "build timed out" in result["error"]
         assert killed == [31337]
+
+
+class TestForkUxRemovalsSurviveAnUpstreamSync:
+    """Fork UX removals (.fork-sync.yml fork-ux-removals): Channels is not an App
+    Store app and stays out of the sidebar by default, and Board ships no app and has
+    a stale install cleaned up. Read from the packaged tree, which is what ships."""
+
+    def test_neither_channels_nor_board_is_a_builtin_app(self):
+        from kiro_crew.apps import builtins
+
+        assert not {"channels", "board"} & set(builtins.BUILTIN_NAMES)
+        root = Path(builtins.__file__).parent
+        assert not (root / "channels").exists()
+        assert not (root / "board").exists()
+
+    def test_a_stale_channels_record_is_retired_and_its_switch_defaults_off(self):
+        from kiro_crew.apps import builtins
+        from kiro_crew.config.sections_dashboard import DashboardConfig
+
+        assert "channels" in builtins._MIGRATED_BUILTINS
+        assert builtins._FOLDED_BUILTIN_SWITCHES["channels"] == "dashboard.channels_enabled"
+        assert "channels" in builtins._FOLDED_OFF_BY_DEFAULT
+        assert DashboardConfig().channels_enabled is False
+
+    def test_a_stale_board_install_is_cleaned_up(self):
+        from kiro_crew.apps import manager_builtins
+
+        source = Path(manager_builtins.__file__).read_text(encoding="utf-8")
+        assert re.search(r'_escalated = \[[^\]]*"board"[^\]]*\]', source)

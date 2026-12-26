@@ -1,5 +1,5 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { screen, fireEvent, waitFor, within } from '@testing-library/react'
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
+import { act, screen, fireEvent, waitFor, within } from '@testing-library/react'
 import { renderWithProviders } from '../../test/helpers'
 import { useLocation } from 'react-router-dom'
 import type { ComputerUseConfigData } from '../../api/client'
@@ -14,12 +14,16 @@ vi.mock('../../api/client', () => ({
     saveComputerUseConfig: vi.fn(),
     getComputerUseSetup: vi.fn(),
     runComputerUseSetupAction: vi.fn(),
+    getDesktopAgentState: vi.fn(),
+    patchConfig: vi.fn(),
   },
 }))
 
 import { api } from '../../api/client'
 import { ComputerUsePanel, commitNumericDraft, permissionPollInterval } from './ComputerUsePanel'
 import { setupDoc } from '../../test/computerUseSetupFixtures'
+import { i18nT } from '../../i18n/t'
+import { cachePreviewFlag, PREVIEW_ASK_KIRO_CREW } from '../../utils/previewFlags'
 
 const ENABLE_LABEL = /enable computer use/i
 
@@ -763,5 +767,61 @@ describe('ComputerUsePanel layout (one card, like Settings > Browser)', () => {
     expect(await screen.findByLabelText('Max tree nodes')).toBeInTheDocument()
     expect(screen.getByRole('switch', { name: /cursor motion/i })).toBeInTheDocument()
     expect(await screen.findByTestId('cu-status-driver')).toBeInTheDocument()
+  })
+})
+
+/* ── the desktop agent's setup card ────────────────────────────────────── */
+
+describe('ComputerUsePanel: the desktop agent card', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    localStorage.setItem(PREVIEW_ASK_KIRO_CREW, '1')
+    ;(api.getDesktopAgentState as ReturnType<typeof vi.fn>).mockResolvedValue({
+      available: true, reason: '', screenshots: false, speak_replies: false, preview: true, slot: '', session_key: '',
+      run: { state: 'idle', reason: '', target_app: '' },
+    })
+    window.desktopAgentAPI = {
+      getConfig: vi.fn(async () => ({ enabled: false, hotkey: '', suggested: 'Alt+Space', offered: true })),
+      setConfig: vi.fn(async () => ({ ok: true, error: '' })),
+      onShortcut: vi.fn(() => () => {}),
+      reportState: vi.fn(async () => true),
+      hidePanel: vi.fn(),
+      getMicStatus: vi.fn(async () => 'granted' as const),
+      askMic: vi.fn(async () => ({ granted: true, error: '' as const })),
+      onShellStop: vi.fn(() => () => {}),
+      onStopOtherVoice: vi.fn(() => () => {}),
+      claimMic: vi.fn(),
+    }
+  })
+  afterEach(() => {
+    delete window.desktopAgentAPI
+    localStorage.removeItem(PREVIEW_ASK_KIRO_CREW)
+  })
+
+  it('draws no Ask Kiro Crew section while its feature preview is off, and the rest of the page stays', async () => {
+    localStorage.removeItem(PREVIEW_ASK_KIRO_CREW)
+    await renderPanel()
+    expect(await screen.findByTestId('cu-main-card')).toBeInTheDocument()
+    await waitFor(() => expect(window.desktopAgentAPI!.getConfig).toHaveBeenCalled())
+    expect(screen.queryByRole('heading', { name: i18nT('desktopAgent.ask') })).toBeNull()
+    expect(screen.queryByTestId('desktop-agent-turn-on-computer-use')).toBeNull()
+    expect(api.getDesktopAgentState).not.toHaveBeenCalled()
+    act(() => { cachePreviewFlag(PREVIEW_ASK_KIRO_CREW, true) })
+    expect(await screen.findByRole('heading', { name: i18nT('desktopAgent.ask') }, LAZY_DIALOG)).toBeInTheDocument()
+  })
+
+  it('Turn on Computer Use makes the enable switch\'s own save', async () => {
+    await renderPanel()
+    const turnOn = await screen.findByTestId('desktop-agent-turn-on-computer-use', {}, LAZY_DIALOG)
+    fireEvent.click(turnOn)
+    await waitFor(() => expect(api.saveComputerUseConfig).toHaveBeenCalledExactlyOnceWith({ enabled: true }))
+  })
+
+  it('a policy lock that greys out the switch leaves Turn on unclickable too', async () => {
+    await renderPanel(snapshot({ locked_by_policy: true }))
+    const turnOn = await screen.findByTestId('desktop-agent-turn-on-computer-use', {}, LAZY_DIALOG)
+    expect(turnOn).toBeDisabled()
+    fireEvent.click(turnOn)
+    expect(api.saveComputerUseConfig).not.toHaveBeenCalled()
   })
 })

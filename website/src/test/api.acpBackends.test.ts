@@ -20,11 +20,12 @@ describe('api.acpBackends', () => {
 
   it('omits ?probe=1 unless the caller asks', async () => {
     await api.acpBackends()
-    expect(globalThis.fetch).toHaveBeenCalledWith('/api/acp-backends')
+    // The client's fetch wrapper passes its own init, so only the URL is pinned.
+    expect(vi.mocked(globalThis.fetch).mock.calls[0][0]).toBe('/api/acp-backends')
   })
 
   it('appends ?probe=1 only when probe is true', async () => {
     await api.acpBackends({ probe: true })
-    expect(globalThis.fetch).toHaveBeenCalledWith('/api/acp-backends?probe=1')
+    expect(vi.mocked(globalThis.fetch).mock.calls[0][0]).toBe('/api/acp-backends?probe=1')
   })
 })

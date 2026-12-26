@@ -425,7 +425,10 @@ async def _publish_home_tab(orch: GatewayOrchestrator, user_id: str) -> None:
         blocks.append(command_hint_block(f"{_sc} #channel", "track/untrack channel"))
 
         # ── Version ──
-        version_text = f"📦 Kiro Crew v{__version__}"
+        # In-function: a module-scope name here is served through the ``events`` facade.
+        from kiro_crew.fork_version import full_version
+
+        version_text = f"📦 Kiro Crew v{full_version(__version__)}"
         update_info = get_update_info()
         remote_ver = update_info.get("latest_version")
         if update_info.get("update_available") and remote_ver:

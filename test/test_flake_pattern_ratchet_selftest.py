@@ -18,6 +18,7 @@ from pathlib import Path
 
 import pytest
 import yaml
+from flake_pattern_elapsed_floor import K26_CASES
 from flake_pattern_js_detectors import JS_DETECTORS
 from flake_pattern_k8 import K8_CASES
 from flake_pattern_log_capture import K25_CASES
@@ -259,6 +260,7 @@ PY_CASES: dict[str, tuple[tuple[str, ...], str]] = {
     "K25-unscoped-log-capture": K25_CASES,
     "K21-shared-total-pin": K21_CASES,
     "K22-registry-pin": K22_CASES,
+    "K26-tickless-elapsed-floor": K26_CASES,
 }
 
 

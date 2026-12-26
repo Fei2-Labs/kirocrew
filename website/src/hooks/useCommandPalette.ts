@@ -134,7 +134,8 @@ function focusedControl(): HTMLElement | null {
   return el instanceof HTMLElement && el !== document.body ? el : null
 }
 
-export function useCommandPalette(): UseCommandPalette {
+/** `enabled: false` (the desktop agent's panel window): no chord opens the palette. */
+export function useCommandPalette({ enabled = true }: { enabled?: boolean } = {}): UseCommandPalette {
   const [open, setOpen] = useState(false)
   const [opener, setOpener] = useState<HTMLElement | null>(null)
   // Timestamp of the last *bare* Shift keydown, for double-tap detection.
@@ -198,6 +199,7 @@ export function useCommandPalette(): UseCommandPalette {
   }, [hostModelPresent, visibleActiveInstanceId])
 
   useEffect(() => {
+    if (!enabled) return
     const onKeyDown = (e: KeyboardEvent) => {
       // Honour the global "Enable shortcuts" toggle. Read live so a Settings
       // change applies without re-registering. When off, every binding falls
@@ -275,7 +277,7 @@ export function useCommandPalette(): UseCommandPalette {
 
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [openPalette, toggle])
+  }, [enabled, openPalette, toggle])
 
   return { open, openPalette, close, toggle, opener }
 }

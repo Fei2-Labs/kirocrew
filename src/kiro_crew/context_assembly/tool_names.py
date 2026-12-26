@@ -17,6 +17,8 @@ each harness loads a deferred tool its own way:
 * Devin CLI reaches every MCP tool through its own built-ins: ``mcp_list_tools`` lists
   a server's tools and ``mcp_call_tool`` calls one by server and name
   (``test/fixtures/acp_frames/devin/mcp-stdio-mount-live.jsonl``).
+* Codex itself defers every MCP tool for a model that supports tool search, and
+  lists its own ``tool_search`` in their place; for other models it lists them.
 * Every other harness lists each mounted tool directly; Crew turns on no
   deferral there (``agent_sdk.backends_mcp.ACP_BACKENDS_TOOL_SEARCH_OVERLAY``,
   pi's ``exposure: "direct"``).
@@ -34,13 +36,37 @@ _EXAMPLES: tuple[tuple[str, str], ...] = (
     ("kirocrew-work", "work_ledger_record"),
     ("kirocrew-core", "memory_recall"),
 )
+#: The one example that every session's ``[Memory tools]`` pointer also sends it to.
+#: With Tool Search on, KAS lists it direct only for an agent whose job-tool row holds
+#: it (``agent_sdk.tool_search.JOB_TOOLS``), so any other agent's block says when it is
+#: direct, when to load it first and when it is not there, instead of showing it as a
+#: direct call.
+_RECALL = ("kirocrew-core", "memory_recall")
+_RECALL_LOAD_LINE = (
+    "- `memory_recall` is a direct call only when your active tool definitions list it. "
+    "Otherwise, when the current catalogue lists it, load it as below before its first "
+    "call; when neither lists it, it is not available in this session.\n"
+)
 
 
-def _examples() -> str:
+def _keeps_recall_direct(agent: str | None) -> bool:
+    """Whether *agent*'s job-tool row keeps ``memory_recall`` direct on KAS.
+
+    ``None`` is the default agent, as elsewhere in context assembly. No other row, and
+    not the stand-in row of a custom agent, holds it, so whether such an agent sees it
+    direct, deferred or not at all depends on its spec and the Tool Search setting.
+    """
+    from kiro_crew.agent_sdk.tool_search import JOB_TOOLS
+
+    server, tool = _RECALL
+    return f"{server}::{tool}" in JOB_TOOLS.get(agent or "kirocrew", ())
+
+
+def _examples(examples: tuple[tuple[str, str], ...]) -> str:
     from kiro_crew.agent_sdk.kas_tool_names import kas_mcp_tool_id
 
     spelled = [
-        f"`{tool}` on `{server}` is `{kas_mcp_tool_id(server, tool)}`" for server, tool in _EXAMPLES
+        f"`{tool}` on `{server}` is `{kas_mcp_tool_id(server, tool)}`" for server, tool in examples
     ]
     return ", ".join(spelled[:-1]) + f", and {spelled[-1]}"
 
@@ -105,6 +131,19 @@ def _devin_block() -> str:
     )
 
 
+def _codex_block() -> str:
+    return (
+        _OPENING + "On this harness (Codex) call a tool by the name in your tool list.\n"
+        "- Codex can defer MCP tools: with some models none is in your list until you "
+        "search for it, and `tool_search` is listed in their place.\n"
+        "- If the tool you need is not listed and you have `tool_search`, call it with "
+        "words from the tool's name (for example `dashboard save`), then call the tool it "
+        "returns.\n"
+        "- If the search returns no such tool, or you have no `tool_search`, the tool is "
+        "not mounted for this session; say so instead of trying other spellings.\n" + _CLOSING
+    )
+
+
 def _direct_block() -> str:
     return (
         _OPENING + "On this harness every tool you can call is already in your tool list, "
@@ -113,17 +152,22 @@ def _direct_block() -> str:
     )
 
 
-def tool_names_block(provider_type: str | None) -> str:
-    """The tool-calling guidance for the selected provider, otherwise ``\"\"``."""
+def tool_names_block(provider_type: str | None, agent: str | None = None) -> str:
+    """The tool-calling guidance for the selected provider, otherwise ``\"\"``.
+
+    On KAS it also follows *agent* (``None`` is the default agent), because KAS
+    keeps an MCP tool direct per agent and the block names ``memory_recall``. A
+    caller that mints or keeps the block for another agent's session passes it.
+    """
     from kiro_crew.agent_sdk import backends as b
     from kiro_crew.agent_sdk.kas_tool_names import backend_of_provider_label
 
     builders = {
         b.ACP_BACKEND_KIRO: _kiro_cli_block,
-        b.ACP_BACKEND_KAS: _kas_block,
+        b.ACP_BACKEND_KAS: lambda: _kas_block(agent),
         b.ACP_BACKEND_CLAUDE: _claude_code_block,
         b.ACP_BACKEND_MIMOCODE: _mimocode_block,
-        b.ACP_BACKEND_CODEX: _direct_block,
+        b.ACP_BACKEND_CODEX: _codex_block,
         b.ACP_BACKEND_OPENCODE: _direct_block,
         b.ACP_BACKEND_PI: _direct_block,
         b.ACP_BACKEND_GOOSE: _direct_block,
@@ -138,7 +182,9 @@ def tool_names_block(provider_type: str | None) -> str:
     return build() if build is not None else ""
 
 
-def _kas_block() -> str:
+def _kas_block(agent: str | None) -> str:
+    recall_direct = _keeps_recall_direct(agent)
+    examples = _EXAMPLES if recall_direct else tuple(e for e in _EXAMPLES if e != _RECALL)
     return (
         "[TOOL NAMES]\n"
         "Kiro Crew's instructions, skills and memory use bare MCP operation names as "
@@ -151,12 +197,13 @@ def _kas_block() -> str:
         "The direct-call spelling is `mcp_<server>_<tool>`, lower-case, with each `-` in "
         "the server name written as `_`; `@<server>/<tool>` is also a direct-call alias. "
         "An exact active definition takes precedence over this recipe. "
-        f"Direct-call examples: {_examples()}.\n"
+        f"Direct-call examples: {_examples(examples)}.\n"
         '- If a direct call using a bare name returns `Tool "<name>" is not available.`, '
         "retry with the qualified direct-call name. This fallback applies only to direct "
         "calls, never to loader inputs or executor IDs.\n"
         "Deferred tools and executors:\n"
-        "- Before loading, copy the exact ID from the current catalogue; do not construct "
+        + ("" if recall_direct else _RECALL_LOAD_LINE)
+        + "- Before loading, copy the exact ID from the current catalogue; do not construct "
         "it from the direct-call examples above. Follow the available loader's instructions "
         "and wait for the schema result before calling.\n"
         "- If the result specifies an executor, use that executor, not a direct MCP call; "

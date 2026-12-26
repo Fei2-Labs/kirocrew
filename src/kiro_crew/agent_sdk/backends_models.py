@@ -76,7 +76,9 @@ ACP_BACKENDS_MODEL_NAMESPACE = frozenset(
 # a turn: it renders as the only row on offer, so it gets picked, and the failure
 # lands at the wire as a bare -32603 with no hint that the row was never real.
 # Showing nothing is the honest degraded state (harness-parity H6).
-ACP_BACKENDS_AUTO_MODEL = frozenset({ACP_BACKEND_KIRO, ACP_BACKEND_KAS})
+# KAS alone: the Kiro CLI harness (the empty runtime id) is gone, and a stored
+# Kiro CLI choice resolves to KAS before anything asks.
+ACP_BACKENDS_AUTO_MODEL = frozenset({ACP_BACKEND_KAS})
 
 # Backends that switch models through ``session/set_config_option("model", ...)``
 # rather than the kiro-native ``session/set_model`` request. Opt-in for the same
@@ -682,9 +684,10 @@ def resolve_cc_permission_mode(explicit: str | None, backend: str) -> str | None
 
     Two opt-ins, one answer: the caller's own per-session request (the dashboard
     slot's Auto intent) first, then :data:`CC_PERMISSION_MODE_ENV` for an operator
-    who wants every session on the backend's classifier. ``None`` leaves the
-    seeded ``settings.local.json`` without a ``defaultMode`` key at all, so the
-    user's own settings name the starting mode. With
+    who wants every session on the backend's classifier. On ``None`` the seeded
+    ``settings.local.json`` names ``defaultMode: default`` unless another settings
+    file picks the mode; then it names none and the session starts in that file's
+    mode. With
     :data:`CC_PIN_INHERITED_MODE_ENV` on, ``AcpClient._pin_claude_starting_mode``
     then moves an ``auto`` or ``bypassPermissions`` start of a session that
     carries Crew's tools to ``default``, at or above the adapter's version floor.

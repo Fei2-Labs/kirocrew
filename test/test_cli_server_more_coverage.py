@@ -188,6 +188,15 @@ def git_checkout(monkeypatch, tmp_path):
     return proj
 
 
+def _a_role_runs_kiro_cli(monkeypatch) -> None:
+    """Make a configured role run kiro-cli, so the update reaches its kiro-cli step.
+
+    The default harness, KAS, runs Kiro Crew's own engine and never kiro-cli, so on
+    the default config the step is skipped.
+    """
+    monkeypatch.setattr("kiro_crew.crewmate_harness.kiro_cli_runs_anywhere", lambda cfg: True)
+
+
 class TestUpdateGitPath:
     """Every early-exit branch of the git update, plus the full success path."""
 
@@ -638,6 +647,7 @@ class TestUpdateGitPath:
         stub = _GitStub()
         monkeypatch.setattr(subprocess, "run", stub)
         monkeypatch.setattr(kiro_cli, "resolve_kiro_cli", lambda **kw: "/usr/bin/kiro-cli")
+        _a_role_runs_kiro_cli(monkeypatch)
         built: list[Path] = []
         monkeypatch.setattr(
             cli_server,
@@ -886,6 +896,7 @@ class TestUpdateSubprocessHardening:
         monkeypatch.setattr(subprocess, "run", _run)
         # A pinned kiro-cli makes the sixth (best-effort) site reachable.
         monkeypatch.setattr(kiro_cli, "resolve_kiro_cli", lambda **kw: "/usr/bin/kiro-cli")
+        _a_role_runs_kiro_cli(monkeypatch)
         cli_server._update()
         assert "Kiro Crew updated!" in capsys.readouterr().out
 
@@ -1013,6 +1024,7 @@ class TestUpdateSubprocessHardening:
             subprocess, "run", self._timeout_on(["/usr/bin/kiro-cli", "update"], stub)
         )
         monkeypatch.setattr(kiro_cli, "resolve_kiro_cli", lambda **kw: "/usr/bin/kiro-cli")
+        _a_role_runs_kiro_cli(monkeypatch)
         cli_server._update()
         out = capsys.readouterr().out
         assert "kiro-cli update timed out" in out

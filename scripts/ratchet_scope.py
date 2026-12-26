@@ -46,6 +46,7 @@ import re
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -60,9 +61,19 @@ WHOLE_TREE_ENV = "RATCHET_SCOPE_WHOLE_TREE"
 
 _HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 
+#: The variables that set git's global pathspec mode. git refuses
+#: ``--literal-pathspecs`` beside the glob or icase one, so no call here inherits one.
+_PATHSPEC_MODES = frozenset(
+    {"GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS"}
+)
 
-def _git_names():
-    """``scripts/git_names.py``: reads a patch header's path as ``git apply`` does."""
+
+def _git_names() -> Any:
+    """``scripts/git_names.py``, the one reader of a patch header's quoted names.
+
+    Loaded on first use, so a gate that copies this file alone into a scratch
+    repository and calls only the ``*_at`` entry points needs no copy of it.
+    """
     scripts = os.path.dirname(os.path.abspath(__file__))
     if scripts not in sys.path:
         sys.path.insert(0, scripts)
@@ -74,11 +85,12 @@ def _git_names():
 def _run_git(
     args: tuple[str, ...], cwd: Path, *, check: bool = False
 ) -> subprocess.CompletedProcess:
-    """``git *args`` in *cwd*, both streams as str.
+    """``git *args`` in *cwd*, both streams as str, with no pathspec mode set.
 
     A ``-z`` listing is captured as bytes and decoded here: text mode turns a CR
     inside a name into a newline. Any other output keeps text mode.
     """
+    env = {key: value for key, value in os.environ.items() if key not in _PATHSPEC_MODES}
     if "-z" not in args:
         return subprocess.run(
             ["git", *args],
@@ -88,8 +100,9 @@ def _run_git(
             text=True,
             encoding="utf-8",
             errors="replace",
+            env=env,
         )
-    raw = subprocess.run(["git", *args], cwd=cwd, capture_output=True)
+    raw = subprocess.run(["git", *args], cwd=cwd, capture_output=True, env=env)
     out, err = raw.stdout.decode("utf-8", "replace"), raw.stderr.decode("utf-8", "replace")
     if check and raw.returncode != 0:
         raise subprocess.CalledProcessError(raw.returncode, raw.args, out, err)
@@ -278,89 +291,43 @@ def base_ref(scope_label: str, *, cwd: Path | None = None) -> str | None:
     return None
 
 
-def added_lines(scope_label: str) -> dict[str, set[int]] | None:
-    """Repo-relative path -> line numbers this change ADDED, or None.
-
-    Uses the diff endpoints named by ``changed_paths``' label, so the added set
-    and the changed-file set describe the same base. An unknown label (or a
-    failing git) degrades to None -- the added-line rule is then skipped
-    rather than guessed, and a caller's count rules still apply.
-
-    The consuming ratchets scan violations from the WORKING TREE, so the line
-    numbers here must describe the same file state. For the ``<base>...HEAD``
-    label -- the local-run shape -- the diff therefore runs from
-    ``merge-base(<base>, HEAD)`` to the working tree (a single-commit
-    ``git diff``), matching :func:`added_lines_at`. Diffing to HEAD instead
-    would number lines by HEAD's copy of each file: on a tree with uncommitted
-    edits, a pre-existing violation can then sit on a line number the HEAD diff
-    counts as added, and the gate reports it as new even though committing the
-    identical bytes makes it pass. On a clean tree the two diffs are equal, so
-    CI -- which checks out clean -- is unaffected. The merge-base (not the base
-    TIP) keeps three-dot semantics: a tip diff would count the reversal of the
-    base branch's own later commits as this change's added lines. The two merge
-    labels are CI checkout shapes with a clean tree and keep their committed
-    endpoints; ``merge parents`` has no working-tree form at all.
-    """
-    if scope_label == "merge HEAD^1..HEAD":
-        args = ["diff", "--unified=0", "HEAD^1", "HEAD"]
-    elif scope_label == "merge parents":
-        args = ["diff", "--unified=0", "HEAD^1", "HEAD^2"]
-    elif scope_label.endswith("...HEAD"):
-        base = base_ref(scope_label)
-        if base is None:
-            return None
-        args = ["diff", "--unified=0", base]
-    else:
-        return None
-    proc = subprocess.run(
-        ["git", "--no-pager", *args],
-        cwd=ROOT,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    )
-    if proc.returncode != 0:
-        return None
-    added: dict[str, set[int]] = {}
-    current: str | None = None
-    for line in proc.stdout.splitlines():
-        if line.startswith("+++ b/"):
-            current = line[6:]
-        elif line.startswith("+++ "):
-            current = None  # /dev/null or unusual prefix
-        elif current is not None:
-            match = _HUNK_RE.match(line)
-            if match:
-                start = int(match.group(1))
-                count = int(match.group(2)) if match.group(2) is not None else 1
-                added.setdefault(current, set()).update(range(start, start + count))
-    return added
-
-
 def _added_from_diff(args: list[str]) -> dict[str, set[int]] | None:
-    """Parse one whole-diff ``--unified=0`` invocation into added line numbers."""
+    """Parse one whole-diff ``--unified=0`` invocation into added line numbers.
+
+    Read the way upstream's single-label reader above reads its diff: git runs with
+    the pinned config set (``git_names.git_argv`` / ``git_env``), so a host's diff
+    prefix, external driver or colour setting cannot change the text; bytes are
+    decoded here, so a CR inside an added line cannot pass for a header; and a
+    ``+++`` line is a file header only before that file's first hunk.
+    """
+    names = _git_names()
     proc = subprocess.run(
-        ["git", "--no-pager", *args],
+        names.git_argv("--no-pager", *args),
         cwd=ROOT,
         capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
+        env=names.git_env(),
     )
     if proc.returncode != 0:
         return None
     added: dict[str, set[int]] = {}
     current: str | None = None
-    for line in proc.stdout.splitlines():
-        if line.startswith("+++ "):
-            current = _git_names().header_path(line)
-        elif current is not None:
-            match = _HUNK_RE.match(line)
-            if match:
-                start = int(match.group(1))
-                count = int(match.group(2)) if match.group(2) is not None else 1
-                added.setdefault(current, set()).update(range(start, start + count))
+    in_header = True
+    # Not splitlines: a name or an added line can hold U+2028, which it ends a line at.
+    for line in proc.stdout.decode("utf-8", "replace").split("\n"):
+        if line.startswith("diff --git "):
+            current, in_header = None, True
+            continue
+        if in_header and line.startswith("+++ "):
+            current = names.header_path(line)  # None for /dev/null
+        if line.startswith("@@"):
+            in_header = False
+        if in_header or current is None:
+            continue
+        match = _HUNK_RE.match(line)
+        if match:
+            start = int(match.group(1))
+            count = int(match.group(2)) if match.group(2) is not None else 1
+            added.setdefault(current, set()).update(range(start, start + count))
     return added
 
 
@@ -612,7 +579,8 @@ def _read_many(source: str | None, paths: list[str]):
         return
     for path in paths:
         try:
-            yield path, (ROOT / path).read_text(encoding="utf-8", errors="replace")
+            # Bytes, decoded here: text mode turns a CR into a newline and renumbers lines.
+            yield path, (ROOT / path).read_bytes().decode("utf-8", "replace")
         except OSError:
             continue
 
@@ -693,7 +661,9 @@ def _narrow_to_unwritten(
     # to that immediately -- holding thousands of full files would not fit.
     tip_text: dict[str, dict[int, str]] = {}
     for path, contents in _read_many(tip, paths):
-        lines = contents.splitlines()
+        # Split on newlines only, as git numbers lines: ``splitlines`` also ends a
+        # line at a CR or U+2028 inside it, which shifts every number after it.
+        lines = contents.split("\n")
         tip_text[path] = {
             number: lines[number - 1].strip() for number in added[path] if 1 <= number <= len(lines)
         }
@@ -703,7 +673,7 @@ def _narrow_to_unwritten(
             candidates = remaining.get(path)
             if not candidates:
                 continue
-            inherited = {line.strip() for line in contents.splitlines()}
+            inherited = {line.strip() for line in contents.split("\n")}
             texts = tip_text.get(path, {})
             remaining[path] = {
                 number for number in candidates if texts.get(number, "\0") not in inherited
@@ -869,9 +839,12 @@ def added_lines_at(frm: str, path: str, *, anchor_deletions: bool = False) -> se
     only "Binary files differ", leaving nothing to scan and passing the file
     silently. Per PATH rather than whole-diff, matching how the env-base gates
     consume it — see :func:`parse_added_lines` for why single-path diffs need
-    no ``+++`` attribution.
+    no ``+++`` attribution. The path is read literally: as a pathspec,
+    ``te[s]t.py`` would also match ``test.py`` and add that file's hunks.
     """
-    diff = _git_strict("diff", "--unified=0", "--no-color", "--text", frm, "--", path)
+    diff = _git_strict(
+        "--literal-pathspecs", "diff", "--unified=0", "--no-color", "--text", frm, "--", path
+    )
     return parse_added_lines(diff, anchor_deletions=anchor_deletions)
 
 

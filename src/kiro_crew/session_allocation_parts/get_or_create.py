@@ -44,13 +44,13 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 from kiro_crew import agent_scratch, agent_scratch_trees, model_scope
-from kiro_crew.agent_sdk import kas_approve_for_me
+from kiro_crew.agent_sdk import background_tasks, kas_approve_for_me
 from kiro_crew.agent_sdk.backends import (
     ACP_BACKEND_CLAUDE,
+    ACP_BACKEND_KAS,
     ACP_BACKEND_OPENCODE,
 )
 from kiro_crew.agent_sdk.capabilities import MODEL_NAMESPACE_CLAUDE_CODE
-from kiro_crew.agent_sdk.kas_floor_wait import await_kas_floor_verdict
 from kiro_crew.aws_project_profiles import (
     AWS_PROFILE_ENV,
     bound_profile_env,
@@ -74,9 +74,11 @@ from kiro_crew.runtime_ownership import (
 from kiro_crew.session_allocation_parts import memory_policy as _memory_policy
 from kiro_crew.session_allocation_parts.cold_start_reads import (
     _bot_chat_mount_key,
+    _claude_spawn_ask_needs_cold_start,
     _crew_oauth_bridges_chat,
     _held_to_parent_denies,
     _is_crewmate_worker_key,
+    _is_desktop_chat_key,
     _resume_would_move_the_session,
     _session_masks_need_cold_start,
     _worker_tool_limited_servers,
@@ -797,27 +799,10 @@ async def _get_or_create_impl(
             **claim,
         )
 
-    # FORK CROSSOVER (upstream has no equivalent). A caller may name a
-    # backend that is NOT the configured one
-    # -- a dedicated child on its parent's harness, a Settings change mid-run.
-    # Two things then have to change together: the factory must be told to
-    # build that backend (``backend_override``, the direct factory's own
-    # per-call pick), and the configured harness's own model pin must NOT be
-    # inherited across the namespace boundary, or the child is handed a model
-    # its harness never served.
-    # Namespace scoping alone cannot object here: a harness that has
-    # advertised nothing is silent, and silence is not a refusal
-    # (see model_scope) -- which is exactly the crossover case.
-    configured_backend = getattr(owner, "acp_backend", "")
-    if not isinstance(configured_backend, str):
-        configured_backend = ""
-    effective_backend = extra_factory_kwargs.get("acp_backend", configured_backend)
-    if not isinstance(effective_backend, str):
-        effective_backend = configured_backend
-    inherits_config_model = effective_backend == configured_backend
-    if not inherits_config_model:
-        extra_factory_kwargs["inherit_config_model"] = False
-        extra_factory_kwargs.setdefault("backend_override", effective_backend)
+    # Fork: a backend that is not the configured one (``backend_crossover``).
+    from kiro_crew.session_allocation_parts.backend_crossover import apply_backend_crossover
+
+    configured_backend = apply_backend_crossover(owner, extra_factory_kwargs)
 
     resume_sid: str | None = None
     # A rewind's (source sid, fork point): restores history like a resume, so
@@ -1018,6 +1003,10 @@ async def _get_or_create_impl(
         # crewmate's own worker takes the member backend too, so it bypasses
         # for the same reason (an in-memory set lookup).
         pool_decision = "bypass_member"
+    elif _is_desktop_chat_key(key):
+        # A pooled child listed its tools with no session key, so it holds none of the
+        # desktop agent's session tools, and a client reads that list once.
+        pool_decision = "bypass_desktop_agent"
     elif app_launch_agent:
         # A pooled child was spawned as the pool's agent, never as this copy.
         pool_decision = "bypass_app_launch"
@@ -1100,6 +1089,18 @@ async def _get_or_create_impl(
     elif await asyncio.to_thread(_session_masks_need_cold_start, key):
         # A pooled process cannot acquire this session's masks after its spawn.
         pool_decision = "bypass_session_masks"
+    elif owner._cfg.agent.acp_backend == ACP_BACKEND_CLAUDE and await asyncio.to_thread(
+        _claude_spawn_ask_needs_cold_start, owner, key, agent, owning_app
+    ):
+        # A pooled claude process asked the spawn policy for no session; this one's
+        # profile adds the sub-agent asks, which only a session/new built for it carries.
+        pool_decision = "bypass_spawn_policy"
+    elif owner._cfg.agent.acp_backend == ACP_BACKEND_KAS and await asyncio.to_thread(
+        background_tasks.jobs_need_cold_start, key, agent
+    ):
+        # A pooled KAS session stated background jobs off (it started for no session
+        # key) and its queue reads no wake; cold-starting states them on for this chat.
+        pool_decision = "bypass_kas_jobs"
     else:
         pool_decision = ""
 
@@ -1120,6 +1121,9 @@ async def _get_or_create_impl(
     starting_pid: int | None = None
     if pooled is not None:
         provider = pooled
+        # A pooled session started for no key, so it stated jobs off: this key's
+        # contract must not keep an earlier session's jobs text.
+        background_tasks.record_session_jobs(key, False)
         launch_pin = False
         # A warm-pool claim owns a LIVE process from this line on -- the pool
         # path's spawn door. Marked exactly like a cold start past its
@@ -1133,6 +1137,8 @@ async def _get_or_create_impl(
             cast(Any, provider).member_context = member_context
             # Trusted: the caller's slot app, never transcript metadata.
             cast(Any, provider).owning_app = owning_app
+            # A session the claimed process starts again asks this app's profile too.
+            cast(Any, provider).client._governance_app = owning_app
         try:
             if self._deps.is_acp_provider(provider):
                 claim_kwarg = extra_factory_kwargs.get("crew_agent")
@@ -1316,13 +1322,8 @@ async def _get_or_create_impl(
             raise
         owner._record_pool_decision(pool_decision, key)
     if pooled is None:
-        # A defaulted KAS waits (bounded) for the kiro-cli floor's verdict, so
-        # the factory below picks the backend the verdict decided.
-        # A Bot's workers run on its member route too, so they wait on that verdict.
-        await await_kas_floor_verdict(member=_is_member_key(key) or _is_crewmate_worker_key(key))
-        # The verdict can install a new factory before it releases this wait (a
-        # confirmed v3 reloads the live config), so a waiting spawn takes the
-        # factory in force now, not the one it copied before waiting.
+        # A live config reload can install a new factory while this spawn was
+        # being admitted, so it takes the factory in force now.
         factory = owner._provider_factory or factory
         if self._is_member_key(key) or _is_crewmate_worker_key(key):
             # A Bot's backend can depend on its files on disk (worker hooks, tool
