@@ -190,7 +190,7 @@ class TestUsageEndpointGate:
             patch.object(usage_mod, "reject_if_kiro_unverified", AsyncMock(return_value=None)),
             # The reading is the signed-in account's own: the account and vault
             # checks upstream runs before serving it have nothing to say here.
-            patch.object(usage_mod, "_vault_owns_usage", AsyncMock(return_value=False)),
+            patch.object(sessions_mod, "_vault_owns_usage", AsyncMock(return_value=False)),
             patch.object(usage_mod, "_whoami_skip_allowed", MagicMock(return_value=False)),
             patch.object(usage_mod, "_note_account", AsyncMock(return_value=False)),
             patch.object(usage_mod, "_reading_not_servable", AsyncMock(return_value=None)),

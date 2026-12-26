@@ -916,6 +916,8 @@ TURN_STARTS = {
     ("dashboard/chat_turn/slash_commands.py", "_turn_slash_gate"): "slash command",
     ("dashboard/handlers/taskrunner.py", "api_taskrunner_to_chat"): "task to chat",
     ("dashboard/mate_welcome.py", "dispatch_hidden_turn"): "Bot welcome",
+    # The fork's external-agent hand-off (``.fork-sync.yml`` external-agent-handoff).
+    ("dashboard/handoff.py", "start_handoff"): "external agent hand-off",
     ("dashboard/crew_api_responses.py", "_run"): "unlisted: Crew API turn",
     ("dashboard/crew_api_responses.py", "_start_nudge"): "unlisted: Crew API json_schema retry",
     ("dashboard/crew_api_schedule_runs.py", "_turn"): "unlisted: Crew API schedule run",

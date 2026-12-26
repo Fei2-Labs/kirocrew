@@ -55,6 +55,7 @@ if TYPE_CHECKING:
         _wrap_argv_at_configured_tier,
         _wrap_argv_usage_scrape,
         _wrap_argv_whoami,
+        usage_billed_elsewhere,
     )
     from kiro_crew.dashboard.handlers.sessions_parts.vault_usage import (  # noqa: F401
         _vault_owns_usage,

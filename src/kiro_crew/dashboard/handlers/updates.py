@@ -266,7 +266,6 @@ if TYPE_CHECKING:  # names it serves from outside the family, from their homes
     from kiro_crew.dashboard.ws_event_scope import audit_owner_only_withheld  # noqa: F401
     from kiro_crew.dashboard.ws_event_scope import owner_only_note  # noqa: F401
     from kiro_crew.fork_version import is_fork_build  # noqa: F401
-    from kiro_crew.fork_version import strip_local  # noqa: F401
     from kiro_crew.gateway_restart import resolve_restart_launcher  # noqa: F401
     from kiro_crew.git_divergence import DivergenceUnreadable  # noqa: F401
     from kiro_crew.git_divergence import count_divergence  # noqa: F401

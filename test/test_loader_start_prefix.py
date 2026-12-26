@@ -317,7 +317,7 @@ def test_under_a_loader_start_the_heads_repeat_it(under_loader: tuple[str, str])
 def test_the_spawn_shim_starts_with_the_loader_start(under_loader: tuple[str, str]) -> None:
     _loader, program = under_loader
     shim = list(sandbox.spawn_shim_argv(sandbox.RLIMIT_PROFILE_TOOL))
-    assert shim[:8] == [*_self_head(program), "-I", "-S", "-c", sandbox._SPAWN_SHIM_CODE]
+    assert shim[:9] == [*_self_head(program), "-I", "-S", "-B", "-c", sandbox._SPAWN_SHIM_CODE]
 
 
 @linux_only
@@ -423,7 +423,7 @@ def test_the_namespace_probe_starts_with_the_gateways_loader_by_pid(
     monkeypatch.setattr(sandbox_probe.subprocess, "Popen", captured)
     sandbox_probe._probe_unshare_via_spawn()
     head = [f"/proc/{os.getpid()}/exe", "--library-path", _LIBS, program]
-    assert seen == [[*head, "-I", "-S", "-c", seen[0][-1]]]
+    assert seen == [[*head, "-I", "-S", "-B", "-c", seen[0][-1]]]
     assert seen[0][-1] == sandbox_probe._PROBE_SHIM_CODE
 
 
@@ -453,7 +453,7 @@ def test_a_launcher_built_while_the_loader_file_is_in_place_runs_the_gateways_lo
     argv = sandbox.namespace_argv(["/usr/local/bin/kiro-cli", "acp"], "standard")
     script = sandbox._launcher_script_of(argv)
     try:
-        assert argv[:7] == [*head, "-I", "-S", script]
+        assert argv[:8] == [*head, "-I", "-S", "-B", script]
         assert os.path.basename(script).startswith("kirocrew_sandbox_")
         Path(loader).unlink()
         assert supervised_tree.running_interpreter_prefix() == head
@@ -490,7 +490,7 @@ def test_once_the_loader_file_is_replaced_the_launcher_runs_that_loader_by_the_g
     argv = sandbox.namespace_argv(["/usr/local/bin/kiro-cli", "acp"], "standard")
     script = sandbox._launcher_script_of(argv)
     try:
-        assert argv[:7] == [*head, "-I", "-S", script]
+        assert argv[:8] == [*head, "-I", "-S", "-B", script]
         cmdline = b"\0".join(os.fsencode(token) for token in argv)
         wrapped = [b"/usr/local/bin/kiro-cli", b"acp"]
         assert _sandbox_launcher_wrapped_argv(_argv_tokens(cmdline)) == wrapped
@@ -543,7 +543,7 @@ def test_a_launcher_built_before_the_loader_file_was_replaced_is_still_recorded(
 
 @linux_only
 def test_the_launcher_script_is_found_after_a_loader_head() -> None:
-    argv = ["/proc/42/exe", "--library-path", "/a", "/p/python3.12", "-I", "-S"]
+    argv = ["/proc/42/exe", "--library-path", "/a", "/p/python3.12", "-I", "-S", "-B"]
     assert sandbox._launcher_script_of([*argv, "/run/l.py", "kiro-cli"]) == "/run/l.py"
 
 
@@ -619,7 +619,7 @@ def test_a_bare_argv0_label_not_on_path_keeps_the_shim_and_the_removed_install_c
     monkeypatch.setattr(sandbox_probe.subprocess, "Popen", captured)
     sandbox_probe._probe_unshare_via_spawn()
     head = [f"/proc/{os.getpid()}/exe", "--library-path", _LIBS, program]
-    assert seen == [[*head, "-I", "-S", "-c", sandbox_probe._PROBE_SHIM_CODE]]
+    assert seen == [[*head, "-I", "-S", "-B", "-c", sandbox_probe._PROBE_SHIM_CODE]]
 
     monkeypatch.setattr(supervised_tree, "_LOADER_START", None)
     monkeypatch.setattr(sandbox, "_SHIM_ARGV_CACHE", {})
