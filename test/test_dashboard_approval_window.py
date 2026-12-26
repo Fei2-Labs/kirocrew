@@ -841,7 +841,7 @@ class TestTheRunnersApprovalWindow:
             (
                 {"soft_confirm": "s3-rb", "soft_confirm_why": "It deletes the bucket."},
                 # The host's own line: the fork words it for local rows too
-                # (soft_confirm.HIGH_RISK_LINE, the 2026-12-25 local-deletes decision).
+                # (soft_confirm.HIGH_RISK_LINE, the local-deletes decision in docs/decisions).
                 f"{soft_confirm.HIGH_RISK_LINE} It deletes the bucket.",
             ),
         ],

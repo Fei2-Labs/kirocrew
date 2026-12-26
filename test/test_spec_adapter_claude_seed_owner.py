@@ -64,8 +64,8 @@ def test_admitted_claude_session_owns_its_seed_and_gets_crew_tools(
     assert not client._claude_local_settings_excluded
     assert client._claude_tools_withheld_reason is None
     assert sp.recorded_durable(local) is not None
-    # Upstream's seed names the asking mode itself when no other settings file picks
-    # one (upstream #52829, since claude-agent-acp 0.101.0 starts in ``auto``).
+    # The client's seed names the asking mode itself when no other settings file
+    # picks one: claude-agent-acp 0.101.0 and later start in ``auto`` otherwise.
     assert claude_backend.configured_permission_mode(work) == "default"
     assert tool_gate.resolve_verdict(ACP_BACKEND_CLAUDE, work)[0] is Verdict.ROUTED
     assert "kirocrew-core" in {e["name"] for e in client._spec_session_mcp_servers()}
