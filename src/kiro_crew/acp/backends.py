@@ -295,10 +295,12 @@ _GOOSE = BackendDescriptor(
         # leaving only the spec `used`/`size` pair reachable.
         CAP_TURN_USAGE: Level.DEGRADED,
         CAP_BILLING: Level.UNAVAILABLE,
-        # 1.47 advertises loadSession and session/load returns modes without
-        # error. Crew still skips load: a successful RPC is not a measured
-        # transcript restore, and spawn_continue must not start a blank child.
-        CAP_NATIVE_RESUME: Level.UNAVAILABLE,
+        # Measured: upstream's real-adapter smoke (test/real_adapters/harness_probe,
+        # ``resume``) closes a session, restores it by id in a new process and requires
+        # the earlier prompt's tag in the history the model is sent, which passes at the
+        # pinned goose. So session/load is a transcript restore here (.fork-sync.yml
+        # client-native-resume-capability-gate, narrowed at the 0.19 sync).
+        CAP_NATIVE_RESUME: Level.SUPPORTED,
         # goose model ids come from whichever provider it is configured against,
         # so they are not model_registry keys.
         CAP_REGISTRY_MODEL_IDS: Level.UNAVAILABLE,
@@ -451,7 +453,9 @@ _PI = BackendDescriptor(
         CAP_SLASH_COMMANDS: Level.DEGRADED,
         CAP_TURN_USAGE: Level.UNVERIFIED,
         CAP_BILLING: Level.UNAVAILABLE,
-        CAP_NATIVE_RESUME: Level.UNVERIFIED,
+        # Measured by upstream's real-adapter smoke ``resume`` with its history check,
+        # at the pinned pi-acp (see goose above).
+        CAP_NATIVE_RESUME: Level.SUPPORTED,
         CAP_REGISTRY_MODEL_IDS: Level.UNAVAILABLE,
         CAP_MID_TURN_STEER: Level.UNAVAILABLE,
     },

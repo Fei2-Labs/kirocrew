@@ -36,10 +36,13 @@ Mid-turn steer (`_session/steer`) is kiro-cli and KAS only. On a spec adapter
 the dashboard and Slack queue the message as a follow-up (Slack does not wait
 on the session semaphore), and `spawn_steer` degrades to follow-up with a
 reason that names the harness.
-Crew treats goose native resume as unavailable. 1.47's `session/load` RPC
-can succeed, but transcript restore is unmeasured, so `spawn_continue`
-fail-closes instead of starting a blank child. Regular chat replays
-Crew's transcript the same way a provider switch does.
+goose and pi restore a closed session through their own `session/load`: a
+restore in a new process sends the model the earlier history at the pinned
+releases. A restore they refuse starts a new session, and Crew replays its
+transcript the same way a provider switch does. A harness whose restore is not
+measured (strands, among others) gets no `session/load`; its chat always replays
+Crew's transcript, and `spawn_continue` fail-closes instead of starting a blank
+child.
 
 Crew starts goose ACP with its built-in developer extension selected. Goose
 1.47 otherwise replaces configured extensions when Crew supplies its MCP servers

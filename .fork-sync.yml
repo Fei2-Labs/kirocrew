@@ -738,14 +738,27 @@ divergences:
       CAP_NATIVE_RESUME)` is true. `loadSession` alone is not proof that the
       host restores the prior transcript. UNAVAILABLE and UNVERIFIED
       capabilities skip the RPC, leaving `resumed` false so Crew retains its
-      transcript replay path.
+      transcript replay path. NARROWED at the 0.19 sync: goose and pi are now
+      SUPPORTED; the gate still holds strands, mimocode, antigravity and every
+      unverified registry adapter.
     why: |
-      Goose advertises `loadSession` and accepts `session/load`, but transcript
-      restoration is not verified for the harness. Treating a successful empty
-      response as a native resume would suppress Crew's prior transcript.
-    pinned_by: "test/test_acp_backend_goose.py::test_goose_skips_session_load_when_native_resume_is_unavailable"
-    decided: 2026-11-18
+      A harness can advertise `loadSession` and accept `session/load` while
+      restoring nothing; treating a successful empty response as a native resume
+      would suppress Crew's prior transcript.
 
+      Partly replaced by upstream at the 0.19 sync: upstream's real-adapter smoke
+      `resume` (test/real_adapters/harness_probe/harness_smoke.py) closes a
+      session, restores it by id in a new process and requires the earlier
+      prompt's tag in the history the model is sent. That passes at the pinned
+      goose and pi-acp, which is the evidence this gate said was missing, so both
+      take upstream's behaviour. strands stays gated: it is in `_NO_TURN`, where
+      the smoke runs `resume` WITHOUT its history check, so a successful load is
+      not proof of a restore. The fork's Real Adapter lane holds strands-resume to
+      the fork's exact record (`FORK_SMOKE_EXPECTATIONS`). deepseek's level
+      (SUPPORTED) is unchanged by this sync.
+    pinned_by: "test/test_acp_backend_goose.py::test_a_harness_with_measured_native_resume_restores_through_session_load, ::test_a_refused_session_load_falls_back_to_a_new_session (goose and pi fall back to a new session with Crew's replay), ::test_strands_skips_session_load_without_verified_native_resume, ::test_native_resume_follows_the_measured_restore_only, test/test_real_adapter_harness_probe.py::test_the_harness_passes_the_smoke_scenario[strands-resume] (FORK_SMOKE_EXPECTATIONS)"
+    decided: 2026-11-18
+    revised: 2026-12-26
   - id: acp-runtime-hosts-chat-shared-harnesses
     what: |
       `acp/runtime_spawn_launch._spawn_admitted` refuses a backend outside
@@ -1911,8 +1924,9 @@ divergences:
   - id: stub-claim-ordering-test-follows-resume-gate
     what: |
       Upstream's `test_acp_client_stub_claim.py` expects `session/load` for
-      goose/pi restores; the fork's `client-native-resume-capability-gate`
-      (fail-closed for both) means those sessions take `session/new` instead.
+      goose/pi restores; since the 0.19 sync the fork's
+      `client-native-resume-capability-gate` lets both send it too (measured
+      restore), and only the still-gated harnesses take `session/new`.
       The test is re-anchored at each sync: the restore expectation keys off
       `acp_backends.supports(backend, CAP_NATIVE_RESUME)`, while the actual
       invariant — `_claim_stubs_before_session()` lands immediately before

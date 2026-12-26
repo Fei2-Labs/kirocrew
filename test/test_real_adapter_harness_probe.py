@@ -145,6 +145,18 @@ SMOKE_CASES = tuple(
     if backend not in _NO_TURN or scenario in ("resume", "close")
 )
 SMOKE_CASE_IDS = tuple(f"{backend}-{scenario}" for backend, scenario in SMOKE_CASES)
+#: The fork's own answer for a pair, where it deliberately differs from upstream's,
+#: with the ``.fork-sync.yml`` divergence that decides it. Each is held exactly: the
+#: record must be this, so a change in the behaviour reads as a failure, not a pass.
+#: strands runs ``resume`` without its history check (``_NO_TURN``), so a successful
+#: ``session/load`` would not prove the transcript came back; the fork sends none and
+#: keeps Crew's own replay, which the driver records as a restore that did not happen.
+FORK_SMOKE_EXPECTATIONS: dict[tuple[str, str], tuple[str, dict]] = {
+    ("strands", "resume"): (
+        "client-native-resume-capability-gate",
+        {"status": "fail", "detail": {"resumed": False, "same_id": False}},
+    ),
+}
 
 #: Each run once, kept even when it failed, timed out or wrote no record, so its
 #: checks do not start the harness again; every return from ``_run`` re-asserts
@@ -611,6 +623,13 @@ def test_the_harness_passes_the_smoke_scenario(backend, scenario, tmp_path_facto
     assert "error" not in scenarios, f"{backend}: the session failed: {scenarios['error']}"
     result = scenarios.get(scenario)
     assert result is not None, f"{backend}: {scenario} did not run: {sorted(scenarios)}"
+    if (backend, scenario) in FORK_SMOKE_EXPECTATIONS:
+        divergence, expected = FORK_SMOKE_EXPECTATIONS[(backend, scenario)]
+        assert result == expected, (
+            f"{backend} {run.get('agent_version')}: {scenario} no longer gives the fork's "
+            f"answer (.fork-sync.yml {divergence}): {result}"
+        )
+        return
     assert result["status"] == "pass", (
         f"{backend} {run.get('agent_version')}: {scenario} failed: {result['detail']}\n"
         f"model requests: {run.get('model_requests')}"
