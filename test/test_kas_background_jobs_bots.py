@@ -630,9 +630,10 @@ async def test_yolo_lifts_the_soft_confirm_in_a_bots_wake(tmp_path, monkeypatch,
     asked: list[bool] = []
     real = person_ask.needs_person
 
-    async def _needs_person(event, *, soft_confirm, allowed):
+    # ``**rest``: the fork's ``yolo`` flag for its fail-closed local rows rides along.
+    async def _needs_person(event, *, soft_confirm, allowed, **rest):
         asked.append(soft_confirm)
-        return await real(event, soft_confirm=soft_confirm, allowed=allowed)
+        return await real(event, soft_confirm=soft_confirm, allowed=allowed, **rest)
 
     monkeypatch.setattr(person_ask, "needs_person", _needs_person)
     client.stream_unsolicited = MagicMock(

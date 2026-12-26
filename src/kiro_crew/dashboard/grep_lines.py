@@ -54,15 +54,17 @@ def grep_line_indexes(pattern: str, lines: list[str]) -> tuple[list[int], str]:
     to show the caller, and the index list is empty. The caller compiles *pattern*
     first, so an invalid regex keeps its own message.
 
-    The child starts ``-I -S``: ``-I`` alone still imports ``site``, which runs every
-    ``.pth`` line and ``sitecustomize`` in site-packages. Its environment is
+    The child starts ``-I -S -B``: ``-I`` alone still imports ``site``, which runs every
+    ``.pth`` line and ``sitecustomize`` in site-packages, and ``-I`` ignores the
+    bytecode redirect, so ``-B`` keeps ``__pycache__`` out of a signed bundle
+    (``sandbox._LAUNCHER_INTERPRETER_FLAGS``). Its environment is
     :data:`_CHILD_ENV_KEEP` and nothing else.
     """
     if not lines:
         return [], ""
     try:
         proc = subprocess.run(  # noqa: S603 -- fixed argv, own interpreter
-            [sys.executable, "-I", "-S", "-c", _CHILD_SRC],
+            [sys.executable, "-I", "-S", "-B", "-c", _CHILD_SRC],
             input=json.dumps({"p": pattern, "l": lines}).encode("utf-8"),
             capture_output=True,
             timeout=GREP_TIMEOUT_SECS,

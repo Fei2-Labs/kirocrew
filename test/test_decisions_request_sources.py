@@ -513,6 +513,8 @@ def test_every_call_that_sends_a_request_is_captured_here():
         "memory_recall.py": 1,
         "nudge_wake.py": 1,
         "addressed.py": 1,
+        # The fork's front-desk hand-off point (``.fork-sync.yml`` bot-delegates).
+        "bot_route.py": 1,
         "decide.py": 1,
     }
     # The browser's requests go through its one ``decide`` call.

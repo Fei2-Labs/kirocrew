@@ -38,6 +38,9 @@ _ROWS = (_RULE_MINT, _RULE_KILL, "sandbox-escape-git-tar-self", "sandbox-escape-
 #: in the row's text.
 _OPENER = "(?:\\A|[;&|\\n`]|\\$\\()"
 _ROW_SKIP = "[\\s\"'(]*"
+#: The fork's kirocrew-token row writes the same skip with hex-escaped quotes
+#: (``.fork-sync.yml`` kirocrew-token-rule-text-quote-inert).
+_ROW_SKIPS = (_ROW_SKIP, "[\\s\\x22\\x27(]*")
 #: One canonical denied command per row (the kill row has two halves).
 _DENIED = {
     _RULE_MINT: (_NAME + " " + _TOK,),
@@ -73,7 +76,7 @@ def _skip_classes_read_after_each_opener(rule_id: str) -> list[str]:
 @pytest.mark.parametrize("rule_id", _ROWS)
 def test_the_gate_skips_whitespace_without_a_newline_after_each_rows_opener(rule_id):
     classes = _skip_classes_read_after_each_opener(rule_id)
-    assert len(classes) == _rule_pattern(rule_id).count(_OPENER + _ROW_SKIP) > 0
+    assert len(classes) == sum(_rule_pattern(rule_id).count(_OPENER + k) for k in _ROW_SKIPS) > 0
     written = _code_points(_ROW_SKIP[:-1]) - {10}
     for skip in classes:
         assert _code_points(skip) == written, skip
@@ -82,7 +85,11 @@ def test_the_gate_skips_whitespace_without_a_newline_after_each_rows_opener(rule
 def test_only_those_rows_hold_the_command_position_skip():
     # The rewrite keeps a verdict only where the opener begins the pattern or an
     # alternative, as in these rows; a new row holding it needs that check first.
-    holders = {r.id for r in security.BUILTIN_DENIED_RULES if _OPENER + _ROW_SKIP in r.pattern}
+    holders = {
+        r.id
+        for r in security.BUILTIN_DENIED_RULES
+        if any(_OPENER + k in r.pattern for k in _ROW_SKIPS)
+    }
     assert holders == set(_ROWS)
 
 

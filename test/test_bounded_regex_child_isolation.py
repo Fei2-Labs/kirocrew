@@ -115,7 +115,8 @@ def test_the_spawn_skips_site_and_keeps_only_start_up_variables(
     assert site.ask("b") == site.matched
 
     [(argv, kwargs)] = asked
-    assert argv == [sys.executable, "-I", "-S", "-c", getattr(site.module, site.source_name)]
+    # ``-B``: the fork keeps it on every isolated child (signed-bundle-bytecode-floor).
+    assert argv == [sys.executable, "-I", "-S", "-B", "-c", getattr(site.module, site.source_name)]
     env = kwargs["env"]
     assert env == {name: os.environ[name] for name in _KEPT if name in os.environ}
     assert "PATH" in env

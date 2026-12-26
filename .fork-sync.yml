@@ -300,8 +300,9 @@ conflict_policy:
       `#release-channels` anchors (docs/guides/install.md and docker.md link to
       them), the Contributors anchor block (add-contributor.yml's
       scripts/update_contributors.py inserts into that run of `<a href=...>`
-      lines, found by its shape rather than its heading), and the License
-      section. Re-check every feature row against the code at each sync and drop
+      lines, found by its shape rather than its heading), the License
+      section, and the sentence naming upstream's minimum pinnable release
+      (test_cli_manifest_signature.py reads it from README.md). Re-check every feature row against the code at each sync and drop
       a row once upstream ships the feature (the overlap rule above).
   - glob: ".github/pane-route-class-baseline.txt"
     policy: union
@@ -2174,6 +2175,23 @@ divergences:
     note: |
       Retire the gate if upstream widens its own skip to every harness that bills
       elsewhere.
+
+  - id: ratchet-scope-merge-ancestry
+    what: |
+      `scripts/ratchet_scope.py` narrows a diff-scoped gate's added lines on a
+      merge: `imported_parents` / `scope_bases` name the ancestries a merge
+      brought in, and `added_lines` drops a line whose text one of them already
+      carried in that file (`_narrow_to_unwritten`). `check_agent_sdk_boundary.py`
+      reads `scope_bases` for the same correction on per-file counts.
+    why: |
+      Without it a fork sync reddens every diff-scoped ratchet for thousands of
+      upstream-authored lines. At the 0.19 sync the fork's copy still parsed the
+      diff with its own older reader, which upstream's header and CR hardening
+      (test_git_name_readers.py) caught; `_added_from_diff` now reads the diff the
+      way upstream's reader does (pinned git config, bytes, header only before the
+      first hunk) and file text is split on newlines only.
+    pinned_by: "test/test_ratchet_scope.py, test/test_git_name_readers.py (the ratchet_scope cases)"
+    decided: 2026-12-26
 
 toolchain:
   python: ".venv/bin/python3"

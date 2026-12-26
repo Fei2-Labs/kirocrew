@@ -215,8 +215,10 @@ class TestAutoModelMembership:
     """``auto`` is a kiro-namespace id, so membership is opt-in (H6)."""
 
     def test_the_kiro_agent_family_serves_auto(self) -> None:
-        assert ACP_BACKEND_KIRO in ACP_BACKENDS_AUTO_MODEL
+        """KAS serves ``auto``; the removed Kiro CLI harness's id is no member,
+        since a stored Kiro CLI choice resolves to KAS first."""
         assert ACP_BACKEND_KAS in ACP_BACKENDS_AUTO_MODEL
+        assert ACP_BACKEND_KIRO not in ACP_BACKENDS_AUTO_MODEL
 
     def test_spec_adapters_do_not(self) -> None:
         """claude advertises ``default``; codex advertises ``openai.*`` ids.

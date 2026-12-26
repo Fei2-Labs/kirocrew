@@ -420,6 +420,9 @@ def _seeding_runtime(work_dir: str) -> SimpleNamespace:
 
     return SimpleNamespace(
         _process=None,
+        # A runtime backend: the fork's spawn refuses any other first
+        # (``.fork-sync.yml`` acp-runtime-hosts-chat-shared-harnesses).
+        _acp_backend="kas",
         _agent="a",
         _source_agent=_source_agent,
         _harness=SimpleNamespace(

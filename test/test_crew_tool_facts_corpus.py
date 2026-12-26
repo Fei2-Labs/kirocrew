@@ -27,6 +27,9 @@ SAY_FAILED = {
     "claude",
     "copilot",
     "deepseek",
+    # The fork's Devin captures end a rejected call ``failed`` (``.fork-sync.yml``
+    # devin-acp-harness).
+    "devin",
     "kas",
     "kiro",
     "mimocode",

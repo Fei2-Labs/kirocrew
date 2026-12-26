@@ -745,6 +745,13 @@ _LINEARIZED_COMMAND_POSITION_SKIP = (
     "[\\t\\x0b\\x0c\\r\\x1c-\\x1f \\x85\\xa0\\u1680\\u2000-\\u200a"
     "\\u2028\\u2029\\u202f\\u205f\\u3000\"'(]*"
 )
+# The fork writes the kirocrew-token row's quotes as ``\x22``/``\x27`` so the rule's
+# own text stays inert when quoted (``.fork-sync.yml`` kirocrew-token-rule-text-quote-inert);
+# the same skip in that spelling gets the same rewrite.
+_COMMAND_POSITION_SKIP_QUOTE_INERT = "(?:\\A|[;&|\\n`]|\\$\\()[\\s\\x22\\x27(]*"
+_LINEARIZED_COMMAND_POSITION_SKIP_QUOTE_INERT = _LINEARIZED_COMMAND_POSITION_SKIP.replace(
+    "\"'(]*", "\\x22\\x27(]*"
+)
 
 
 def _linearize_deny_pattern(pattern: str) -> str:
@@ -757,6 +764,9 @@ def _linearize_deny_pattern(pattern: str) -> str:
     linear = pattern.replace(_DANGEROUS_AWS_FLAG_RUN, _LINEARIZED_AWS_FLAG_RUN)
     if pattern in _RULE_ID_BY_PATTERN:
         linear = linear.replace(_COMMAND_POSITION_SKIP, _LINEARIZED_COMMAND_POSITION_SKIP)
+        linear = linear.replace(
+            _COMMAND_POSITION_SKIP_QUOTE_INERT, _LINEARIZED_COMMAND_POSITION_SKIP_QUOTE_INERT
+        )
     return linear
 
 

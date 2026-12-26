@@ -76,7 +76,9 @@ ACP_BACKENDS_MODEL_NAMESPACE = frozenset(
 # a turn: it renders as the only row on offer, so it gets picked, and the failure
 # lands at the wire as a bare -32603 with no hint that the row was never real.
 # Showing nothing is the honest degraded state (harness-parity H6).
-ACP_BACKENDS_AUTO_MODEL = frozenset({ACP_BACKEND_KIRO, ACP_BACKEND_KAS})
+# KAS alone: the Kiro CLI harness (the empty runtime id) is gone, and a stored
+# Kiro CLI choice resolves to KAS before anything asks.
+ACP_BACKENDS_AUTO_MODEL = frozenset({ACP_BACKEND_KAS})
 
 # Backends that switch models through ``session/set_config_option("model", ...)``
 # rather than the kiro-native ``session/set_model`` request. Opt-in for the same

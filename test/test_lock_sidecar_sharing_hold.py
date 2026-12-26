@@ -130,7 +130,9 @@ def test_the_boot_sweep_survives_a_short_hold(
     windows: None, monkeypatch: pytest.MonkeyPatch, which: str
 ) -> None:
     """The sweep opens the sidecar and then reads the file; either can be held."""
-    home = paths.config_dir()
+    # The fork keeps the pid files under ``run/`` (``.fork-sync.yml``
+    # session-pid-files-under-run).
+    home = paths.config_dir() / "run"
     home.mkdir(parents=True, exist_ok=True)
     tracking = home / "kiro_session_pids.txt"
     tracking.touch()

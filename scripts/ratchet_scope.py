@@ -82,16 +82,6 @@ def _git_names() -> Any:
     return git_names
 
 
-def _git_names():
-    """``scripts/git_names.py``: reads a patch header's path as ``git apply`` does."""
-    scripts = os.path.dirname(os.path.abspath(__file__))
-    if scripts not in sys.path:
-        sys.path.insert(0, scripts)
-    import git_names  # noqa: E402  (reused, not copied)
-
-    return git_names
-
-
 def _run_git(
     args: tuple[str, ...], cwd: Path, *, check: bool = False
 ) -> subprocess.CompletedProcess:
@@ -301,49 +291,16 @@ def base_ref(scope_label: str, *, cwd: Path | None = None) -> str | None:
     return None
 
 
-def added_lines(scope_label: str) -> dict[str, set[int]] | None:
-    """Repo-relative path -> line numbers this change ADDED, or None.
+def _added_from_diff(args: list[str]) -> dict[str, set[int]] | None:
+    """Parse one whole-diff ``--unified=0`` invocation into added line numbers.
 
-    Uses the diff endpoints named by ``changed_paths``' label, so the added set
-    and the changed-file set describe the same base. An unknown label (or a
-    failing git) degrades to None -- the added-line rule is then skipped
-    rather than guessed, and a caller's count rules still apply.
-
-    The consuming ratchets scan violations from the WORKING TREE, so the line
-    numbers here must describe the same file state. For the ``<base>...HEAD``
-    label -- the local-run shape -- the diff therefore runs from
-    ``merge-base(<base>, HEAD)`` to the working tree (a single-commit
-    ``git diff``), matching :func:`added_lines_at`. Diffing to HEAD instead
-    would number lines by HEAD's copy of each file: on a tree with uncommitted
-    edits, a pre-existing violation can then sit on a line number the HEAD diff
-    counts as added, and the gate reports it as new even though committing the
-    identical bytes makes it pass. On a clean tree the two diffs are equal, so
-    CI -- which checks out clean -- is unaffected. The merge-base (not the base
-    TIP) keeps three-dot semantics: a tip diff would count the reversal of the
-    base branch's own later commits as this change's added lines. The two merge
-    labels are CI checkout shapes with a clean tree and keep their committed
-    endpoints; ``merge parents`` has no working-tree form at all.
-
-    Each file's path is read off its ``+++`` line as ``git apply`` reads it
-    (``git_names.header_path``): git C-quotes a name holding a non-ASCII byte, a
-    quote or a control character there, and writes a TAB after one holding a
-    space. That line is read only before the file's first hunk, so an added line
-    whose text starts with ``++ `` is never taken for one.
+    Read the way upstream's single-label reader above reads its diff: git runs with
+    the pinned config set (``git_names.git_argv`` / ``git_env``), so a host's diff
+    prefix, external driver or colour setting cannot change the text; bytes are
+    decoded here, so a CR inside an added line cannot pass for a header; and a
+    ``+++`` line is a file header only before that file's first hunk.
     """
-    if scope_label == "merge HEAD^1..HEAD":
-        args = ["diff", "--unified=0", "HEAD^1", "HEAD"]
-    elif scope_label == "merge parents":
-        args = ["diff", "--unified=0", "HEAD^1", "HEAD^2"]
-    elif scope_label.endswith("...HEAD"):
-        base = base_ref(scope_label)
-        if base is None:
-            return None
-        args = ["diff", "--unified=0", base]
-    else:
-        return None
     names = _git_names()
-    # Bytes, decoded here: text mode turns a CR inside an added line into a newline,
-    # and the rest of that line could then pass for a file header.
     proc = subprocess.run(
         names.git_argv("--no-pager", *args),
         cwd=ROOT,
@@ -371,32 +328,6 @@ def added_lines(scope_label: str) -> dict[str, set[int]] | None:
             start = int(match.group(1))
             count = int(match.group(2)) if match.group(2) is not None else 1
             added.setdefault(current, set()).update(range(start, start + count))
-    return added
-
-
-def _added_from_diff(args: list[str]) -> dict[str, set[int]] | None:
-    """Parse one whole-diff ``--unified=0`` invocation into added line numbers."""
-    proc = subprocess.run(
-        ["git", "--no-pager", *args],
-        cwd=ROOT,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    )
-    if proc.returncode != 0:
-        return None
-    added: dict[str, set[int]] = {}
-    current: str | None = None
-    for line in proc.stdout.splitlines():
-        if line.startswith("+++ "):
-            current = _git_names().header_path(line)
-        elif current is not None:
-            match = _HUNK_RE.match(line)
-            if match:
-                start = int(match.group(1))
-                count = int(match.group(2)) if match.group(2) is not None else 1
-                added.setdefault(current, set()).update(range(start, start + count))
     return added
 
 
@@ -648,7 +579,8 @@ def _read_many(source: str | None, paths: list[str]):
         return
     for path in paths:
         try:
-            yield path, (ROOT / path).read_text(encoding="utf-8", errors="replace")
+            # Bytes, decoded here: text mode turns a CR into a newline and renumbers lines.
+            yield path, (ROOT / path).read_bytes().decode("utf-8", "replace")
         except OSError:
             continue
 
@@ -729,7 +661,9 @@ def _narrow_to_unwritten(
     # to that immediately -- holding thousands of full files would not fit.
     tip_text: dict[str, dict[int, str]] = {}
     for path, contents in _read_many(tip, paths):
-        lines = contents.splitlines()
+        # Split on newlines only, as git numbers lines: ``splitlines`` also ends a
+        # line at a CR or U+2028 inside it, which shifts every number after it.
+        lines = contents.split("\n")
         tip_text[path] = {
             number: lines[number - 1].strip() for number in added[path] if 1 <= number <= len(lines)
         }
@@ -739,7 +673,7 @@ def _narrow_to_unwritten(
             candidates = remaining.get(path)
             if not candidates:
                 continue
-            inherited = {line.strip() for line in contents.splitlines()}
+            inherited = {line.strip() for line in contents.split("\n")}
             texts = tip_text.get(path, {})
             remaining[path] = {
                 number for number in candidates if texts.get(number, "\0") not in inherited

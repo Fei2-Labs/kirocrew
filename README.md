@@ -39,7 +39,8 @@ own; the record of every divergence, and of the ones already retired, is
 ## Install this fork
 
 Do not use upstream's download links, installer script or `kirocrew update`: each
-of them installs upstream and replaces the fork.
+of them installs upstream and replaces the fork. (Upstream's installer documents
+pinning; its minimum pinnable release is `0.1.2`, and every pin installs upstream.)
 
 From source:
 
