@@ -139,7 +139,13 @@ def _combine_body(jobs, root):
     for name in set(re.findall(r"(?<![\w./-])(scripts/[\w./-]+\.py)", body)):
         (root / name).parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(ROOT / name, root / name)
-    return f'python3() {{ "{Path(sys.executable).as_posix()}" "$@"; }}\n' + body
+    # Fork: the step requires one data file per Linux shard (LINUX_SHARD_COUNT, the
+    # step's own env); these fixtures stage shard 1 only.
+    return (
+        f'python3() {{ "{Path(sys.executable).as_posix()}" "$@"; }}\n'
+        + "LINUX_SHARD_COUNT=1\n"
+        + body
+    )
 
 
 def _shell(body, cwd, env):

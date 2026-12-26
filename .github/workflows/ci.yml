@@ -4320,6 +4320,7 @@ jobs:
           # Fork: one data file per Linux shard, or the totals silently miss a
           # shard's tests. Keep LINUX_SHARD_COUNT equal to backend-test's
           # SHARD_COUNT (test_ci_coverage_core.py pins them together).
+          case "$LINUX_SHARD_COUNT" in ''|*[!0-9]*|0) echo "::error::LINUX_SHARD_COUNT is not a shard count: '$LINUX_SHARD_COUNT'"; exit 1 ;; esac
           for shard in $(seq 1 "$LINUX_SHARD_COUNT"); do
             test -f ".coverage.$shard" || { echo "::error::coverage data for Linux shard $shard missing"; exit 1; }
           done

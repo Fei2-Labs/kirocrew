@@ -894,5 +894,47 @@ def test_combine_requires_one_data_file_per_linux_shard() -> None:
     run = step["run"]
     check = 'for shard in $(seq 1 "$LINUX_SHARD_COUNT"); do'
     assert check in run
+    # An unset or empty count must fail, not loop over nothing (GNU seq) or ask
+    # for shard 0 (BSD seq).
+    guard = "case \"$LINUX_SHARD_COUNT\" in ''|*[!0-9]*|0)"
+    assert guard in run and run.index(guard) < run.index(check)
     assert run.index(check) < run.index("coverage combine\n")
     assert 'test -f ".coverage.$shard" || {' in run
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="the step runs under bash")
+@pytest.mark.parametrize(
+    ("count", "present", "ok"),
+    [
+        (None, ["1"], False),
+        ("", ["1"], False),
+        ("0", [], False),
+        ("x", ["1"], False),
+        ("2", ["1"], False),
+        ("2", ["1", "2"], True),
+    ],
+)
+def test_the_shard_check_fails_closed(tmp_path: Path, count, present, ok) -> None:
+    (step,) = [
+        s
+        for s in JOBS["coverage-combine"]["steps"]
+        if s.get("name") == "Combine into unified coverage.xml"
+    ]
+    run = step["run"]
+    start = run.index('case "$LINUX_SHARD_COUNT" in')
+    check = run[start : run.index("coverage combine\n")]
+    for shard in present:
+        (tmp_path / f".coverage.{shard}").write_text("", encoding="utf-8")
+    env = {"PATH": "/usr/bin:/bin"}
+    if count is not None:
+        env["LINUX_SHARD_COUNT"] = count
+    result = subprocess.run(
+        [shutil.which("bash"), "-eo", "pipefail", "-c", check],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=FALLBACK_TIMEOUT_SECS,
+    )
+    assert (result.returncode == 0) is ok, result.stdout + result.stderr
