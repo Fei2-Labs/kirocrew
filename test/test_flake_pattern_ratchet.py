@@ -43,7 +43,6 @@ from source_corpus import repo_files, repo_root
 from test_ratchet_scope import _GIT_COMMAND_LINE_CONFIG, _fixture_git_env
 
 from kiro_crew.platform.update_governance import _GIT_LOCATION_VARS
-from kiro_crew.testing.wait import FALLBACK_TIMEOUT_SECS
 
 _RATCHET_SCOPE_SCRIPT = repo_root() / "scripts" / "ratchet_scope.py"
 _SPEC = importlib.util.spec_from_file_location("ratchet_scope", _RATCHET_SCOPE_SCRIPT)
@@ -1118,42 +1117,12 @@ def change_risen(root: Path, base: str) -> dict[tuple[str, str], tuple[int, int]
     A site a ``flake-ok`` still excuses has not left.
     """
     pairs = sorted(changed_files(root, base), key=lambda pair: str(pair[1] or pair[0]))
-    # One `git cat-file --batch` for every base-side blob. A per-file `git show`
-    # is a process spawn each, which a sync-sized change multiplies past the
-    # test timeout on Linux and the worker-crash threshold on Windows; the
-    # batch protocol reads the same blobs in a single process.
-    batch_texts: dict[str, str | None] = {}
+    # One `git cat-file --batch` for every base-side blob
+    # (ratchet_scope.show_many_at). A per-file `git show` is a process spawn each,
+    # which a sync-sized change multiplies past the test timeout on Linux and the
+    # worker-crash threshold on Windows.
     base_paths = [old for old, _new in pairs if old is not None and _counted(old)]
-    if base_paths:
-        import subprocess as _sp
-
-        # Bytes end to end: the batch protocol's byte count is a BYTE count,
-        # so slicing decoded text misaligns every later object the moment a
-        # blob holds a multi-byte character. Each blob is then decoded the
-        # same way `_git_result` decodes a per-file `git show`: utf-8 with
-        # replacement, universal newlines.
-        proc = _sp.run(
-            ["git", "cat-file", "--batch"],
-            input="".join(f"{base}:{path}\n" for path in base_paths).encode(),
-            capture_output=True,
-            timeout=FALLBACK_TIMEOUT_SECS,
-            cwd=root,
-        )
-        if proc.returncode == 0:
-            rest = proc.stdout
-            for path in base_paths:
-                header, _, remainder = rest.partition(b"\n")
-                parts = header.decode("ascii", "replace").split(" ")
-                if len(parts) >= 3 and parts[1] == "blob":
-                    size = int(parts[2])
-                    raw = remainder[:size]
-                    batch_texts[path] = (
-                        raw.decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n")
-                    )
-                    rest = remainder[size + 1 :]
-                else:
-                    batch_texts[path] = None
-                    rest = remainder
+    batch_texts: dict[str, str | None] = ratchet_scope.show_many_at(base, base_paths, cwd=root)
 
     def before_sites(rel: str | None) -> tuple[_Sites, _Sites]:
         if rel is None or not _counted(rel):

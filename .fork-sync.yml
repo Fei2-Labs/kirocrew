@@ -2023,7 +2023,12 @@ divergences:
     pinned_by: test/test_new_test_stability_scope.py
   - id: flake-ratchet-batch-base-reads
     what: test_flake_pattern_ratchet.py's tree scan reads base blobs with one `git cat-file --batch` process per scan instead of one `git show` spawn per file, parsed as bytes because the batch headers count bytes. Upstream's per-file spawns cost the 300-second step budget at sync scale (~17.7k files) and the lane timed out or crashed its worker before finishing. The comparison semantics are unchanged.
-    pinned_by: test/test_flake_pattern_ratchet.py
+    revised_0_19: |
+      The batch read now lives in scripts/ratchet_scope.py (`show_many_at`, same text as
+      `show_at`), and test_bare_rename_ratchet.py, new in 0.19 with the same per-file
+      `git show` loop, reads through it too: at sync scale its scan hit the 120-second
+      test timeout on Python 3.14 and crashed a Windows worker.
+    pinned_by: test/test_flake_pattern_ratchet.py, test/test_bare_rename_ratchet.py
   - id: flake-ratchet-scan-owned-by-fast-gate
     what: ci.yml and python-next.yml export KIROCREW_FLAKE_RATCHET_COVERED_BY_FAST_GATE=1, and the ratchet's whole-scan test skips with a named reason when it is set. The scan's enforced home is fast-gate.yml, which resolves the upstream sync point correctly for pull_request and push; the product-test shards cannot resolve it (their shallow checkouts carry no upstream objects) and scanning the wrong base at sync scale cost more than the shard budget. The skip is a visible pytest skip, never a deselect, and the resolver's own tests still run in every shard.
     pinned_by: test/test_flake_pattern_ratchet.py (test_the_scan_skips_when_fast_gate_owns_it)

@@ -126,12 +126,20 @@ def count(source: str) -> int:
 
 
 def _sites_at(
-    root: Path, base: str | None, rel: str | None
+    root: Path,
+    base: str | None,
+    rel: str | None,
+    base_texts: dict[str, str | None] | None = None,
 ) -> tuple[Counter[_Site], Counter[_Site]]:
     if rel is None or not rel.endswith(".py"):
         return Counter(), Counter()
     if base is not None:
-        text = ratchet_scope.show_at(base, rel, cwd=root)
+        # Fork: read from the one batch read when the caller made it
+        # (.fork-sync.yml flake-ratchet-batch-base-reads).
+        if base_texts is not None and rel in base_texts:
+            text = base_texts[rel]
+        else:
+            text = ratchet_scope.show_at(base, rel, cwd=root)
     else:
         try:
             text = (root / rel).read_text(encoding="utf-8")
@@ -147,8 +155,10 @@ def change_risen(root: Path, base: str) -> dict[str, tuple[int, int]]:
     nows: list[Counter[_Site]] = []
     gones: list[Counter[_Site]] = []
     pairs = ratchet_scope.change_files(base, cwd=root)
+    olds = [old for old, _new in pairs if old is not None and old.endswith(".py")]
+    base_texts = ratchet_scope.show_many_at(base, olds, cwd=root)
     for old, new in sorted(pairs, key=lambda pair: str(pair[1] or pair[0])):
-        before, _ = _sites_at(root, base, old)
+        before, _ = _sites_at(root, base, old, base_texts)
         now, now_present = _sites_at(root, None, new)
         if old is not None and not _counted(old) and (new is None or not _counted(new)):
             # An uncounted file holds no count of its own; it only lends the sites

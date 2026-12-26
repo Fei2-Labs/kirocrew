@@ -983,3 +983,42 @@ def show_at(base: str, path: str, *, cwd: Path | None = None) -> str | None:
     """``path``'s text at *base*, or ``None`` if the file was absent there."""
     code, out = _git_result("show", f"{base}:{path}", cwd=cwd)
     return out if code == 0 else None
+
+
+def show_many_at(base: str, paths: list[str], *, cwd: Path | None = None) -> dict[str, str | None]:
+    """:func:`show_at` for every path in *paths*, read by one ``git cat-file --batch``.
+
+    A per-path ``git show`` is a process spawn each, and a sync-sized change
+    multiplies that past a test's timeout on Linux and the worker-crash threshold on
+    Windows. The text matches :func:`show_at`'s: UTF-8 with replacement and
+    universal newlines; an absent path maps to ``None``. If the batch read fails,
+    each path is read with :func:`show_at`.
+    """
+    if not paths:
+        return {}
+    env = {key: value for key, value in os.environ.items() if key not in _PATHSPEC_MODES}
+    # Bytes end to end: the batch protocol's size is a BYTE count, so slicing decoded
+    # text would misalign every later object after a multi-byte character.
+    proc = subprocess.run(
+        ["git", "cat-file", "--batch"],
+        cwd=cwd or ROOT,
+        input="".join(f"{base}:{path}\n" for path in paths).encode("utf-8", "surrogateescape"),
+        capture_output=True,
+        env=env,
+    )
+    if proc.returncode != 0:
+        return {path: show_at(base, path, cwd=cwd) for path in paths}
+    texts: dict[str, str | None] = {}
+    rest = proc.stdout
+    for path in paths:
+        header, _, remainder = rest.partition(b"\n")
+        parts = header.decode("ascii", "replace").split(" ")
+        if len(parts) == 3 and parts[1] == "blob" and parts[2].isdigit():
+            size = int(parts[2])
+            raw = remainder[:size]
+            texts[path] = raw.decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n")
+            rest = remainder[size + 1 :]
+        else:
+            texts[path] = None
+            rest = remainder
+    return texts
