@@ -1009,16 +1009,25 @@ def show_many_at(base: str, paths: list[str], *, cwd: Path | None = None) -> dic
     if proc.returncode != 0:
         return {path: show_at(base, path, cwd=cwd) for path in paths}
     texts: dict[str, str | None] = {}
-    rest = proc.stdout
+    out = proc.stdout
+    # An offset into the one output, never a re-slice of what is left: slicing the
+    # remainder per object copies it each time, which is quadratic in a sync's output.
+    offset = 0
     for path in paths:
-        header, _, remainder = rest.partition(b"\n")
-        parts = header.decode("ascii", "replace").split(" ")
-        if len(parts) == 3 and parts[1] == "blob" and parts[2].isdigit():
-            size = int(parts[2])
-            raw = remainder[:size]
-            texts[path] = raw.decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n")
-            rest = remainder[size + 1 :]
-        else:
+        newline = out.find(b"\n", offset)
+        if newline < 0:
             texts[path] = None
-            rest = remainder
+            continue
+        parts = out[offset:newline].decode("ascii", "replace").split(" ")
+        offset = newline + 1
+        if len(parts) != 3 or not parts[2].isdigit():
+            texts[path] = None  # ``<name> missing``: no payload follows
+            continue
+        size = int(parts[2])
+        raw = out[offset : offset + size]
+        offset += size + 1  # every object's payload, a tree's too, ends with a newline
+        if parts[1] != "blob":
+            texts[path] = None
+            continue
+        texts[path] = raw.decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n")
     return texts

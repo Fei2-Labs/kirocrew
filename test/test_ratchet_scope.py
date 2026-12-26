@@ -1076,3 +1076,29 @@ class TestChangeFilesAndShowAt:
     ) -> None:
         assert scope.show_at(self._base(repo), "a.txt", cwd=repo.root) == "one\n"
         assert scope.show_at(self._base(repo), "nope.txt", cwd=repo.root) is None
+
+
+def test_show_many_at_reads_what_show_at_reads(tmp_path: Path) -> None:
+    """One batch read gives each path ``show_at``'s text: multi-byte text, CRLF, a file
+    after a large one, an absent path (``None``) and a directory (``None``)."""
+    repo = tmp_path / "repo"
+    (repo / "sub").mkdir(parents=True)
+    files = {
+        "a.py": "é = 'ü'\n".encode("utf-8"),
+        "big.py": b"x = 1\n" * 50_000,
+        "b.txt": b"one\r\ntwo\rthree\n",
+        "sub/c.py": "€\n".encode("utf-8"),
+        "bad.py": b"\xff\xfe broken\n",
+    }
+    for name, data in files.items():
+        (repo / name).write_bytes(data)
+    _git(repo, "init", "-q")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "files")
+    base = _git(repo, "rev-parse", "HEAD")
+    paths = ["a.py", "big.py", "missing.py", "b.txt", "sub", "sub/c.py", "bad.py"]
+    many = scope.show_many_at(base, paths, cwd=repo)
+    assert list(many) == paths
+    assert many["missing.py"] is None and many["sub"] is None
+    for path in files:
+        assert many[path] == scope.show_at(base, path, cwd=repo), path
