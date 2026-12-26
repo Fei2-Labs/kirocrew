@@ -250,13 +250,18 @@ def _read_once(path: Path) -> None:
 
 
 def _swept_home() -> tuple[Path, Path]:
-    """The data home with both PID files, and a leftover only the sweep's last pass removes."""
+    """The folder holding both PID files, and a leftover only the sweep's last pass removes.
+
+    The fork keeps the PID files under ``run/`` (``.fork-sync.yml``
+    session-pid-files-under-run)."""
     home = paths.config_dir()
     leftover = home / "sessions" / "leftover"
     leftover.mkdir(parents=True)
-    (home / "kiro_session_pids.txt").touch()
-    (home / "kiro_session_pids.lock").touch()
-    return home, leftover
+    pids = home / "run"
+    pids.mkdir(parents=True, exist_ok=True)
+    (pids / "kiro_session_pids.txt").touch()
+    (pids / "kiro_session_pids.lock").touch()
+    return pids, leftover
 
 
 _HELD_BY_THE_SWEEP = pytest.mark.parametrize(
