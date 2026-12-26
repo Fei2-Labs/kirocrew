@@ -43,6 +43,10 @@ pub const OPERATIONS: &[Operation] = &[
     Operation { name: "list_artifact_comments", id: "listArtifactComments", spec_id: "get_v1_crew_artifacts_artifact_id_comments", method: "GET", path: "/v1/crew/artifacts/{artifact_id}/comments", tier: "public", phase: "1b", status: "available", stream_event: None },
     Operation { name: "create_artifact_comment", id: "createArtifactComment", spec_id: "post_v1_crew_artifacts_artifact_id_comments", method: "POST", path: "/v1/crew/artifacts/{artifact_id}/comments", tier: "public", phase: "1b", status: "available", stream_event: None },
     Operation { name: "list_artifact_versions", id: "listArtifactVersions", spec_id: "get_v1_crew_artifacts_artifact_id_versions", method: "GET", path: "/v1/crew/artifacts/{artifact_id}/versions", tier: "public", phase: "1b", status: "available", stream_event: None },
+    Operation { name: "list_boards", id: "listBoards", spec_id: "get_v1_crew_boards", method: "GET", path: "/v1/crew/boards", tier: "public", phase: "2", status: "available", stream_event: None },
+    Operation { name: "get_board", id: "getBoard", spec_id: "get_v1_crew_boards_board_id", method: "GET", path: "/v1/crew/boards/{board_id}", tier: "public", phase: "2", status: "available", stream_event: None },
+    Operation { name: "list_board_items", id: "listBoardItems", spec_id: "get_v1_crew_boards_board_id_items", method: "GET", path: "/v1/crew/boards/{board_id}/items", tier: "public", phase: "2", status: "available", stream_event: None },
+    Operation { name: "get_board_item", id: "getBoardItem", spec_id: "get_v1_crew_boards_board_id_items_item_id", method: "GET", path: "/v1/crew/boards/{board_id}/items/{item_id}", tier: "public", phase: "2", status: "available", stream_event: None },
     Operation { name: "get_bot_messaging_home", id: "getBotMessagingHome", spec_id: "put_v1_crew_bot_messaging_bots_bot_home", method: "PUT", path: "/v1/crew/bot-messaging/bots/{bot}/home", tier: "public", phase: "1b", status: "available", stream_event: None },
     Operation { name: "create_bot_messaging_channel", id: "createBotMessagingChannel", spec_id: "post_v1_crew_bot_messaging_channels", method: "POST", path: "/v1/crew/bot-messaging/channels", tier: "public", phase: "1b", status: "available", stream_event: None },
     Operation { name: "list_bot_messaging_conversations", id: "listBotMessagingConversations", spec_id: "get_v1_crew_bot_messaging_conversations", method: "GET", path: "/v1/crew/bot-messaging/conversations", tier: "public", phase: "1b", status: "available", stream_event: None },
@@ -497,6 +501,97 @@ pub async fn list_artifact_versions(crew: &Crew, artifact_id: &str, params: &Lis
     if let Some(one) = &params.x_request_id { call.headers.push(("X-Request-Id", one.to_string())); }
     if let Some(one) = &params.after { call.query.push(("after", one.to_string())); }
     if let Some(one) = &params.limit { call.query.push(("limit", one.to_string())); }
+    let expect = Expect::Json(&[200]);
+    crew.send(call, expect).await?.json().await
+}
+
+/// The optional parameters of [`list_boards`].
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ListBoardsParams {
+    /// A caller may supply its own; an id assigned by an intermediary in front of the gateway wins.
+    pub x_request_id: Option<String>,
+    /// Start after this id.
+    pub after: Option<String>,
+    ///
+    pub limit: Option<i64>,
+}
+
+/// List boards
+///
+/// `GET /v1/crew/boards`.
+///
+/// The boards the caller may read: the owner's every board, a lead Bot's own, and for an app the boards linked to channels it is a member of. Planned: the gateway does not serve it yet. It opens the work ledger that /api/work-ledger/* serves to MCP tools today; the record stays the work/recorded rows of the crew log. A Bot calls the MCP tool work_ledger_read, which runs the same handler and the same check.
+pub async fn list_boards(crew: &Crew, params: &ListBoardsParams) -> Result<types::BoardList, Error> {
+    let mut call = Call::new("GET", "/v1/crew/boards", vec![], &[Auth::Bearer]);
+    if let Some(one) = &params.x_request_id { call.headers.push(("X-Request-Id", one.to_string())); }
+    if let Some(one) = &params.after { call.query.push(("after", one.to_string())); }
+    if let Some(one) = &params.limit { call.query.push(("limit", one.to_string())); }
+    let expect = Expect::Json(&[200]);
+    crew.send(call, expect).await?.json().await
+}
+
+/// The optional parameters of [`get_board`].
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GetBoardParams {
+    /// A caller may supply its own; an id assigned by an intermediary in front of the gateway wins.
+    pub x_request_id: Option<String>,
+}
+
+/// Read a board
+///
+/// `GET /v1/crew/boards/{board_id}`.
+///
+/// Its goal, lead, linked channel and the count of items in each state. No session key is answered. Planned: the gateway does not serve it yet. It opens the work ledger that /api/work-ledger/* serves to MCP tools today; the record stays the work/recorded rows of the crew log. A Bot calls the MCP tool work_ledger_read, which runs the same handler and the same check.
+pub async fn get_board(crew: &Crew, board_id: &str, params: &GetBoardParams) -> Result<types::Board, Error> {
+    let mut call = Call::new("GET", "/v1/crew/boards/{board_id}", vec![("board_id", board_id.to_string())], &[Auth::Bearer]);
+    if let Some(one) = &params.x_request_id { call.headers.push(("X-Request-Id", one.to_string())); }
+    let expect = Expect::Json(&[200]);
+    crew.send(call, expect).await?.json().await
+}
+
+/// The optional parameters of [`list_board_items`].
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ListBoardItemsParams {
+    /// A caller may supply its own; an id assigned by an intermediary in front of the gateway wins.
+    pub x_request_id: Option<String>,
+    /// Only items in this state.
+    pub state: Option<String>,
+    /// Start after this id.
+    pub after: Option<String>,
+    ///
+    pub limit: Option<i64>,
+}
+
+/// List a board's items
+///
+/// `GET /v1/crew/boards/{board_id}/items`.
+///
+/// A worker Bot lists only the item it is bound to. The worker is named by member id or Bot, never by session key. Planned: the gateway does not serve it yet. It opens the work ledger that /api/work-ledger/* serves to MCP tools today; the record stays the work/recorded rows of the crew log. A Bot calls the MCP tool work_ledger_read, which runs the same handler and the same check.
+pub async fn list_board_items(crew: &Crew, board_id: &str, params: &ListBoardItemsParams) -> Result<types::WorkItemList, Error> {
+    let mut call = Call::new("GET", "/v1/crew/boards/{board_id}/items", vec![("board_id", board_id.to_string())], &[Auth::Bearer]);
+    if let Some(one) = &params.x_request_id { call.headers.push(("X-Request-Id", one.to_string())); }
+    if let Some(one) = &params.state { call.query.push(("state", one.to_string())); }
+    if let Some(one) = &params.after { call.query.push(("after", one.to_string())); }
+    if let Some(one) = &params.limit { call.query.push(("limit", one.to_string())); }
+    let expect = Expect::Json(&[200]);
+    crew.send(call, expect).await?.json().await
+}
+
+/// The optional parameters of [`get_board_item`].
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GetBoardItemParams {
+    /// A caller may supply its own; an id assigned by an intermediary in front of the gateway wins.
+    pub x_request_id: Option<String>,
+}
+
+/// Read an item and its history
+///
+/// `GET /v1/crew/boards/{board_id}/items/{item_id}`.
+///
+/// A worker Bot reads only the item it is bound to. Planned: the gateway does not serve it yet. It opens the work ledger that /api/work-ledger/* serves to MCP tools today; the record stays the work/recorded rows of the crew log. A Bot calls the MCP tool work_ledger_read / work_brief, which runs the same handler and the same check.
+pub async fn get_board_item(crew: &Crew, board_id: &str, item_id: &str, params: &GetBoardItemParams) -> Result<types::WorkItem, Error> {
+    let mut call = Call::new("GET", "/v1/crew/boards/{board_id}/items/{item_id}", vec![("board_id", board_id.to_string()), ("item_id", item_id.to_string())], &[Auth::Bearer]);
+    if let Some(one) = &params.x_request_id { call.headers.push(("X-Request-Id", one.to_string())); }
     let expect = Expect::Json(&[200]);
     crew.send(call, expect).await?.json().await
 }

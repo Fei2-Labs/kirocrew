@@ -141,6 +141,29 @@ export type ArtifactVersionList = {
     object: 'list';
 };
 
+export type Board = {
+    channel?: string | null;
+    goal?: string | null;
+    id: string;
+    /**
+     * The number of items in each WorkItemState.
+     */
+    items?: {
+        [key: string]: number;
+    };
+    /**
+     * Bot id of the lead. No session key is answered.
+     */
+    lead: string;
+    object: 'board';
+};
+
+export type BoardList = {
+    data: Array<Board>;
+    has_more: boolean;
+    object: 'list';
+};
+
 /**
  * Roster and status, these fields only. It is the cut-down view apps get of the Owner tier's BotRosterRow (GET /v1/crew/owner/bots): only id, name, description, avatar, status and has_goal, and only the grant's Bot range. Private chat (including the last line), briefing, rules, conversations and private memory are never here, and no Public operation returns them.
  */
@@ -392,6 +415,11 @@ export type Capabilities = {
      */
     retention_days?: number;
 };
+
+/**
+ * Opaque cursor of a channel or board stream. It holds how far each writer (a gateway, gw_ id) was read, so it keeps its shape when more than one gateway writes. Clients never parse it; they send it back as since. Planned.
+ */
+export type ChannelCursor = string;
 
 export type ChatInstance = {
     /**
@@ -2499,6 +2527,58 @@ export type WakeLimits = {
     per_grant_per_hour?: number;
 };
 
+export type WorkEvent = {
+    board: string;
+    created_at: number;
+    cursor: ChannelCursor;
+    data?: {
+        [key: string]: unknown;
+    };
+    event_id: string;
+    item?: string | null;
+    type: string;
+};
+
+export type WorkItem = {
+    /**
+     * The item's acceptance condition, as the lead wrote it.
+     */
+    acceptance?: {
+        [key: string]: unknown;
+    };
+    artifacts?: {
+        [key: string]: string;
+    };
+    board: string;
+    decision?: string | null;
+    /**
+     * Only on GET of one item.
+     */
+    history?: Array<WorkEvent>;
+    id: string;
+    object: 'work.item';
+    pr?: number | null;
+    state: WorkItemState;
+    status?: WorkReportStatus | null;
+    summary?: string | null;
+    title: string;
+    verdict?: string | null;
+    /**
+     * Bot id or mem_ id of the bound worker; never a session key.
+     */
+    worker?: string | null;
+};
+
+export type WorkItemList = {
+    data: Array<WorkItem>;
+    has_more: boolean;
+    object: 'list';
+};
+
+export type WorkItemState = 'open' | 'accepted' | 'rejected' | 'abandoned';
+
+export type WorkReportStatus = 'progress' | 'done' | 'blocked' | 'question';
+
 export type WorkflowRun = {
     created_at: Timestamp;
     error?: string | null;
@@ -3714,6 +3794,277 @@ export type ListArtifactVersionsResponses = {
 };
 
 export type ListArtifactVersionsResponse = ListArtifactVersionsResponses[keyof ListArtifactVersionsResponses];
+
+export type ListBoardsData = {
+    body?: never;
+    headers?: {
+        /**
+         * The minor version the client was written for. Without it, the server answers with 1.0 behaviour. The server never refuses a request because this version is old.
+         */
+        'Crew-API-Version'?: string;
+        /**
+         * A caller may supply its own; an id assigned by an intermediary in front of the gateway wins.
+         */
+        'X-Request-Id'?: string;
+    };
+    path?: never;
+    query?: {
+        /**
+         * Start after this id.
+         */
+        after?: string;
+        limit?: number;
+    };
+    url: '/v1/crew/boards';
+};
+
+export type ListBoardsErrors = {
+    /**
+     * 400: invalid_request, unsupported_parameter, unsupported_tool_type. Carries X-Crew-Quota-* on delegated-credential requests.
+     */
+    400: Error;
+    /**
+     * 401: invalid_token, token_revoked, third_party_disabled. Carries X-Crew-Quota-* on delegated-credential requests.
+     */
+    401: Error;
+    /**
+     * 403: grant_paused, entitlement_required, insufficient_scope, approval_requires_first_party, tool_not_registered, connector_definition_changed, use_responses_api. Carries X-Crew-Quota-* on delegated-credential requests.
+     */
+    403: Error;
+    /**
+     * 404: not_found, model_not_found, idempotency_result_gone (amendment, 2026-12-03, proposed). Carries X-Crew-Quota-* on delegated-credential requests.
+     */
+    404: Error;
+    /**
+     * 429: rate_limited, concurrency_limit, quota_exhausted, notification_limited. Carries X-Crew-Quota-* on delegated-credential requests.
+     */
+    429: Error;
+    /**
+     * 500: internal_error. Carries X-Crew-Quota-* on delegated-credential requests.
+     */
+    500: Error;
+    /**
+     * 503: instance_unavailable. Carries X-Crew-Quota-* on delegated-credential requests.
+     */
+    503: Error;
+};
+
+export type ListBoardsError = ListBoardsErrors[keyof ListBoardsErrors];
+
+export type ListBoardsResponses = {
+    /**
+     * Success
+     */
+    200: BoardList;
+};
+
+export type ListBoardsResponse = ListBoardsResponses[keyof ListBoardsResponses];
+
+export type GetBoardData = {
+    body?: never;
+    headers?: {
+        /**
+         * The minor version the client was written for. Without it, the server answers with 1.0 behaviour. The server never refuses a request because this version is old.
+         */
+        'Crew-API-Version'?: string;
+        /**
+         * A caller may supply its own; an id assigned by an intermediary in front of the gateway wins.
+         */
+        'X-Request-Id'?: string;
+    };
+    path: {
+        /**
+         * board_ id; a board the caller may not read is 404.
+         */
+        board_id: string;
+    };
+    query?: never;
+    url: '/v1/crew/boards/{board_id}';
+};
+
+export type GetBoardErrors = {
+    /**
+     * 400: invalid_request, unsupported_parameter, unsupported_tool_type. Carries X-Crew-Quota-* on delegated-credential requests.
+     */
+    400: Error;
+    /**
+     * 401: invalid_token, token_revoked, third_party_disabled. Carries X-Crew-Quota-* on delegated-credential requests.
+     */
+    401: Error;
+    /**
+     * 403: grant_paused, entitlement_required, insufficient_scope, approval_requires_first_party, tool_not_registered, connector_definition_changed, use_responses_api. Carries X-Crew-Quota-* on delegated-credential requests.
+     */
+    403: Error;
+    /**
+     * 404: not_found, model_not_found, idempotency_result_gone (amendment, 2026-12-03, proposed). Carries X-Crew-Quota-* on delegated-credential requests.
+     */
+    404: Error;
+    /**
+     * 429: rate_limited, concurrency_limit, quota_exhausted, notification_limited. Carries X-Crew-Quota-* on delegated-credential requests.
+     */
+    429: Error;
+    /**
+     * 500: internal_error. Carries X-Crew-Quota-* on delegated-credential requests.
+     */
+    500: Error;
+    /**
+     * 503: instance_unavailable. Carries X-Crew-Quota-* on delegated-credential requests.
+     */
+    503: Error;
+};
+
+export type GetBoardError = GetBoardErrors[keyof GetBoardErrors];
+
+export type GetBoardResponses = {
+    /**
+     * Success
+     */
+    200: Board;
+};
+
+export type GetBoardResponse = GetBoardResponses[keyof GetBoardResponses];
+
+export type ListBoardItemsData = {
+    body?: never;
+    headers?: {
+        /**
+         * The minor version the client was written for. Without it, the server answers with 1.0 behaviour. The server never refuses a request because this version is old.
+         */
+        'Crew-API-Version'?: string;
+        /**
+         * A caller may supply its own; an id assigned by an intermediary in front of the gateway wins.
+         */
+        'X-Request-Id'?: string;
+    };
+    path: {
+        /**
+         * board_ id; a board the caller may not read is 404.
+         */
+        board_id: string;
+    };
+    query?: {
+        /**
+         * Only items in this state.
+         */
+        state?: WorkItemState;
+        /**
+         * Start after this id.
+         */
+        after?: string;
+        limit?: number;
+    };
+    url: '/v1/crew/boards/{board_id}/items';
+};
+
+export type ListBoardItemsErrors = {
+    /**
+     * 400: invalid_request, unsupported_parameter, unsupported_tool_type. Carries X-Crew-Quota-* on delegated-credential requests.
+     */
+    400: Error;
+    /**
+     * 401: invalid_token, token_revoked, third_party_disabled. Carries X-Crew-Quota-* on delegated-credential requests.
+     */
+    401: Error;
+    /**
+     * 403: grant_paused, entitlement_required, insufficient_scope, approval_requires_first_party, tool_not_registered, connector_definition_changed, use_responses_api. Carries X-Crew-Quota-* on delegated-credential requests.
+     */
+    403: Error;
+    /**
+     * 404: not_found, model_not_found, idempotency_result_gone (amendment, 2026-12-03, proposed). Carries X-Crew-Quota-* on delegated-credential requests.
+     */
+    404: Error;
+    /**
+     * 429: rate_limited, concurrency_limit, quota_exhausted, notification_limited. Carries X-Crew-Quota-* on delegated-credential requests.
+     */
+    429: Error;
+    /**
+     * 500: internal_error. Carries X-Crew-Quota-* on delegated-credential requests.
+     */
+    500: Error;
+    /**
+     * 503: instance_unavailable. Carries X-Crew-Quota-* on delegated-credential requests.
+     */
+    503: Error;
+};
+
+export type ListBoardItemsError = ListBoardItemsErrors[keyof ListBoardItemsErrors];
+
+export type ListBoardItemsResponses = {
+    /**
+     * Success
+     */
+    200: WorkItemList;
+};
+
+export type ListBoardItemsResponse = ListBoardItemsResponses[keyof ListBoardItemsResponses];
+
+export type GetBoardItemData = {
+    body?: never;
+    headers?: {
+        /**
+         * The minor version the client was written for. Without it, the server answers with 1.0 behaviour. The server never refuses a request because this version is old.
+         */
+        'Crew-API-Version'?: string;
+        /**
+         * A caller may supply its own; an id assigned by an intermediary in front of the gateway wins.
+         */
+        'X-Request-Id'?: string;
+    };
+    path: {
+        /**
+         * board_ id; a board the caller may not read is 404.
+         */
+        board_id: string;
+        /**
+         * it_ id of an item on this board.
+         */
+        item_id: string;
+    };
+    query?: never;
+    url: '/v1/crew/boards/{board_id}/items/{item_id}';
+};
+
+export type GetBoardItemErrors = {
+    /**
+     * 400: invalid_request, unsupported_parameter, unsupported_tool_type. Carries X-Crew-Quota-* on delegated-credential requests.
+     */
+    400: Error;
+    /**
+     * 401: invalid_token, token_revoked, third_party_disabled. Carries X-Crew-Quota-* on delegated-credential requests.
+     */
+    401: Error;
+    /**
+     * 403: grant_paused, entitlement_required, insufficient_scope, approval_requires_first_party, tool_not_registered, connector_definition_changed, use_responses_api. Carries X-Crew-Quota-* on delegated-credential requests.
+     */
+    403: Error;
+    /**
+     * 404: not_found, model_not_found, idempotency_result_gone (amendment, 2026-12-03, proposed). Carries X-Crew-Quota-* on delegated-credential requests.
+     */
+    404: Error;
+    /**
+     * 429: rate_limited, concurrency_limit, quota_exhausted, notification_limited. Carries X-Crew-Quota-* on delegated-credential requests.
+     */
+    429: Error;
+    /**
+     * 500: internal_error. Carries X-Crew-Quota-* on delegated-credential requests.
+     */
+    500: Error;
+    /**
+     * 503: instance_unavailable. Carries X-Crew-Quota-* on delegated-credential requests.
+     */
+    503: Error;
+};
+
+export type GetBoardItemError = GetBoardItemErrors[keyof GetBoardItemErrors];
+
+export type GetBoardItemResponses = {
+    /**
+     * Success
+     */
+    200: WorkItem;
+};
+
+export type GetBoardItemResponse = GetBoardItemResponses[keyof GetBoardItemResponses];
 
 export type GetBotMessagingHomeData = {
     body?: never;

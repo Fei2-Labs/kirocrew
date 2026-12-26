@@ -31,6 +31,27 @@ class ApprovalOption(BaseModel):
     """
 
 
+class Board(BaseModel):
+    channel: str | None = None
+    goal: str | None = None
+    id: Annotated[str, Field(pattern="^board_")]
+    items: dict[str, int] | None = None
+    """
+    The number of items in each WorkItemState.
+    """
+    lead: str
+    """
+    Bot id of the lead. No session key is answered.
+    """
+    object: Literal["board"]
+
+
+class BoardList(BaseModel):
+    data: list[Board]
+    has_more: bool
+    object: Literal["list"]
+
+
 class Bot(BaseModel):
     """
     Roster and status, these fields only. It is the cut-down view apps get of the Owner tier's BotRosterRow (GET /v1/crew/owner/bots): only id, name, description, avatar, status and has_goal, and only the grant's Bot range. Private chat (including the last line), briefing, rules, conversations and private memory are never here, and no Public operation returns them.
@@ -1623,6 +1644,19 @@ class WakeLimits(BaseModel):
     per_grant_per_hour: Annotated[int | None, Field(ge=0)] = 120
 
 
+class WorkEvent(BaseModel):
+    board: str
+    created_at: int
+    cursor: Annotated[str, Field(pattern="^cv1\\.")]
+    """
+    Opaque cursor of a channel or board stream. It holds how far each writer (a gateway, gw_ id) was read, so it keeps its shape when more than one gateway writes. Clients never parse it; they send it back as since. Planned.
+    """
+    data: dict[str, Any] | None = None
+    event_id: str
+    item: str | None = None
+    type: str
+
+
 class WorkflowRun(BaseModel):
     created_at: int
     """
@@ -2628,6 +2662,41 @@ class UpdateScheduleRequest(BaseModel):
     Exactly one of these. at cannot be set by an update; delete the schedule and create a new one.
     """
     status: Literal["active", "paused"] | None = None
+
+
+class WorkItem(BaseModel):
+    acceptance: dict[str, Any] | None = None
+    """
+    The item's acceptance condition, as the lead wrote it.
+    """
+    artifacts: dict[str, str] | None = None
+    board: str
+    decision: str | None = None
+    history: list[WorkEvent] | None = None
+    """
+    Only on GET of one item.
+    """
+    id: Annotated[str, Field(pattern="^it_")]
+    object: Literal["work.item"]
+    pr: int | None = None
+    state: str
+    """
+    Known values: open, accepted, rejected, abandoned. Open set: a later server may send others.
+    """
+    status: str | None = None
+    summary: str | None = None
+    title: str
+    verdict: str | None = None
+    worker: str | None = None
+    """
+    Bot id or mem_ id of the bound worker; never a session key.
+    """
+
+
+class WorkItemList(BaseModel):
+    data: list[WorkItem]
+    has_more: bool
+    object: Literal["list"]
 
 
 class BotGoals(BaseModel):
