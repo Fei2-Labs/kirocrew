@@ -542,7 +542,9 @@ Out-of-band lanes that never gate a PR:
   `scripts/update_contributors.py`; because the default branch is protected it
   opens a rolling PR rather than committing directly, like `test-durations.yml`.
   A login in `.github/contributors-optout.txt` is never added, which keeps the
-  README's removal promise enforceable against the full-rebuild collector).
+  README's removal promise enforceable against the full-rebuild collector; in
+  this fork the job runs only in the upstream repository, because the fork's
+  README links to upstream's list and has no Contributors block).
   Two independent paginated GraphQL sweeps drive it: one over
   `pullRequests(states: MERGED)`, reading each node's `author` and its
   `closingIssuesReferences` authors; and a separate commit-history sweep over

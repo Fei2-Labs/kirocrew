@@ -1569,3 +1569,32 @@ class TestRunAppBuild:
         assert result["ok"] is False
         assert "build timed out" in result["error"]
         assert killed == [31337]
+
+
+class TestForkUxRemovalsSurviveAnUpstreamSync:
+    """Fork UX removals (.fork-sync.yml fork-ux-removals): Channels is not an App
+    Store app and stays out of the sidebar by default, and Board ships no app and has
+    a stale install cleaned up. Read from the packaged tree, which is what ships."""
+
+    def test_neither_channels_nor_board_is_a_builtin_app(self):
+        from kiro_crew.apps import builtins
+
+        assert not {"channels", "board"} & set(builtins.BUILTIN_NAMES)
+        root = Path(builtins.__file__).parent
+        assert not (root / "channels").exists()
+        assert not (root / "board").exists()
+
+    def test_a_stale_channels_record_is_retired_and_its_switch_defaults_off(self):
+        from kiro_crew.apps import builtins
+        from kiro_crew.config.sections_dashboard import DashboardConfig
+
+        assert "channels" in builtins._MIGRATED_BUILTINS
+        assert builtins._FOLDED_BUILTIN_SWITCHES["channels"] == "dashboard.channels_enabled"
+        assert "channels" in builtins._FOLDED_OFF_BY_DEFAULT
+        assert DashboardConfig().channels_enabled is False
+
+    def test_a_stale_board_install_is_cleaned_up(self):
+        from kiro_crew.apps import manager_builtins
+
+        source = Path(manager_builtins.__file__).read_text(encoding="utf-8")
+        assert re.search(r'_escalated = \[[^\]]*"board"[^\]]*\]', source)
