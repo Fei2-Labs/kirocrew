@@ -811,9 +811,12 @@ class TestLLMPoolStart:
         def _changing_config() -> dict:
             nonlocal reads
             reads += 1
+            # A harness the pool's client runs: the default (KAS) runs it on the
+            # runtime path only, since upstream 0.19 removed the Kiro CLI harness.
+            agent = {"provider": "acp", "acp_backend": ACP_BACKEND_CLAUDE}
             if reads == 1:
-                return {"agent": {"provider": "acp", "sandbox": "strict"}}
-            return {"agent": {"provider": "acp", "sandbox": "off"}}
+                return {"agent": {**agent, "sandbox": "strict"}}
+            return {"agent": {**agent, "sandbox": "off"}}
 
         def _client(**kwargs):
             client_configs.append(kwargs)

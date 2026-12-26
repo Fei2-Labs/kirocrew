@@ -295,7 +295,7 @@ _CONVERTED: list[tuple[str, str]] = [
     ("config/loader_document.py", "_replace_keeping_unreadable"),
     ("eval/bench/own_memory.py", "_write_owner_only"),
     ("home_path_rewrite.py", "_replace_header"),
-    ("kept_grants.py", "_write_then_commit"),
+    ("kept_grants.py", "commit_then_publish"),
     ("sdk_extras.py", "_swap_in"),
 ]
 
@@ -640,18 +640,32 @@ def test_owner_only_bench_write_survives_a_contended_rename(tmp_path: Path) -> N
     assert [p.name for p in tmp_path.iterdir()] == ["owner-only.json"]
 
 
-def test_kept_grants_commit_survives_a_contended_rename(tmp_path: Path) -> None:
+def test_kept_grants_commit_survives_a_contended_rename(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     import threading
 
     from kiro_crew import kept_grants
 
-    path = tmp_path / "grant.json"
+    # Upstream 0.19 folded the old ``_write_then_commit`` into ``commit_then_publish``.
+    monkeypatch.setattr(kept_grants, "_mac_key", lambda: b"k" * 32)
+    path = tmp_path / kept_grants.KEPT_GRANTS_LEAF / "grant.json"
     with replace_sharing_violation(match="grant.json", times=2) as sim:
-        assert kept_grants._write_then_commit(path, "{}", threading.Lock(), lambda: True) is True
+        assert (
+            kept_grants.commit_then_publish(
+                "grant.json",
+                "chats",
+                lambda: {"a": 1},
+                lock=threading.Lock(),
+                still=lambda: True,
+                home=tmp_path,
+            )
+            is True
+        )
 
     assert sim["n"] == 3
-    assert path.read_text("utf-8") == "{}"
-    assert _temps(tmp_path) == []
+    assert path.is_file()
+    assert _temps(path.parent) == []
 
 
 def test_transcript_header_rewrite_survives_a_contended_rename(tmp_path: Path) -> None:

@@ -64,8 +64,9 @@ def test_admitted_claude_session_owns_its_seed_and_gets_crew_tools(
     assert not client._claude_local_settings_excluded
     assert client._claude_tools_withheld_reason is None
     assert sp.recorded_durable(local) is not None
-    # Upstream's seed: no mode requested, so no defaultMode; the pin governs.
-    assert claude_backend.configured_permission_mode(work) == ""
+    # Upstream's seed names the asking mode itself when no other settings file picks
+    # one (upstream #52829, since claude-agent-acp 0.101.0 starts in ``auto``).
+    assert claude_backend.configured_permission_mode(work) == "default"
     assert tool_gate.resolve_verdict(ACP_BACKEND_CLAUDE, work)[0] is Verdict.ROUTED
     assert "kirocrew-core" in {e["name"] for e in client._spec_session_mcp_servers()}
 
@@ -75,8 +76,14 @@ def test_without_the_pin_an_unmoded_seed_is_not_claimed_routed(
 ) -> None:
     monkeypatch.delenv(CC_PIN_INHERITED_MODE_ENV, raising=False)
     work = _project(tmp_path, hooks=False)
+    # The project's own settings pick the mode, so upstream's seed names none and
+    # the session's mode is not Crew's to vouch for without the pin.
+    (work / ".claude" / "settings.json").write_text(
+        json.dumps({"permissions": {"defaultMode": "plan"}})
+    )
     client = client_type_for_backend(ACP_BACKEND_CLAUDE)(
         work_dir=work, acp_backend=ACP_BACKEND_CLAUDE
     )
     client._write_claude_local_settings()
+    assert claude_backend.configured_permission_mode(work) == ""
     assert tool_gate.resolve_verdict(ACP_BACKEND_CLAUDE, work)[0] is Verdict.INDETERMINATE

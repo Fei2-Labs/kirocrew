@@ -566,7 +566,8 @@ class TestNamespaceArgv:
         with _run_dir_writes_store(tmp_path, lambda n: max(1, n // 2)) as asked:
             result = namespace_argv(["kiro-cli"], "strict")
         assert len(asked) > 1
-        assert Path(result[3]).read_bytes() == asked[0]
+        # ``result[4]``: the fork keeps ``-B`` before the launcher (signed-bundle-bytecode-floor).
+        assert Path(result[4]).read_bytes() == asked[0]
 
     @patch("kiro_crew.sandbox._resolve_agent_executable", return_value="/usr/local/bin/kiro-cli")
     def test_a_write_that_stores_nothing_refuses_and_leaves_no_launcher(

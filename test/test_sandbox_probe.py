@@ -1541,8 +1541,10 @@ def test_spawned_probe_disables_bytecode_writes(monkeypatch):
     )
 
     assert sb._probe_unshare_via_spawn() == (True, False, "ok", "")
+    # The interpreter upstream starts the probe with (``running_interpreter_prefix``),
+    # then the fork's ``-B`` among the isolated flags.
     assert captured["argv"] == [
-        sys.executable,
+        *supervised_tree.running_interpreter_prefix(),
         "-I",
         "-S",
         "-B",

@@ -664,7 +664,8 @@ class TestSpawnFailureCannotLeaveAnUntrackedProcess:
         await _stop_stderr_drain(client)
 
         assert client._child_pids == {alive: ("77", b"node")}
-        rows = (tmp_path / "kiro_pids.txt").read_text(encoding="utf-8").split()
+        # The fork keeps the pid files under ``run/`` (divergences/session-pid-files-under-run).
+        rows = (tmp_path / "run" / "kiro_pids.txt").read_text(encoding="utf-8").split()
         assert rows == [f"{alive}:{root}:77"]
 
     @pytest.mark.asyncio

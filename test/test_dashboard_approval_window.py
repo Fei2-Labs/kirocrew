@@ -61,6 +61,7 @@ from kiro_crew.dashboard import turn_dispatch as td
 from kiro_crew.dashboard.state import REFUSAL_RECOVERY_PREFIX
 from kiro_crew.hook_runtime.script_hooks import ScriptHookResult
 from kiro_crew.hooks import HOOK_EVENT_PRE_TOOL_USE
+from kiro_crew.security import soft_confirm
 
 
 class _Cfg:
@@ -839,7 +840,9 @@ class TestTheRunnersApprovalWindow:
             ({}, ""),
             (
                 {"soft_confirm": "s3-rb", "soft_confirm_why": "It deletes the bucket."},
-                "High risk: this cloud command cannot be undone. It deletes the bucket.",
+                # The host's own line: the fork words it for local rows too
+                # (soft_confirm.HIGH_RISK_LINE, the 2026-12-25 local-deletes decision).
+                f"{soft_confirm.HIGH_RISK_LINE} It deletes the bucket.",
             ),
         ],
         ids=["not-held", "held-for-soft-confirm"],

@@ -103,12 +103,12 @@ Endpoints an app calls with a credential the user granted it.
 | [`GET /v1/crew/channels/{channel_id}/events`](public-channels.md#get-v1crewchannelschannel_idevents) | A channel's event stream | Planned | stable |
 | [`POST /v1/crew/channels/{channel_id}/pause`](public-channels.md#post-v1crewchannelschannel_idpause) | Pause a channel | Planned | stable |
 | [`POST /v1/crew/channels/{channel_id}/members/{member_id}/pause`](public-channels.md#post-v1crewchannelschannel_idmembersmember_idpause) | Pause one Bot in a channel | Planned | stable |
-| [`GET /v1/crew/boards`](public-work.md#get-v1crewboards) | List boards | Planned | stable |
-| [`GET /v1/crew/boards/{board_id}`](public-work.md#get-v1crewboardsboard_id) | Read a board | Planned | stable |
+| [`GET /v1/crew/boards`](public-work.md#get-v1crewboards) | List boards | Available now: owner and apps | stable |
+| [`GET /v1/crew/boards/{board_id}`](public-work.md#get-v1crewboardsboard_id) | Read a board | Available now: owner and apps | stable |
 | [`PATCH /v1/crew/boards/{board_id}`](public-work.md#patch-v1crewboardsboard_id) | Change a board's goal | Planned | stable |
-| [`GET /v1/crew/boards/{board_id}/items`](public-work.md#get-v1crewboardsboard_iditems) | List a board's items | Planned | stable |
+| [`GET /v1/crew/boards/{board_id}/items`](public-work.md#get-v1crewboardsboard_iditems) | List a board's items | Available now: owner and apps | stable |
 | [`POST /v1/crew/boards/{board_id}/items`](public-work.md#post-v1crewboardsboard_iditems) | Create an item | Planned | stable |
-| [`GET /v1/crew/boards/{board_id}/items/{item_id}`](public-work.md#get-v1crewboardsboard_iditemsitem_id) | Read an item and its history | Planned | stable |
+| [`GET /v1/crew/boards/{board_id}/items/{item_id}`](public-work.md#get-v1crewboardsboard_iditemsitem_id) | Read an item and its history | Available now: owner and apps | stable |
 | [`POST /v1/crew/boards/{board_id}/items/{item_id}/bind`](public-work.md#post-v1crewboardsboard_iditemsitem_idbind) | Hand an item to a worker | Planned | stable |
 | [`POST /v1/crew/boards/{board_id}/items/{item_id}/reports`](public-work.md#post-v1crewboardsboard_iditemsitem_idreports) | A worker's report | Planned | stable |
 | [`POST /v1/crew/boards/{board_id}/items/{item_id}/decision`](public-work.md#post-v1crewboardsboard_iditemsitem_iddecision) | The lead's next instruction | Planned | stable |
