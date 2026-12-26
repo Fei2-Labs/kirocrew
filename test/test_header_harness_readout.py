@@ -19,7 +19,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 import kiro_crew.dashboard.handlers.sessions as sessions_mod
-from kiro_crew.dashboard.handlers.sessions_parts import usage_refresh as usage_mod
 from kiro_crew.acp.backends import bills_kiro_credits
 from kiro_crew.acp.types import (
     ACP_BACKEND_CLAUDE,
@@ -32,6 +31,7 @@ from kiro_crew.acp.types import (
     ACP_BACKENDS_KIRO_CREDITS,
     ACP_BACKENDS_KNOWN,
 )
+from kiro_crew.dashboard.handlers.sessions_parts import usage_refresh as usage_mod
 from kiro_crew.dashboard.state import _harness_status, active_acp_backend
 
 
