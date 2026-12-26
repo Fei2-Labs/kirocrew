@@ -567,7 +567,7 @@ class TestWorkerConversationRecycle:
         client._pid = 4243
         with (
             patch("kiro_crew.knowledge.llm_pool._repair_agent_spec", _blocking_repair),
-            patch("kiro_crew.knowledge.llm_pool.AcpClient", return_value=client),
+            patch("kiro_crew.knowledge.llm_pool.create_acp_worker_client", return_value=client),
             patch("kiro_crew.knowledge.llm_pool.register_protected_pid"),
             patch("kiro_crew.knowledge.llm_pool.unregister_protected_pid"),
         ):
@@ -597,7 +597,7 @@ class TestWorkerConversationRecycle:
         client.ensure_ready = AsyncMock(side_effect=_ensure_ready)
         with (
             patch("kiro_crew.knowledge.llm_pool._repair_agent_spec", return_value=True),
-            patch("kiro_crew.knowledge.llm_pool.AcpClient", return_value=client),
+            patch("kiro_crew.knowledge.llm_pool.create_acp_worker_client", return_value=client),
             patch("kiro_crew.knowledge.llm_pool.register_protected_pid") as register,
             patch("kiro_crew.knowledge.llm_pool.unregister_protected_pid"),
         ):

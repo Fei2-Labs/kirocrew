@@ -24,7 +24,6 @@ from typing import TYPE_CHECKING
 from kiro_crew import __version__
 from kiro_crew.cron import format_schedule, job_zone_name
 from kiro_crew.dashboard.handlers import get_update_info
-from kiro_crew.fork_version import full_version
 from kiro_crew.mcp_discovery import list_servers
 from kiro_crew.platform import current_context
 from kiro_crew.security import redact_credentials, redact_exfiltration_urls
@@ -426,6 +425,9 @@ async def _publish_home_tab(orch: GatewayOrchestrator, user_id: str) -> None:
         blocks.append(command_hint_block(f"{_sc} #channel", "track/untrack channel"))
 
         # ── Version ──
+        # In-function: a module-scope name here is served through the ``events`` facade.
+        from kiro_crew.fork_version import full_version
+
         version_text = f"📦 Kiro Crew v{full_version(__version__)}"
         update_info = get_update_info()
         remote_ver = update_info.get("latest_version")

@@ -1151,7 +1151,7 @@ def main() -> None:
 
         resource_subs(args)
     elif args.command == "handoff":
-        from kiro_crew.cli_commands import _handoff
+        from kiro_crew.cli_commands_gateway_api import _handoff
 
         _handoff(args)
     elif args.command == "spawn":
