@@ -4,37 +4,44 @@
 
 <h1 align="center">Kiro Crew — Fei2 Labs Fork</h1>
 
-<p align="center">
-  <strong>Upstream Kiro Crew + GitHub Copilot backend, durable task queue, and multi-repo workflow extensions.</strong>
-</p>
+This repository is a maintained fork of
+[kirodotdev/KiroCrew](https://github.com/kirodotdev/KiroCrew). It runs the same
+product with a small set of additions that need changes in the harness, security
+and dashboard layers, which upstream does not offer as plugin points. Apps, skills,
+MCP servers, agents and everything not listed below work exactly as upstream
+documents them.
 
-> **This is a maintained fork of
-> [kirodotdev/KiroCrew](https://github.com/kirodotdev/KiroCrew).** It tracks
-> upstream closely and syncs regularly. The fork exists because the features
-> below require changes to the ACP harness layer, which upstream does not
-> support as a plugin mechanism. Everything else — skills, apps, MCP servers,
-> agents — works the same as upstream.
+For what Kiro Crew is, how to use it, and its full documentation, read the
+[upstream README](https://github.com/kirodotdev/KiroCrew#readme) and the
+[docs index](docs/README.md). This page covers only what is different here.
 
 ## What this fork adds
 
-| Feature | What it does | Why it requires a fork |
-|---|---|---|
-| **GitHub Copilot as an ACP backend** | `agent.acp_backend: "copilot"` — run agent sessions through Copilot's native ACP, with its own permission request flow | Harness registration, routing table row, and tool gate branch are compile-time bindings in upstream |
-| **Devin CLI as an ACP backend** | `agent.acp_backend: "devin"` — run agent sessions through Devin CLI's native ACP (`devin acp --process-model in-process`), with a read-only launch config that makes every edit, read, command and MCP call ask Kiro Crew first | Harness registration, routing table row, and tool gate branch are compile-time bindings in upstream |
-| **Durable run coordinator & task queue** | Persistent, checkpointed task execution that survives gateway restarts; SQLite-backed work ledger | Deep integration with subagent admission, session lifecycle, and sandbox |
-| **Workflow policy panel** | Dashboard UI for git publication mode, SSH agent forwarding, and external handoff opt-ins; stored outside `config.json` as a security keystone | Requires security layer hooks and dashboard route additions |
-| **Multi-repo Git panel** | Git status, branch, and diff across multiple repositories from the dashboard | Dashboard API and i18n additions |
-| **Spec adapter admission** | Fork-specific agent spec guard that gates MCP delivery based on project context | Wired into `AcpClient` lifecycle |
-| **Front-desk Bots that hand work to specialist Bots** | On a Bot's Profile → Settings → **Hands tasks to**, the owner switches on the Bots it may hand a task to (`agents.<name>.delegates_to`). The desk's `session_create` naming one opens that Bot's own worker on its harness, model and memory; the desk follows it and gets its report, and the specialist's Sessions tab marks it **From <desk>**. While the list is set, the desk's own chat runs without the shell and file writing (Kiro Agent and Claude Code; other harnesses are refused). `agent: "auto"` lets the `bot.route` decision point pick the Bot, drawn as a strip on the desk's reply ([RFC](docs/request-for-change/rfc-bot-delegates-to-specialist-bots.md)) | Crosses the session fence's workspace wall, the per-session conductor spec of two harnesses and the decision gate's closed point list, none of which upstream exposes as a seam |
-| **Connections disconnect owner gate** | Only the connection owner can disconnect — prevents accidental disconnection | Endpoint-level ownership enforcement |
-
-The full list of divergences and their test pins is in
+Each item below is checked against the code at every upstream sync. Where upstream
+later ships the same thing, the fork switches to upstream's version and drops its
+own; the record of every divergence, and of the ones already retired, is
 [`.fork-sync.yml`](.fork-sync.yml).
+
+| Feature | What it does |
+|---|---|
+| **Devin CLI harness** | `agent.acp_backend: "devin"` runs sessions through Devin CLI's own ACP server. A read-only launch config makes every edit, read, command and MCP call ask Kiro Crew first. |
+| **Front-desk Bots** | On a Bot's Profile, **Hands tasks to** lists the Bots it may give work to (`agents.<name>.delegates_to`). A `session_create` naming one opens that Bot's own worker; with `agent: "auto"` the `bot.route` decision point picks one. While the list is set, the desk's own chat runs without its shell and file writers. Each hand-off is tracked as an item on the desk's work ledger. ([RFC](docs/request-for-change/rfc-bot-delegates-to-specialist-bots.md)) |
+| **Webhooks into a Bot** | A webhook source can run its turns as a Bot, and a source set to intake files each request as an open item on that Bot's work ledger before the turn runs. |
+| **Work-ledger reads on the Crew API** | `GET /v1/crew/boards` and its board, item and item-list reads, on the contract upstream has specified but does not serve yet (scope `work:read`). |
+| **Workflow policy opt-ins** | Settings > Security holds three owner-only switches stored in the keystone `workflow_policy.json`, outside `config.json`: hand git publication controls to the remote's own branch rules, forward the SSH agent into the sandbox, and allow external agents to start sessions here. All three are off by default. |
+| **External agent hand-off** | With that opt-in on, an agent running outside Kiro Crew (Claude Code, OpenClaw, any MCP client) starts a tracked session here through the `session_handoff` tool of `kirocrew mcp-core`, `kirocrew handoff`, or `POST /api/chat/handoff`. |
+| **Local delete confirmation** | A recursive delete under the home folder outside the agent's work area, a Docker prune and `docker compose down -v` wait for a person on the high-risk card, and are refused where nobody can be asked. An owner setting makes them ask under YOLO too. ([decision](docs/decisions/2026-12-25-local-irreversible-deletes-ask-a-person-and-refuse-with-nobody-to-ask.md)) |
+| **Multi-repo Git panel** | A workspace that holds several repositories shows each one's status, branch and changes in the Git panel, grouped by repository. |
+| **Plan quota in the composer** | The context popover shows the account's rate-limit state when the harness reports it. |
+| **Spec adapter admission** | A shell-withholding agent is refused before it starts on a harness that cannot enforce the agent's tool list. |
+| **Fork identity and updates** | Versions carry a `+fork.g<sha>` local segment. The desktop app never installs an upstream release over the fork, the tray offers gateway Start, Stop and Restart, and **Settings > About** updates a source checkout from this repository. |
 
 ## Install this fork
 
-**Do not use the official download links below** — they install upstream and
-will overwrite the fork. Build from source instead:
+Do not use upstream's download links, installer script or `kirocrew update`: each
+of them installs upstream and replaces the fork.
+
+From source:
 
 ```bash
 git clone https://github.com/Fei2-Labs/kirocrew.git
@@ -44,423 +51,54 @@ source .venv/bin/activate
 kirocrew setup && kirocrew doctor && kirocrew gateway
 ```
 
-To upgrade an existing install when this fork is updated:
+[Install and build](docs/guides/install.md) covers prerequisites, Windows and the
+desktop app.
+
+### App downloads
+
+Every push to `main` publishes a
+[release](https://github.com/Fei2-Labs/kirocrew/releases) with the wheel and an
+Apple Silicon desktop build. The desktop build is ad-hoc signed, so macOS asks
+before its first start.
+
+### Release channels
+
+The fork has one channel: the newest `main`. Its builds are numbered
+`<upstream version>.<n>+fork.g<sha>`. Upstream's Stable, Insider and Nightly
+channels are described in its [release runbook](docs/build/release.md#the-three-channels);
+none of them ship the fork.
+
+### Upgrading
 
 ```bash
 git pull origin main
 bash scripts/stamp-distribution.sh source
-pip install --force-reinstall --no-deps dist/kirocrew-*.whl  # or: pip install -e .
-# restart the gateway
+pip install -e .
 ```
 
-**Do not run `kirocrew update`** — it pulls from the upstream feed and
-replaces the fork.
+Then restart the gateway. A wheel from a release installs with
+`pip install --force-reinstall --no-deps kirocrew-<version>-py3-none-any.whl`.
 
-## Staying in sync with upstream
+## How the fork stays in sync
 
-This fork rebases regularly against `upstream/main`. Every sync:
+Upstream is merged into this fork, never rebased onto it, so every fork commit
+keeps its history. A sync merges one fixed upstream commit, resolves each conflict
+against the divergence record in [`.fork-sync.yml`](.fork-sync.yml), runs the pinned
+tests of every divergence, and lands through a pull request.
+[`scripts/sync-upstream.sh`](scripts/sync-upstream.sh) does the fetch, trial merge
+and classification; resolving conflicts stays a person's or an agent's job.
 
-1. Merges upstream (never rebase — preserves fork commit identity)
-2. Runs the full import sweep (`pkgutil.walk_packages`) and fork pin test suite
-3. Audits every theirs-picked conflict resolution against `.fork-sync.yml`
-4. Records new divergences with their test pins
+Bugs that also affect upstream belong in
+[upstream's issue tracker](https://github.com/kirodotdev/KiroCrew/issues). Bugs in
+the features above belong in
+[this repository's issues](https://github.com/Fei2-Labs/kirocrew/issues).
 
----
+## Credit
 
-*Everything below is the upstream README, kept intact for reference.*
+Kiro Crew is built by the upstream project and its contributors. This fork adds the
+features above on top of their work.
 
----
-
-<p align="center">
-  <a href="https://trendshift.io/repositories/103032" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/103032/daily?language=Python" alt="Kiro Crew on Trendshift" width="250" height="55"></a>
-</p>
-
-<p align="center">
-  Kiro Crew is an open source development workspace that runs locally or remotely on
-  your hardware. It is persistent, self-learning, and self-evolving. Work with it
-  from the desktop app, web dashboard, and CLI, or continue the same work through
-  connection tools like Slack and Discord.
-  Your multi-step tasks can run unattended, recurring jobs run on your schedule,
-  and heartbeats monitor systems until something needs attention. Kiro Crew Apps
-  tailor that experience to a specific job, combining a purpose-built interface
-  with agents, skills, schedules, integrations, and backend services.
-</p>
-
-<p align="center">
-  <a href="https://github.com/kirodotdev/KiroCrew/releases"><img src="https://img.shields.io/badge/Download-macOS%20%7C%20Linux%20%7C%20Windows-2f6feb?style=flat-square" alt="Download Kiro Crew for macOS, Linux, or Windows"></a>
-  <a href="docs/README.md"><img src="https://img.shields.io/badge/Documentation-1f6feb?style=flat-square" alt="Read the documentation"></a>
-  <a href="docs/guides/install.md"><img src="https://img.shields.io/badge/Install%20guide-macOS%20%7C%20Linux%20%7C%20Windows-6e7781?style=flat-square" alt="Install guide for macOS, Linux, and Windows"></a>
-  <a href="CONTRIBUTING.md"><img src="https://img.shields.io/badge/Contributing-238636?style=flat-square" alt="Contributing guide"></a>
-  <a href="SECURITY.md"><img src="https://img.shields.io/badge/Security-8250df?style=flat-square" alt="Security policy"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache%202.0-656d76?style=flat-square" alt="Apache 2.0 license"></a>
-</p>
-
-<p align="center">
-  <a href="#quick-start">Quick start</a> ·
-  <a href="#build-from-source">Build from source</a> ·
-  <a href="#why-kiro-crew">Why Kiro Crew</a> ·
-  <a href="#what-kiro-crew-does">Capabilities</a> ·
-  <a href="#how-it-works">How it works</a> ·
-  <a href="#security-and-control">Security</a> ·
-  <a href="#install-configure-and-operate">Install</a> ·
-  <a href="#anonymous-usage-telemetry">Telemetry</a> ·
-  <a href="#docs-and-contributing">Docs</a>
-</p>
-
-## Quick start
-
-You choose how to run Kiro Crew: the desktop app with automatic updates, a
-one-line install on your machine or a remote host, the Docker image for
-always-on servers, or a build from source. The default agent runs on KAS,
-Kiro's agent engine, always on Kiro Crew's own bundled copy of the engine,
-never `kiro-cli`. By default it uses Kiro Crew's own Kiro sign-in: on the first
-dashboard launch, the Set up Kiro page walks through it (or run
-`kirocrew kas login`). A host that cannot finish a browser sign-in can use a
-Kiro API key instead; see
-[Agent backend: KAS](src/kiro_crew/docs/getting-started.md#agent-backend-kas).
-
-### App downloads
-
-Each link fetches the newest build on that channel, and the app then updates
-itself on the same channel. Take Stable unless you have a reason not to; see
-[Release channels](#release-channels) below.
-
-| Download | Stable | Insider | Nightly |
-|---|---|---|---|
-| **macOS** (Apple Silicon/Intel) `.dmg` | [Stable](https://download.crew.kiro.dev/desktop/stable/latest/KiroCrew.dmg) | [Insider](https://download.crew.kiro.dev/desktop/insider/latest/KiroCrew.dmg) | [Nightly](https://download.crew.kiro.dev/desktop/nightly/latest/KiroCrew.dmg) |
-| **Windows** (x64) `.exe` | [Stable](https://download.crew.kiro.dev/desktop/stable/latest/KiroCrew-Setup.exe) | [Insider](https://download.crew.kiro.dev/desktop/insider/latest/KiroCrew-Setup.exe) | [Nightly](https://download.crew.kiro.dev/desktop/nightly/latest/KiroCrew-Setup.exe) |
-| **Linux** x86_64 `.deb` | [Stable](https://download.crew.kiro.dev/desktop/stable/latest/KiroCrew-x86_64.deb) | [Insider](https://download.crew.kiro.dev/desktop/insider/latest/KiroCrew-x86_64.deb) | [Nightly](https://download.crew.kiro.dev/desktop/nightly/latest/KiroCrew-x86_64.deb) |
-| **Linux** aarch64 `.deb` | [Stable](https://download.crew.kiro.dev/desktop/stable/latest/KiroCrew-aarch64.deb) | [Insider](https://download.crew.kiro.dev/desktop/insider/latest/KiroCrew-aarch64.deb) | [Nightly](https://download.crew.kiro.dev/desktop/nightly/latest/KiroCrew-aarch64.deb) |
-| **Linux** x86_64 `.rpm` | [Stable](https://download.crew.kiro.dev/desktop/stable/latest/KiroCrew-x86_64.rpm) | [Insider](https://download.crew.kiro.dev/desktop/insider/latest/KiroCrew-x86_64.rpm) | [Nightly](https://download.crew.kiro.dev/desktop/nightly/latest/KiroCrew-x86_64.rpm) |
-| **Linux** aarch64 `.rpm` | [Stable](https://download.crew.kiro.dev/desktop/stable/latest/KiroCrew-aarch64.rpm) | [Insider](https://download.crew.kiro.dev/desktop/insider/latest/KiroCrew-aarch64.rpm) | [Nightly](https://download.crew.kiro.dev/desktop/nightly/latest/KiroCrew-aarch64.rpm) |
-| **Linux** x86_64 AppImage | [Stable](https://download.crew.kiro.dev/desktop/stable/latest/KiroCrew-x86_64.AppImage) | [Insider](https://download.crew.kiro.dev/desktop/insider/latest/KiroCrew-x86_64.AppImage) | [Nightly](https://download.crew.kiro.dev/desktop/nightly/latest/KiroCrew-x86_64.AppImage) |
-| **Linux** aarch64 AppImage | [Stable](https://download.crew.kiro.dev/desktop/stable/latest/KiroCrew-aarch64.AppImage) | [Insider](https://download.crew.kiro.dev/desktop/insider/latest/KiroCrew-aarch64.AppImage) | [Nightly](https://download.crew.kiro.dev/desktop/nightly/latest/KiroCrew-aarch64.AppImage) |
-
-On Linux, start with the one-line install below and add a desktop package when
-you want a native window and in-app updates. The
-[install guide](docs/guides/install.md#installing-a-linux-desktop-package) owns
-which Linux package to pick, platform requirements, and sandbox setup.
-
-### Release channels
-
-Stable is the default; Insider follows release candidates, and Nightly follows
-`main`. The [release runbook](docs/build/release.md#the-three-channels) owns the
-current triggers, version shapes, promotion behavior, cadence, and update-lane
-semantics.
-
-### One-line install
-
-Install the signed Stable wheel without cloning the repository or building the
-frontend:
-
-```bash
-curl -fsSL https://download.crew.kiro.dev/cli.sh | sh
-```
-
-Then open `http://localhost:5476`. Pass `--version` to pin an exact release —
-the minimum pinnable release is `0.1.2`, because `0.1.0` and `0.1.1` predate
-manifest signing and have no signed manifest to resolve:
-
-```bash
-curl -fsSL https://download.crew.kiro.dev/cli.sh | sh -s -- --version 0.6.0
-```
-
-The [install guide](docs/guides/install.md#a-one-line-install-fastest) owns
-channel selection, managed versus system Python, mirrors, first-run setup,
-upgrades, and recovery.
-
-### Docker
-
-For always-on servers, the Gateway ships as a public multi-arch image on GHCR:
-
-```bash
-docker run -d --name kirocrew \
-  -p 127.0.0.1:5476:5476 \
-  -v kirocrew-home:/home/kirocrew \
-  ghcr.io/kirodotdev/kirocrew:stable
-```
-
-See the [Docker guide](docs/guides/docker.md) for first-run login, channel tags,
-[upgrades](docs/guides/docker.md#state-and-upgrades), and the container security
-model.
-
-### Build from source
-
-macOS and Linux require Python 3.12+, Node.js 22.12+ (24 LTS recommended), and
-npm. The default KAS backend runs Kiro Crew's own bundled engine and signs in
-with Kiro Crew's own sign-in (the dashboard's **Kiro account** page, or
-`kirocrew kas login`); it needs no `kiro-cli`, and a saved
-`agent.acp_backend: kiro` runs on it too. Other verified ACP harnesses have
-their own prerequisites in the [install guide](docs/guides/install.md). Windows
-is supported through a native source install; follow the
-[Windows guide](docs/guides/windows-install.md) instead of the shell steps below.
-
-```bash
-# 1. Clone and build Kiro Crew
-git clone https://github.com/kirodotdev/KiroCrew.git
-cd KiroCrew
-make build
-source .venv/bin/activate
-
-# 2. Configure, verify, and start
-kirocrew setup
-kirocrew doctor
-kirocrew gateway
-```
-
-## Why Kiro Crew
-
-Most agent sessions end when the chat closes. Kiro Crew runs continuously on
-hardware you control and keeps working between conversations.
-
-**Persistent.** Sessions, memory, schedules, and task checkpoints survive
-Gateway restarts, and scheduled or reactive work continues without someone at
-the terminal.
-
-**Self-learning.** Corrections and task failures become durable lessons.
-Preferences and project context carry into new sessions.
-
-**Self-evolving.** Repeated patterns become reusable skills. Memory, lessons,
-and skills stay visible and editable, so each Kiro Crew grows more tailored to
-the person and work around it.
-
-**Runs where you choose.** Your Mac, a local container, or a remote machine
-you control.
-
-**One Gateway, many surfaces.** Work directly in the desktop app or web dashboard,
-or continue the same work from the CLI and messaging surfaces like Slack and
-Discord.
-
-## What Kiro Crew does
-
-| Capability | What it gives you |
-|---|---|
-| **Persistent sessions** | Run concurrent, isolated conversations, resume them after Gateway restarts, search prior sessions, and carry recent context into new work. |
-| **Self-learning** | Turn corrections and task failures into durable lessons that change later behavior. Lessons can apply globally or carry a `repo_scope` that limits them to one repository; Crew Members keep private lessons in their own memory store. |
-| **Self-evolving skills** | Synthesize reusable skills from repeated patterns, then inspect, refine, or remove them as your work changes. |
-| **Long-running tasks** | Give Kiro Crew a task spec and walk away. It plans steps, executes them, validates results, retries failures, and resumes from checkpoints. *"Implement this migration plan and stop if the tests fail"* runs as a checkpointed task with validation at each step. |
-| **Unattended autonomy** | Run scheduled agent work or deterministic scripts and commands without a model call. Monitor work until it is done, or react to messaging events and authenticated webhooks without someone at the terminal. *"Every weekday at 9, summarize the open work I should review"* becomes a timezone-aware recurring job delivered to the surface you choose. |
-| **Delegation** | Spawn isolated subagents for parallel work and bring their results back into the parent conversation. *"Research these three options in parallel and recommend one"* fans out to isolated subagents and synthesizes the tradeoffs. |
-| **Work where you choose** | Work directly in the desktop app or web dashboard, or continue through the CLI and any connected messaging surface without moving the agent runtime or its state. |
-| **Installable Apps** | Add focused interfaces and domain workflows through dashboard pages, scoped Gateway APIs, events, and lifecycle hooks. |
-| **Extensible tools** | Add MCP servers, markdown skills, and hooks without changing the core runtime. |
-| **Visible execution** | Watch tool calls, subagent progress, context usage, approvals, schedules, memory, and logs from the dashboard. |
-| **Defense in depth** | Combine tool approvals, OS sandboxing, sensitive-path checks, credential redaction, deny rules, audit events, and governance profiles. |
-
-You can also paste a screenshot and ask what is causing an error. Kiro Crew sends
-the image to the active Kiro model and keeps the diagnosis in the conversation
-history.
-
-The complete inventory is in [Features](src/kiro_crew/docs/index.md) and
-[What's New](CHANGELOG.md).
-
-## How it works
-
-```mermaid
-flowchart TD
-    S["Desktop app · Web dashboard · CLI · Messaging channels"]
-    G["Gateway<br/>access · sessions · memory · schedules · approvals · apps"]
-    A["Agent sessions<br/>ACP runtime · selected harness · MCP tools · models"]
-    S --> G --> A
-```
-
-The Gateway separates where the agent runs from where you work. Each
-conversation or background task is a logical agent session driven through the
-selected `agent.acp_backend`; depending on that harness and workload, the
-session uses a dedicated process or a handle on a shared ACP runtime. State,
-policy, approvals, schedules, memory, and apps remain on the Gateway host.
-
-See the [architecture overview](docs/architecture/overview.md) for component
-boundaries, [sessions](docs/system-specs/modules/session.md) for lifecycle and
-isolation, and [MCP architecture](docs/architecture/mcp.md) for tool exposure.
-
-## Security and control
-
-Kiro Crew enforces approvals, OS isolation where available, sensitive-path and
-credential guards, denied-operation rules, audit records, and an optional
-policy/profile ceiling at the runtime boundary. The dashboard binds to loopback
-by default; any remote exposure requires authenticated configuration.
-
-The [security model](src/kiro_crew/docs/security-model.md) explains each layer,
-what it protects against and where it stops, so you can decide what is safe to
-run Kiro Crew against. Read the canonical
-[security module spec](docs/system-specs/modules/security.md) and
-[security architecture](docs/architecture/security-deep-dive.md) before changing
-or widening those controls. Protect credentials, review high-impact actions, and
-use [SECURITY.md](SECURITY.md) for private vulnerability reporting.
-
-## Install, configure, and operate
-
-The [install guide](docs/guides/install.md) owns every install path, first-run
-step, optional dependency, upgrade, uninstall, and recovery procedure. User data
-lives under `~/.kiro/crew` by default and moves with `KIROCREW_HOME`, except some
-[folders that stay under `~/.kiro`](docs/guides/install.md#folders-beside-the-data-home);
-configuration keys and precedence are canonical in the
-[config spec](docs/system-specs/modules/config.md).
-
-For a new source or wheel install:
-
-```bash
-kirocrew setup
-kirocrew doctor
-kirocrew gateway
-```
-
-Run the Gateway as a boot-persistent service when needed:
-
-```bash
-kirocrew service install
-kirocrew service status
-kirocrew logs
-```
-
-Service ports, systemd/launchd behavior, containers, and remote-host access are
-documented in the [install guide](docs/guides/install.md#running-as-a-service),
-[Docker guide](docs/guides/docker.md), and
-[remote host guide](docs/guides/remote-and-mobile.md).
-
-Use `kirocrew config get`, `kirocrew config set <key> <value>`, and
-`kirocrew config edit` for the main configuration. Set a process port with
-`KIROCREW_PORT` or `kirocrew gateway --port <n>`. Start troubleshooting with
-`kirocrew doctor`, then inspect `kirocrew logs` (or `kirocrew logs -f`). See the
-[troubleshooting guide](src/kiro_crew/docs/troubleshooting.md) for log sources,
-levels, diagnostics bundles, and recovery steps.
-
-### Stopping or removing Kiro Crew
-
-```bash
-kirocrew stop                # stop a running Gateway
-kirocrew service uninstall   # remove the service
-```
-
-A service installed with `kirocrew service install` starts again at the next
-boot or login after `kirocrew stop`, until `kirocrew service uninstall` removes
-it. On Linux the service is a system unit, so both commands ask for sudo there.
-The desktop app runs its own Gateway: quit the app (Quit in its tray icon menu,
-or Cmd+Q / Ctrl+Q) to stop it, because closing its window keeps it running. A
-Docker install stops with `docker stop kirocrew`. To remove the program, follow
-[Uninstalling](docs/guides/install.md#uninstalling) for your install method;
-your data stays in place until you follow
-[Removing user data](docs/guides/install.md#removing-user-data).
-
-## Anonymous usage telemetry
-
-Kiro Crew sends **one anonymous heartbeat per day** so maintainers can see how
-many copies are actively running and which releases, Python minors, and install
-paths still need support. After a successful install or update from the official
-app catalog, it also sends one anonymous per-app receipt. Both signals are
-enabled by default and use the same controls below.
-
-To turn it off, flip **Settings > Privacy > Send anonymous usage heartbeat** in
-the dashboard. Or from a terminal:
-
-```bash
-kirocrew telemetry disable        # local metrics and the heartbeat; persists to config.json
-export KIROCREW_TELEMETRY_DISABLED=1   # heartbeat only, per-shell / per-container
-export DO_NOT_TRACK=1             # everything: local metrics and the heartbeat
-kirocrew telemetry status         # print both switches and exactly what would be sent
-```
-
-The Settings switches and `kirocrew telemetry disable` write the same settings,
-so either one sticks across restarts and upgrades. `KIROCREW_TELEMETRY_DISABLED` and
-`DO_NOT_TRACK` override them: when one is set, the dashboard toggle is disabled
-and says so. An existing install that turned the heartbeat off, wrote
-`telemetry.enabled: false`, or sets `DO_NOT_TRACK` keeps local recording off
-after an upgrade and is not asked again. That includes the written
-`telemetry.enabled: false` that builds before recording was on by default put
-into every new config: it stays off until you turn recording on in Settings >
-Privacy or with `kirocrew telemetry enable`.
-
-**Exactly these five fields are sent, at most once per day, and nothing else:**
-
-| Field | Example | Why |
-|-------|---------|-----|
-| Random instance id | `9c75560d…` (UUID4) | Lets us count how many copies ran on a given day. Generated once on first run and derived from nothing — not your hostname, username, MAC, IP, or any account. It identifies an installed copy, never a person. |
-| App version | `0.1.2` | Which releases are still in use. **Release number only** — build stamps like `-nightly.20260731t065756` are stripped before sending, because a per-build timestamp is near-unique and would help identify a specific machine. |
-| Python minor version | `3.12` | When the minimum can move up |
-| Install path | `dmg` | Which distribution format people actually use |
-| First-send flag | `1` / `0` | First successfully reported install vs returning |
-
-**Official-app install receipts are separate and event-based.** After a
-successful official-catalog install or update, Kiro Crew sends one GET to
-`/b/1/install/<app-slug>?t=<token>&k=<fresh|update>&v=<release>` on the same
-telemetry host. The slug is the public catalog identifier. `t` is the first 32
-hex characters of HMAC-SHA256 keyed by an independent local receipt secret over
-`app-install:<slug>`; that secret never leaves the machine, so tokens for
-different apps cannot be linked to each other or to the heartbeat install id.
-`k` separates fresh installs from updates, and `v` is the same release-only Kiro
-Crew version clamp used by the heartbeat.
-
-Receipts are emitted only for bundled or edition-provided official catalog
-entries. Apps from user-configured registries, local-directory installs, and
-self-registered apps emit nothing, so private app names never leave the machine.
-If the receipt-only secret cannot be persisted, the receipt is skipped.
-
-Release channel, OS, CPU architecture and governance posture are **not sent**.
-Each is coarse on its own, but the instance id is stable, so those attributes
-would all describe the *same* copy and together narrow the group any one install
-blends into far more than any single field suggests.
-
-We report this as **Daily Active Crews** rather than "users": Kiro Crew has
-no account system of its own, and the Kiro sign-in used for model access is
-never read or sent. There is no way to resolve a copy to a
-person, so one person running Kiro Crew on three machines counts as three
-Crews.
-
-**Never sent:** your prompts, model responses, file contents, file paths, repo
-or branch names, credentials, environment variables, hostname, username, or IP
-address. The receiving CDN is configured **not to log client IP addresses** — the
-log delivery does not include that field, so no IP is stored at all.
-
-**Automatically off** in CI, and whenever `KIROCREW_HOME` points somewhere other
-than `~/.kiro/crew` (dev instances and pods are never counted).
-
-**Enterprise administrators can pin it off entirely.** A `capabilities.telemetry`
-entry in the security policy blocks both outbound signals regardless of the local
-setting, and the dashboard toggle then says so instead of offering a change that
-would not take effect:
-
-```json
-{"version": 1, "boot": {"fail_closed": true},
- "capabilities": {"telemetry": {"enabled": false}}}
-```
-
-See [docs/system-specs/modules/governance.md](docs/system-specs/modules/governance.md).
-
-This is separate from `telemetry.enabled`, which controls performance metrics.
-They are on by default, are recorded on your machine, are capped at 30 days and
-100 MB, and turn off with the Settings > Privacy switch, `kirocrew telemetry disable`,
-`KIROCREW_TELEMETRY=0` or `DO_NOT_TRACK=1`. The first `kirocrew gateway`,
-`kirocrew run` or `kirocrew chat` start prints a one-line notice about them to
-stderr, once per install and notice version; it waits for no answer.
-
-While they are on, the public build also sends the reviewed product usage metrics
-(which features are used and how long things take; no prompts, files, paths or
-credentials) to Kiro telemetry, labelled with a hashed install ID. It is not sent
-from an enterprise (LTS) build or a CI runner, and every off switch above stops it. See
-[docs/guides/telemetry-otlp-export.md](docs/guides/telemetry-otlp-export.md#the-kiro-telemetry-destination)
-and [docs/system-specs/modules/metrics.md](docs/system-specs/modules/metrics.md).
-
-## Docs and contributing
-
-| Topic | Start here |
-|---|---|
-| Install and packaging | [Install and build](docs/guides/install.md), [Windows](docs/guides/windows-install.md), [Docker](docs/guides/docker.md), [Desktop](docs/build/desktop-app.md), [Remote host](docs/guides/remote-and-mobile.md), [Release process](docs/build/release.md) |
-| Product capabilities | [Features](src/kiro_crew/docs/index.md), [Skills](skills/README.md), [All user docs](src/kiro_crew/docs/README.md) |
-| All documentation | [docs/](docs/README.md) for contributor and architecture docs |
-| Channels | [Slack](docs/guides/slack-setup.md), [Discord](src/kiro_crew/docs/discord-integration.md), [Telegram](src/kiro_crew/docs/telegram-integration.md), [Teams](src/kiro_crew/docs/teams-integration.md), [Webex](src/kiro_crew/docs/webex-integration.md), [WeCom](src/kiro_crew/docs/wecom-integration.md), [WeChat (Weixin)](src/kiro_crew/docs/weixin-integration.md), [WhatsApp](src/kiro_crew/docs/whatsapp-integration.md), [Feishu (Lark)](src/kiro_crew/docs/feishu-integration.md), [iMessage](src/kiro_crew/docs/imessage-integration.md) |
-| Architecture | [System architecture](docs/architecture/overview.md), [Memory](docs/system-specs/modules/memory-skills-hooks.md), [MCP](docs/architecture/mcp.md), [App Kit](docs/app-kit/getting-started.md) |
-| Trust and dependencies | [Security model](src/kiro_crew/docs/security-model.md), [Security](docs/architecture/security-deep-dive.md), [Security policy](SECURITY.md) |
-| Project work | [Contributing](CONTRIBUTING.md), [Tenets](TENETS.md), [Governance](GOVERNANCE.md), [Maintainers](MAINTAINERS.md), [AI assistant rules](AGENTS.md), [Changelog](CHANGELOG.md) |
-
-Contributions are welcome. Follow [CONTRIBUTING.md](CONTRIBUTING.md) for setup,
-change-scoped validation, commit format, and the pull-request workflow. Use
-[GitHub Issues](https://github.com/kirodotdev/KiroCrew/issues) for bugs and
-feature requests; report vulnerabilities privately through
-[SECURITY.md](SECURITY.md).
-
-
-## Contributors
+### Contributors
 
 Kiro Crew was made possible by its internal community, the people who supported the
 project and shipped its code, together with everyone who has since opened a pull

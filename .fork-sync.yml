@@ -56,6 +56,41 @@ upstream:
 # failures in `test_acp_runtime.py` failed identically on PURE UPSTREAM (a
 # pytest-asyncio cross-loop issue on that host), so exactly one was ours.
 
+# ── Lessons of the 0.19 sync (2026-12-26, 2436 commits, through 9698af303a) ──
+#
+#   * UPSTREAM MOVES THE CODE A FORK HUNK LIVES IN. At least six fork deltas sat
+#     in code upstream had moved to a new module by the time of the merge:
+#     `cli_server._status` -> `cli_server_status`, `updates_verdict._version_key`
+#     -> `release_channel`, `env._SPEC_ENV_DENY` -> `env_spec`, the `/usage` route
+#     -> `sessions_parts/usage_refresh`, `agent_sdk/__init__` imports -> its lazy
+#     `_LAZY_EXPORTS` table. A conflict whose `theirs` side is EMPTY means "moved",
+#     not "deleted": `git grep` the symbol at the upstream commit and port the
+#     fork's lines into the new home, then delete any import left orphaned.
+#   * RENAMES SURVIVE A CLEAN MERGE AS NameError. flake8 after the merge found
+#     `_fmt` (renamed `_examples_formatter` upstream) in a fork-only parser and a
+#     dropped `sandbox_argv` import in a test. Run flake8 over the whole tree
+#     before believing a merge compiles; `compileall` does not see either.
+#   * THE OVERLAP RULE. For every divergence, check whether upstream now ships the
+#     same thing (`git grep` the fork's own symbols at the upstream commit, then
+#     read the code). This sync retired three that way (disconnect owner gate,
+#     protected branches, emoji-ok comments), replaced the fork's platform-test
+#     cap with upstream's 16 shards, the fork's `rename_with_retry` test seam in
+#     test_sdk_extras.py with upstream's own, and the crew-api board scope rows
+#     with upstream's planned rows.
+#   * A FLOOR SET THAT GROWS. Upstream added the environment-credential rules to
+#     `_FLOOR_ENFORCED_RULE_IDS`. The fork's repository-governed mode used to
+#     return an EMPTY set there; after the merge that would have shown the
+#     env-credential floor as switchable while the gate still enforces it. The
+#     fork now removes only `_GIT_PUBLISH_UNGATED_RULE_IDS`. When upstream widens
+#     a set a fork override replaces wholesale, re-derive the override.
+#   * Kiro CLI harness removed upstream (a stored `"kiro"` runs on KAS). Fork code
+#     that names ACP_BACKEND_KIRO still compiles; check each divergence that talks
+#     about kiro-cli behaviour against the new KAS-only path.
+#   * The JSON/YAML catalogs (locales, crew-api spec) merge best structurally: a
+#     3-way merge of the parsed documents (base, ours, theirs) re-applies fork keys
+#     onto upstream's file and reports any key both sides changed. No clash was
+#     found in the 14 locale files this time.
+
 conflict_policy:
   # ── keystone security surfaces: the fork's hardening is the point ──
   - glob: "src/kiro_crew/security.py"
@@ -254,6 +289,42 @@ conflict_policy:
       failure is the test doing its job; update the expected value, keep the
       assertion.
 
+  # ── fork-owned files: upstream's copy never comes back ──
+  - glob: "README.md"
+    policy: fork_wins
+    note: |
+      Fork-owned since the 0.19 sync. It holds only what is unique to this fork
+      (what it adds, installing and upgrading it, how it syncs) and links to the
+      upstream README for everything else. Never merge upstream's sections back.
+      Keep three things it must carry: the `#app-downloads` and
+      `#release-channels` anchors (docs/guides/install.md and docker.md link to
+      them), the Contributors anchor block (add-contributor.yml's
+      scripts/update_contributors.py inserts into that run of `<a href=...>`
+      lines, found by its shape rather than its heading), and the License
+      section. Re-check every feature row against the code at each sync and drop
+      a row once upstream ships the feature (the overlap rule above).
+  - glob: ".github/pane-route-class-baseline.txt"
+    policy: union
+    note: "A sorted route list; both sides add routes. Keep the sort."
+  - glob: "scripts/ci_file_shard_pins.txt"
+    policy: union
+    note: |
+      Both sides re-pin test files to shards. Keep the fork's numbers for files the
+      fork re-pinned (#217) and add upstream's new files; keep the sort by path.
+  - glob: "@(packages/crew-sdk/**|packages/kirocrew-client-py/kirocrew_client/_generated/**|docs/reference/crew-api/**)"
+    policy: upstream_then_regen
+    note: |
+      Generated from docs/request-for-change/assets/crew-api/*.yaml. Take
+      upstream's, re-apply the fork's spec marks to the YAML, then regenerate
+      (scripts/generate_crew_api_reference.py and the SDK generators named in
+      docs/reference/crew-api/README.md).
+  - glob: "website/electron/close-hide-notice.js"
+    policy: manual
+    note: |
+      divergences/desktop-tray-gateway-controls: the tray template takes the fork's
+      `gateway` controls beside upstream's `extraItems` (0.19 added that seam for
+      the desktop agent). Keep both options; the fork's items render after Show and
+      before upstream's extra items.
   - glob: "docs/**"
     policy: union
   - glob: "*.md"
@@ -476,6 +547,12 @@ divergences:
       After a sync, run the pinned tests and check that `bot.route` is still in
       `DECISION_POINT_NAMES` and that `ACP_BACKENDS_BOT_DESK_TOOL_LIMITS` is still
       classified in `check_harness_parity.py` and `backend_cards.py`.
+    revised_0_19: |
+      Upstream 0.19 builds a Bot's chat spec through `channel_host.bot_grant`
+      (`bot_chat_spec` on the conductor, `granted_chat_spec` elsewhere). The desk's
+      withholding composes AFTER it, in `acp/harness/kas.py` and
+      `session_mcp_crewmate._crewmate_conductor_spec`, so the channel servers
+      upstream adds cannot bring the shell back.
 
   - id: crew-api-work-boards
     what: |
@@ -515,6 +592,15 @@ divergences:
       2. Run the Crew API contract tests against upstream's routes.
       3. Check visibility: under upstream's channel rule an existing grant may
          see an empty list until it joins the right channels.
+    revised: 2026-12-26
+    revised_note: |
+      0.19 sync: upstream's `crew_api_scopes.ROUTES` now lists every planned board
+      operation itself, the four reads included with the same `work:read` scope, so
+      the fork's own four scope rows were removed as duplicates (flake8 F601). The
+      spec text is upstream's verbatim (it grew the write and event operations);
+      the fork re-adds only `x-crew-status: available`, `x-crew-available-to` and
+      `x-crew-not-served-yet` on the four GETs. The route registration, handlers,
+      the auth tables and the pane baseline rows stay fork-owned.
 
   - id: real-adapter-session-handoff-byte-ceilings
     what: |
@@ -539,6 +625,12 @@ divergences:
       number blindly. The upstream control must run with upstream's own
       `kirocrew` launcher/PYTHONPATH; a fork launcher contaminates the control
       by advertising `session_handoff` there too.
+    revised: 2026-12-26
+    revised_note: |
+      0.19 sync: NOT re-measured (the pinned real adapters are not installed on the
+      machine that ran the sync). Each ceiling is upstream's 0.19 value plus the
+      delta measured at the 0.16 sync (codex 152116, opencode 176776, goose 176327,
+      pi 186545). Re-measure at the next sync or when the lane goes red.
 
   - id: windows-ci-upstream-exposure-fixes
     what: |
@@ -565,6 +657,14 @@ divergences:
       Keep the reference-text check lexical and narrow. It must not turn
       `/proc/../x` into a pseudo-root refusal: kernel path resolution leaves
       `/proc` there, so the resolved-path check remains the correct judge.
+    revised: 2026-12-26
+    revised_note: |
+      0.19 sync: upstream removed the Kiro CLI harness and with it the kiro-cli fake
+      tests in test_pod_child_viability.py, so the `KIROCREW_HOME` fixture half of
+      this entry has no subject left; the file is upstream's. The KAS pseudo-root
+      refusal stays and now runs beside upstream's own as-written check
+      (`_is_unsafe_prompt_ref(ref) or _is_unsafe_prompt_path(path,
+      prompt_file_spelling(ref, agents_dir))`).
 
   - id: wheel-copy-check-sync-base
     what: |
@@ -741,6 +841,12 @@ divergences:
       start snapshot", which silently undid upstream's per-construction read.
     pinned_by: "test/test_llm_pool.py::TestLLMPoolStart::test_all_workers_use_the_pool_start_config_snapshot (one snapshot per start), test/test_llm_pool_extraction_backend.py::TestAPick::test_a_spawnable_tool_less_pick_runs_while_chats_run_kas (a later build reads afresh), mypy over knowledge/llm_pool_reset.py (the protocol)"
     decided: 2026-12-15
+    revised_0_19: |
+      Upstream added a shutdown `epoch` to `AcpWorker.start` / `_spawn_client`; the
+      fork keeps `AcpWorkerClient` typing and no `AcpClient is None` check beside
+      it. Upstream's agent_sdk facade is lazy now: `AcpWorkerClient`,
+      `create_acp_worker_client` and `backend_uses_registry_model_ids` are rows in
+      its `_LAZY_EXPORTS` table and its `TYPE_CHECKING` block.
 
   - id: direct-factory-spec-admission
     what: |
@@ -769,6 +875,12 @@ divergences:
       the `backend_override` crossover.
     pinned_by: "test/test_subagent_spawn_backend_kwargs.py (start_kwargs keeps spawn_backend_kwargs; the 0.17 sync's upstream_wins pick of turn_session.py dropped it), test/test_agent_sdk_driver_seams.py::test_the_provider_picks_the_admitting_client_by_dialect, test/test_acp_provider.py::test_a_substituted_client_class_is_constructed_unchanged, test/test_provider_dispatch.py::TestAcpBackendOverride, test/test_subagent_acp_child.py::TestLiveHarness::test_factory_crossover_keeps_a_live_adapter_parent"
     decided: 2026-12-13
+    revised_0_19: |
+      The crossover moved out of `session_allocation_parts/get_or_create.py` (line
+      cap) into `session_allocation_parts/backend_crossover.py`
+      (`apply_backend_crossover`), which also returns the configured backend the
+      warm-pool claim compares against. With the Kiro CLI harness gone, an empty
+      `backend_override` resolves to KAS; TestAcpBackendOverride follows.
 
   - id: multi-repo-git-panel
     what: |
@@ -976,6 +1088,12 @@ divergences:
       test strict equality instead of truthiness.
     pinned_by: "test/test_workflow_policy.py, test/test_r6_owner_gate_regression.py (the PATCH's owner gate), website/src/pages/settings/SecurityPanel.workflowPolicy.test.tsx"
     decided: 2026-09-05
+    revised_0_19: |
+      Upstream 0.19 added the environment-credential rules to
+      `_FLOOR_ENFORCED_RULE_IDS`. `floor_enforced_builtin_command_ids()` now drops
+      only `_GIT_PUBLISH_UNGATED_RULE_IDS` in repository-governed mode (it used to
+      return an empty set), because `_check_env_credential_access` runs in every
+      mode. Pinned by test_workflow_policy.py::test_floor_enforced_ids_track_the_mode.
 
   - id: permission-argument-race-park
     what: |
@@ -1099,6 +1217,13 @@ divergences:
     decided: 2026-08-28
 
   - id: protected-branches
+    status: retired
+    retired: 2026-12-26
+    retired_why: |
+      Upstream ships the identical set: `_PROTECTED_BRANCHES = {"main", "mainline",
+      "master"}` in `security/argv_floor_git.py`, and both pins are upstream's
+      tests. The fork has no copy of its own to keep; a sync that clears the set
+      would be clearing upstream's, which its own tests refuse.
     what: "security._PROTECTED_BRANCHES = {main, mainline, master}"
     why: |
       An earlier session cleared this to set() with the comment 'agent is trusted
@@ -1206,6 +1331,9 @@ divergences:
       registered into.
     pinned_by: "test/test_acp_spawn_offload.py (TestRuntimeShieldSurvivesAFailedAppend et al. assert run/kiro_pids.txt and run/kiro_session_pids.txt); upstream-authored pid-file tests (test_process_tree*.py, test_runtime_reconcile*.py, test_runtime_cleanup_regression.py, test_inapp_restart_supervisor_*.py, test_windows_tree_reap.py, test_windows_cleanup_capacity.py) are adapted to run/ at each sync"
     decided: 2026-10-29
+    revised_0_19: |
+      One more upstream test adapted to `run/`:
+      test_acp_spawn_offload.py::TestSpawnFailureCannotLeaveAnUntrackedProcess.
 
   - id: session-mcp-exclusion-path-is-proven
     what: |
@@ -1436,6 +1564,14 @@ divergences:
     decided: 2026-08-29
 
   - id: connections-disconnect-owner-gate
+    status: retired
+    retired: 2026-12-26
+    retired_why: |
+      Upstream carries the same gate: `api_connections_disconnect` calls
+      `_require_owner(request, "connections.disconnect")` in upstream's own file
+      (already in 0.17 and unchanged in 0.19), and the pin
+      test_agent_config_owner_gate_invariant.py is byte-identical to upstream's.
+      Nothing fork-owned is left to keep.
     what: "api_connections_disconnect requires require_owner_dashboard_request."
     why: |
       It deletes stored OAuth grant artifacts. Its sibling mint endpoint was
@@ -1446,8 +1582,12 @@ divergences:
   - id: de-amazoned
     what: "No Brazil, CodeArtifact, SSO, MCS, enterprise auth, internal markers."
     why: "Public OSS fork. Re-introducing any of it is a publish-safety failure."
-    pinned_by: "scripts/scrub-lint.sh (CI: De-Amazon Scrub Lint)"
+    pinned_by: ".github/workflows/fork-internal-content-scan.yml (formerly scripts/scrub-lint.sh)"
     decided: 2026-08-19
+    revised_note: |
+      The `pinned_by` script was already gone before the 0.19 sync; the check that
+      enforces this today is the fork-internal-content-scan workflow
+      (`.github/workflows/fork-internal-content-scan.yml`).
 
   - id: desktop-tray-gateway-controls
     what: "The tray menu shows a live Gateway status label plus Start/Stop/Restart."
@@ -1495,6 +1635,12 @@ divergences:
       completion" (the one that catches a missing export at module level)
     decided: 2026-09-04
     revised: 2026-09-21
+    revised_0_19: |
+      Upstream 0.19 added a generic `extraItems` / `trayExtraItems` seam to
+      `close-hide-notice.js` for the desktop agent. The fork's `gateway` /
+      `gatewayControls` option sits beside it: the gateway items render after Show,
+      then upstream's extra items. A later sync may move the fork's items onto
+      upstream's seam instead.
 
   - id: signed-bundle-bytecode-floor
     status: scoped
@@ -1585,6 +1731,13 @@ divergences:
     pinned_by: "test/test_build_desktop_launcher_symlink.py::test_bytecode_policy_is_scoped_by_whether_the_prefix_can_reach_the_child (pins BOTH halves: gatewayBytecodeEnvironment is the owner the gateway spawn reads and no prefix-reachable entry point re-adds -B; and every list/tuple literal under src/kiro_crew carrying \"-I\" must also carry \"-B\", found by ast so a new isolated spawn cannot land without it), website/electron/test/gateway-env.test.js, test/test_agent.py::TestKirocrewMcpInvocation (both interpreter shapes carry -B), test/test_mcp_discovery.py::TestFirstPartyManagedArgv::test_a_prepended_flag_does_not_smuggle_the_fallback_past_the_refusal + ::test_a_freshly_resolved_invocation_still_compares_first_party (the equality carve-out survives the flag without being loosened), test/test_terminal_ctty_shim.py::TestCttyArgvContract::test_ctty_request_makes_the_no_limits_profile_carry_a_prefix (the post-exec shim argv carries -B), test/test_sandbox_argv_spawn.py::TestNamespaceArgv::test_wraps_with_python_launcher + test/test_sandbox_refactor_generated_programs.py::test_namespace_argv_writes_exactly_what_the_builder_renders (the namespace launcher argv carries -B before the script)"
     decided: 2026-09-04
     revised: 2026-09-04
+    revised_0_19: |
+      Upstream 0.19 no longer redirects bytecode on the desktop: packaged macOS sets
+      `PYTHONDONTWRITEBYTECODE=1` (`gatewayBytecodeEnvironment`), Linux ships checked
+      caches. HALF 2 still holds: an `-I` child ignores that variable too. Upstream
+      also starts the isolated helpers from `supervised_tree.*_interpreter_prefix()`
+      instead of `sys.executable`; the fork's `-B` rides after that prefix
+      (`sandbox_probe`, `sandbox_rlimit`, `validation_parts/json_schema_args`).
 
   - id: acp-backends-preview-flag
     what: |
@@ -1685,6 +1838,7 @@ divergences:
     note: |
       Every sync that changes `__version__`: rewrite BUILD_VERSION to
       `<new base>.1`. 2026-12-02: 0.13.0.1 -> 0.16.0.1. 2026-12-15: 0.16.0.1 -> 0.17.0.1.
+      2026-12-26: 0.17.0.1 -> 0.19.0.1.
 
   - id: spec-adapter-client-composes-with-served-class
     what: |
@@ -1727,6 +1881,13 @@ divergences:
       every sync would re-break them.
     pinned_by: "test/test_spec_adapter_claude_seed_owner.py, test/test_acp_tool_gate_routing.py::test_seeding_writes_only_for_seeded_backends_whose_client_does_not_seed, test/test_acp_claude_backend.py::TestRoutingRestsOnTheAdapterReadPath"
     decided: 2026-12-11
+    revised_0_19: |
+      Upstream #52829 makes the Claude client's own seed write
+      `permissions.defaultMode: "default"` whenever no other settings file picks a
+      mode, so the seed is ROUTED without the pin. The pin-gated branch of
+      `acp/claude.routing_verdict` now matters only when a project or user file
+      picks the mode and the seed names none; the pins were re-anchored on that
+      case.
 
   - id: opencode-backend-hooks-not-identity
     what: |
@@ -1876,6 +2037,12 @@ divergences:
       each still reaches upstream's selection.
 
   - id: emoji-ok-comments-in-frontend-pattern-tables
+    status: retired
+    retired: 2026-12-26
+    retired_why: |
+      Upstream 0.19 ships `scripts/check_emoji_icons.py` itself (byte-identical to
+      the fork's) and writes the `emoji-ok:` comments on its own rows
+      (`gatewayNotice.ts`), so the gate and its comments are upstream's.
     what: |
       Lines in frontend source that carry an emoji or pictograph glyph take an
       `emoji-ok: <whose text>` trailing comment because the fork's
@@ -1982,6 +2149,24 @@ divergences:
       pass `yolo=`. If upstream renames the soft-confirm card's catalog line or the
       Settings section, keep the local rows in whatever upstream ships.
 
+  - id: usage-billed-elsewhere-gate
+    what: |
+      `GET /api/sessions/usage` answers `{"usage": {"available": false}}` without
+      refreshing when the active ACP backend does not bill Kiro credits
+      (`sessions_parts/usage_scrape.usage_billed_elsewhere`, asked in
+      `usage_refresh.api_sessions_usage`), so a spec-adapter harness never runs the
+      billed `kiro-cli ... /usage` scrape every 30 seconds.
+    why: |
+      Upstream 0.19 added a narrower skip of its own (`_whoami_skip_allowed`: only
+      when `agent.acp_backend` is claude and nothing else spawns kiro-cli). The
+      fork's gate also covers codex, opencode, goose, pi, copilot and devin, so it
+      stays beside upstream's check (partial overlap).
+    pinned_by: null
+    decided: 2026-12-26
+    note: |
+      UNPINNED: no test asserts the route's answer for a non-Kiro backend. Write one
+      before the next sync, or retire the gate if upstream widens its own skip.
+
 toolchain:
   python: ".venv/bin/python3"
   node: "npm"
@@ -2077,3 +2262,14 @@ environmental_failures:
       `src/kiro_crew/docs/experimental-acp-adapters.md` and
       `website/src/pages/overview/AcpBackendCard.tsx`, so a clean checkout now
       passes this gate.
+    revised_0_19: |
+      Upstream 0.19 reworked `person_ask`: it added the session's allowed cloud
+      services (`allowed`, Trust asks once a session per CLI and service) and
+      approval modes (`held_past_trust`, `term_past_mode`). The fork's `yolo` flag
+      rides beside them at every call site (dashboard, Slack, channel, messaging
+      `person_holds`, `tool_permission`). As the decision says "like the cloud
+      rows", a fail-closed row on an attended Trust turn also takes upstream's
+      once-a-session yes for its CLI family; with nobody to ask it is still refused.
+      `HIGH_RISK_LINE` stays the generic "this command cannot be undone"; upstream's
+      new tests that spell the cloud wording read the constant instead.
+
