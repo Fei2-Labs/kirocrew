@@ -982,4 +982,4 @@ def test_the_groups_and_the_window_are_the_backend_shards_upload(prefix: str) ->
         assert upload["path"].endswith("/" + record.NAME)
         assert upload["retention-days"] == retries.WINDOW_DAYS
         groups += job["strategy"]["matrix"]["group"]
-    assert sorted(groups) == sorted(set(groups)) == sorted(retries.GROUPS)
+    assert sorted(groups) == sorted(set(groups)) == sorted(retries.GROUPS[prefix])
