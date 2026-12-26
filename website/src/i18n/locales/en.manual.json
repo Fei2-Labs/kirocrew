@@ -7638,8 +7638,7 @@
       "refresh_failed": "Couldn't refresh this board. What's shown may be out of date."
     },
     "devFleetPage": {
-      "finished": "Finished",
-      "force_remove_confirm_desc": "{{count}} worktree(s) have unmerged or uncommitted work. Removing them permanently deletes all local changes. This cannot be undone."
+      "finished": "Finished"
     },
     "developerPage": {
       "tabs": {

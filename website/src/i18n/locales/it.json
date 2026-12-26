@@ -13489,8 +13489,7 @@
       "refresh_failed": "Impossibile aggiornare questa bacheca. Ciò che vedi potrebbe non essere aggiornato."
     },
     "devFleetPage": {
-      "finished": "Completato",
-      "force_remove_confirm_desc": "{{count}} worktree hanno lavoro non unito o non committato. Rimuoverli elimina permanentemente tutte le modifiche locali. Operazione irreversibile."
+      "finished": "Completato"
     },
     "developer": {
       "agentBackendTab": {

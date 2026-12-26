@@ -13150,8 +13150,7 @@
       "refresh_failed": "Dieses Board konnte nicht aktualisiert werden. Die Anzeige ist möglicherweise veraltet."
     },
     "devFleetPage": {
-      "finished": "Abgeschlossen",
-      "force_remove_confirm_desc": "{{count}} Worktree(s) haben nicht zusammengeführte oder nicht committete Änderungen. Das Entfernen löscht alle lokalen Änderungen dauerhaft. Dies kann nicht rückgängig gemacht werden."
+      "finished": "Abgeschlossen"
     },
     "developer": {
       "agentBackendTab": {

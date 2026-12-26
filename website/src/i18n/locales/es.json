@@ -13489,8 +13489,7 @@
       "refresh_failed": "No se pudo actualizar este tablero. Lo que se muestra puede estar desactualizado."
     },
     "devFleetPage": {
-      "finished": "Finalizado",
-      "force_remove_confirm_desc": "{{count}} worktree(s) tienen trabajo sin fusionar o sin confirmar. Eliminarlos borra permanentemente todos los cambios locales. Esta acción no se puede deshacer."
+      "finished": "Finalizado"
     },
     "developer": {
       "agentBackendTab": {

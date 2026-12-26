@@ -13489,8 +13489,7 @@
       "refresh_failed": "Não foi possível atualizar este quadro. O que é exibido pode estar desatualizado."
     },
     "devFleetPage": {
-      "finished": "Concluído",
-      "force_remove_confirm_desc": "{{count}} worktree(s) têm trabalho não mesclado ou não commitado. Removê-las exclui permanentemente todas as alterações locais. Esta ação não pode ser desfeita."
+      "finished": "Concluído"
     },
     "developer": {
       "agentBackendTab": {

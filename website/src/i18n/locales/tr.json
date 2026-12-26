@@ -13956,8 +13956,7 @@
       "this_pop_out_cannot_be_opened": "Bu ayrı pencere burada açılamıyor."
     },
     "devFleetPage": {
-      "finished": "Tamamlandı",
-      "force_remove_confirm_desc": "{{count}} çalışma ağacında birleştirilmemiş veya kaydedilmemiş iş var. Bunları kaldırmak tüm yerel değişiklikleri kalıcı olarak siler. Bu işlem geri alınamaz."
+      "finished": "Tamamlandı"
     },
     "developer": {
       "agentBackendTab": {

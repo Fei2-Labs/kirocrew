@@ -12811,8 +12811,7 @@
       "refresh_failed": "无法刷新此看板。显示的内容可能已过时。"
     },
     "devFleetPage": {
-      "finished": "已完成",
-      "force_remove_confirm_desc": "{{count}} 个工作树存在未合并或未提交的改动。移除后将永久删除所有本地更改，无法撤销。"
+      "finished": "已完成"
     },
     "developer": {
       "agentBackendTab": {

@@ -13150,8 +13150,7 @@
       "refresh_failed": "यह बोर्ड रीफ़्रेश नहीं हो सका। जो दिख रहा है वह पुराना हो सकता है।"
     },
     "devFleetPage": {
-      "finished": "समाप्त",
-      "force_remove_confirm_desc": "{{count}} worktree में अनमर्ज्ड या बिना कमिट किया काम है। इन्हें हटाने से सभी लोकल बदलाव स्थायी रूप से मिट जाएँगे। इसे वापस नहीं लाया जा सकता।"
+      "finished": "समाप्त"
     },
     "developer": {
       "agentBackendTab": {

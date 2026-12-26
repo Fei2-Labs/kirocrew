@@ -12811,8 +12811,7 @@
       "refresh_failed": "このボードを更新できませんでした。表示内容が古い可能性があります。"
     },
     "devFleetPage": {
-      "finished": "完了",
-      "force_remove_confirm_desc": "{{count}} 件のワークツリーに未マージまたは未コミットの作業があります。削除するとローカルの変更がすべて永久に失われます。元に戻せません。"
+      "finished": "完了"
     },
     "developer": {
       "agentBackendTab": {

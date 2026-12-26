@@ -13150,8 +13150,7 @@
       "refresh_failed": "এই বোর্ড রিফ্রেশ করা যায়নি। যা দেখানো হচ্ছে তা পুরনো হতে পারে।"
     },
     "devFleetPage": {
-      "finished": "সম্পন্ন",
-      "force_remove_confirm_desc": "{{count}}টি worktree-এ মার্জ না হওয়া বা কমিট না করা কাজ আছে। এগুলো সরালে সমস্ত লোকাল পরিবর্তন স্থায়ীভাবে মুছে যাবে। এটি ফেরানো যাবে না।"
+      "finished": "সম্পন্ন"
     },
     "developer": {
       "agentBackendTab": {

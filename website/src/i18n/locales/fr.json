@@ -13489,8 +13489,7 @@
       "refresh_failed": "Impossible d'actualiser ce tableau. Les informations affichées sont peut-être obsolètes."
     },
     "devFleetPage": {
-      "finished": "Terminé",
-      "force_remove_confirm_desc": "{{count}} worktree(s) ont du travail non fusionné ou non validé. Les supprimer efface définitivement toutes les modifications locales. Cette action est irréversible."
+      "finished": "Terminé"
     },
     "developer": {
       "agentBackendTab": {
