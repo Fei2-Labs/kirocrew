@@ -1148,6 +1148,7 @@ class TestValidateMcpToolArguments:
         assert run.call_args.args[0] == [
             sys.executable,
             "-I",
+            "-S",
             "-B",
             "-c",
             validation_module._PATTERN_CHILD_SRC,

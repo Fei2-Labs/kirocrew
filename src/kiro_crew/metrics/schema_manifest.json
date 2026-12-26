@@ -956,6 +956,7 @@
         },
         "point": {
           "values": [
+            "bot.route",
             "browser.step",
             "compaction.keep",
             "memory.recall",

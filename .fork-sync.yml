@@ -1220,8 +1220,8 @@ divergences:
     status: retired
     retired: 2026-12-26
     retired_why: |
-      Upstream ships the identical set: `_PROTECTED_BRANCHES = {"main", "mainline",
-      "master"}` in `security/argv_floor_git.py`, and both pins are upstream's
+      Upstream ships the identical three-name set as `_PROTECTED_BRANCHES` in
+      `security/argv_floor_git.py`, and both pins are upstream's
       tests. The fork has no copy of its own to keep; a sync that clears the set
       would be clearing upstream's, which its own tests refuse.
     what: "security._PROTECTED_BRANCHES = {main, mainline, master}"
@@ -2161,11 +2161,11 @@ divergences:
       when `agent.acp_backend` is claude and nothing else spawns kiro-cli). The
       fork's gate also covers codex, opencode, goose, pi, copilot and devin, so it
       stays beside upstream's check (partial overlap).
-    pinned_by: null
+    pinned_by: "test/test_header_harness_readout.py::TestUsageEndpointGate (goes red when the gate is removed; the route and its cache live in sessions_parts/usage_refresh since 0.19, so the test patches that module)"
     decided: 2026-12-26
     note: |
-      UNPINNED: no test asserts the route's answer for a non-Kiro backend. Write one
-      before the next sync, or retire the gate if upstream widens its own skip.
+      Retire the gate if upstream widens its own skip to every harness that bills
+      elsewhere.
 
 toolchain:
   python: ".venv/bin/python3"

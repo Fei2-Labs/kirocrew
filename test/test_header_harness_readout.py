@@ -19,6 +19,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 import kiro_crew.dashboard.handlers.sessions as sessions_mod
+from kiro_crew.dashboard.handlers.sessions_parts import usage_refresh as usage_mod
 from kiro_crew.acp.backends import bills_kiro_credits
 from kiro_crew.acp.types import (
     ACP_BACKEND_CLAUDE,
@@ -167,9 +168,9 @@ class TestUsageEndpointGate:
 
     @pytest.fixture(autouse=True)
     def _reset(self):
-        cache, ts = sessions_mod._usage_cache, sessions_mod._usage_cache_ts
+        cache, ts = usage_mod._usage_cache, usage_mod._usage_cache_ts
         yield
-        sessions_mod._usage_cache, sessions_mod._usage_cache_ts = cache, ts
+        usage_mod._usage_cache, usage_mod._usage_cache_ts = cache, ts
 
     def _request(self, backend: str | None):
         sessions = SimpleNamespace() if backend is None else SimpleNamespace(acp_backend=backend)
@@ -180,14 +181,20 @@ class TestUsageEndpointGate:
     async def _call(self, backend: str | None):
         # Stale cache holding a real Kiro reading: the gate has to beat the timer,
         # not merely coexist with it.
-        sessions_mod._usage_cache = {"credits_used": 117.0, "credits_plan": 10.0}
-        sessions_mod._usage_cache_ts = time.time() - (sessions_mod._USAGE_REFRESH_SECS + 1)
+        usage_mod._usage_cache = {"credits_used": 117.0, "credits_plan": 10.0}
+        usage_mod._usage_cache_ts = time.time() - (usage_mod._USAGE_REFRESH_SECS + 1)
         request = self._request(backend)
         # The GET schedules ``_fetch_usage_then_alert`` as a background task; patch
         # that entry point and drain the task so "refreshed" is observed, not raced.
         with (
-            patch.object(sessions_mod, "reject_if_kiro_unverified", AsyncMock(return_value=None)),
-            patch.object(sessions_mod, "_fetch_usage_then_alert", AsyncMock()) as fetch,
+            patch.object(usage_mod, "reject_if_kiro_unverified", AsyncMock(return_value=None)),
+            # The reading is the signed-in account's own: the account and vault
+            # checks upstream runs before serving it have nothing to say here.
+            patch.object(usage_mod, "_vault_owns_usage", AsyncMock(return_value=False)),
+            patch.object(usage_mod, "_whoami_skip_allowed", MagicMock(return_value=False)),
+            patch.object(usage_mod, "_note_account", AsyncMock(return_value=False)),
+            patch.object(usage_mod, "_reading_not_servable", AsyncMock(return_value=None)),
+            patch.object(usage_mod, "_fetch_usage_then_alert", AsyncMock()) as fetch,
         ):
             resp = await sessions_mod.api_sessions_usage(request)
             pending = set(request.app["state"]._background_tasks)
@@ -208,7 +215,7 @@ class TestUsageEndpointGate:
         # Switching back to Kiro must still serve the last good value while the
         # first refresh runs, so the gate reports without mutating the cache.
         await self._call(ACP_BACKEND_CODEX)
-        assert sessions_mod._usage_cache["credits_used"] == 117.0
+        assert usage_mod._usage_cache["credits_used"] == 117.0
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("backend", [ACP_BACKEND_KIRO, ACP_BACKEND_KAS])
