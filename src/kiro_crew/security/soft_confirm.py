@@ -761,21 +761,45 @@ def service_label(row: Row) -> str:
     return " ".join([row.cli, *row.service])
 
 
+def session_coverable(row: Row) -> bool:
+    """Whether one yes under Trust may cover *row* for the rest of the session.
+
+    A fail-closed row (``soft_confirm_local.FAIL_CLOSED_ROW_IDS``: a recursive delete
+    under home, a Docker prune or a compose volume teardown) asks on every call: its
+    targets differ from call to call and none can be undone, so a yes to one is no yes
+    to the next. Only the owner's own choices (the row off, Always allow) and YOLO
+    (:func:`yolo_answers_local`) answer it beyond one call.
+    """
+    return row.id not in _local.FAIL_CLOSED_ROW_IDS
+
+
 def held_hits(event: Any, allowed: frozenset[str] = frozenset()) -> list[Hit]:
     """Every hit *event* runs that neither the owner nor the session's *allowed* services
-    (:func:`service_label`) let run. Reads the keystone."""
+    (:func:`service_label`) let run. A fail-closed row is never covered by *allowed*
+    (:func:`session_coverable`). Reads the keystone."""
     command = event_command(event)
     hits = matching_hits(command) if command else ()
     if not hits:
         return []
     off = off_state()
-    return [h for h in hits if not off.lets_run(h) and service_label(h.row) not in allowed]
+    return [
+        h
+        for h in hits
+        if not off.lets_run(h)
+        and not (session_coverable(h.row) and service_label(h.row) in allowed)
+    ]
 
 
 async def held_services(event: Any, allowed: frozenset[str] = frozenset()) -> tuple[str, ...]:
-    """The services a yes to held *event* covers under Trust, in command order. Off the loop."""
+    """The services a yes to held *event* covers under Trust, in command order. Off the loop.
+
+    A fail-closed row's service is never one (:func:`session_coverable`), so its card
+    offers and stores no session scope.
+    """
     hits = await asyncio.to_thread(held_hits, event, allowed)
-    return tuple(dict.fromkeys(service_label(hit.row) for hit in hits))
+    return tuple(
+        dict.fromkeys(service_label(hit.row) for hit in hits if session_coverable(hit.row))
+    )
 
 
 def held_hit(event: Any, allowed: frozenset[str] = frozenset()) -> Hit | None:

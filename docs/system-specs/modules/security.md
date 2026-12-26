@@ -5375,6 +5375,13 @@ Decision:
   (`llm_helpers` headless and cron, KAS workflow steps, the heartbeat, an app's
   unattended turn) pass none, so they refuse. A dashboard wake nobody drives gets
   the card, which is declined when the approval timeout ends.
+- **Every call asks under Trust.** Trust's once-a-session yes for a CLI and service
+  (`soft_confirm.service_label`) never covers these rows:
+  `soft_confirm.session_coverable` is false for them, so `held_hits` holds them
+  whatever the session's `allowed` services are and `held_services` leaves them
+  out, which means their card offers and keeps no session scope. The same delete
+  twice, two different deletes and two Docker prune kinds each ask both times; a
+  cloud row on the same line still takes the session yes for its own service.
 - **The owner's setting.** `soft_confirm_local_hold_under_yolo`
   (`soft_confirm.HOLD_UNDER_YOLO_KEY`) in the keystone `denied_commands.json`, off
   unless set: `yolo_answers_local()` is false, so these rows ask a person under YOLO

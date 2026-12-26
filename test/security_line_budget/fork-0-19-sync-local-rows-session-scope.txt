@@ -1,0 +1,3 @@
++24
+
+The 0.19 sync: soft_confirm keeps the fail-closed local rows out of the Trust session scope (session_coverable), so each call of a local delete or Docker prune asks, as on fork main before the sync.
