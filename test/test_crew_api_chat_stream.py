@@ -1854,6 +1854,8 @@ TURN_STARTS = {
         "_start_nudge",
     ): "a json_schema retry in that chat: not listed",
     ("dashboard/crew_api_schedule_runs.py", "_turn"): "a schedule run's chat: not listed",
+    # The fork's external-agent hand-off (``.fork-sync.yml`` external-agent-handoff).
+    ("dashboard/handoff.py", "start_handoff"): "an external agent's hand-off: opens",
     ("dashboard/handlers/taskrunner.py", "api_taskrunner_to_chat"): "task run: opens",
     ("dashboard/mate_welcome.py", "dispatch_hidden_turn"): "welcome turn: opens",
     (

@@ -287,8 +287,14 @@ class TestLLMPoolEffort:
         ):
             result = await pool._create_worker()
 
+        # ``config_snapshot``: the fork's one config read per decision
+        # (``.fork-sync.yml`` llm-pool-one-config-read).
         worker_type.assert_called_once_with(
-            sandbox_mode="auto", effort="high", acp_backend=ACP_BACKEND_CLAUDE, backend_key=None
+            sandbox_mode="auto",
+            effort="high",
+            acp_backend=ACP_BACKEND_CLAUDE,
+            config_snapshot={},
+            backend_key=None,
         )
         assert result is fake_worker
 

@@ -2035,6 +2035,14 @@ divergences:
       Lesson for the next sync: when upstream changes HOW a base class is
       selected or constructed, grep the fork for subclasses of it and check
       each still reaches upstream's selection.
+    revised_0_19: |
+      Upstream 0.19 added four steps without the guard: claude-review.yml's
+      "Check that discovery finished", its resume pass and the step between them,
+      and codex-review.yml's model preflight. test_ai_review_workflows_fork_stage2.py
+      did not catch them (their `if` is a `>-` folded block starting with the
+      same-repo test); test_ai_review_workflows_gpt.py's preflight test did. The
+      resume step also pinned an older claude-code-action than the discovery step;
+      both now use the fork's newer pin, which the resume test requires.
 
   - id: emoji-ok-comments-in-frontend-pattern-tables
     status: retired

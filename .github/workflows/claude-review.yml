@@ -424,7 +424,7 @@ jobs:
       - name: Check that discovery finished
         id: discover_done
         if: >-
-          github.event.pull_request.head.repo.full_name == github.repository
+          github.repository == 'kirodotdev/KiroCrew' && github.event.pull_request.head.repo.full_name == github.repository
           && (
           steps.discover.outcome == 'success'
           )
@@ -459,7 +459,7 @@ jobs:
       # call may have spent most of the hour the first assume bought.
       - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
         if: >-
-          github.event.pull_request.head.repo.full_name == github.repository
+          github.repository == 'kirodotdev/KiroCrew' && github.event.pull_request.head.repo.full_name == github.repository
           && (
           github.actor != 'dependabot[bot]' && steps.human_override.outputs.active != 'true'
           && steps.discover_done.outputs.resume == 'true'
@@ -471,12 +471,12 @@ jobs:
       - name: Opus 5.5 discovery (resume once to finish the pass)
         id: discover_resume
         if: >-
-          github.event.pull_request.head.repo.full_name == github.repository
+          github.repository == 'kirodotdev/KiroCrew' && github.event.pull_request.head.repo.full_name == github.repository
           && (
           github.actor != 'dependabot[bot]' && steps.human_override.outputs.active != 'true'
           && steps.discover_done.outputs.resume == 'true'
           )
-        uses: anthropics/claude-code-action@2dca132ff0e0c4094ce6048b422c6915a071210b # v1.0.247
+        uses: anthropics/claude-code-action@acfe7992852970efb4fee683d63d628e3e52df67 # v1.0.286
         with:
           use_bedrock: "true"
           github_token: ${{ secrets.GITHUB_TOKEN }}

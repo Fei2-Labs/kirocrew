@@ -850,7 +850,7 @@ jobs:
       # [GPT-REVIEWED] marker.
       - name: Preflight the review model (one short call)
         if: >-
-          github.event.pull_request.head.repo.full_name == github.repository
+          github.repository == 'kirodotdev/KiroCrew' && github.event.pull_request.head.repo.full_name == github.repository
           && (
           github.actor != 'dependabot[bot]' && steps.human_override.outputs.active != 'true'
           )
