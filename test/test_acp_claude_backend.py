@@ -166,7 +166,12 @@ class TestRoutingRestsOnTheAdapterReadPath:
         ("pin", "expected"), [("1", Verdict.ROUTED), ("", Verdict.INDETERMINATE)]
     )
     def test_claude_is_selectable_only_because_its_tool_calls_are_gated(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pin: str, expected: Verdict
+        self,
+        tmp_path: Path,
+        tmp_path_factory: pytest.TempPathFactory,
+        monkeypatch: pytest.MonkeyPatch,
+        pin: str,
+        expected: Verdict,
     ) -> None:
         """Governability is what selectability rests on, and it still binds.
 
@@ -192,8 +197,7 @@ class TestRoutingRestsOnTheAdapterReadPath:
         # asking mode itself (test_with_no_source_naming_a_mode_the_seed_routes_it).
         # Hermetic: the host's own ~/.claude and managed settings must not decide the
         # case. The user folder sits outside the project, where it picks the mode.
-        user = tmp_path.parent / f"{tmp_path.name}-claude-user"
-        user.mkdir()
+        user = tmp_path_factory.mktemp("claude-user")
         (user / "settings.json").write_text(
             '{"permissions": {"defaultMode": "default"}}', encoding="utf-8"
         )
