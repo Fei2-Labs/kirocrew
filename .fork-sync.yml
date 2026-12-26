@@ -1752,6 +1752,13 @@ divergences:
       provision/engine spawns, which run a managed `uv` tree outside the bundle
       rather than the bundled interpreter.
     pinned_by: "test/test_validation.py::TestValidateMcpToolArguments::test_pattern_child_runs_an_isolated_interpreter_on_a_fixed_argv, test/test_bounded_regex_child_isolation.py::test_the_spawn_skips_site_and_keeps_only_start_up_variables, test/test_spawn_exec_shim.py::TestSpawnShimArgv, test/test_terminal_ctty_shim.py::TestCttyArgvContract::test_ctty_request_makes_the_no_limits_profile_carry_a_prefix, test/test_sandbox_argv_spawn.py::TestNamespaceArgv::test_wraps_with_python_launcher, test/test_sandbox_refactor_generated_programs.py::test_namespace_argv_writes_exactly_what_the_builder_renders, test/test_agent.py::TestKirocrewMcpInvocation, test/test_mcp_discovery_probe_spawn_policy.py::TestFirstPartyManagedArgv, website/electron/test/gateway-env.test.js. These pin the listed sites only; no repository-wide test checks every -I spawn"
+    revised_0_19_spawns: |
+      The 0.19 sync's new isolated Python spawns carry -B too: the supervisor's
+      control mode (supervised_tree.supervisor_argv), both process-group
+      supervisors in kiro_prerequisite_process, the connected-computer confinement
+      step, the Strands environment's venv and pip runs, and the pod's Windows
+      launcher action. Their argv tests expect it. Isolated spawns already on fork
+      main without -B are left as they were and tracked outside this manifest.
     decided: 2026-09-04
     revised: 2026-09-04
     revised_0_19: |

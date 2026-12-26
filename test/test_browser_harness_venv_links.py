@@ -55,7 +55,7 @@ def _refuse_symlinks_here(monkeypatch) -> None:
 def _run_venv_without_symlinks(argv: list[str]) -> subprocess.CompletedProcess[str]:
     """Run a venv step for real in a child whose ``symlink()`` is refused, in the venv's
     parent folder (never the checkout)."""
-    python, isolated, mode, *rest = argv
+    python, isolated, mode, *rest = _without_no_bytecode(argv)
     assert isolated == "-I"
     if mode == "-m":
         assert rest[0] == "venv"
@@ -73,7 +73,14 @@ def _run_venv_without_symlinks(argv: list[str]) -> subprocess.CompletedProcess[s
     )
 
 
+def _without_no_bytecode(argv: list[str]) -> list[str]:
+    """*argv* without a ``-B`` right after ``-I``: the Strands steps carry it (fork:
+    .fork-sync.yml signed-bundle-bytecode-floor), the browser-harness steps do not."""
+    return argv[:2] + argv[3:] if argv[1:3] == ["-I", "-B"] else argv
+
+
 def _is_venv_step(argv: list[str]) -> bool:
+    argv = _without_no_bytecode(argv)
     return argv[1:4] == ["-I", "-m", "venv"] or (argv[2:3] == ["-c"] and "venv" in argv[3])
 
 
@@ -444,7 +451,7 @@ def test_a_strands_copy_that_does_not_start_is_made_again(tmp_path: Path, monkey
 
     def fake_run(argv, timeout=None, *, cwd=None, **kwargs):
         calls.append(list(argv))
-        if list(argv)[:4] == [str(python), "-I", "-c", "import sys"]:
+        if list(argv)[:5] == [str(python), "-I", "-B", "-c", "import sys"]:
             return subprocess.CompletedProcess(argv, 1, stdout="")
         return subprocess.CompletedProcess(argv, 0, stdout="")
 

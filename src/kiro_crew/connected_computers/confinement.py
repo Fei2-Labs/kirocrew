@@ -365,7 +365,7 @@ class LinuxPlan:
         out += ["--seccomp", str(fd), "--"]
         # Bubblewrap binds the root by its name; the step refuses any other folder
         # there, then reads the child's own settings from ``env_fd``.
-        out += [sys.executable, "-I", "-S", "-c", _SAME_ROOT, root, str(dev), str(ino)]
+        out += [sys.executable, "-I", "-S", "-B", "-c", _SAME_ROOT, root, str(dev), str(ino)]
         out += [str(env_fd), *argv]
         # Bubblewrap starts with the bare base environment; the child's own
         # settings reach only the command, which the step execs after its check.

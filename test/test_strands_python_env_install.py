@@ -136,6 +136,7 @@ def test_a_fresh_install_creates_the_venv_and_installs_every_pin(
     assert create == [
         sys.executable,
         "-I",
+        "-B",
         "-m",
         "venv",
         "--clear",
@@ -144,11 +145,11 @@ def test_a_fresh_install_creates_the_venv_and_installs_every_pin(
     ]
     # The venv was made --without-pip, so the gateway's pip puts pip into its
     # site-packages: the "-m pip install" command a refused session prints must work.
-    assert bootstrap[:4] == [sys.executable, "-I", "-m", "pip"]
+    assert bootstrap[:5] == [sys.executable, "-I", "-B", "-m", "pip"]
     assert bootstrap[-3:] == ["--target", str(_site(project)), "pip"]
     # Then the venv's own pip installs the pins: one process, no --python re-exec.
     python = strands_mod.strands_python(str(project))
-    assert pip[:4] == [python, "-I", "-m", "pip"]
+    assert pip[:5] == [python, "-I", "-B", "-m", "pip"]
     assert "--python" not in pip
     # Isolated mode, run from the Crew-owned project directory: a venv.py or pip.py
     # where the gateway was started is never imported.
@@ -173,7 +174,7 @@ def test_without_a_gateway_pip_the_venv_brings_its_own(project, runs, monkeypatc
     env_mod.install_strands_python_env()
     create, pip = runs.argvs
     assert "--without-pip" not in create
-    assert pip[:4] == [strands_mod.strands_python(str(project)), "-I", "-m", "pip"]
+    assert pip[:5] == [strands_mod.strands_python(str(project)), "-I", "-B", "-m", "pip"]
     assert "--index-url" not in pip
 
 
@@ -191,7 +192,7 @@ def test_a_venv_below_the_floor_is_recreated(project, runs, monkeypatch) -> None
     (project / ".venv" / "pyvenv.cfg").write_text("version = 3.9.6\n", encoding="utf-8")
     env_mod.install_strands_python_env()
     create = runs.argvs[0]
-    assert create[:5] == [sys.executable, "-I", "-m", "venv", "--clear"]
+    assert create[:6] == [sys.executable, "-I", "-B", "-m", "venv", "--clear"]
 
 
 def test_the_pip_check_ignores_a_pip_conf_that_names_another_python(

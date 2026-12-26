@@ -435,6 +435,7 @@ def supervisor_argv(
         *supervisor_interpreter_prefix(),
         "-I",
         "-S",
+        "-B",
         "-c",
         SUPERVISOR_CODE,
         "--reap-survivors",

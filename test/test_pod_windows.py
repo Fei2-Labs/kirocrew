@@ -575,7 +575,7 @@ def _assert_the_action_runs(xml: str, script: Path) -> None:
     pythonw, cmd = launcher
     assert _element(xml, "Command") == pythonw
     assert _element(xml, "Arguments") == subprocess.list2cmdline(
-        ["-I", "-c", launch.LAUNCHER_PROGRAM, cmd, str(script)]
+        ["-I", "-B", "-c", launch.LAUNCHER_PROGRAM, cmd, str(script)]
     )
 
 
@@ -617,7 +617,7 @@ def test_the_task_action_starts_the_wrapper_through_the_windowless_launcher(tmp_
     xml = win.render_task_xml(script)
     assert _element(xml, "Command") == _FAKE_PYTHONW
     assert _element(xml, "Arguments") == subprocess.list2cmdline(
-        ["-I", "-c", launch.LAUNCHER_PROGRAM, _FAKE_CMD, str(script)]
+        ["-I", "-B", "-c", launch.LAUNCHER_PROGRAM, _FAKE_CMD, str(script)]
     )
     assert "a&amp;b (c)" in xml
     assert _element(xml, "LogonType") == "InteractiveToken"

@@ -94,7 +94,7 @@ def exec_action(script: Path) -> str:
             )
         return f"<Command>{_text(str(script))}</Command>"
     pythonw, cmd = launcher
-    arguments = subprocess.list2cmdline(["-I", "-c", LAUNCHER_PROGRAM, cmd, str(script)])
+    arguments = subprocess.list2cmdline(["-I", "-B", "-c", LAUNCHER_PROGRAM, cmd, str(script)])
     return f"<Command>{_text(pythonw)}</Command><Arguments>{_text(arguments)}</Arguments>"
 
 

@@ -131,7 +131,7 @@ def test_the_action_is_the_launcher_with_its_arguments_escaped(tmp_path, monkeyp
     pythonw = _windows_host(monkeypatch, tmp_path)
     script = tmp_path / "a&b (c)" / "kirocrew-pod.smoke.cmd"
     arguments = subprocess.list2cmdline(
-        ["-I", "-c", launch.LAUNCHER_PROGRAM, _FAKE_CMD, str(script)]
+        ["-I", "-B", "-c", launch.LAUNCHER_PROGRAM, _FAKE_CMD, str(script)]
     )
     assert "&amp;b (c)" in launch.exec_action(script)
     assert launch.exec_action(script) == (

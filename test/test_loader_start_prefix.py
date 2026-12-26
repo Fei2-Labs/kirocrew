@@ -328,7 +328,14 @@ def test_the_process_group_supervisor_starts_with_the_loader_start(
     argv = supervised_tree.supervisor_argv(
         ["/bin/true"], control_fd=5, stop_grace=FALLBACK_TIMEOUT_SECS
     )
-    assert argv[:8] == [*_self_head(program), "-I", "-S", "-c", supervised_tree.SUPERVISOR_CODE]
+    assert argv[:9] == [
+        *_self_head(program),
+        "-I",
+        "-S",
+        "-B",
+        "-c",
+        supervised_tree.SUPERVISOR_CODE,
+    ]
 
 
 @linux_only
@@ -346,8 +353,8 @@ def test_the_one_shot_kiro_cli_supervisor_keeps_its_flags_under_the_loader_start
 
     monkeypatch.setattr(kiro_prerequisite, "create_subprocess_limited", captured)
     asyncio.run(kiro_prerequisite.spawn_supervised_oneshot(["/bin/true"], env={}))
-    assert seen and seen[0][:7] == [*_self_head(program), "-I", "-S", "-c"]
-    assert seen[0][7] == kiro_prerequisite._PROCESS_GROUP_SUPERVISOR_CODE
+    assert seen and seen[0][:8] == [*_self_head(program), "-I", "-S", "-B", "-c"]
+    assert seen[0][8] == kiro_prerequisite._PROCESS_GROUP_SUPERVISOR_CODE
 
 
 @linux_only
@@ -369,8 +376,8 @@ def test_the_kiro_cli_probe_supervisor_keeps_its_flags_under_the_loader_start(
     asyncio.run(
         kiro_prerequisite._run_process("/bin/true", [], env={}, timeout_secs=FALLBACK_TIMEOUT_SECS)
     )
-    assert seen and seen[0][:7] == [*_self_head(program), "-I", "-S", "-c"]
-    assert seen[0][7] == kiro_prerequisite._PROCESS_GROUP_SUPERVISOR_CODE
+    assert seen and seen[0][:8] == [*_self_head(program), "-I", "-S", "-B", "-c"]
+    assert seen[0][8] == kiro_prerequisite._PROCESS_GROUP_SUPERVISOR_CODE
 
 
 @linux_only

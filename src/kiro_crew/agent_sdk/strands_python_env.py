@@ -231,7 +231,7 @@ def _isolated(python: str) -> list[str]:
     ``PYTHON*`` variable or user site on ``sys.path``, so ``-m venv`` and ``-m pip``
     resolve the interpreter's own modules and never a ``venv.py`` or ``pip.py`` an
     agent wrote where the gateway was started."""
-    return [python, "-I"]
+    return [python, "-I", "-B"]
 
 
 def install_strands_python_env(index_url: str = "") -> str:
