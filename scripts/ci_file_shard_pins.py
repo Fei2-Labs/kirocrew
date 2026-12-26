@@ -67,7 +67,8 @@ DEFAULT_OUT = {
     "linux": ROOT / "scripts" / "ci_file_shard_pins.txt",
     "windows": ROOT / "scripts" / "ci_file_shard_pins_windows.txt",
 }
-DEFAULT_SHARDS = 8
+# The shard count each platform's backend-test job runs (SHARD_COUNT in ci.yml).
+DEFAULT_SHARDS = {"linux": 12, "windows": 8}
 DEFAULT_PINS = 800
 
 
@@ -145,7 +146,7 @@ def weight_lines(weight: dict[str, float], runs: int) -> list[str]:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("runs", nargs="+", type=Path, help="one directory per downloaded run")
-    parser.add_argument("--shards", type=int, default=DEFAULT_SHARDS)
+    parser.add_argument("--shards", type=int, default=None, help="default: the platform's count")
     parser.add_argument("--pins", type=int, default=DEFAULT_PINS)
     parser.add_argument(
         "--every-file",
@@ -163,6 +164,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--root", type=Path, default=ROOT, help="checkout the pins are for")
     args = parser.parse_args(argv)
     out = args.out or DEFAULT_OUT[args.platform]
+    if args.shards is None:
+        args.shards = DEFAULT_SHARDS[args.platform]
     runs = [run_seconds(path, args.platform) for path in args.runs]
     # A file measured on an older main but since moved or deleted would only be
     # a dead pin; leave it out so the pins describe this checkout.

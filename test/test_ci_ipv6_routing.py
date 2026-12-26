@@ -229,15 +229,16 @@ def test_each_os_collects_every_node_exactly_once(jobs, tmp_path):
     def shards(job, pin_file):
         # Only the owners of these files can collect their items.
         pins = ROOT / "scripts" / pin_file
-        placed = read_pins(pins, 8)
-        owners = sorted({file_shard(ROOT / target, ROOT, 8, placed) for target in TARGETS})
+        count = jobs[job]["env"]["SHARD_COUNT"]
+        placed = read_pins(pins, count)
+        owners = sorted({file_shard(ROOT / target, ROOT, count, placed) for target in TARGETS})
         # Linux adds a clause in shell for tests that none of these files holds.
         marker = _marker_expressions(jobs, job)[-1].partition("${")[0]
         return [
             (
                 "-p",
                 "scripts.ci_file_shards",
-                "--file-shards=8",
+                f"--file-shards={count}",
                 f"--file-shard={owner}",
                 f"--file-shard-pins={pins}",
                 "-m",
@@ -282,7 +283,8 @@ def test_workflow_routes_every_scope_without_changing_local_defaults(jobs):
             assert ("ipv6_required" in expr) == ipv6_excluded, f"{name}: {expr}"
             assert not ipv6_excluded or "not ipv6_required" in expr, f"{name}: {expr}"
             assert "not real_venv" in expr, f"{name}: {expr}"
-        assert jobs[name]["strategy"]["matrix"]["group"] == list(range(1, 9))
+        count = jobs[name]["env"]["SHARD_COUNT"]
+        assert jobs[name]["strategy"]["matrix"]["group"] == list(range(1, count + 1))
     hosted = jobs["backend-test-ipv6"]
     assert hosted["needs"] == ["changes", "await-fast-gate", "lint-gate"]
     # Off the fleet, whose Linux containers are not relied on for `::1`. A fork cannot

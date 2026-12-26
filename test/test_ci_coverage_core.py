@@ -877,3 +877,22 @@ def test_the_c_tracer_step_hands_pytest_exactly_the_files_that_name_the_marker(m
         return
     (arguments,) = (runs / "args-of-pytest").read_text(encoding="utf-8").splitlines()
     assert [word for word in arguments.split() if word.endswith(".py")] == sorted(files)
+
+
+def test_combine_requires_one_data_file_per_linux_shard() -> None:
+    # Fork (.fork-sync.yml linux-backend-twelve-shards): a shard whose data
+    # never arrived would only lower the totals, so the combine step names
+    # every shard it expects, and that count moves with the matrix.
+    (step,) = [
+        s
+        for s in JOBS["coverage-combine"]["steps"]
+        if s.get("name") == "Combine into unified coverage.xml"
+    ]
+    shards = JOBS["backend-test"]["env"]["SHARD_COUNT"]
+    assert step["env"]["LINUX_SHARD_COUNT"] == shards
+    assert JOBS["backend-test"]["strategy"]["matrix"]["group"] == list(range(1, shards + 1))
+    run = step["run"]
+    check = 'for shard in $(seq 1 "$LINUX_SHARD_COUNT"); do'
+    assert check in run
+    assert run.index(check) < run.index("coverage combine\n")
+    assert 'test -f ".coverage.$shard" || {' in run

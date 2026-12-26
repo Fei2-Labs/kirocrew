@@ -6422,15 +6422,17 @@ git diff --stat "$f"                     # should show only what you had before
 
 ### Shard balance
 
-`ci.yml` assigns the backend suite to eight whole-file shards on Linux and Windows
-using `scripts.ci_file_shards`. The default owner is SHA-256 of the root-relative
+`ci.yml` assigns the backend suite to whole-file shards using
+`scripts.ci_file_shards`: twelve on Linux and eight on Windows. Twelve keeps a
+slow hosted Linux shard near 50 minutes under its 70-minute cap; at eight, one
+took 73 minutes and was cancelled. The default owner is SHA-256 of the root-relative
 POSIX path, not a duration or test-count balance; the pin files and a
 `--file-shard-targets` list (below) override it by measured time. Other shards
 skip the file before import, while discovery patterns and platform ignores remain
 pytest's own.
 
 The Linux full-suite run adds `--file-shard-pins scripts/ci_file_shard_pins.txt`:
-every file with a measured weight gets a fixed shard, placed so the eight shards'
+every file with a measured weight gets a fixed shard, placed so the twelve shards'
 summed test seconds come out even, and a file with no weight keeps its hash
 owner. A pin only changes which shard owns a file, so a new or renamed file is
 still collected, on its hash shard. `scripts/ci_file_shard_pins.py --every-file`

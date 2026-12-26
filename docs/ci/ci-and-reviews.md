@@ -139,11 +139,11 @@ Three structural facts explain most of the rest:
   did. `merge-queue-readiness.yml` -- a `merge_group`-only workflow whose
   single job is named `PR Readiness`, the ruleset's required check -- waits for
   those six runs on the group's commit and passes only when all six did, within
-  a 220-minute budget covering `ci.yml`'s 210-minute longest chain of job caps
+  a 290-minute budget covering `ci.yml`'s 280-minute longest chain of job caps
   (`backend-lint` and `lint-gate` come before the shards, and on the hosted
-  fallback `backend-test` counts twice: `max-parallel: 4` runs its 8 shards in
-  two rounds at the off-CodeBuild 70-minute cap; on CodeBuild, including
-  admitted `merge_group` runs, all 8 shards start in one round at 60 -- the
+  fallback `backend-test` counts three times: `max-parallel: 4` runs its 12 shards in
+  three rounds at the off-CodeBuild 70-minute cap; on CodeBuild, including
+  admitted `merge_group` runs, all 12 shards start in one round at 60 -- the
   budget is sized for the hosted worst case, and the cap of 4 exists to protect
   the shared hosted pool) plus pickup
   slack. The first verdict is final: a run that concludes without
@@ -203,7 +203,7 @@ Three structural facts explain most of the rest:
   variable. Enabling the queue is a
   ruleset change (`protected-branches`, "Require merge queue"), not a workflow
   change, with `max_entries_to_build` 40, `max_entries_to_merge` 1 (one PR per
-  main commit) and a status-check timeout of 240 minutes (the 180-minute poll
+  main commit) and a status-check timeout of 310 minutes (the 290-minute poll
   plus a slow hosted pickup). The poll never reruns a lane, for the reason
   given above: a rerun holds every group queued behind the failing one, and a
   build depth beyond ~40 does not shorten the queue.
@@ -891,7 +891,7 @@ Off unless the repository variable `TEST_SELECTION` is `enforce` (Settings,
 Secrets and variables, Actions, Variables); unset, or any other value, runs
 every shard as it would without it. With it on, the `changes` job's "Decide
 test selection" step (`scripts/ci_test_selection_enforce.py decide`) reads the
-run's verdict, and the eight Linux `backend-test` shards run only the files it
+run's verdict, and the twelve Linux `backend-test` shards run only the files it
 selects: one list placed by measured time, as a reduced list is, checked
 against the digest the step publishes, with coverage off. It selects only on a
 pull request into `main` whose scope would otherwise be the whole Linux backend suite,
@@ -1626,8 +1626,8 @@ is the `.test_durations` those runs record.
 
 This reduces repeated test-module imports and item collection. It does not avoid
 shared conftest/package imports or imports made by another test. Hashing does not
-balance duration, and one large test file is indivisible. The eight Linux/Windows
-shards, and macOS's four, trade more runner slots and repeated setup for less work per
+balance duration, and one large test file is indivisible. The twelve Linux and
+eight Windows shards, and macOS's sixteen, trade more runner slots and repeated setup for less work per
 shard. Keep runner
 routing, timeout values and coverage gates fixed when comparing CI runs; report
 the shard count alongside queue, collection and execution timings.

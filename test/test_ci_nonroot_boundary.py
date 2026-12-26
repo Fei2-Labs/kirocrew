@@ -122,12 +122,14 @@ def test_all_linux_shards_and_memory_heavy_jobs_use_large(jobs):
     assert jobs["backend-lint"]["runs-on"] == inline_large != jobs["changes"]["runs-on"]
     backend = jobs["backend-test"]
     assert backend["strategy"] == {
-        "max-parallel": "${{ startsWith(needs.changes.outputs.linux_runner_large, 'codebuild-') && 8 || 4 }}",
+        "max-parallel": "${{ startsWith(needs.changes.outputs.linux_runner_large, 'codebuild-') && 12 || 4 }}",
         "fail-fast": False,
-        "matrix": {"python-version": ["3.12"], "group": list(range(1, 9))},
+        "matrix": {"python-version": ["3.12"], "group": list(range(1, 13))},
     }
-    assert backend["env"]["SHARD_COUNT"] == 8
-    # 65 on CodeBuild (admitted eight-shard runs finish in ~20 min; 5 of the 65
+    # Fork: twelve shards keep a slow hosted shard near 50 min under the 70
+    # minute budget (.fork-sync.yml linux-backend-twelve-shards).
+    assert backend["env"]["SHARD_COUNT"] == 12
+    # 65 on CodeBuild (admitted runs finish well inside it; 5 of the 65
     # are for shard 1's measure step, which runs on the fleet only); 70 on any
     # non-fleet runner, where a run shards four-wide and a single shard needs
     # the longer budget to clear 120 seconds per test plus setup.

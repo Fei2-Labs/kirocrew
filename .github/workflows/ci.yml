@@ -1835,17 +1835,18 @@ jobs:
     name: Backend Tests
     needs: [changes, await-fast-gate, lint-gate]
     if: ${{ !cancelled() && needs.lint-gate.result == 'success' }}
-    # All eight shards use large compute and the measured non-root boundary.
+    # All twelve shards use large compute and the measured non-root boundary.
     # A non-admitted run executing here takes the `kirocrew-runners` group; a
     # fork's own CI, and an absent resolver output, stay on the hosted pool.
     runs-on: ${{ startsWith(needs.changes.outputs.linux_runner_large, 'codebuild-') && format('codebuild-kirocrew-gha-linux-{0}-{1} instance-size:large', github.run_id, github.run_attempt) || needs.changes.outputs.linux_runner_large || 'ubuntu-latest' }}
     # Individual tests still time out at 120 seconds; this is the per-shard
     # wall-clock budget. File sharding reduces repeated collection, not test
-    # coverage. On CodeBuild (admitted runs) eight shards finish in ~20 min, so
-    # 60 is ample. A run not admitted to the fleet resolves linux_runner_large
-    # to 'kirocrew-linux-4-core' and runs four shards in parallel instead of
-    # eight; a single shard there takes about three times as long and needs 70
-    # to clear its pytest run plus setup while still bounding a hung job. The
+    # coverage. On CodeBuild (admitted runs) the shards finish well inside 60.
+    # A run not admitted to the fleet resolves linux_runner_large to
+    # 'kirocrew-linux-4-core' or a hosted runner and runs four shards at a
+    # time; at eight shards a slow hosted machine took 63-73 min a shard and
+    # hit 70 with 96% done, so the suite runs in twelve shards, about 50 min
+    # a shard on that machine, and 70 still bounds a hung job. The
     # fleet arm carries 5 more for shard 1's measure step (its own cap), which
     # runs on the fleet only; an expression has no arithmetic, so every fleet
     # shard gets them. The
@@ -1859,18 +1860,20 @@ jobs:
       # startsWith(..., 'codebuild-') is true only on CodeBuild-routed runs. Every
       # non-fleet value ('kirocrew-linux-4-core' or 'ubuntu-latest') fails that
       # test, so this still lifts only on CodeBuild.
-      max-parallel: ${{ startsWith(needs.changes.outputs.linux_runner_large, 'codebuild-') && 8 || 4 }}
+      max-parallel: ${{ startsWith(needs.changes.outputs.linux_runner_large, 'codebuild-') && 12 || 4 }}
       # Don't cancel sibling shards when one fails -- we want the full failure
       # picture across the suite, not just the first shard to break.
       fail-fast: false
       matrix:
         python-version: ["3.12"]
-        # Eight runners reduce per-shard work at the cost of more runner slots.
+        # Twelve runners reduce per-shard work at the cost of more runner slots.
         # Whole files are assigned before import; -n auto parallelizes within
-        # each shard. To change the count, update this list and SHARD_COUNT.
-        group: [1, 2, 3, 4, 5, 6, 7, 8]
+        # each shard. To change the count, update this list, SHARD_COUNT, the
+        # `# shards:` header of scripts/ci_file_shard_pins.txt (regenerate it
+        # with scripts/ci_file_shard_pins.py --shards N) and test-map.yml.
+        group: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
     env:
-      SHARD_COUNT: 8
+      SHARD_COUNT: 12
       # A temp entry a test leaves behind fails the job instead of warning
       # (test/conftest_floor_tmp.py `_TMP_RESIDUE_STRICT_ENV`). Each `Backend Tests*` job below sets it too.
       KIROCREW_TMP_RESIDUE_STRICT: "1"
@@ -4308,10 +4311,18 @@ jobs:
         # setup.cfg is asserted because coverage runs without it too: with no
         # `relative_files` it matches no recorded path to a source file and
         # reports every file at 0%.
+        env:
+          LINUX_SHARD_COUNT: 12
         run: |
           test -f setup.cfg || { echo "::error::setup.cfg missing from the checkout, so coverage has no [coverage:*] configuration"; exit 1; }
           test -f .coverage.ipv6 || { echo "::error::required IPv6 coverage data missing"; exit 1; }
           test -f .coverage.kernel-lock-owner || { echo "::error::required kernel lock owner coverage data missing"; exit 1; }
+          # Fork: one data file per Linux shard, or the totals silently miss a
+          # shard's tests. Keep LINUX_SHARD_COUNT equal to backend-test's
+          # SHARD_COUNT (test_ci_coverage_core.py pins them together).
+          for shard in $(seq 1 "$LINUX_SHARD_COUNT"); do
+            test -f ".coverage.$shard" || { echo "::error::coverage data for Linux shard $shard missing"; exit 1; }
+          done
           coverage combine
           report_rc=0
           python3 scripts/ci/coverage_chunked_report.py --xml coverage.xml --report coverage-report.txt || report_rc=$?

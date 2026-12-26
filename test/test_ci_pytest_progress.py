@@ -489,7 +489,9 @@ class TestCIProgress(unittest.TestCase):
             "${{ startsWith(needs.changes.outputs.linux_runner_large, "
             "'codebuild-') && 65 || 70 }}",
         )
-        self.assertEqual(job["env"]["SHARD_COUNT"], 8)
+        # Fork: twelve Linux shards (.fork-sync.yml linux-backend-twelve-shards).
+        self.assertEqual(job["env"]["SHARD_COUNT"], 12)
+        self.assertEqual(job["strategy"]["matrix"]["group"], list(range(1, 13)))
         step = next(s for s in job["steps"] if s.get("name", "").startswith("Run tests"))
         command = step["run"]
         self.assertNotIn("continue-on-error", step)

@@ -508,13 +508,15 @@ class TestFileShards(unittest.TestCase):
 
     def test_shard_indices_split_a_target_list_with_no_gap_and_no_file_owned_twice(self):
         root = PurePosixPath("/checkout")
+        workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
         plans = (
-            (DEFAULT_WEIGHTS["linux"], "ci_file_shard_pins.txt"),
-            (DEFAULT_WEIGHTS["windows"], "ci_file_shard_pins_windows.txt"),
+            (DEFAULT_WEIGHTS["linux"], "ci_file_shard_pins.txt", "backend-test"),
+            (DEFAULT_WEIGHTS["windows"], "ci_file_shard_pins_windows.txt", "backend-test-windows"),
         )
-        for weights_path, pin_name in plans:
+        for weights_path, pin_name, job in plans:
+            count = workflow["jobs"][job]["env"]["SHARD_COUNT"]
             weights = read_weights(weights_path)
-            pins = read_pins(ROOT / "scripts" / pin_name, 8)
+            pins = read_pins(ROOT / "scripts" / pin_name, count)
             measured = sorted(weights)
             pinned = sorted(pins)
             for seed, size in enumerate((1, 1, 2, 3, 5, 7, 8, 9, 16, 50, 200, 800) * 3):
@@ -528,16 +530,16 @@ class TestFileShards(unittest.TestCase):
                 with self.subTest(weights=weights_path.name, seed=seed, size=size):
                     owned = []
                     digests = set()
-                    for index in range(1, 9):
+                    for index in range(1, count + 1):
                         plugin = FileShards(
-                            root, 8, index, pins, [root / name for name in listed], weights
+                            root, count, index, pins, [root / name for name in listed], weights
                         )
                         digests.add(plugin.digest)
                         owned.append({n for n in names if plugin.owner(root / n) == index})
                     self.assertEqual(set().union(*owned), names)
                     self.assertEqual(sum(len(part) for part in owned), len(names))
                     self.assertEqual(digests, {targets_digest(names)})
-                    if size <= 8:
+                    if size <= count:
                         # More shards than targets: no shard holds two while one is empty.
                         self.assertLessEqual(max(len(part) for part in owned), 1)
 
@@ -1183,10 +1185,11 @@ class TestFileShards(unittest.TestCase):
 
     def test_workflow_only_changes_linux_and_windows_non_leaf_partitioning(self):
         workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
-        for name in ("backend-test", "backend-test-windows"):
+        # Fork: twelve Linux shards (.fork-sync.yml linux-backend-twelve-shards).
+        for name, shards in (("backend-test", 12), ("backend-test-windows", 8)):
             job = workflow["jobs"][name]
             count = job["env"]["SHARD_COUNT"]
-            self.assertEqual(count, 8)
+            self.assertEqual(count, shards)
             self.assertEqual(job["strategy"]["matrix"]["group"], list(range(1, count + 1)))
             command = next(
                 s["run"] for s in job["steps"] if s.get("name", "").startswith("Run tests")

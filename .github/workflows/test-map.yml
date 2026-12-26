@@ -38,7 +38,7 @@ concurrency:
 
 jobs:
   shard:
-    name: Record (shard ${{ matrix.group }}/8)
+    name: Record (shard ${{ matrix.group }}/12)
     # Off the CodeBuild fleet, like nightly.yml's version job: a schedule tick's
     # actor is whoever last edited this file, which the fleet's allowlist can
     # reject, and the run would then queue forever. The `||` leg keeps a fork on
@@ -51,7 +51,9 @@ jobs:
       max-parallel: 4
       fail-fast: false
       matrix:
-        group: [1, 2, 3, 4, 5, 6, 7, 8]
+        # ci.yml's backend-test SHARD_COUNT; the pin file's `# shards:` header
+        # must match it (fork: .fork-sync.yml linux-backend-twelve-shards).
+        group: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -89,7 +91,7 @@ jobs:
           rc=0
           python -m pytest -p scripts.ci_file_shards -p scripts.ci_test_file_map \
             -q -n "$WORKERS" --timeout=120 --no-cov -m "not ipv6_required and not real_venv" \
-            --file-shards 8 --file-shard "$GROUP" \
+            --file-shards 12 --file-shard "$GROUP" \
             --file-shard-pins scripts/ci_file_shard_pins.txt \
             --test-map-dir="$RUNNER_TEMP/test-map/$GROUP" || rc=$?
           echo "shard $GROUP: pytest exit $rc after $(( $(date +%s) - start ))s with $WORKERS workers" | tee -a "$GITHUB_STEP_SUMMARY"
@@ -151,7 +153,7 @@ jobs:
         shell: bash
         run: |
           count=$(find parts -mindepth 1 -maxdepth 1 -type d -name 'test-map-shard-*' | wc -l)
-          [ "$count" -eq 8 ] || { echo "::error::expected 8 shard part sets, found $count"; exit 1; }
+          [ "$count" -eq 12 ] || { echo "::error::expected 12 shard part sets, found $count"; exit 1; }
           python scripts/ci_test_map.py build --parts parts --out test-map.json --commit "$GITHUB_SHA" | tee -a "$GITHUB_STEP_SUMMARY"
           python scripts/ci_test_map.py bundle --map test-map.json --out test-selection.json.gz | tee -a "$GITHUB_STEP_SUMMARY"
           python scripts/ci_test_map.py check --bundle test-selection.json.gz | tee -a "$GITHUB_STEP_SUMMARY"
