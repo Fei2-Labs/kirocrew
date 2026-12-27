@@ -342,6 +342,7 @@ from kiro_crew import (
     embeddings,
     executors,
     github_runner,
+    history_listing_memo,
     memory_graph_service,
     memory_startup,
     onboarding_sources,
@@ -886,6 +887,10 @@ def _reset_home_bound_globals() -> None:
     config_loader.reset_env_owned_keys()
     embeddings.reset_shared_embedder()
     embeddings.reset_download_manager()
+    # The session listing memo is keyed by session directory, a path in the home,
+    # so a later boot in another home must not start with the first home's rows.
+    with history_listing_memo._lock:
+        history_listing_memo._memo.clear()
     crew_log_emit.reset_caches()
     sandbox._SLICE_THROTTLE_PROBE_SEEN = None
     sandbox._SLICE_THROTTLE_EDGE_AT = None
