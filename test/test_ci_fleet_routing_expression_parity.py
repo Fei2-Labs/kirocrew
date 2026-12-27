@@ -893,7 +893,7 @@ def _readiness_job() -> dict:
 def test_merge_queue_readiness_rollout_values() -> None:
     """The poll's budget and job cap are the rollout's numbers.
 
-    The ruleset's status-check timeout (310 minutes) is set from these, so a
+    The ruleset's status-check timeout (330 minutes) is set from these, so a
     change here is a change to the documented rollout and must move with it.
     The poll has no rerun cap because it never reruns: a rerun inside the queue
     holds every group behind this one for the rerun's whole duration.
@@ -902,9 +902,10 @@ def test_merge_queue_readiness_rollout_values() -> None:
     (step,) = job["steps"]
     values = dict(re.findall(r"^\s*(TOTAL_BUDGET|MAX_RERUNS)=(\d+)\s*$", step["run"], re.MULTILINE))
     # Fork: twelve Linux shards run in three hosted rounds, so the budget is
-    # 290 minutes (.fork-sync.yml linux-backend-twelve-shards).
-    assert values == {"TOTAL_BUDGET": "17400"}
-    assert job["timeout-minutes"] == 295
+    # 310 minutes with the fork's 60-minute backend-lint cap (.fork-sync.yml
+    # linux-backend-twelve-shards, backend-lint-timeout-fits-a-sync).
+    assert values == {"TOTAL_BUDGET": "18600"}
+    assert job["timeout-minutes"] == 315
 
 
 def test_merge_queue_readiness_reads_runs_and_never_reruns_them() -> None:

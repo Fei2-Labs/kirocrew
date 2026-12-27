@@ -139,7 +139,7 @@ Three structural facts explain most of the rest:
   did. `merge-queue-readiness.yml` -- a `merge_group`-only workflow whose
   single job is named `PR Readiness`, the ruleset's required check -- waits for
   those six runs on the group's commit and passes only when all six did, within
-  a 290-minute budget covering `ci.yml`'s 280-minute longest chain of job caps
+  a 310-minute budget covering `ci.yml`'s 300-minute longest chain of job caps
   (`backend-lint` and `lint-gate` come before the shards, and on the hosted
   fallback `backend-test` counts three times: `max-parallel: 4` runs its 12 shards in
   three rounds at the off-CodeBuild 70-minute cap; on CodeBuild, including
@@ -203,7 +203,7 @@ Three structural facts explain most of the rest:
   variable. Enabling the queue is a
   ruleset change (`protected-branches`, "Require merge queue"), not a workflow
   change, with `max_entries_to_build` 40, `max_entries_to_merge` 1 (one PR per
-  main commit) and a status-check timeout of 310 minutes (the 290-minute poll
+  main commit) and a status-check timeout of 330 minutes (the 310-minute poll
   plus a slow hosted pickup). The poll never reruns a lane, for the reason
   given above: a rerun holds every group queued behind the failing one, and a
   build depth beyond ~40 does not shorten the queue.
