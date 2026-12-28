@@ -186,13 +186,35 @@ def change_risen(root: Path, base: str) -> dict[str, tuple[int, int]]:
     }
 
 
+def _not_inherited(
+    risen: dict[str, tuple[int, int]], imported: list[str], root: Path | None = None
+) -> dict[str, tuple[int, int]]:
+    """*risen* without the files whose count an imported ancestry already carried.
+
+    Fork (.fork-sync.yml ratchet-scope-merge-ancestry): a sync merges upstream's
+    history into this change's range, and a rename upstream wrote is not one this
+    change added. A file stays only while its count tops every ancestry the range
+    imported (``ratchet_scope.imported_parents``), the same ceiling
+    ``check_agent_sdk_boundary.py`` reads from ``scope_bases``.
+    """
+    kept = dict(risen)
+    for parent in imported:
+        texts = ratchet_scope.show_many_at(parent, sorted(kept), cwd=root)
+        for path, text in texts.items():
+            if text is not None and kept[path][0] <= count(text):
+                del kept[path]
+    return kept
+
+
 def test_no_changed_product_or_test_file_gains_a_bare_rename() -> None:
     root = repo_root()
     base, how = ratchet_scope.change_merge_base(BASE_ENV, cwd=root)
     if base is None:
         warnings.warn(f"bare-rename ratchet compared nothing: {how}", UserWarning, stacklevel=1)
         return
-    risen = change_risen(root, base)
+    risen = _not_inherited(
+        change_risen(root, base), ratchet_scope.imported_parents(f"{base}...HEAD")
+    )
     detail = "\n".join(
         f"  {path}: {now} > {allowed}" for path, (now, allowed) in sorted(risen.items())
     )
@@ -341,3 +363,25 @@ def test_a_site_moved_with_its_function_is_not_new(git_repo) -> None:
         encoding="utf-8",
     )
     assert change_risen(git_repo, _base(git_repo)) == {"src/kiro_crew/c.py": (2, 1)}
+
+
+def test_a_rename_an_imported_ancestry_carried_is_not_this_changes(git_repo) -> None:
+    """Fork: a sync's upstream side wrote the rename, so it is not counted; one more
+    on top of it still is (.fork-sync.yml ratchet-scope-merge-ancestry)."""
+    _run_git(git_repo, "checkout", "-q", "-b", "upstream", "main")
+    (git_repo / "test").mkdir()
+    (git_repo / "test" / "test_up.py").write_text(_WRITER.format(name="up"), encoding="utf-8")
+    _run_git(git_repo, "add", "-A")
+    _run_git(git_repo, "commit", "-q", "-m", "upstream")
+    upstream = _run_git(git_repo, "rev-parse", "HEAD")
+    _run_git(git_repo, "checkout", "-q", "change")
+    _run_git(git_repo, "merge", "-q", "--no-edit", "upstream")
+    risen = change_risen(git_repo, _base(git_repo))
+    assert risen == {"test/test_up.py": (1, 0)}
+    assert _not_inherited(risen, [upstream], git_repo) == {}
+    (git_repo / "test" / "test_up.py").write_text(
+        _WRITER.format(name="up") + _WRITER.format(name="more").replace("import os\n", ""),
+        encoding="utf-8",
+    )
+    risen = change_risen(git_repo, _base(git_repo))
+    assert _not_inherited(risen, [upstream], git_repo) == {"test/test_up.py": (2, 0)}

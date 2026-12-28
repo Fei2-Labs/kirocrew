@@ -2237,7 +2237,12 @@ divergences:
       (test_git_name_readers.py) caught; `_added_from_diff` now reads the diff the
       way upstream's reader does (pinned git config, bytes, header only before the
       first hunk) and file text is split on newlines only.
-    pinned_by: "test/test_ratchet_scope.py, test/test_git_name_readers.py (the ratchet_scope cases)"
+    bare_rename_0_19: |
+      test_bare_rename_ratchet.py, new upstream in 0.19, measured every file against
+      fork main only, so it charged this sync with renames upstream wrote in six test
+      files. Its whole-tree test now drops a file whose count an imported ancestry
+      (`imported_parents`) already carried; a rename added on top still fails.
+    pinned_by: "test/test_ratchet_scope.py, test/test_git_name_readers.py (the ratchet_scope cases), test/test_bare_rename_ratchet.py::test_a_rename_an_imported_ancestry_carried_is_not_this_changes"
     decided: 2026-12-26
 
 toolchain:
