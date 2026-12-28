@@ -2057,6 +2057,31 @@ divergences:
       `git show` loop, reads through it too: at sync scale its scan hit the 120-second
       test timeout on Python 3.14 and crashed a Windows worker.
     pinned_by: test/test_flake_pattern_ratchet.py, test/test_bare_rename_ratchet.py
+  - id: bare-rename-scan-owned-by-fast-gate
+    what: |
+      The whole-tree scan of test_bare_rename_ratchet.py (upstream, new in 0.19) is
+      enforced by Fast Gate's "Flake Pattern Ratchet" job, step "Run the bare-rename
+      ratchet against this change's base". ci.yml and python-next.yml set
+      KIROCREW_BARE_RENAME_RATCHET_COVERED_BY_FAST_GATE=1, and the product shards
+      SKIP only that one test, visibly, with a message naming the Fast Gate job;
+      every other test in the file runs in every shard, and a local run scans. On a
+      sync pull request Fast Gate passes the upstream sync point
+      (code-review-history.sh `upstream_sha`) as RENAME_RATCHET_UPSTREAM, and the
+      scan excuses only the sites that commit itself carries, matched by identity
+      (kind and enclosing function), with no file list and no raised limit. Fast
+      Gate fails when the probe cannot tell whether the PR is a sync
+      (`upstream_moved` unknown), when a sync's point is missing or cannot be
+      fetched, when the named point is unreadable, and when the scan compared
+      nothing. Fast Gate is never skipped.
+    why: |
+      Measured against fork main alone, the scan charged the 0.19 sync with renames
+      upstream wrote in six test files, all byte-identical to upstream. The shards'
+      depth-2 checkout cannot read the upstream sync point, so the correct base
+      exists only where the fork's probe runs. Same reason and shape as
+      flake-ratchet-scan-owned-by-fast-gate. main has no branch protection, so Fast
+      Gate must be green before a merge; the PR text says so.
+    pinned_by: test/test_bare_rename_ratchet.py (test_a_rename_inherited_from_the_sync_point_is_not_this_changes, test_a_fork_rename_beside_upstreams_stays_red, test_a_rename_rewritten_in_the_merge_itself_stays_red, test_a_missing_sync_point_is_red, test_the_scan_skips_only_when_fast_gate_owns_it, test_only_the_whole_tree_scan_reads_the_fast_gate_variable, test_fast_gate_runs_the_whole_scan_and_fails_closed), test/test_code_review_history_fetch.py (upstream_moved)
+    decided: 2026-12-28
   - id: flake-ratchet-scan-owned-by-fast-gate
     what: ci.yml and python-next.yml export KIROCREW_FLAKE_RATCHET_COVERED_BY_FAST_GATE=1, and the ratchet's whole-scan test skips with a named reason when it is set. The scan's enforced home is fast-gate.yml, which resolves the upstream sync point correctly for pull_request and push; the product-test shards cannot resolve it (their shallow checkouts carry no upstream objects) and scanning the wrong base at sync scale cost more than the shard budget. The skip is a visible pytest skip, never a deselect, and the resolver's own tests still run in every shard.
     pinned_by: test/test_flake_pattern_ratchet.py (test_the_scan_skips_when_fast_gate_owns_it)
@@ -2265,12 +2290,7 @@ divergences:
       (test_git_name_readers.py) caught; `_added_from_diff` now reads the diff the
       way upstream's reader does (pinned git config, bytes, header only before the
       first hunk) and file text is split on newlines only.
-    bare_rename_0_19: |
-      test_bare_rename_ratchet.py, new upstream in 0.19, measured every file against
-      fork main only, so it charged this sync with renames upstream wrote in six test
-      files. Its whole-tree test now drops a file whose count an imported ancestry
-      (`imported_parents`) already carried; a rename added on top still fails.
-    pinned_by: "test/test_ratchet_scope.py, test/test_git_name_readers.py (the ratchet_scope cases), test/test_bare_rename_ratchet.py::test_a_rename_an_imported_ancestry_carried_is_not_this_changes"
+    pinned_by: "test/test_ratchet_scope.py, test/test_git_name_readers.py (the ratchet_scope cases)"
     decided: 2026-12-26
 
 toolchain:

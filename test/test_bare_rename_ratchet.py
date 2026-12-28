@@ -186,35 +186,66 @@ def change_risen(root: Path, base: str) -> dict[str, tuple[int, int]]:
     }
 
 
-def _not_inherited(
-    risen: dict[str, tuple[int, int]], imported: list[str], root: Path | None = None
-) -> dict[str, tuple[int, int]]:
-    """*risen* without the files whose count an imported ancestry already carried.
+#: Set workflow-wide in ci.yml and python-next.yml: the whole-tree scan below is
+#: enforced by Fast Gate's "Flake Pattern Ratchet" job, step "Run the bare-rename
+#: ratchet against this change's base" (.fork-sync.yml
+#: bare-rename-scan-owned-by-fast-gate). Only that one test reads it.
+COVERED_BY_FAST_GATE_ENV = "KIROCREW_BARE_RENAME_RATCHET_COVERED_BY_FAST_GATE"
+#: The upstream sync point a fork-sync pull request merges, named by Fast Gate from
+#: ``code-review-history.sh``'s ``upstream_sha``. Unset on an ordinary change.
+UPSTREAM_ENV = "RENAME_RATCHET_UPSTREAM"
 
-    Fork (.fork-sync.yml ratchet-scope-merge-ancestry): a sync merges upstream's
-    history into this change's range, and a rename upstream wrote is not one this
-    change added. A file stays only while its count tops every ancestry the range
-    imported (``ratchet_scope.imported_parents``), the same ceiling
-    ``check_agent_sdk_boundary.py`` reads from ``scope_bases``.
+
+def _not_inherited(
+    risen: dict[str, tuple[int, int]], base: str, upstream: str, root: Path
+) -> dict[str, tuple[int, int]]:
+    """*risen* without the sites the upstream sync point itself carried.
+
+    Fork: a sync merges upstream's history, and a rename upstream wrote is not one
+    this change added. Each site is matched by its identity (``sites``: its kind and
+    the enclosing function's source), so only upstream's own lines are excused: a
+    rename the fork wrote stays counted, in a file upstream also changed and in the
+    merge itself. A file stays while any of its sites is in neither the base nor the
+    sync point. ``pytest.fail`` when the sync point cannot be read, never a quiet
+    fallback to the base alone.
     """
-    kept = dict(risen)
-    for parent in imported:
-        texts = ratchet_scope.show_many_at(parent, sorted(kept), cwd=root)
-        for path, text in texts.items():
-            if text is not None and kept[path][0] <= count(text):
-                del kept[path]
+    if not risen:
+        return risen
+    if not ratchet_scope._readable(upstream, cwd=root):
+        pytest.fail(f"{UPSTREAM_ENV}={upstream} is not readable here; the sync point is missing")
+    paths = sorted(risen)
+    up = ratchet_scope.show_many_at(upstream, paths, cwd=root)
+    before = ratchet_scope.show_many_at(base, paths, cwd=root)
+    kept = {}
+    for path in paths:
+        try:
+            now_text = (root / path).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            kept[path] = risen[path]
+            continue
+        allowed = sites(before[path] or "")[0] | sites(up[path] or "")[0]
+        if sites(now_text)[0] - allowed:
+            kept[path] = risen[path]
     return kept
 
 
 def test_no_changed_product_or_test_file_gains_a_bare_rename() -> None:
+    if os.environ.get(COVERED_BY_FAST_GATE_ENV) == "1":
+        pytest.skip(
+            "the whole-tree bare-rename scan is enforced by Fast Gate's 'Flake Pattern "
+            "Ratchet' job (step 'Run the bare-rename ratchet against this change's base'), "
+            f"which resolves the upstream sync point; {COVERED_BY_FAST_GATE_ENV}=1 here"
+        )
     root = repo_root()
     base, how = ratchet_scope.change_merge_base(BASE_ENV, cwd=root)
     if base is None:
         warnings.warn(f"bare-rename ratchet compared nothing: {how}", UserWarning, stacklevel=1)
         return
-    risen = _not_inherited(
-        change_risen(root, base), ratchet_scope.imported_parents(f"{base}...HEAD")
-    )
+    upstream = os.environ.get(UPSTREAM_ENV, "")
+    print(f"compared with {base} ({how})" + (f", inheriting {upstream}" if upstream else ""))
+    risen = change_risen(root, base)
+    if upstream:
+        risen = _not_inherited(risen, base, upstream, root)
     detail = "\n".join(
         f"  {path}: {now} > {allowed}" for path, (now, allowed) in sorted(risen.items())
     )
@@ -365,9 +396,8 @@ def test_a_site_moved_with_its_function_is_not_new(git_repo) -> None:
     assert change_risen(git_repo, _base(git_repo)) == {"src/kiro_crew/c.py": (2, 1)}
 
 
-def test_a_rename_an_imported_ancestry_carried_is_not_this_changes(git_repo) -> None:
-    """Fork: a sync's upstream side wrote the rename, so it is not counted; one more
-    on top of it still is (.fork-sync.yml ratchet-scope-merge-ancestry)."""
+def _synced(git_repo: Path) -> str:
+    """Merge an upstream branch that wrote one bare rename; return its commit."""
     _run_git(git_repo, "checkout", "-q", "-b", "upstream", "main")
     (git_repo / "test").mkdir()
     (git_repo / "test" / "test_up.py").write_text(_WRITER.format(name="up"), encoding="utf-8")
@@ -376,12 +406,109 @@ def test_a_rename_an_imported_ancestry_carried_is_not_this_changes(git_repo) -> 
     upstream = _run_git(git_repo, "rev-parse", "HEAD")
     _run_git(git_repo, "checkout", "-q", "change")
     _run_git(git_repo, "merge", "-q", "--no-edit", "upstream")
-    risen = change_risen(git_repo, _base(git_repo))
+    return upstream
+
+
+def test_a_rename_inherited_from_the_sync_point_is_not_this_changes(git_repo) -> None:
+    upstream = _synced(git_repo)
+    base = _base(git_repo)
+    risen = change_risen(git_repo, base)
     assert risen == {"test/test_up.py": (1, 0)}
-    assert _not_inherited(risen, [upstream], git_repo) == {}
+    assert _not_inherited(risen, base, upstream, git_repo) == {}
+
+
+def test_a_fork_rename_beside_upstreams_stays_red(git_repo) -> None:
+    upstream = _synced(git_repo)
+    extra = _WRITER.format(name="fork").replace("import os\n", "")
     (git_repo / "test" / "test_up.py").write_text(
-        _WRITER.format(name="up") + _WRITER.format(name="more").replace("import os\n", ""),
-        encoding="utf-8",
+        _WRITER.format(name="up") + extra, encoding="utf-8"
     )
-    risen = change_risen(git_repo, _base(git_repo))
-    assert _not_inherited(risen, [upstream], git_repo) == {"test/test_up.py": (2, 0)}
+    base = _base(git_repo)
+    assert _not_inherited(change_risen(git_repo, base), base, upstream, git_repo) == {
+        "test/test_up.py": (2, 0)
+    }
+
+
+def test_a_rename_rewritten_in_the_merge_itself_stays_red(git_repo) -> None:
+    """Same count as upstream, but the merge changed the line's function: not upstream's."""
+    upstream = _synced(git_repo)
+    (git_repo / "test" / "test_up.py").write_text(
+        _WRITER.format(name="up").replace("tmp, path", "src, dst"), encoding="utf-8"
+    )
+    _run_git(git_repo, "commit", "-q", "-a", "--amend", "--no-edit")
+    base = _base(git_repo)
+    risen = change_risen(git_repo, base)
+    assert _not_inherited(risen, base, upstream, git_repo) == risen != {}
+
+
+def test_a_missing_sync_point_is_red(git_repo) -> None:
+    _synced(git_repo)
+    base = _base(git_repo)
+    with pytest.raises(pytest.fail.Exception, match="sync point is missing"):
+        _not_inherited(change_risen(git_repo, base), base, "0" * 40, git_repo)
+
+
+def test_the_scan_skips_only_when_fast_gate_owns_it(monkeypatch) -> None:
+    monkeypatch.setenv(COVERED_BY_FAST_GATE_ENV, "1")
+    with pytest.raises(pytest.skip.Exception, match="Fast Gate's 'Flake Pattern Ratchet' job"):
+        test_no_changed_product_or_test_file_gains_a_bare_rename()
+    # Any other value, or none, scans: a local run is never skipped.
+    monkeypatch.setattr(ratchet_scope, "change_merge_base", lambda *a, **k: (None, "no base"))
+    for value in ("0", "", "true"):
+        monkeypatch.setenv(COVERED_BY_FAST_GATE_ENV, value)
+        with pytest.warns(UserWarning, match="compared nothing"):
+            test_no_changed_product_or_test_file_gains_a_bare_rename()
+    monkeypatch.delenv(COVERED_BY_FAST_GATE_ENV)
+    with pytest.warns(UserWarning, match="compared nothing"):
+        test_no_changed_product_or_test_file_gains_a_bare_rename()
+
+
+def test_only_the_whole_tree_scan_reads_the_fast_gate_variable() -> None:
+    tree = ast.parse(Path(__file__).read_text(encoding="utf-8"))
+    readers = {
+        node.name
+        for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef)
+        and node.name != "test_only_the_whole_tree_scan_reads_the_fast_gate_variable"
+        and node.name
+        not in (
+            "test_the_scan_skips_only_when_fast_gate_owns_it",
+            "test_fast_gate_runs_the_whole_scan_and_fails_closed",
+        )
+        and any(
+            isinstance(n, ast.Name) and n.id == "COVERED_BY_FAST_GATE_ENV" for n in ast.walk(node)
+        )
+    }
+    assert readers == {"test_no_changed_product_or_test_file_gains_a_bare_rename"}
+
+
+def test_fast_gate_runs_the_whole_scan_and_fails_closed() -> None:
+    """Fork: the shard skip is honest only while Fast Gate runs the scan, never skips
+    it there, and reddens on a missing sync point or a scan that compared nothing."""
+    import yaml
+
+    workflows = repo_root() / ".github" / "workflows"
+    gate = yaml.safe_load((workflows / "fast-gate.yml").read_text(encoding="utf-8"))
+    job = gate["jobs"]["flake-pattern-ratchet"]
+    assert job["name"] == "Flake Pattern Ratchet"
+    (step,) = [
+        s
+        for s in job["steps"]
+        if s.get("name") == "Run the bare-rename ratchet against this change's base"
+    ]
+    assert "if" not in step
+    assert step["env"]["UPSTREAM_SHA"] == "${{ steps.diffbase.outputs.upstream_sha }}"
+    assert step["env"]["UPSTREAM_MOVED"] == "${{ steps.diffbase.outputs.upstream_moved }}"
+    run = step["run"]
+    assert f"unset {COVERED_BY_FAST_GATE_ENV}" in run
+    assert f'export {UPSTREAM_ENV}="$UPSTREAM_SHA"' in run
+    assert (
+        "test_bare_rename_ratchet.py::test_no_changed_product_or_test_file_gains_a_bare_rename"
+        in run
+    )
+    assert run.count("exit 1") == 3
+    assert 'grep -q "compared nothing"' in run
+    for name in ("ci.yml", "python-next.yml"):
+        env = yaml.safe_load((workflows / name).read_text(encoding="utf-8"))["env"]
+        assert env[COVERED_BY_FAST_GATE_ENV] == "1", name
+    assert COVERED_BY_FAST_GATE_ENV not in gate.get("env", {})

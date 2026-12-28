@@ -380,7 +380,11 @@ def test_only_a_merge_commit_of_the_pr_head_moves_the_base_off_base_sha(world) -
         assert "::notice::" not in res.stdout, res.stdout
         # An ordinary pull request moves no upstream sync point, so the scan
         # output is present and empty: every consumer falls back to sha.
-        assert out.read_text(encoding="utf-8") == f"sha={rebased['base_tip']}\nupstream_sha=\n"
+        # Fork: upstream_moved says whether that is "not a sync" or "unknown"; this
+        # harness's upstream URL leads nowhere, so here it cannot tell.
+        assert out.read_text(encoding="utf-8") == (
+            f"sha={rebased['base_tip']}\nupstream_sha=\nupstream_moved=unknown\n"
+        )
 
 
 def test_the_rule_greps_run_on_the_fetched_history(world) -> None:
@@ -747,6 +751,7 @@ def test_a_pull_request_that_moves_the_upstream_sync_point_scans_the_fork_delta(
     )
     assert res.returncode == 0, res.stdout + res.stderr
     assert outputs.get("upstream_sha") == u3, (outputs, res.stdout)
+    assert outputs.get("upstream_moved") == "true", outputs
     # The sync point's tree is fully local after the step: a diff against the
     # head reads every file the scan would, with no fetch left to make.
     o.git("remote", "set-url", "origin", (o.tmp / "gone").as_uri(), cwd=work)
@@ -778,6 +783,8 @@ def test_an_unreachable_upstream_leaves_the_standard_base(world) -> None:
     work, res, outputs = _diff_base_outputs(o, case, "sast")
     assert res.returncode == 0, res.stdout + res.stderr
     assert outputs.get("upstream_sha") == "", outputs
+    # Fork: a consumer that must not fall back can see the probe could not tell.
+    assert outputs.get("upstream_moved") == "unknown", outputs
 
 
 def _sync_case(o: _Origin, up: Path, u2: str, u3: str, pr: int) -> dict:
@@ -1012,6 +1019,8 @@ def test_a_backward_upstream_sync_point_is_not_a_scan_base(world) -> None:
     )
     assert res.returncode == 0, res.stdout + res.stderr
     assert outputs.get("upstream_sha") == "", outputs
+    # Fork: both sync points found, the head's not ahead: known not to be a sync.
+    assert outputs.get("upstream_moved") == "false", outputs
 
 
 def test_the_probe_compares_the_merge_refs_first_parent_not_a_stale_event_base(world) -> None:

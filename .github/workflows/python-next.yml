@@ -51,6 +51,9 @@ env:
   # Same skip as ci.yml: the scan's enforced home is fast-gate.yml,
   # which wires the upstream sync point; a shard checkout cannot.
   KIROCREW_FLAKE_RATCHET_COVERED_BY_FAST_GATE: "1"
+  # Fork: likewise for the whole-tree bare-rename scan only
+  # (.fork-sync.yml bare-rename-scan-owned-by-fast-gate).
+  KIROCREW_BARE_RENAME_RATCHET_COVERED_BY_FAST_GATE: "1"
 
 jobs:
   sweep:
