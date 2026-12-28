@@ -8,9 +8,13 @@ instead, so an existing vendor subscription does the work:
 | Kiro CLI | `""` (default) | `kiro-cli login` | Supported |
 | OpenAI Codex | `codex` | `codex login` | Described, not selectable |
 | Claude Code | `claude` | the Claude CLI | Described, not selectable |
-| goose | `goose` | `goose configure` | Described, not selectable |
 | OpenCode | `opencode` | `opencode auth login` | Described, not selectable |
-| pi | `pi` (registry alias `pi-acp`) | `pi` | Described, not selectable |
+
+goose and pi run on upstream's own harnesses (`acp/harness/goose.py`,
+`acp/harness/pi.py`); how they launch, route permissions, restore a session and
+take effort is upstream's and documented in
+`docs/system-specs/modules/agent-host-contract.md` and `harness-onboarding.md`.
+This fork adds nothing of its own for them beyond the shared rules below.
 
 Selectable means the value may be persisted. The initial preview is limited to
 Kiro CLI and KAS; registry discovery and the other built-in descriptors do not
@@ -18,37 +22,20 @@ widen that reviewed set. Claude remains withheld because its routing seed can
 merge into an existing project settings file while session cleanup currently
 removes the whole file. Codex remains withheld because `mode=read-only` blocks
 writes but does not permission-route passive reads, while the standard sandbox
-leaves credential homes readable. The withheld goose path uses `approve` rather than its default
-`auto` (auto-approve); Crew seeds `GOOSE_MODE=approve` on the session
-environment and refuses if the session response does not report that mode. Auto
-suppresses permission RPCs, so it cannot inherit Kiro Crew's governance clamp. pi
-sends `session/request_permission` for privileged tools. OpenCode is seeded
+leaves credential homes readable. OpenCode is seeded
 with project `permission: "ask"` in the session
 `work_dir` (never `~/.config/opencode`); an explicit `allow` is left alone and
-the session refuses if that setting cannot be established. All three start
-only after the gate route is established. Kiro Crew does not implement `fs/*` or
-`terminal/*`. Pi may accept Crew MCP on `session/new` without forwarding it to
-the pi agent; those tools can stay inert. Doctor reports that as a capability
-note, not an install failure. Do not treat spawn or Crew tools as verified on
-Pi until the adapter forwards MCP.
+the session refuses if that setting cannot be established. It starts only after
+the gate route is established. Kiro Crew does not implement `fs/*` or
+`terminal/*`.
 
 Mid-turn steer (`_session/steer`) is kiro-cli and KAS only. On a spec adapter
 the dashboard and Slack queue the message as a follow-up (Slack does not wait
 on the session semaphore), and `spawn_steer` degrades to follow-up with a
 reason that names the harness.
-goose and pi restore a closed session through their own `session/load`: a
-restore in a new process sends the model the earlier history at the pinned
-releases. A restore they refuse starts a new session, and Crew replays its
-transcript the same way a provider switch does. A harness whose restore is not
-measured (strands, among others) gets no `session/load`; its chat always replays
-Crew's transcript, and `spawn_continue` fail-closes instead of starting a blank
-child.
-
-Crew starts goose ACP with its built-in developer extension selected. Goose
-1.47 otherwise replaces configured extensions when Crew supplies its MCP servers
-on `session/new`, leaving the session without filesystem or terminal tools. Those
-developer calls still pass through Goose's `approve` mode and Crew's permission
-gate.
+A harness whose restore is not measured (strands, among others) gets no
+`session/load`; its chat always replays Crew's transcript, and `spawn_continue`
+fail-closes instead of starting a blank child.
 
 **Sign-in is not part of selectability.** Kiro Crew assumes the adapter is already
 authenticated and never handles a credential, so a host that has not signed in
@@ -56,28 +43,22 @@ gets a readable error telling you which command to run, not a backend quietly
 withheld.
 
 > **The preview is intentionally narrow.** Each described adapter resolves its
-> own binary — `codex-acp` and `claude-agent-acp` through their npm entry scripts,
-> goose through `goose acp`, OpenCode through `opencode acp`, and pi through the
-> `pi-acp` binary (not `pi acp`). Only Kiro CLI and KAS are
+> own binary — `codex-acp` and `claude-agent-acp` through their npm entry scripts
+> and OpenCode through `opencode acp`. Only Kiro CLI and KAS are
 > selectable in the initial preview. Treat the remaining rows as integration
 > evidence, not as a promise that a turn completes.
 
 Each one clears the governability bar differently, which is why it is established
 per adapter rather than assumed:
 
-- **goose** asks per privileged tool after Crew seeds `GOOSE_MODE=approve` and
-  verifies the resolved session mode. Its default `auto` auto-approves tools,
-  so Crew does not select it. **pi** asks via
-  `session/request_permission`.
-  **OpenCode** is seeded with `permission: "ask"` in the session work_dir
+- **OpenCode** is seeded with `permission: "ask"` in the session work_dir
   so those permission frames actually fire (its own default is permissive).
   File I/O stays in the adapter because Kiro Crew does not advertise `fs/*`.
   That is enough to start when the setting is verified.
-  Crew MCP is delivered to OpenCode and pi when ROUTED; on pi the adapter may
-  leave those servers inert until it forwards MCP. Goose establishes its
-  `approve` route only after the session exists, so Crew withholds memory, cron,
-  spawn, artifacts, and its other MCP tools from goose rather than creating an
-  ungated interval.
+  Crew MCP is delivered to OpenCode when ROUTED. One shared rule of this fork
+  reaches goose: its permission route is established only after the session
+  exists, so Crew withholds its own MCP tools from goose on the spec-adapter
+  path rather than creating an ungated interval.
 - **Codex** applies ACP v1 session config `mode=read-only` after `session/new` /
   `session/load` on direct integration paths. That is defense in depth for
   writes, not a security-gate route for reads, so it does not qualify the backend
@@ -118,8 +99,7 @@ identical on the wire until it is too late. So an unverified adapter resolves as
 sensitive-path block and governance ceiling silently inert. A registry adapter
 that is not one of the hand-described backends (for example `example-acp`) is
 that case. Registry metadata remains visible for discovery but never expands the
-initial selection set. `pi` is hand-described and routed; do not treat the
-registry spelling `pi-acp` as a second unverified path.
+initial selection set.
 
 There is no local opt-out. If Kiro Crew cannot establish that an adapter routes
 tool calls through its permission gate, that adapter refuses to start. Verify the

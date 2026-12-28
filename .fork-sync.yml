@@ -1154,6 +1154,34 @@ divergences:
     decided: 2026-09-07
     revised: 2026-10-29
 
+  - id: goose-and-pi-are-upstreams
+    what: |
+      goose and pi run on upstream's harnesses as they are (`acp/harness/goose.py`,
+      `acp/harness/pi*.py`, `acp/client_goose*.py`, `acp/pi_*.py`, upstream's
+      tests and frame corpora). Removed at the 0.19 sync as fork-only code for
+      them: `acp/goose.py` and `acp/pi.py` (the fork's own binary resolvers, used
+      only by the fork's `acp/doctor.py`), their doctor rows and tests,
+      `spec_servers.crew_mcp_forwarding_unverified` (a pi-only note), and
+      `test_acp_goose_effort.py` (a copy of tests upstream's
+      `test_acp_goose_backend.py` carries again). The fork's adapter doc points to
+      upstream's documentation for both.
+    why: |
+      The owner's decision for this sync: goose and pi are not used on this fork,
+      so upstream's version is taken for everything about them. The same rule as
+      upstream-owned-harnesses for claude, codex and opencode.
+    kept: |
+      Shared code keeps the fork's rules when goose or pi run through it: the
+      `acp/backends.py` descriptor rows for goose and pi (the routing and the
+      capability levels the fork's tool gate and native-resume gate read;
+      without a row a backend is UNVERIFIED and refused), the GOOSE_MODE route
+      check in `acp/tool_gate.py` (acp-tool-gate-no-local-opt-out), the
+      withholding of Crew MCP from goose on the spec-adapter path
+      (`acp/client_mcp_array_spec.py`), the session-owned permission frames and
+      the single tool-gated MCP injection that `test_acp_goose_backend.py` is
+      re-anchored to, the local irreversible-delete asks (#216), and the measured
+      real-adapter byte ceilings (they measure the fork's shared Crew tool set).
+    pinned_by: test/test_acp_backend_goose.py, test/test_acp_backend_goose_mode.py, test/test_acp_goose_backend.py
+    decided: 2026-12-28
   - id: upstream-owned-harnesses
     what: |
       claude, codex and opencode are UPSTREAM's harnesses: the spawn chain in
