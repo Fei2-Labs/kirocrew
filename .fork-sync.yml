@@ -2057,6 +2057,11 @@ divergences:
       `git show` loop, reads through it too: at sync scale its scan hit the 120-second
       test timeout on Python 3.14 and crashed a Windows worker.
     pinned_by: test/test_flake_pattern_ratchet.py, test/test_bare_rename_ratchet.py
+  - id: numpy-below-2-6-for-type-checks
+    what: "pyproject.toml [dependency-groups] dev-base and setup.cfg's dev extra add numpy>=1.21,<2.6, so CI's lint and test environments and a contributor's .[dev] install stay below numpy 2.6. Runtime installs keep numpy>=1.21,<3."
+    why: "numpy 2.6.0 (released after the 0.19 sync point) tightened its type stubs, and mypy 1.14 then fails Backend Lint on four lines of upstream code the fork does not change (memory_graph_sidecar.py, stt/session.py, vector_memory_runtime/episodic_write.py). Fork main and upstream carry the same unpinned range. Drop this when upstream adapts its code or pins numpy."
+    pinned_by: test/test_pip_deps_consistency.py
+    decided: 2026-12-29
   - id: bare-rename-scan-owned-by-fast-gate
     what: |
       The whole-tree scan of test_bare_rename_ratchet.py (upstream, new in 0.19) is
