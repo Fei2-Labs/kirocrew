@@ -565,3 +565,20 @@ def test_every_setup_cfg_read_in_this_module_pins_the_encoding() -> None:
     # offender the scan above would report.
     probe = "cfg." + "read(" + "_setup_cfg_path())"
     assert _is_unpinned_read(probe), "the ratchet's own scan no longer detects a violation"
+
+
+def test_the_type_check_environment_stays_below_numpy_2_6():
+    """Fork (.fork-sync.yml numpy-below-2-6-for-type-checks): numpy 2.6's type stubs
+    make mypy fail on upstream code, so the CI dev group and the dev extra hold the
+    same range below it, while runtime installs keep upstream's range."""
+    wanted = "numpy>=1.21,<2.6"
+    group = [r for r in _dependency_group_requirements("dev") if r.lower().startswith("numpy")]
+    extra = [r for r in _extra_requirements("dev") if r.lower().startswith("numpy")]
+    assert group == [wanted], group
+    assert extra == [wanted], extra
+    runtime = [
+        line.strip()
+        for line in _read_setup_cfg().get("options", "install_requires").splitlines()
+        if line.strip().lower().startswith("numpy")
+    ]
+    assert runtime == ["numpy>=1.21,<3"], runtime

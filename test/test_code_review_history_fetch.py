@@ -1056,3 +1056,82 @@ def test_the_probe_compares_the_merge_refs_first_parent_not_a_stale_event_base(w
     )
     assert res.returncode == 0, res.stdout + res.stderr
     assert outputs.get("upstream_sha") == u3, outputs
+
+
+# -- the push of a merged sync (fork: push-sync-point.sh) ---------------------
+
+PUSH_SCRIPT = ROOT / ".github" / "scripts" / "push-sync-point.sh"
+
+
+def _push_sync_point(
+    o: _Origin, before: str, after: str, env_extra: dict[str, str] | None = None
+) -> subprocess.CompletedProcess:
+    """push-sync-point.sh in a checkout of the pushed commit, as a push run has it."""
+    work = _checked_out(o, {"name": f"push-{after[:8]}", "merge": after}, "sast")
+    return _run(
+        o,
+        work,
+        f'bash "{PUSH_SCRIPT}" "$BEFORE" "$AFTER"',
+        {"BEFORE": before, "AFTER": after, **(env_extra or {})},
+    )
+
+
+def _fork_with_sync(o: _Origin, name: str) -> tuple[Path, str, str, str]:
+    """A fork tip carrying upstream u2, and a merge of u3 pushed on top of it."""
+    up, (_u1, u2, u3) = _build_upstream(o, o.tmp, name)
+    o.git("fetch", "-q", up.as_uri(), "refs/heads/main")
+    o.git("checkout", "-q", "--detach", "main")
+    o.git("merge", "-q", "--no-ff", "--allow-unrelated-histories", "-m", "sync u2", u2)
+    before = o.git("rev-parse", "HEAD").strip()
+    o.git("merge", "-q", "--no-ff", "-m", "sync u3", u3)
+    after = o.git("rev-parse", "HEAD").strip()
+    o.git("checkout", "-q", "main")
+    return up, before, after, u3
+
+
+def test_a_push_that_lands_a_sync_names_its_sync_point(world) -> None:
+    o, _cases, _ = world
+    up, before, after, u3 = _fork_with_sync(o, "upstream-repo-push-sync")
+    res = _push_sync_point(o, before, after, {"CODE_REVIEW_UPSTREAM_URL": up.as_uri()})
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert res.stdout.strip() == u3, res.stdout + res.stderr
+
+
+def test_an_ordinary_push_names_no_sync_point(world) -> None:
+    """Both tips carry the same upstream merge: judged as before."""
+    o, _cases, _ = world
+    up, _before, after, _u3 = _fork_with_sync(o, "upstream-repo-push-ordinary")
+    o.git("checkout", "-q", "--detach", after)
+    (o.path / "fork_only.py").write_text("x = 1\n", encoding="utf-8")
+    o.git("add", "fork_only.py")
+    o.git("commit", "-q", "-m", "fork change")
+    ordinary = o.git("rev-parse", "HEAD").strip()
+    o.git("checkout", "-q", "main")
+    res = _push_sync_point(o, after, ordinary, {"CODE_REVIEW_UPSTREAM_URL": up.as_uri()})
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert res.stdout.strip() == "", res.stdout
+    assert "::warning::" not in res.stderr, res.stderr
+
+
+def test_an_unreachable_upstream_keeps_the_push_base(world) -> None:
+    """The probe cannot tell: nothing is named, so the gate keeps its base, never none."""
+    o, _cases, _ = world
+    _up, before, after, _u3 = _fork_with_sync(o, "upstream-repo-push-gone")
+    # The harness default upstream URL leads nowhere.
+    res = _push_sync_point(o, before, after)
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert res.stdout.strip() == "", res.stdout
+    assert "could not tell" in res.stderr, res.stderr
+
+
+@pytest.mark.parametrize("before", ["", "0" * 40])
+def test_a_push_with_no_predecessor_names_nothing(before: str, tmp_path: Path) -> None:
+    res = subprocess.run(
+        ["bash", str(PUSH_SCRIPT), before, "f" * 40],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=FALLBACK_TIMEOUT_SECS,
+    )
+    assert res.returncode == 0 and res.stdout == "", res.stdout + res.stderr

@@ -26,11 +26,13 @@ notice anything. Two invariants:
     2. head must contain ONLY shipped sections -- no ``## [Unreleased]``, no
        prerelease heading
 
-with **one exemption**, below. A section whose heading is a bare ``X.Y.Z`` describes
+with **two exemptions**, below. A section whose heading is a bare ``X.Y.Z`` describes
 shipped software and is immutable, full stop, except when a change makes it
-byte-identical to the section the release itself carries.
+byte-identical to the section the release itself carries, or (fork) when a push that
+lands a merged upstream sync makes it byte-identical to the sync point's section,
+``CHANGELOG_UPSTREAM_REF``; a deleted section is never excused by either.
 
-## The one exemption: the release-to-main port
+## The first exemption: the release-to-main port
 
 ``docs/build/release.md`` has the release branch write its section first and
 ``main`` receive it verbatim. ``main`` usually already holds an earlier cut of that
@@ -340,8 +342,18 @@ def compare(
     base_grammar: Grammar = HEAD_GRAMMAR,
     head_grammar: Grammar = HEAD_GRAMMAR,
     release_sections: Callable[[str], list[str]] | None = None,
+    inherited: str | None = None,
 ) -> list[str]:
     """Return a violation per shipped release whose rendered notes changed.
+
+    ``inherited`` is the changelog at the upstream sync point a fork-sync merge
+    brought in (fork: .fork-sync.yml changelog-gate-follows-upstream-on-sync-push).
+    A section that changed against the base is excused only when head renders it
+    byte-identical to upstream's: that edit is upstream's. A section gone at head
+    is never excused, not even when upstream dropped it: the sync point's absence
+    cannot tell an upstream deletion from a section upstream never had, so a person
+    decides a deletion at the next sync. A change the fork wrote stays a violation.
+    ``None`` excuses nothing.
 
     ``release_sections(version)`` returns the sections the release itself carries
     for ``version`` (see the module docstring's exemption). A changed section that
@@ -376,6 +388,17 @@ def compare(
     base_resolved = resolve_as_rendered(base_text, base_grammar)
     head_resolved = resolve_as_rendered(head_text, head_grammar)
     problems: list[str] = []
+    upstream_resolved: dict[str, str] | None = None
+    if inherited is not None:
+        upstream_resolved = resolve_as_rendered(inherited, head_grammar)
+        if not upstream_resolved:
+            # Fail CLOSED: an upstream that parses to nothing is a broken read, not
+            # a sync point anything could be judged against.
+            return [
+                "the upstream sync point's changelog parsed no release, so nothing "
+                "could be excused against it; refusing to judge shipped history "
+                "with an empty upstream."
+            ]
 
     for version in sorted(base_shipped):
         if version not in head_resolved:
@@ -387,6 +410,10 @@ def compare(
             )
         elif head_resolved[version] != base_resolved.get(version):
             if release_sections is not None and head_resolved[version] in release_sections(version):
+                continue
+            if upstream_resolved is not None and head_resolved[version] == upstream_resolved.get(
+                version
+            ):
                 continue
             problems.append(
                 f"[{version}] renders DIFFERENT notes than it did at the base "
@@ -763,6 +790,27 @@ def _self_test() -> int:
         lookup = None if carried is None else lambda version, c=carried: c.get(version, [])
         if bool(compare(base, probe_head, release_sections=lookup)) != should_flag:
             failures.append(f"port exemption: {label}")
+    upstream_edit = f"# Changelog\n\n{latest}## [0.2.0] \u2014 2026-08-09\n\nupstream body\n\n"
+    inherited_probes: list[tuple[str, str, str, bool]] = [
+        ("a section identical to upstream's is excused", upstream_edit, upstream_edit, False),
+        (
+            "a fork-written edit stays caught beside upstream's",
+            f"# Changelog\n\n{latest}## [0.2.0] \u2014 2026-08-09\n\nfork body\n\n",
+            upstream_edit,
+            True,
+        ),
+        (
+            "a section upstream dropped too stays caught (a person decides)",
+            f"# Changelog\n\n{latest}",
+            f"# Changelog\n\n{latest}",
+            True,
+        ),
+        ("a section upstream still carries is not", f"# Changelog\n\n{latest}", base, True),
+        ("an upstream that parses to nothing fails closed", base, "# Changelog\n", True),
+    ]
+    for label, probe_head, upstream, should_flag in inherited_probes:
+        if bool(compare(base, probe_head, inherited=upstream)) != should_flag:
+            failures.append(f"upstream sync point: {label}")
     if release_refs("0.12.0") != ["refs/heads/release/0.12.0", "refs/tags/v0.12.0"]:
         failures.append("port exemption: release_refs does not name the line branch and tag")
     if release_refs("0.11.2")[0] != "refs/heads/release/0.11.0":
@@ -775,7 +823,7 @@ def _self_test() -> int:
         for line in failures:
             print(f"self-test FAILED: {line}", file=sys.stderr)
         return 1
-    probes = len(cases) + 2 + len(draft_probes) + len(port_probes) + 8
+    probes = len(cases) + 2 + len(draft_probes) + len(port_probes) + len(inherited_probes) + 8
     print(f"changelog-history self-test: {probes} probes, all correct")
     return 0
 
@@ -812,7 +860,7 @@ def main(argv: list[str]) -> int:
                 "nothing, so the Releases page shows the running version with no "
                 "notes and hangs the whole body off a row at the bottom.\n"
                 "To see what is pending instead: git log --oneline <last-tag>..HEAD\n"
-                'See docs/build/changelog.md.',
+                "See docs/build/changelog.md.",
                 file=sys.stderr,
             )
             return 1
@@ -869,7 +917,23 @@ def main(argv: list[str]) -> int:
     # The port exemption needs the change to be nothing BUT the changelog; any other
     # path in the diff leaves the gate exactly as strict as before.
     port = release_sections if only_changelog_differs(base_ref) else None
-    problems = compare(base_text, head_text, base_grammar, HEAD_GRAMMAR, port)
+    # Fork: a push that merges an upstream sync names the sync point here
+    # (fast-gate.yml), so upstream's own byte-identical edits to shipped sections
+    # are not charged to the fork. A deleted section stays red and is decided by a
+    # person at the next sync. An unreadable sync point fails closed.
+    inherited: str | None = None
+    upstream_ref = os.environ.get("CHANGELOG_UPSTREAM_REF", "").strip()
+    if upstream_ref:
+        inherited = _git_show(upstream_ref, CHANGELOG)
+        if inherited is None:
+            print(
+                f"::error::changelog-history: {CHANGELOG} is not readable at the upstream "
+                f"sync point {upstream_ref}; refusing to judge a sync merge without it.",
+                file=sys.stderr,
+            )
+            return 1
+        print(f"changelog-history: excusing only sections identical to {upstream_ref}")
+    problems = compare(base_text, head_text, base_grammar, HEAD_GRAMMAR, port, inherited)
     if problems:
         for problem in problems:
             print(f"::error::changelog-history: {problem}", file=sys.stderr)
@@ -880,7 +944,7 @@ def main(argv: list[str]) -> int:
             "that tag exists). "
             "If a shipped section genuinely must change (a factual "
             "correction), say so explicitly in the PR body — but prefer leaving "
-            'shipped history alone. See docs/build/changelog.md.',
+            "shipped history alone. See docs/build/changelog.md.",
             file=sys.stderr,
         )
         return 1

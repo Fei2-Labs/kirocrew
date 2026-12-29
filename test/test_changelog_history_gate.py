@@ -634,3 +634,106 @@ def test_only_a_plain_release_version_selects_a_ref(version: str) -> None:
 def test_a_release_versions_refs_are_its_lines_branch_and_its_tag() -> None:
     assert gate.release_refs("0.12.0") == ["refs/heads/release/0.12.0", "refs/tags/v0.12.0"]
     assert gate.release_refs("0.11.2") == ["refs/heads/release/0.11.0", "refs/tags/v0.11.2"]
+
+
+# -- the push of a merged upstream sync (fork) ---------------------------------
+# .fork-sync.yml changelog-gate-follows-upstream-on-sync-push: fast-gate.yml names
+# the sync point a push merged in as CHANGELOG_UPSTREAM_REF.
+
+_SHIPPED = "## [0.16.0] \u2014 2026-12-01\n\nA Soul for each Bot.\nBoards.\n\n"
+_UPSTREAM_EDIT = "## [0.16.0] \u2014 2026-12-01\n\nBoards.\n\n"
+_FORK_EDIT = "## [0.16.0] \u2014 2026-12-01\n\nBoards, rewritten here.\n\n"
+
+
+def _sync_merge(tmp_path: Path) -> tuple[Path, str, str]:
+    """A fork base and an upstream branch that edited a shipped section, merged."""
+    repo = tmp_path / "sync"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "main")
+    _commit(repo, _changelog(_SHIPPED))
+    base = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "switch", "-q", "-c", "upstream")
+    _commit(repo, _changelog(_UPSTREAM_EDIT))
+    upstream = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "switch", "-q", "main")
+    _git(repo, "merge", "-q", "--no-ff", "--no-edit", "upstream")
+    return repo, base, upstream
+
+
+def test_a_sync_merge_passes_with_its_sync_point(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, base, upstream = _sync_merge(tmp_path)
+    monkeypatch.setenv("CHANGELOG_UPSTREAM_REF", upstream)
+    assert _run_gate(monkeypatch, repo, base, _changelog(_UPSTREAM_EDIT)) == 0
+
+
+def test_without_the_sync_point_the_push_is_judged_as_before(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, base, _upstream = _sync_merge(tmp_path)
+    monkeypatch.delenv("CHANGELOG_UPSTREAM_REF", raising=False)
+    assert _run_gate(monkeypatch, repo, base, _changelog(_UPSTREAM_EDIT)) == 1
+
+
+def test_a_fork_edit_inside_a_sync_merge_stays_red(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, base, upstream = _sync_merge(tmp_path)
+    monkeypatch.setenv("CHANGELOG_UPSTREAM_REF", upstream)
+    assert _run_gate(monkeypatch, repo, base, _changelog(_FORK_EDIT)) == 1
+
+
+def test_an_unreadable_sync_point_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, base, _upstream = _sync_merge(tmp_path)
+    monkeypatch.setenv("CHANGELOG_UPSTREAM_REF", "0" * 40)
+    assert _run_gate(monkeypatch, repo, base, _changelog(_UPSTREAM_EDIT)) == 1
+
+
+def test_fast_gate_names_the_sync_point_of_a_push() -> None:
+    import yaml
+
+    gate_yml = yaml.safe_load(
+        (Path(__file__).resolve().parents[1] / ".github/workflows/fast-gate.yml").read_text(
+            encoding="utf-8"
+        )
+    )
+    (step,) = [
+        s
+        for s in gate_yml["jobs"]["source-gates"]["steps"]
+        if s.get("name") == "Check that shipped changelog sections survived this change"
+    ]
+    assert step["env"]["PUSH_BEFORE"] == "${{ github.event.before }}"
+    assert step["env"]["PUSH_AFTER"] == "${{ github.sha }}"
+    run = step["run"]
+    assert 'if [ "$EVENT" = push ]; then' in run
+    assert "push-sync-point.sh" in run and "export CHANGELOG_UPSTREAM_REF" in run
+    assert run.index("export CHANGELOG_UPSTREAM_REF") < run.index(
+        "python3 scripts/check_changelog_history.py\n"
+    )
+
+
+_FORK_ONLY = "## [0.16.1] \u2014 2026-12-10\n\nFork notes upstream never had.\n\n"
+
+
+@pytest.mark.parametrize("strategy", [(), ("-s", "ours")], ids=["merge", "merge-s-ours"])
+def test_a_fork_only_section_deleted_in_a_sync_merge_stays_red(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, strategy: tuple[str, ...]
+) -> None:
+    """The sync point never had the section, so its absence there is no upstream
+    decision: a whole section gone at head is never excused."""
+    repo = tmp_path / "fork-only"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "main")
+    _commit(repo, _changelog(_SHIPPED))
+    _git(repo, "switch", "-q", "-c", "upstream")
+    _commit(repo, _changelog(_UPSTREAM_EDIT))
+    upstream = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "switch", "-q", "main")
+    _commit(repo, _changelog(_FORK_ONLY, _SHIPPED))
+    base = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "merge", "-q", "--no-ff", "--no-edit", *strategy, "upstream")
+    monkeypatch.setenv("CHANGELOG_UPSTREAM_REF", upstream)
+    assert _run_gate(monkeypatch, repo, base, _changelog(_UPSTREAM_EDIT)) == 1

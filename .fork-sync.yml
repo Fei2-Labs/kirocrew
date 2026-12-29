@@ -1549,7 +1549,7 @@ divergences:
 
       The RFC status row in docs/request-for-change/README.md describes THIS tree,
       so upstream's "draft / Nothing" row is wrong here and must not be taken.
-    pinned_by: "test/test_run_coordinator_sqlite.py, test/test_run_coordinator_contract.py, test/test_run_coordinator_shadow.py, test/test_run_coordinator_admission.py, test/test_subagent_command_authority.py, test/taskq/ (the replacement's own cover)"
+    pinned_by: "test/test_run_coordinator_sqlite.py, test/test_run_coordinator_contract.py, test/test_run_coordinator_shadow.py, test/test_run_coordinator_admission.py, test/test_subagent_command_authority.py, test/test_taskq_*.py (the replacement's own cover; flat files, there is no test/taskq/ folder)"
     decided: 2026-09-14
     retired: 2026-09-21
 
@@ -2060,7 +2060,34 @@ divergences:
   - id: numpy-below-2-6-for-type-checks
     what: "pyproject.toml [dependency-groups] dev-base and setup.cfg's dev extra add numpy>=1.21,<2.6, so CI's lint and test environments and a contributor's .[dev] install stay below numpy 2.6. Runtime installs keep numpy>=1.21,<3."
     why: "numpy 2.6.0 (released after the 0.19 sync point) tightened its type stubs, and mypy 1.14 then fails Backend Lint on four lines of upstream code the fork does not change (memory_graph_sidecar.py, stt/session.py, vector_memory_runtime/episodic_write.py). Fork main and upstream carry the same unpinned range. Drop this when upstream adapts its code or pins numpy."
-    pinned_by: test/test_pip_deps_consistency.py
+    pinned_by: test/test_pip_deps_consistency.py::test_the_type_check_environment_stays_below_numpy_2_6
+    decided: 2026-12-29
+  - id: changelog-gate-follows-upstream-on-sync-push
+    what: |
+      On a push, fast-gate.yml's changelog-history step asks
+      .github/scripts/push-sync-point.sh whether the push lands a merged upstream
+      sync (the probe in code-review-history.sh, given the push's two ends, reads
+      it from the commit graph against the real upstream). When it does,
+      scripts/check_changelog_history.py gets CHANGELOG_UPSTREAM_REF and excuses a
+      changed shipped section only when head renders it byte-identical to the sync
+      point's. A section gone at head is never excused: the sync point's absence
+      cannot tell an upstream deletion from a section upstream never had, so an
+      upstream deletion stays red and is decided by a person at the next sync. A
+      fork-written edit stays red, and an unreadable sync point fails closed. An ordinary push, a branch creation, or
+      a probe that cannot tell keeps the gate's base exactly as before.
+    why: |
+      After PR 218 merged, Fast Gate on main went red on [0.16.0] because upstream
+      itself had edited that shipped section (3f939f0ef1), and the push run
+      compared only with the fork's previous tip. The pull request run had passed
+      because it compares with the sync point. The two dropped lines are
+      upstream's and stay dropped, so the next sync does not conflict on them.
+      The other diff-scoped gates that take their push base from
+      resolve-i18n-base.sh (brand, comment-history, focus-cue, emoji-icon,
+      min-text-size, feature-map, decision-ledger-history, App Kit seam level,
+      harness-parity, memory-store-seam in fast-gate.yml; the i18n, phantom-class,
+      metric-schema and render gates in ci.yml) have the same gap in principle but
+      none failed on that push; they are left as they are.
+    pinned_by: test/test_changelog_history_gate.py (test_a_sync_merge_passes_with_its_sync_point, test_without_the_sync_point_the_push_is_judged_as_before, test_a_fork_edit_inside_a_sync_merge_stays_red, test_an_unreadable_sync_point_fails_closed, test_a_fork_only_section_deleted_in_a_sync_merge_stays_red, test_fast_gate_names_the_sync_point_of_a_push), scripts/check_changelog_history.py --test (upstream sync point probes), test/test_code_review_history_fetch.py (push-sync-point tests)
     decided: 2026-12-29
   - id: bare-rename-scan-owned-by-fast-gate
     what: |
@@ -2077,7 +2104,10 @@ divergences:
       Gate fails when the probe cannot tell whether the PR is a sync
       (`upstream_moved` unknown), when a sync's point is missing or cannot be
       fetched, when the named point is unreadable, and when the scan compared
-      nothing. Fast Gate is never skipped.
+      nothing. Fast Gate is never skipped. A push that lands a merged sync names
+      its sync point the same way (push-sync-point.sh, step "Resolve the upstream
+      sync point of a push"); an ordinary push, or a probe that cannot tell, keeps
+      the push commit's first parent as before.
     why: |
       Measured against fork main alone, the scan charged the 0.19 sync with renames
       upstream wrote in six test files, all byte-identical to upstream. The shards'

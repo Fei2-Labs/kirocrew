@@ -271,10 +271,23 @@ jobs:
         # survived — which is the half that actually failed.
         env:
           CHANGELOG_BASE_REF: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event_name == 'merge_group' && github.event.merge_group.base_sha || github.event.before }}
+          EVENT: ${{ github.event_name }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_AFTER: ${{ github.sha }}
         run: |
           CHANGELOG_BASE_REF="$(bash "$GITHUB_WORKSPACE/.github/scripts/resolve-i18n-base.sh" \
             "$CHANGELOG_BASE_REF" 'the changelog-history gate')" || exit 1
           export CHANGELOG_BASE_REF
+          # Fork (.fork-sync.yml changelog-gate-follows-upstream-on-sync-push): a
+          # push that lands a merged upstream sync excuses only changed shipped
+          # sections identical to its sync point; a deleted section and a
+          # fork-written edit stay red (a person decides a deletion at the next
+          # sync). An ordinary push, or a probe that cannot tell, keeps the base.
+          if [ "$EVENT" = push ]; then
+            CHANGELOG_UPSTREAM_REF="$(bash "$GITHUB_WORKSPACE/.github/scripts/push-sync-point.sh" \
+              "$PUSH_BEFORE" "$PUSH_AFTER")"
+            export CHANGELOG_UPSTREAM_REF
+          fi
           # Self-test first: one probe per rule family, so a weakened rule fails
           # here instead of shipping green and letting a deletion through.
           python3 scripts/check_changelog_history.py --test
@@ -549,6 +562,17 @@ jobs:
           BASE_TIP: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: bash .github/scripts/code-review-history.sh
+      # Fork (.fork-sync.yml bare-rename-scan-owned-by-fast-gate): a push that
+      # lands a merged upstream sync names its sync point the same way, from the
+      # commit graph; an ordinary push, or a probe that cannot tell, names none and
+      # the ratchet keeps the push commit's first parent as before.
+      - name: Resolve the upstream sync point of a push
+        id: pushsync
+        if: github.event_name == 'push'
+        env:
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.sha }}
+        run: echo "upstream_sha=$(bash .github/scripts/push-sync-point.sh "$BEFORE" "$AFTER")" >> "$GITHUB_OUTPUT"
       - uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
         with:
           enable-cache: true
@@ -607,9 +631,13 @@ jobs:
           EVENT: ${{ github.event_name }}
           UPSTREAM_SHA: ${{ steps.diffbase.outputs.upstream_sha }}
           UPSTREAM_MOVED: ${{ steps.diffbase.outputs.upstream_moved }}
+          PUSH_UPSTREAM_SHA: ${{ steps.pushsync.outputs.upstream_sha }}
         run: |
           echo "::remove-matcher owner=python::"
           unset KIROCREW_BARE_RENAME_RATCHET_COVERED_BY_FAST_GATE
+          if [ "$EVENT" = push ] && [ -n "$PUSH_UPSTREAM_SHA" ]; then
+            export RENAME_RATCHET_UPSTREAM="$PUSH_UPSTREAM_SHA"
+          fi
           if [ "$EVENT" = pull_request ]; then
             case "$UPSTREAM_MOVED" in
               true)
