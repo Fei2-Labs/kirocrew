@@ -164,15 +164,20 @@ class TestAcpBackendOverride:
         provider = build_provider_factory(cfg)(session_key="subagent:child")
         assert provider.client.backend == ACP_BACKEND_GOOSE
 
-    def test_empty_override_pins_kiro(self) -> None:
-        from kiro_crew.acp.types import ACP_BACKEND_GOOSE, ACP_BACKEND_KIRO
+    def test_empty_override_pins_kas(self) -> None:
+        """An empty override is a pick, not "no override": it beats the configured goose.
+
+        Upstream 0.19 removed the Kiro CLI harness, so the empty id (``ACP_BACKEND_KIRO``)
+        now resolves to KAS (``resolve_selected_backend``) rather than to kiro-cli.
+        """
+        from kiro_crew.acp.types import ACP_BACKEND_GOOSE, ACP_BACKEND_KAS, ACP_BACKEND_KIRO
 
         cfg = KiroCrewConfig()
         cfg.agent.acp_backend = ACP_BACKEND_GOOSE
         provider = build_provider_factory(cfg)(
             session_key="subagent:child", backend_override=ACP_BACKEND_KIRO
         )
-        assert provider.client.backend == ACP_BACKEND_KIRO
+        assert provider.client.backend == ACP_BACKEND_KAS
 
     def test_kiro_factory_serves_a_kiro_dialect_override_itself(self) -> None:
         """The direct factory honours a pick it can actually construct.

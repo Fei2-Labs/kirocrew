@@ -38,9 +38,12 @@ class TestTheCardsOfferAndTheSaveAllowlistAgree:
         # folds both onto the runtime id the selectable set is spelled in.
         from kiro_crew.agent_sdk.backends import backend_from_stored
 
+        # ``""`` is "no choice": the default harness, not an id of its own, since the
+        # Kiro CLI harness (the empty runtime id) is gone upstream.
         writable = {
-            (backend_from_stored(v) if backend_from_stored(v) is not None else ACP_BACKEND_KIRO)
+            backend_from_stored(v)
             for v in spec["values_fn"]()
+            if backend_from_stored(v) is not None
         }
         assert writable == set(backends.selectable_ids()), (
             "the writable set and selectable_backends() disagree; a value the "

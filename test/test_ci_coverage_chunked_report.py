@@ -631,9 +631,14 @@ python3() {
 """
 
 
+#: The step's inputs. Fork: one data file per Linux shard too; these runs name one
+#: shard (LINUX_SHARD_COUNT=1, .fork-sync.yml linux-backend-twelve-shards).
+_INPUTS = ("setup.cfg", ".coverage.ipv6", ".coverage.kernel-lock-owner", ".coverage.1")
+
+
 def _run_step(
     tmp_path: Path,
-    present=("setup.cfg", ".coverage.ipv6", ".coverage.kernel-lock-owner"),
+    present=_INPUTS,
     **env: str,
 ):
     for name in present:
@@ -643,7 +648,7 @@ def _run_step(
     done = subprocess.run(
         [shell, "-eo", "pipefail", "-c", STAND_INS + _combine_step()],
         cwd=tmp_path,
-        env={**os.environ, **env},
+        env={**os.environ, "LINUX_SHARD_COUNT": "1", **env},
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -686,11 +691,9 @@ def test_the_step_fails_when_combine_fails_and_builds_no_report(tmp_path: Path) 
     assert calls == ["coverage combine"]
 
 
-@pytest.mark.parametrize("missing", ["setup.cfg", ".coverage.ipv6", ".coverage.kernel-lock-owner"])
+@pytest.mark.parametrize("missing", _INPUTS)
 def test_the_step_refuses_to_start_without_its_inputs(tmp_path: Path, missing: str) -> None:
-    present = [
-        n for n in ("setup.cfg", ".coverage.ipv6", ".coverage.kernel-lock-owner") if n != missing
-    ]
+    present = [n for n in _INPUTS if n != missing]
     done, calls = _run_step(tmp_path, present=present, XML_TEXT="<coverage/>")
     assert done.returncode != 0
     assert calls == []

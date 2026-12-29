@@ -8,8 +8,10 @@
  * said the bot never came up. These cases pin the render to the payload: delete the
  * per-channel rows and every one of them goes red.
  */
-import { afterEach, describe, it, expect, vi } from 'vitest'
+import { afterEach, beforeEach, describe, it, expect, vi } from 'vitest'
 import { screen, waitFor } from '@testing-library/react'
+
+import { captureMockDefaults } from './mockDefaults'
 
 import { api } from '../api/client'
 import { createTestStore, renderWithProviders } from './helpers'
@@ -62,6 +64,9 @@ function renderWithStatus(status: Partial<StatusData>) {
 function rowText(label: string): string {
   return screen.getByText(label).parentElement?.textContent ?? ''
 }
+
+const restoreApiDefaults = captureMockDefaults(api)
+beforeEach(restoreApiDefaults)
 
 describe('ServicesTab channel rows', () => {
   it('reacts to active adapter updates in the shared query cache', async () => {
@@ -154,7 +159,6 @@ describe('ServicesTab channel rows', () => {
     // The backend counts command lines containing `kiro-cli` whatever the
     // active backend is; the count's label must say what was counted.
     const system = vi.mocked(api.system)
-    const original = system.getMockImplementation()!
     system.mockImplementation(() =>
       Promise.resolve({
         hostname: 'test', os: 'linux', arch: 'x86_64', cpu_count: 8,
@@ -166,17 +170,13 @@ describe('ServicesTab channel rows', () => {
         mcp_processes: { sandbox: 0, kiro_cli: 36, builder_mcp: 0 },
       }),
     )
-    try {
-      renderWithStatus({ slack_connected: true })
-      await waitFor(() =>
-        expect(screen.getByText('MCP Processes').parentElement?.textContent ?? '').toContain('36 ('),
-      )
-      const row = screen.getByText('MCP Processes').parentElement?.textContent ?? ''
-      expect(row).toContain('36 (0 sandbox · 36 kiro · 0 mcp)')
-      expect(row).not.toContain('acp_cli')
-    } finally {
-      system.mockImplementation(original)
-    }
+    renderWithStatus({ slack_connected: true })
+    await waitFor(() =>
+      expect(screen.getByText('MCP Processes').parentElement?.textContent ?? '').toContain('36 ('),
+    )
+    const row = screen.getByText('MCP Processes').parentElement?.textContent ?? ''
+    expect(row).toContain('36 (0 sandbox · 36 kiro · 0 mcp)')
+    expect(row).not.toContain('acp_cli')
   })
 
   it('falls back to slack_connected when an older gateway sends no channels map', async () => {

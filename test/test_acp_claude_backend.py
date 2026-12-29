@@ -166,7 +166,12 @@ class TestRoutingRestsOnTheAdapterReadPath:
         ("pin", "expected"), [("1", Verdict.ROUTED), ("", Verdict.INDETERMINATE)]
     )
     def test_claude_is_selectable_only_because_its_tool_calls_are_gated(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pin: str, expected: Verdict
+        self,
+        tmp_path: Path,
+        tmp_path_factory: pytest.TempPathFactory,
+        monkeypatch: pytest.MonkeyPatch,
+        pin: str,
+        expected: Verdict,
     ) -> None:
         """Governability is what selectability rests on, and it still binds.
 
@@ -187,6 +192,19 @@ class TestRoutingRestsOnTheAdapterReadPath:
         from kiro_crew.acp_backends import selectable_backends
 
         monkeypatch.setenv(CC_PIN_INHERITED_MODE_ENV, pin)
+        # The user's own settings name the starting mode, so the seed names none and
+        # the pin decides; with no source naming one, upstream's seed writes the
+        # asking mode itself (test_with_no_source_naming_a_mode_the_seed_routes_it).
+        # Hermetic: the host's own ~/.claude and managed settings must not decide the
+        # case. The user folder sits outside the project, where it picks the mode.
+        user = tmp_path_factory.mktemp("claude-user")
+        (user / "settings.json").write_text(
+            '{"permissions": {"defaultMode": "default"}}', encoding="utf-8"
+        )
+        monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(user))
+        monkeypatch.setattr(
+            "kiro_crew.platform_compat.claude_code_managed_settings_dir", lambda: tmp_path / "none"
+        )
         assert ACP_BACKEND_CLAUDE in selectable_backends()
         client = client_type_for_backend(ACP_BACKEND_CLAUDE)(
             work_dir=tmp_path, acp_backend=ACP_BACKEND_CLAUDE
@@ -196,6 +214,31 @@ class TestRoutingRestsOnTheAdapterReadPath:
         client._write_claude_local_settings()
         verdict, _ = tool_gate.resolve_verdict(ACP_BACKEND_CLAUDE, tmp_path)
         assert verdict is expected
+
+    @pytest.mark.parametrize("pin", ["1", ""])
+    def test_with_no_source_naming_a_mode_the_seed_routes_it(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pin: str
+    ) -> None:
+        """No user, managed or project file names a starting mode: the seed writes the
+        asking mode, so the route holds whatever the pin says."""
+        from kiro_crew.acp import tool_gate
+        from kiro_crew.acp.client_spec_adapter import client_type_for_backend
+
+        monkeypatch.setenv(CC_PIN_INHERITED_MODE_ENV, pin)
+        user = tmp_path / "claude-user"
+        user.mkdir()
+        monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(user))
+        work = tmp_path / "work"
+        work.mkdir()
+        client = client_type_for_backend(ACP_BACKEND_CLAUDE)(
+            work_dir=work, acp_backend=ACP_BACKEND_CLAUDE
+        )
+        monkeypatch.setattr(
+            "kiro_crew.platform_compat.claude_code_managed_settings_dir", lambda: tmp_path / "none"
+        )
+        client._write_claude_local_settings()
+        verdict, _ = tool_gate.resolve_verdict(ACP_BACKEND_CLAUDE, work)
+        assert verdict is Verdict.ROUTED
 
 
 class TestRemediation:

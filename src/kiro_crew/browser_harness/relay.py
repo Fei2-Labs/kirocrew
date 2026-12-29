@@ -53,13 +53,14 @@ every route it serves carries a per-start capability (:attr:`CdpRelay.url` is
 ``http://127.0.0.1:<port>/<secret>``). The sandbox does not fence loopback, so a
 process the agent runs can find the port by probing; without the secret it gets a
 404 from ``/json/version`` and from the websocket path alike, and the secret is
-given to the daemon's environment and to nothing else. Harness resolves
+given to the daemon alone: on Linux on its stdin (``daemon_launch``), never in an
+exec environment, which a process of the same user can read. Harness resolves
 ``BU_CDP_URL`` with ``GET <base>/json/version``, so the prefix rides along unchanged.
 
 Two upstreams: a websocket URL (the user's own Chrome, its ``DevToolsActivePort``
-file; Kiro's Chromium on Windows) or a :class:`PipeUpstream` over Chromium's
-``--remote-debugging-pipe`` (fds 3 and 4, ``\\0``-terminated JSON), which opens no
-port at all.
+file; Kiro's Chromium where its Windows pipe launch failed) or a :class:`PipeUpstream`
+over Chromium's ``--remote-debugging-pipe`` (``\\0``-terminated JSON; fds 3 and 4 on
+POSIX, two inherited handles on Windows), which opens no port at all.
 """
 
 from __future__ import annotations
@@ -132,6 +133,10 @@ _UNLIMITED_MESSAGE = 0
 #: Grace for the websocket close handshake when the relay shuts down.
 _CLOSE_TIMEOUT_SECS = 5.0
 
+#: What ``receive()`` answers once a daemon client's connection is over without a
+#: close frame of its own: the transport ended, or an error closed it.
+_CLIENT_GONE = frozenset({aiohttp.WSMsgType.CLOSING, aiohttp.WSMsgType.CLOSED})
+
 #: The events ``Target.setDiscoverTargets`` turns on. The relay enables discovery
 #: for itself, so these reach a daemon client only if that client asked too.
 _DISCOVERY_EVENTS = frozenset(
@@ -169,7 +174,7 @@ class Upstream(Protocol):
 
 
 class _WsUpstream:
-    """A CDP websocket (the user's Chrome; Kiro's Chromium on Windows)."""
+    """A CDP websocket (the user's Chrome; Kiro's Chromium after a Windows pipe failure)."""
 
     def __init__(self, ws: aiohttp.ClientWebSocketResponse, session: aiohttp.ClientSession):
         self._ws = ws
@@ -189,15 +194,23 @@ class _WsUpstream:
 
 
 class PipeUpstream:
-    """Chromium's ``--remote-debugging-pipe``: fd 3 into the browser, fd 4 out of it.
+    """Chromium's ``--remote-debugging-pipe``: one pipe into the browser, one out of it.
 
     Each message is JSON followed by one ``\\0``. *reader* and *writer* are the
-    gateway's ends of the two pipes; the browser holds the other two.
+    gateway's ends of the two pipes; the browser holds the other two. *read_transport*,
+    when given, is closed with the writer: the Windows proactor loop keeps a read pipe
+    open after its end of file, where the POSIX loops close it themselves.
     """
 
-    def __init__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    def __init__(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        read_transport: asyncio.BaseTransport | None = None,
+    ) -> None:
         self._reader = reader
         self._writer = writer
+        self._read_transport = read_transport
 
     async def send(self, raw: str) -> None:
         self._writer.write(raw.encode("utf-8") + _PIPE_TERMINATOR)
@@ -218,6 +231,8 @@ class PipeUpstream:
 
     async def close(self) -> None:
         self._writer.close()
+        if self._read_transport is not None:
+            self._read_transport.close()
         try:
             await asyncio.wait_for(self._writer.wait_closed(), _CLOSE_TIMEOUT_SECS)
         except Exception:  # noqa: BLE001 - the browser end may already be gone
@@ -232,8 +247,6 @@ async def pipe_upstream_from_fds(read_fd: int, write_fd: int) -> PipeUpstream:
     """
     import os
 
-    loop = asyncio.get_running_loop()
-    reader = asyncio.StreamReader(limit=PIPE_MESSAGE_LIMIT)
     # Wrapped before the first await, so each fd has exactly one owner from here:
     # its file object, then the transport that adopts that same object. Closing the
     # objects on failure is idempotent and never closes a reused fd number.
@@ -241,25 +254,46 @@ async def pipe_upstream_from_fds(read_fd: int, write_fd: int) -> PipeUpstream:
     try:
         files.append(os.fdopen(read_fd, "rb", buffering=0))
         files.append(os.fdopen(write_fd, "wb", buffering=0))
-        read_transport, _ = await loop.connect_read_pipe(
-            lambda: asyncio.StreamReaderProtocol(reader), files[0]
-        )
-        files.append(read_transport)
-        write_transport, write_protocol = await loop.connect_write_pipe(
-            asyncio.streams.FlowControlMixin, files[1]
-        )
     except BaseException:
-        for owned in reversed(files):
+        for owned in files:
             with contextlib.suppress(Exception):
                 owned.close()
-        if len(files) < 2:
-            # fdopen itself failed: close the raw fds nothing wrapped yet.
-            for fd in (read_fd, write_fd)[len(files) :]:
-                with contextlib.suppress(OSError):
-                    os.close(fd)
+        # fdopen itself failed: close the raw fds nothing wrapped yet.
+        for fd in (read_fd, write_fd)[len(files) :]:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        raise
+    return await pipe_upstream_from_pipes(files[0], files[1])
+
+
+async def pipe_upstream_from_pipes(
+    read_pipe: Any, write_pipe: Any, *, close_read_end: bool = False
+) -> PipeUpstream:
+    """Wrap the gateway's ends of the two debugging pipes as the event loop adopts them.
+
+    File objects on POSIX; on Windows ``asyncio.windows_utils.PipeHandle`` of two
+    overlapped handles, which the proactor loop reads and writes, with
+    *close_read_end* (see :class:`PipeUpstream`). Both are owned by the returned
+    upstream from here on, and closed when this raises.
+    """
+    loop = asyncio.get_running_loop()
+    reader = asyncio.StreamReader(limit=PIPE_MESSAGE_LIMIT)
+    owned: list[Any] = [read_pipe, write_pipe]
+    try:
+        read_transport, _ = await loop.connect_read_pipe(
+            lambda: asyncio.StreamReaderProtocol(reader), read_pipe
+        )
+        owned.append(read_transport)
+        write_transport, write_protocol = await loop.connect_write_pipe(
+            asyncio.streams.FlowControlMixin, write_pipe
+        )
+    except BaseException:
+        for item in reversed(owned):
+            with contextlib.suppress(Exception):
+                item.close()
         raise
     writer = asyncio.StreamWriter(write_transport, write_protocol, None, loop)
-    return PipeUpstream(reader, writer)
+    return PipeUpstream(reader, writer, read_transport if close_read_end else None)
 
 
 class CdpRelay:
@@ -280,8 +314,10 @@ class CdpRelay:
         #: Called once when the upstream connection closes for any reason.
         self.on_upstream_closed: Callable[[], Awaitable[None]] | None = None
         #: Called each time the last daemon client leaves an open relay (a keepalive
-        #: timeout closes the daemon's one link, and its CDP client does not reconnect).
-        self.on_clients_gone: Callable[[], Coroutine[Any, Any, None]] | None = None
+        #: timeout closes the daemon's one link, and its CDP client does not reconnect),
+        #: with that client's close code and reason; the code is ``None`` when the
+        #: connection ended without a close frame.
+        self.on_clients_gone: Callable[[int | None, str], Coroutine[Any, Any, None]] | None = None
         #: Called with ``(target_id, session_id)`` once the relay holds its own
         #: session on an agent tab, and with ``(target_id, session_id, msg)`` for each
         #: event on it: the sign-in guard (``browser_harness.sign_in_guard``).
@@ -310,6 +346,9 @@ class CdpRelay:
         #: A close does not cancel one: its request then fails ``RelayClosed`` instead.
         self._naming: set[asyncio.Task[str]] = set()
         self._own_sessions: dict[str, EventCallback] = {}
+        #: The helper call that each attach on its way (by id) and its session are for.
+        self._attached_for: dict[int | str, int] = {}
+        self._ended_calls: set[int] = set()
         #: Child sessions a relay-owned session auto-attached (out-of-process iframes).
         self._children: dict[str, set[str]] = {}
         #: Child sessions dropped with their parent: Chrome's late detach events for
@@ -351,8 +390,8 @@ class CdpRelay:
         purpose: a deadline would drop the sheet and the retry would raise a
         second one.
 
-        The returned URL carries the per-start secret; it goes into the daemon's
-        environment and nowhere else.
+        The returned URL carries the per-start secret; it goes to the daemon and
+        nowhere else.
         """
         self._up_lock = asyncio.Lock()
         if isinstance(upstream, str):
@@ -847,16 +886,30 @@ class CdpRelay:
         ws = web.WebSocketResponse(max_msg_size=_UNLIMITED_MESSAGE, autoping=True)
         await ws.prepare(request)
         self._clients.add(ws)
+        # ``receive()`` rather than ``async for``: the iterator ends on the client's
+        # close frame without returning it, and the reason is only on that frame.
+        code: int | None = None
+        reason = ""
         try:
-            async for msg in ws:
-                if msg.type is not aiohttp.WSMsgType.TEXT:
+            while True:
+                try:
+                    msg = await ws.receive()
+                except ConnectionError:
+                    # The pong to a ping read after the client hung up; its close
+                    # frame, when it sent one, is the next message.
                     continue
-                await self._forward_client_message(ws, msg.data)
+                if msg.type is aiohttp.WSMsgType.TEXT:
+                    await self._forward_client_message(ws, msg.data)
+                elif msg.type is aiohttp.WSMsgType.CLOSE:
+                    code, reason = msg.data, str(msg.extra or "")
+                    break
+                elif msg.type in _CLIENT_GONE:
+                    break
         finally:
             self._clients.discard(ws)
             self._routes = {gid: r for gid, r in self._routes.items() if r[0] is not ws}
             if not self._clients and not self._closed and self.on_clients_gone is not None:
-                self._spawn_callback(self.on_clients_gone(), "relay-clients-gone")
+                self._spawn_callback(self.on_clients_gone(code, reason), "relay-clients-gone")
         return ws
 
     async def _forward_client_message(self, ws: web.WebSocketResponse, raw: str) -> None:
@@ -868,6 +921,8 @@ class CdpRelay:
             return
         if msg.get("method") == "Target.setDiscoverTargets":
             self._client_discovers = bool((msg.get("params") or {}).get("discover"))
+        params = msg.get("params")
+        call = params.pop("kcCall", None) if isinstance(params, dict) else None
         if "id" in msg:
             if msg.get("method") == "Target.createTarget":
                 # Only the gateway opens an agent tab (:meth:`open_agent_tab`), in the
@@ -878,6 +933,8 @@ class CdpRelay:
                 return
             gid = next(self._down_ids)
             self._routes[gid] = (ws, msg["id"])
+            if isinstance(call, int):
+                self._attached_for[gid] = call
             msg["id"] = gid
             raw = json.dumps(msg)
         if self._up is None or self._closed:
@@ -982,6 +1039,8 @@ class CdpRelay:
         if not sid and msg.get("method") == "Fetch.requestPaused" and self.on_browser_paused:
             self._spawn_callback(self.on_browser_paused(msg), "cdp-relay-browser-paused")
             return
+        if msg.get("method") == "Target.detachedFromTarget":
+            self._attached_for.pop(str((msg.get("params") or {}).get("sessionId")), None)
         await self._observe_event(msg)
         if msg.get("method") in _DISCOVERY_EVENTS and not sid and not self._client_discovers:
             return
@@ -992,7 +1051,20 @@ class CdpRelay:
                 pass
         self.forwarded_down += 1
 
+    def end_call(self, call: int) -> None:
+        """Detach what the helper call *call* attached, now or by a reply still on its way:
+        its worker was stopped before it could."""
+        self._ended_calls.add(call)
+        for sid in [k for k, c in self._attached_for.items() if c == call and isinstance(k, str)]:
+            del self._attached_for[sid]
+            self._spawn_callback(self.detach(sid), "relay-ended-call")
+
     async def _route_reply(self, gid: int, msg: dict[str, Any]) -> None:
+        call, sid = self._attached_for.pop(gid, None), (msg.get("result") or {}).get("sessionId")
+        if call is not None and isinstance(sid, str):
+            self._attached_for[sid] = call
+            if call in self._ended_calls:
+                self.end_call(call)
         await self._deliver_reply(self._routes.pop(gid, None), msg)
 
     async def _deliver_reply(

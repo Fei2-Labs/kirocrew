@@ -489,7 +489,7 @@ def _swap_in(partial: Path, target: Path) -> None:
     Only an unfinished leftover or an install made from another lock can be at
     *target* (a current one returned earlier), and ``activate`` loads neither, so
     moving it touches nothing the gateway runs. If the new tree cannot take the
-    place, the old one is moved back.
+    place, the old one is moved back. Each move retries Windows' sharing window.
     """
     replaced = target.with_name(f".{target.name}.replaced")
     shutil.rmtree(replaced, ignore_errors=True)

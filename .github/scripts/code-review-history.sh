@@ -28,7 +28,10 @@
 # empty diff, and a rule grep would pass.
 #
 # Inputs, environment variables: BASE_TIP, HEAD_SHA and GITHUB_OUTPUT, which
-# receives `sha=<merge-base>` and `upstream_sha=<upstream sync point or empty>`.
+# receives `sha=<merge-base>`, `upstream_sha=<upstream sync point or empty>` and
+# (ordinary mode only) `upstream_moved=<true|false|unknown>`: whether the pull request moves the sync
+# point forward (`unknown` when the probe could not tell), so a consumer that must
+# not fall back silently can tell "not a sync" from "a sync whose tree is missing".
 # UPSTREAM_PROBE_ONLY=1 is the deliberate exception: it skips the merge-base
 # object preload and emits only `upstream_sha`. Security Scope Review already
 # checks out the base with full history, and preloading the ordinary merge-base
@@ -150,8 +153,16 @@ fetch_sync_point_tree() {
   return 0
 }
 
+# Ordinary mode only: probe-only mode's contract is the one `upstream_sha` output.
+emit_upstream_moved() {
+  if [ "${UPSTREAM_PROBE_ONLY:-}" != "1" ]; then
+    echo "upstream_moved=$upstream_moved" >> "$GITHUB_OUTPUT"
+  fi
+}
+
 probe_upstream_sync_point() {
   upstream_sha=""
+  upstream_moved=unknown
   # Merge-base answers in a shallow checkout can be truncated before the probe
   # starts, so the probe declines there rather than risk naming the wrong sync
   # point. Ordinary mode has already completed and checked the input histories;
@@ -160,6 +171,7 @@ probe_upstream_sync_point() {
   if [ "$(git rev-parse --is-shallow-repository)" = true ]; then
     echo "::notice::The checkout is shallow, so the upstream sync point was not probed; scanning against the standard base."
     echo "upstream_sha=" >> "$GITHUB_OUTPUT"
+    emit_upstream_moved
     return 0
   fi
   # The override exists so the script's own test harness can point the probe at a
@@ -170,6 +182,11 @@ probe_upstream_sync_point() {
     upstream_tip="$(git rev-parse FETCH_HEAD)"
     base_sync_point="$(git merge-base "$upstream_tip" "$base_now" 2>/dev/null || true)"
     head_sync_point="$(git merge-base "$upstream_tip" "$HEAD_SHA" 2>/dev/null || true)"
+    # Both sync points found and neither moved: not a sync. A missing one leaves
+    # the answer unknown rather than guessing.
+    if [ -n "$base_sync_point" ] && [ -n "$head_sync_point" ]; then
+      upstream_moved=false
+    fi
     # Difference alone is not forward movement: a pull request whose head was
     # branched before the base's latest sync has the OLDER upstream merge-base,
     # and using it would change an ordinary behind-main pull request. Only a
@@ -178,6 +195,7 @@ probe_upstream_sync_point() {
     if [ -n "$base_sync_point" ] && [ -n "$head_sync_point" ] && \
         [ "$head_sync_point" != "$base_sync_point" ] && \
         git merge-base --is-ancestor "$base_sync_point" "$head_sync_point"; then
+      upstream_moved=true
       if [ "${UPSTREAM_PROBE_ONLY:-}" = "1" ] && \
           [ "${UPSTREAM_PROBE_MATERIALIZE:-}" != "1" ]; then
         # Probe-only mode's consumer may be another job, so blobs fetched into
@@ -202,6 +220,7 @@ probe_upstream_sync_point() {
     echo "Could not fetch upstream main; scanning against the standard base." >&2
   fi
   echo "upstream_sha=$upstream_sha" >> "$GITHUB_OUTPUT"
+  emit_upstream_moved
 }
 
 if [ "${UPSTREAM_PROBE_ONLY:-}" = "1" ]; then

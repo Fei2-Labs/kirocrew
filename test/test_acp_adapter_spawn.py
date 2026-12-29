@@ -16,7 +16,7 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
-from kiro_crew.acp import backends, goose, opencode, pi
+from kiro_crew.acp import backends, opencode
 from kiro_crew.acp.types import (
     ACP_BACKEND_CODEX,
     ACP_BACKEND_GOOSE,
@@ -37,45 +37,6 @@ def _make_executable(path: Path) -> Path:
         path.write_text("#!/bin/sh\nexit 0\n")
         path.chmod(path.stat().st_mode | stat.S_IEXEC)
     return path
-
-
-class TestGooseResolver:
-    def test_argv_keeps_developer_tools_with_session_mcp_servers(self, tmp_path: Path) -> None:
-        """Goose 1.47 replaces configured extensions when session MCP is present."""
-        fake = _make_executable(tmp_path / "goose")
-        with patch.dict("os.environ", {"GOOSE_BIN": str(fake)}):
-            argv = goose.resolve_argv()
-        assert argv == [str(fake), "acp", "--with-builtin", "developer"]
-
-    def test_a_non_executable_hit_is_skipped(self, tmp_path: Path) -> None:
-        """Unlike the Node adapters there is no interpreter to wrap it with."""
-        fake = tmp_path / "goose"
-        fake.write_text("not executable")
-        fake.chmod(0o644)
-        with patch.dict("os.environ", {"GOOSE_BIN": str(fake)}, clear=False):
-            with patch("kiro_crew.acp.client._mise_which", return_value=None):
-                with patch("kiro_crew.acp.client._ordered_path_matches", return_value=[]):
-                    assert goose.resolve_argv() is None
-
-    def test_a_stale_override_falls_through_rather_than_spawning_it(self, tmp_path: Path) -> None:
-        """A GOOSE_BIN pointing at nothing must not become an ENOENT spawn."""
-        with patch.dict("os.environ", {"GOOSE_BIN": str(tmp_path / "absent")}):
-            with patch("kiro_crew.acp.client._mise_which", return_value=None):
-                with patch("kiro_crew.acp.client._ordered_path_matches", return_value=[]):
-                    assert goose.resolve_argv() is None
-
-    def test_a_failed_resolution_is_not_cached(self) -> None:
-        """An operator who installs goose mid-session should not need a restart."""
-        goose._argv_cache = goose._UNRESOLVED
-        with patch.object(goose, "resolve_argv", return_value=None):
-            assert goose.resolve_argv_cached() is None
-        assert goose._argv_cache is goose._UNRESOLVED
-
-    def test_the_missing_message_does_not_name_an_npm_package(self) -> None:
-        """There is no goose adapter package; telling someone to npm-install is wrong."""
-        message = goose.missing_adapter_message()
-        assert "npm install" not in message
-        assert "goose acp" in message
 
 
 class TestOpenCodeResolver:
@@ -112,42 +73,6 @@ class TestOpenCodeResolver:
         assert "opencode acp" in message
 
 
-class TestPiResolver:
-    def test_argv_is_the_binary_only_with_no_acp_subcommand(self, tmp_path: Path) -> None:
-        """``pi acp`` is not an ACP server; the adapter is the ``pi-acp`` binary."""
-        fake = _make_executable(tmp_path / "pi-acp")
-        with patch.dict("os.environ", {"PI_ACP_BIN": str(fake)}):
-            argv = pi.resolve_argv()
-        assert argv == [str(fake)]
-        assert "acp" not in argv
-
-    def test_a_non_executable_hit_is_skipped(self, tmp_path: Path) -> None:
-        fake = tmp_path / "pi-acp"
-        fake.write_text("not executable")
-        fake.chmod(0o644)
-        with patch.dict("os.environ", {"PI_ACP_BIN": str(fake)}, clear=False):
-            with patch("kiro_crew.acp.client._mise_which", return_value=None):
-                with patch("kiro_crew.acp.client._ordered_path_matches", return_value=[]):
-                    assert pi.resolve_argv() is None
-
-    def test_a_stale_override_falls_through_rather_than_spawning_it(self, tmp_path: Path) -> None:
-        with patch.dict("os.environ", {"PI_ACP_BIN": str(tmp_path / "absent")}):
-            with patch("kiro_crew.acp.client._mise_which", return_value=None):
-                with patch("kiro_crew.acp.client._ordered_path_matches", return_value=[]):
-                    assert pi.resolve_argv() is None
-
-    def test_a_failed_resolution_is_not_cached(self) -> None:
-        pi._argv_cache = pi._UNRESOLVED
-        with patch.object(pi, "resolve_argv", return_value=None):
-            assert pi.resolve_argv_cached() is None
-        assert pi._argv_cache is pi._UNRESOLVED
-
-    def test_the_missing_message_names_pi_acp_and_its_npm_package(self) -> None:
-        message = pi.missing_adapter_message()
-        assert "pi-acp" in message
-        assert "npm install" in message
-
-
 class TestSpawnResolvesEachBackendsOwnArgv:
     """The bug this exists for: codex and goose silently launching kiro-cli."""
 
@@ -155,9 +80,7 @@ class TestSpawnResolvesEachBackendsOwnArgv:
         "backend,module,resolver",
         [
             (ACP_BACKEND_CODEX, "kiro_crew.acp.codex", "resolve_argv_cached"),
-            (ACP_BACKEND_GOOSE, "kiro_crew.acp.goose", "resolve_argv_cached"),
             (ACP_BACKEND_OPENCODE, "kiro_crew.acp.opencode", "resolve_argv_cached"),
-            (ACP_BACKEND_PI, "kiro_crew.acp.pi", "resolve_argv_cached"),
         ],
     )
     def test_each_adapter_has_a_resolver_the_spawn_can_call(

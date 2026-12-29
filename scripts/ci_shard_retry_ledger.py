@@ -61,15 +61,19 @@ import ci_test_selection_step as step  # noqa: E402
 
 # Each OS's backend shards upload their record as `<prefix><group>`.
 ARTIFACTS = ("windows-shard-retry-", "linux-shard-retry-")
-# `ci.yml`'s backend shards on both; `test/test_ci_shard_retry_ledger.py` pins them equal.
-GROUPS = tuple(range(1, 9))
-LISTINGS = tuple(f"{prefix}{group}" for prefix in ARTIFACTS for group in GROUPS)
+# `ci.yml`'s backend shards on each, by artifact prefix; `test/test_ci_shard_retry_ledger.py`
+# pins them equal. Fork: Linux runs twelve (.fork-sync.yml linux-backend-twelve-shards).
+GROUPS = {
+    "windows-shard-retry-": tuple(range(1, 9)),
+    "linux-shard-retry-": tuple(range(1, 13)),
+}
+LISTINGS = tuple(f"{prefix}{group}" for prefix in ARTIFACTS for group in GROUPS[prefix])
 WORKFLOW_PATH = ".github/workflows/ci.yml"
 EVENT = "pull_request"
 RETRIES_NAME = "retries.jsonl"
-# A pass's own requests, on top of the ledger read's: 16 listings and about 16
+# A pass's own requests, on top of the ledger read's: 20 listings and about 20
 # records, which keeps the night's pass under a twentieth of the hour's pool.
-MAX_CALLS = 48
+MAX_CALLS = 56
 # The records' own retention: a run in a case can still be opened.
 WINDOW_DAYS = 7
 PER_PAGE = 100

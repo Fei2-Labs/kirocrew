@@ -146,7 +146,10 @@ is **denied** after five minutes.
   deny), or steer a running reply (anyone else's message is queued as its own
   turn). Under `interactive`, `/yolo` does not approve anyone else's tool calls,
   and a prompt in someone else's direct message ends denied, since only they see
-  it.
+  it. A sub-agent someone else's turn starts, continues or steers, and every run
+  under it, gets neither `/yolo` nor `hooks.auto_approve_subagent_spawn`: its
+  start asks, and only the owner answers. A Task Runner run their turn starts
+  gets no `/yolo` either.
 - **`/kirocrew dashboard` gives your own session only to `webex.owner_email`.**
   Anyone on the list can ask for a link in a direct message, but only that
   address gets your own dashboard session, chat included; anyone else's link
@@ -180,7 +183,7 @@ is **denied** after five minutes.
 | Setting | Default | What it does |
 |---|---|---|
 | `enabled` | `false` | Turns the channel on |
-| `allowed_emails` | `[]` | Webex account emails allowed to chat (empty = nobody) |
+| `allowed_emails` | `[]` | Webex account emails allowed to use this Crew; they run your tools under `agent.approval_mode` (empty = nobody) |
 | `owner_email` | `""` | Your own Webex email, also on `allowed_emails`: the owner (see [Access control](#access-control)) |
 | `allow_group_rooms` | `false` | Answer in group spaces, not just DMs |
 | `allowed_room_ids` | `[]` | Spaces the bot may answer in (empty = none) |

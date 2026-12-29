@@ -82,7 +82,9 @@ jobs:
             ```
           files: dist/kirocrew-*.whl
           make_latest: true
-          generate_release_notes: false
+          # GitHub appends the merged pull requests since the previous release, so
+          # each release says what changed without a hand-written list.
+          generate_release_notes: true
 
   # The arm64 macOS desktop app, self-updating WITHOUT an Apple certificate:
   # the build bakes packaging/fork/mac-managed-marker.json into app.asar, which

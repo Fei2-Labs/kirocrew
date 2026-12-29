@@ -25,9 +25,9 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 from kiro_crew.agent_discovery import warm_agent_specs
 from kiro_crew.agent_scratch import SharedScratchJoinError
-from kiro_crew.agent_sdk.kas_floor_wait import await_kas_floor_verdict
 from kiro_crew.agent_sdk.tool_gate import harness_sandbox_mode
 from kiro_crew.agent_sdk.tool_search import ToolSearchSettings
+from kiro_crew.background_backend import background_backend_for
 from kiro_crew.kiro_prerequisite import (
     identity_park_grace_remaining,
     mark_identity_parked,
@@ -91,6 +91,8 @@ class _BackgroundSessionEntry(Protocol):
     #: The task holding ``semaphore``, as ``_Session.turn_owner`` records it.
     turn_owner: Any
     prompt_count: int
+    #: The ``backend_override`` the entry was created with (``_Session.backend_override``).
+    backend_override: str | None
 
     def adopt_provider(self, provider: LLMProvider) -> None: ...
 
@@ -155,6 +157,8 @@ class _BackgroundOwner(Protocol):
     def _dispatch_hard_kill(self, provider: LLMProvider) -> None: ...
 
     def _configured_bg_backend_raw(self) -> str | None: ...
+
+    def _bg_backend_override(self) -> str | None: ...
 
     def _configured_bg_backend(self) -> str: ...
 
@@ -351,6 +355,7 @@ class _ProviderBgSession:
         timeout: float | None = None,
         *,
         allow_image: bool = True,
+        prompt_gate: Callable[[], None] | None = None,
     ) -> AsyncIterator[AcpEvent]:
         # timeout is accepted for AcpSessionHandle signature parity; the
         # underlying provider/client manages its own stale-turn watchdog.
@@ -368,7 +373,10 @@ class _ProviderBgSession:
                     "background session unavailable: spawned under a looser "
                     "agent.sandbox than is now configured"
                 )
-            async for event in self._sess.provider.stream(message, allow_image=allow_image):
+            stream_kwargs: dict[str, Any] = {"allow_image": allow_image}
+            if prompt_gate is not None:
+                stream_kwargs["prompt_gate"] = prompt_gate
+            async for event in self._sess.provider.stream(message, **stream_kwargs):
                 yield event
         finally:
             self._release()
@@ -418,6 +426,13 @@ class BackgroundSessionRuntime:
     def _draining_bg_runtimes(self, runtimes: list[_BackgroundRuntime]) -> None:
         self.state.draining = runtimes
 
+    def peek_runtime(self) -> _BackgroundRuntime | None:
+        """The multiplexed background runtime when it is up, else ``None``. Never starts one."""
+        runtime = self.state.runtime
+        if runtime is None or not runtime.is_alive():
+            return None
+        return runtime
+
     async def _ensure_background(
         self, *, start_priority: StartPriority = StartPriority.BACKGROUND
     ) -> None:
@@ -464,9 +479,6 @@ class BackgroundSessionRuntime:
         # Create outside lock
         if not self._owner._provider_factory:
             return
-        # Before the permit: a defaulted KAS waits (bounded) for the kiro-cli
-        # floor, so this session starts on the backend the verdict chose.
-        await await_kas_floor_verdict()
         # Warm the agent-spec snapshot off the loop: the factory reads the model
         # pin from it synchronously, and at gateway start it is still cold (first
         # ``mc-discovery`` refresh in flight), which would put this persistent
@@ -485,7 +497,13 @@ class BackgroundSessionRuntime:
             # A reset of the key after this read makes the start below stale.
             generation = self._owner.session_generation(background_key)
             try:
-                provider = self._owner._provider_factory(background_key, agent=background_agent)
+                override = self._owner._bg_backend_override()
+                if override is None:
+                    provider = self._owner._provider_factory(background_key, agent=background_agent)
+                else:
+                    provider = self._owner._provider_factory(
+                        background_key, agent=background_agent, backend_override=override
+                    )
                 provider.start_priority = start_priority
                 pre_spawn = await pre_spawn_identity(
                     getattr(self._owner, "spawn_identity_reader", None)
@@ -534,6 +552,9 @@ class BackgroundSessionRuntime:
                             first_turn=self._deps.first_turn_nothing_armed,
                             agent=background_agent,
                         )
+                        # Recorded as ``get_or_create`` records it, so a recycle and
+                        # every successor (``allocation_identity``) keep this backend.
+                        sess.backend_override = override
                         self._owner._sessions[background_key] = sess
                         self._owner._advance_session_generation(background_key)
                         try:
@@ -563,29 +584,48 @@ class BackgroundSessionRuntime:
     def _unreadable_backend(self) -> str:
         """The backend a background runtime takes when ``agent.acp_backend`` is unreadable.
 
-        ``acp_backend_kiro`` in an ``oss`` build, as before. In an LTS build the
-        build's floor, KAS (RFC D6), because Kiro CLI there needs a remote rule.
+        Where every unusable choice lands (``fallback_backend``): the floor, KAS,
+        unless a deployment policy denied it.
         """
-        from kiro_crew import edition
+        from kiro_crew.agent_sdk.backends import fallback_backend
 
-        if edition.is_lts():
-            from kiro_crew.agent_sdk.backends import governance_floor_backend
-
-            return governance_floor_backend()
-        return self._deps.acp_backend_kiro
+        return fallback_backend()
 
     def _configured_bg_backend_raw(self) -> str | None:
-        """Return the configured background backend, or ``None`` if unreadable."""
+        """Return the background backend, or ``None`` if ``agent.acp_backend`` is unreadable.
+
+        ``agent.acp_backend`` as background turns run it: the same backend, unless a
+        registered background backend policy answers another (``background_backend_for``).
+        """
         logger = self._deps.logger
         try:
-            backend = getattr(self._owner._cfg.agent, "acp_backend", self._unreadable_backend())
+            agent = self._owner._cfg.agent
+            backend = getattr(agent, "acp_backend", self._unreadable_backend())
         except Exception:
             logger.warning(
                 "agent.acp_backend is unreadable; treating the _bg backend as unknown",
                 exc_info=True,
             )
             return None
-        return backend if isinstance(backend, str) else None
+        return background_backend_for(agent, backend) if isinstance(backend, str) else None
+
+    def _bg_backend_override(self) -> str | None:
+        """The ``backend_override`` a factory-built background session carries, or ``None``.
+
+        The background backend where it differs from ``agent.acp_backend`` (a
+        registered policy moved it), so the provider factory starts that session
+        there; ``None`` otherwise, and when the setting is unreadable, which
+        keeps the factory's own selection.
+        """
+        try:
+            agent = self._owner._cfg.agent
+            configured = agent.acp_backend
+        except Exception:
+            return None
+        if not isinstance(configured, str):
+            return None
+        backend = background_backend_for(agent, configured)
+        return backend if backend != configured else None
 
     def _configured_bg_backend(self) -> str:
         """Return the backend background runtimes must spawn under."""
@@ -621,7 +661,7 @@ class BackgroundSessionRuntime:
         running on that runtime and log how many sessions it had. A failed kill stays parked so the
         process is retried rather than orphaned. ``kill()`` is called even on an
         already-dead runtime so it can release PID bookkeeping. A runtime the
-        spawn-identity gate or an ``agent.env`` change parked additionally keeps
+        spawn-identity gate or a changed spawn setting parked additionally keeps
         a kill grace on top of the busy probe (see
         ``identity_park_grace_remaining``); backend-switch parks carry no mark
         and keep their original timing.
@@ -850,14 +890,17 @@ class BackgroundSessionRuntime:
             )
             return True
 
-    async def retire_for_agent_env_change(self) -> bool:
-        """Free the shared runtime's slot after an ``agent.env`` change.
+    async def retire_for_spawn_change(self, cause: str, *, backend: str | None = None) -> bool:
+        """Free the shared runtime's slot after a setting it was spawned with changed.
+
+        *cause* names the change in the log. *backend* limits it to a runtime of
+        that backend; ``None`` takes any.
 
         The runtime is one long-lived process that every background and cron
         session demuxes onto, and it carries the environment it was spawned with.
-        Left in its slot it would serve the old ``agent.env`` until it went
+        Left in its slot it would serve the old value until it went
         stale (up to the 6 h age ceiling). Freeing the slot makes the next
-        ``get_bg_session`` spawn a replacement that reads the new map.
+        ``get_bg_session`` spawn a replacement that reads the new one.
 
         The runtime is PARKED, busy or idle, never killed here: its in-flight
         sessions finish on it, and the drain reap kills it once they have. It
@@ -873,10 +916,10 @@ class BackgroundSessionRuntime:
                 return False
             await self._owner._reap_drained_bg_runtimes_locked()
             runtime = self._bg_runtime
-            if runtime is None:
+            if runtime is None or (backend is not None and runtime.acp_backend != backend):
                 return False
             mark_identity_parked(runtime, time.monotonic())
-            await self._detach_bg_runtime_locked(runtime, "agent.env changed", park_only=True)
+            await self._detach_bg_runtime_locked(runtime, cause, park_only=True)
             return True
 
     async def _provider_backed_bg_session(
@@ -946,7 +989,6 @@ class BackgroundSessionRuntime:
                 "session manager is closing; no background session"
             )
 
-        await await_kas_floor_verdict()
         if not self._owner._bg_backend_supports_runtime():
             # A cached runtime spawned under a previous runtime-capable backend
             # is unreachable from the branch below, so finish any deferred
@@ -1374,10 +1416,20 @@ class BackgroundSessionRuntime:
             await self._owner._start_sem.acquire(StartPriority.BACKGROUND)
             try:
                 try:
-                    replacement = self._owner._provider_factory(
-                        background_key,
-                        agent=background_agent,
-                    )
+                    # The backend the entry was created with: a background backend
+                    # policy's answer must outlive the recycle, as it does a reset.
+                    override = getattr(session, "backend_override", None)
+                    if isinstance(override, str):
+                        replacement = self._owner._provider_factory(
+                            background_key,
+                            agent=background_agent,
+                            backend_override=override,
+                        )
+                    else:
+                        replacement = self._owner._provider_factory(
+                            background_key,
+                            agent=background_agent,
+                        )
                     pre_spawn = await pre_spawn_identity(
                         getattr(self._owner, "spawn_identity_reader", None)
                     )

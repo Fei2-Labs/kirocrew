@@ -139,6 +139,11 @@ inside the window. The proxy strips caller-sent copies of all these headers, so 
 page cannot choose the nonce. Wire format and verifiers:
 [api-reference](../app-kit/api-reference.md#replay-proof-v2-signature).
 
+PUT and DELETE `/api/mcp/servers/{name}` apply this app-token scope check to an
+internal-secret caller whose calling session belongs to an installed app (its cron
+job, chat slot, sub-agent or workflow step), so that session registers or removes an
+MCP server only through a declared entry the owner approved.
+
 User-session routes add a second, semantic check. An enabled app must declare
 `permissions.sessionApproval: true` before its app token can send a message to
 an existing local user-owned session, choose a generated response option,
@@ -391,6 +396,14 @@ pages isolated from the dashboard document (for example, a sandboxed frame with 
 access to the owner's session); that is separate future work. App Python loaded into
 the gateway process is not held off either: it runs with the gateway's privileges, as
 the first section says.
+
+A response from the app's API route (`/apps/<name>/api/`) is served on the
+dashboard's origin like the app page, so the route is for the page's own `fetch()`
+calls. An app must not return bytes it did not author (a workspace file, a proxied
+site, an upload) there as `text/html`, SVG or XML: it sends them as
+`application/octet-stream` or with `Content-Disposition: attachment`, adds its own
+`Content-Security-Policy: sandbox`, or serves such pages on `backend.webOrigin`,
+which by design cannot script the dashboard.
 
 ## Future work
 

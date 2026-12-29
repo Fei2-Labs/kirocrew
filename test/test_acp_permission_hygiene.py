@@ -23,8 +23,6 @@ from kiro_crew.acp._dispatch import (
 from kiro_crew.acp.client import AcpClient
 from kiro_crew.acp.runtime import AcpRuntime, AcpSessionHandle
 from kiro_crew.acp.types import (
-    ACP_BACKEND_KIRO,
-    ACP_BACKEND_PI,
     METHOD_REQUEST_PERMISSION,
     OUTCOME_SELECTED,
     JsonRpcMessage,
@@ -153,14 +151,6 @@ def test_permission_answerable_on_handle() -> None:
     assert not permission_answerable_on_handle(other, "sA", registered_session_ids=registered)
     assert not permission_answerable_on_handle({}, "sA")
     assert not permission_answerable_on_handle(own, "")
-
-
-def test_crew_mcp_forwarding_stays_unverified_on_pi() -> None:
-    from kiro_crew.acp import spec_servers
-
-    assert spec_servers.crew_mcp_forwarding_unverified(ACP_BACKEND_PI)
-    assert not spec_servers.crew_mcp_forwarding_unverified(ACP_BACKEND_KIRO)
-    assert not spec_servers.crew_mcp_forwarding_unverified("claude")
 
 
 @pytest.mark.asyncio

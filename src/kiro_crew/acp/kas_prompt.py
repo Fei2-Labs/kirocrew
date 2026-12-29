@@ -56,23 +56,32 @@ def expand_ref_vars(ref: str) -> str:
     MCP args would fill it from its twin (:func:`kiro_crew.env.windows_twin_fills`),
     the reference is respelled ``${USERPROFILE}`` in the text, never set in
     ``os.environ``, and expanded once with every other name. An unset name stays
-    as written.
+    as written. Each ``$$`` is doubled first, so ``Template`` hands it on unchanged
+    and ``ntpath.expandvars`` reads it as a literal ``$``, as it does when ``HOME``
+    is set.
     """
     if windows_twin_fills(os.environ).get("HOME"):
-        ref = string.Template(ref).safe_substitute(HOME="${USERPROFILE}")
+        ref = string.Template(ref.replace("$$", "$$$$")).safe_substitute(HOME="${USERPROFILE}")
     return os.path.expandvars(ref)
 
 
-def prompt_file_path(ref: str, agents_dir: Path) -> Path:
-    """The resolved file a ``file://`` *ref* names, a relative one anchored to *agents_dir*.
+def prompt_file_spelling(ref: str, agents_dir: Path) -> Path:
+    """The file a ``file://`` *ref* names, expanded (:func:`expand_prompt_ref`) and a
+    relative one anchored to *agents_dir*, not resolved.
 
-    *ref* is expanded by :func:`expand_prompt_ref` first.
+    Raises ``RuntimeError`` when ``~nosuchuser`` cannot be expanded.
+    """
+    candidate = expand_prompt_ref(ref)
+    return candidate if candidate.is_absolute() else agents_dir / candidate
+
+
+def prompt_file_path(ref: str, agents_dir: Path) -> Path:
+    """The resolved file a ``file://`` *ref* names: :func:`prompt_file_spelling`, resolved.
 
     Raises ``OSError`` or ``RuntimeError`` when the path cannot be expanded
     (``~nosuchuser``) or resolved (a symlink loop).
     """
-    candidate = expand_prompt_ref(ref)
-    return (candidate if candidate.is_absolute() else agents_dir / candidate).resolve()
+    return prompt_file_spelling(ref, agents_dir).resolve()
 
 
 def with_managed_stub(

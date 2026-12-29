@@ -107,6 +107,12 @@ class AcpPromptStats:
     # no call (the frame sent when a session opens) from one that does.
     # PER-TURN like ``credits``.
     metered_calls: int = 0
+    # The backend request ids a KAS ``turn_completion`` frame listed. ASSIGNED
+    # per frame like ``credits`` (a replayed frame lists the same ids), and
+    # PER-TURN: ``carry_over()`` drops them.
+    request_ids: tuple[str, ...] = ()
+    # The frame's entries ``request_ids`` does not carry; assigned with it.
+    request_ids_dropped: int = 0
 
     def carry_over(self) -> "AcpPromptStats":
         """Return fresh per-turn stats carrying this turn's context state.
@@ -354,6 +360,8 @@ class AcpPromptStats:
             credits=self.credits,
             num_turns=self.metered_calls or readings,
             context_sum_tokens=context_sum,
+            request_ids=self.request_ids,
+            request_ids_dropped=self.request_ids_dropped,
         )
 
     @staticmethod

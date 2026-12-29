@@ -186,7 +186,14 @@ def test_floor_enforced_ids_track_the_mode(keystone):
     assert security.floor_enforced_builtin_command_ids()
 
     _write(keystone, {"git_publication_mode": workflow_policy.GIT_PUBLICATION_REPOSITORY_GOVERNED})
-    assert security.floor_enforced_builtin_command_ids() == frozenset()
+    # Only the git-publish floor stands down. Upstream 0.19 added the
+    # environment-credential rules to the locked set; their check runs in every
+    # mode (``security.paths``), so they stay locked here too.
+    from kiro_crew.security import denied_rules_tables as tables
+
+    governed = security.floor_enforced_builtin_command_ids()
+    assert not governed & tables._GIT_PUBLISH_UNGATED_RULE_IDS
+    assert governed == tables._FLOOR_ENFORCED_RULE_IDS - tables._GIT_PUBLISH_UNGATED_RULE_IDS
 
 
 def test_an_unreadable_keystone_leaves_the_floor_standing(keystone, monkeypatch):

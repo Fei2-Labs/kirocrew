@@ -62,9 +62,9 @@ const SENTINELS = ["free", "bound", "none", "unknown", "unidentified", "kirocrew
 // and the guard below then reports it as unclaimed.
 const OCCUPANCY_SITES = [
   {
-    what: "waitForPortFree takes one reading of the port",
+    what: "waitForPortFree and the unresponsive holder each take one reading of the port",
     code: 'const binding = await probeGatewayPortBinding(PORT);',
-    times: 1,
+    times: 2,
   },
   {
     what: "waitForPortFree: the port has cleared",
@@ -92,8 +92,13 @@ const OCCUPANCY_SITES = [
     times: 1,
   },
   {
-    what: "unresponsive holder: nothing holds the port, so spawn as before",
-    code: 'if ((await probeGatewayPortBinding(PORT)) !== "bound") return "spawn";',
+    what: "unresponsive holder: nothing holds the port, so wait for this home's lock holder, then spawn or adopt",
+    code: 'if (binding === "free") {',
+    times: 1,
+  },
+  {
+    what: "unresponsive holder: the probe could not look, so spawn as before",
+    code: 'if (binding !== "bound") return "spawn";',
     times: 1,
   },
   {
@@ -114,7 +119,17 @@ const OCCUPANCY_SITES = [
 const IDENTITY_SITES = [
   {
     what: "the exported primary-port probe hands the verdict to the IPC gate",
-    code: 'return probeGatewayPortOwner(PORT);',
+    code: 'const verdict = await probeGatewayPortOwner(PORT);',
+    times: 1,
+  },
+  {
+    what: "the exported primary-port probe: a gateway that reports its other loopback family held elsewhere is not ours, from its own record rather than any pid",
+    code: 'if (loopbackNameUncovered(BACKEND_URL)) return "foreign";',
+    times: 1,
+  },
+  {
+    what: "the exported primary-port probe asks the record again after the pid probe, since a listener can be lost meanwhile",
+    code: 'return loopbackNameUncovered(BACKEND_URL) ? "foreign" : verdict;',
     times: 1,
   },
   {
@@ -153,6 +168,16 @@ const IDENTITY_SITES = [
     times: 1,
   },
   {
+    what: "boot: stale detection also counts a plain local holder proven to hold this data folder's lock; a service-managed one is left out",
+    code: '|| (localOwner === "kirocrew" && Boolean(await homeLockHolderPid())));',
+    times: 1,
+  },
+  {
+    what: "older-gateway replacement: only a plain local holder of this data folder's lock may be replaced",
+    code: 'const plainLocal = localOwner === "kirocrew";',
+    times: 1,
+  },
+  {
     what: "existing-gateway dialog: a service manager needs the extra recovery step",
     code: 'const serviceNote = localOwner === "service"',
     times: 1,
@@ -170,6 +195,11 @@ const IDENTITY_SITES = [
   {
     what: "stuck-gateway stop: only a service-managed holder can be replaced by a new pid",
     code: 'if (localOwner !== "service") return false;',
+    times: 1,
+  },
+  {
+    what: "unresponsive holder: the listener closed between the probes, so wait for this home's lock holder, then spawn or adopt",
+    code: 'if (localOwner === "none") {',
     times: 1,
   },
   {

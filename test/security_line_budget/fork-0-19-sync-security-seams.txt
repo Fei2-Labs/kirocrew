@@ -1,0 +1,3 @@
++11
+
+The 0.19 sync: the floor-ids accessor drops only the git-publish ids in repository-governed mode, so the environment-credential floor stays locked; and the command-position skip in the quote-inert spelling of the kirocrew-token row gets the same linear-time rewrite as upstream spelling.

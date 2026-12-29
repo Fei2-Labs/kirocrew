@@ -21,6 +21,7 @@ from kiro_crew.acp.types import (
 from kiro_crew.acp_backends import selectable_backends
 from kiro_crew.config.loader import KiroCrewConfig, build_provider_factory
 from kiro_crew.knowledge.llm_pool import _get_acp_backend
+from kiro_crew.knowledge.llm_pool_refusals import KnowledgeHarnessUnavailable
 
 
 class _Captured:
@@ -148,8 +149,11 @@ def test_registry_model_translation_still_runs_for_kiro(
 class TestPoolBackendReader:
     """The knowledge pool builds its own workers and never sees the factory."""
 
-    def test_absent_means_kiro(self) -> None:
-        assert _get_acp_backend({}) == ""
+    def test_absent_means_the_default_kas_which_the_pool_refuses_here(self) -> None:
+        """No choice is the default (KAS), which the pool's client cannot run outside
+        the gateway; with the Kiro CLI harness gone there is nothing to fall back to."""
+        with pytest.raises(KnowledgeHarnessUnavailable):
+            _get_acp_backend({})
 
     def test_selectable_value_is_honoured(self) -> None:
         """Selectable AND pool-spawnable backends pass through as themselves.
@@ -229,8 +233,10 @@ class TestPoolBackendReader:
             ACP_BACKEND_GOOSE
         )
 
-    def test_unknown_degrades(self) -> None:
-        assert _get_acp_backend({"agent": {"acp_backend": "nonsense"}}) == ""
+    def test_unknown_degrades_to_the_default_and_is_refused(self) -> None:
+        with pytest.raises(KnowledgeHarnessUnavailable):
+            _get_acp_backend({"agent": {"acp_backend": "nonsense"}})
 
-    def test_non_string_degrades(self) -> None:
-        assert _get_acp_backend({"agent": {"acp_backend": 7}}) == ""
+    def test_non_string_degrades_to_the_default_and_is_refused(self) -> None:
+        with pytest.raises(KnowledgeHarnessUnavailable):
+            _get_acp_backend({"agent": {"acp_backend": 7}})

@@ -220,19 +220,22 @@ ERR_LAUNCH_FAILED = "could not launch '{app}': {detail}"
 POST_ACTION_SETTLE_SECS = 0.15
 
 # ── Observation channels ──
-# Was the ``computer_use.observations`` scope's item vocabulary; that scope is gone
-# and ``gate.permitted_observation_channels`` now returns all of these
-# unconditionally. Retained as the shared names the renderers and the screenshot
-# relay agree on, and as the seam an edition would narrow.
-# ``gate.apply_observation_ceiling`` is a pass-through today.
+# Was the ``computer_use.observations`` scope's item vocabulary; that scope is gone.
+# ``gate.permitted_observation_channels`` returns all of these, less
+# ``OBS_SCREENSHOT`` for a desktop agent session while the keystone
+# ``desktop_agent_screenshots`` leaf is not literally ``true``, and
+# ``gate.apply_observation_ceiling`` drops a screenshot only in that case. Nothing
+# else is narrowed. Retained as the shared names the renderers and the screenshot
+# relay agree on.
 OBS_A11Y_TREE = "a11y_tree"
 OBS_SCREENSHOT = "screenshot"
 OBS_OCR = "ocr"
 OBS_WINDOW_TITLES = "window_titles"
 OBS_FILE_PATHS = "file_paths"
 OBS_ELEMENT_VALUES = "element_values"
-# Every channel name; what ``permitted_observation_channels`` returns and what
-# the Settings snapshot enumerates.
+# Every channel name; what ``permitted_observation_channels`` returns for every
+# session but a desktop agent one with its screenshots off, and what the Settings
+# snapshot enumerates.
 ALL_OBSERVATION_CHANNELS: tuple[str, ...] = (
     OBS_A11Y_TREE,
     OBS_SCREENSHOT,
@@ -242,15 +245,21 @@ ALL_OBSERVATION_CHANNELS: tuple[str, ...] = (
     OBS_ELEMENT_VALUES,
 )
 
-# Seam text, unreachable today: ``permitted_observation_channels`` returns every
-# channel, so no screenshot is suppressed and this note is never emitted. Kept so
-# an edition that narrows observations again announces the omission (a model
-# that asked for pixels and got none retries in a loop unless told why).
+# The note a ``computer_get_state`` that asked for pixels carries when the
+# ``screenshot`` channel is withheld, so the model stops asking (a model that asked
+# for pixels and got none retries in a loop unless told why). ``permitted_observation_
+# channels`` withholds it for one reason today, the desktop agent's screenshot switch
+# being off, which has its own note below; this one is the seam for an edition that
+# narrows observations again.
 OBS_SUPPRESSED_KEY = "screenshot_suppressed_by"
 OBS_SUPPRESSED_BY_POLICY = "policy"
 OBS_SUPPRESSED_NOTE = (
     "Screenshot suppressed: your organization's security policy does not permit "
     "screen capture. The accessibility tree above is the full available detail."
+)
+OBS_SUPPRESSED_DESKTOP_NOTE = (
+    "Screenshot not taken: screenshots are off for the desktop agent. The "
+    "accessibility tree above is the full available detail."
 )
 GOVERNED_VALUE_PLACEHOLDER = "<redacted:policy>"
 
@@ -275,6 +284,13 @@ STATE_KEY_EXTRA_DENIED_APPS = "extra_denied_apps"
 #: because on macOS and Windows the hold also keeps the screen saver and the
 #: screen lock that follows it from starting.
 STATE_KEY_KEEP_SCREEN_AWAKE = "keep_screen_awake"
+#: Run a private desktop on a Linux gateway with no desktop session. Owner-only and
+#: default off: only the Start and Stop setup actions write it, because the apps
+#: Computer Use opens there run outside the agent's sandbox.
+STATE_KEY_VIRTUAL_DESKTOP = "virtual_desktop"
+#: Let the desktop agent's ``computer_*`` results carry screenshots. Owner-only and
+#: default off: only a literal JSON ``true`` turns it on (``enable_state``).
+STATE_KEY_DESKTOP_AGENT_SCREENSHOTS = "desktop_agent_screenshots"
 
 # ── Snapshot index lifecycle ──
 # Element indices address a LIVE UI, so a cached snapshot is only usable for a
@@ -283,6 +299,8 @@ STATE_KEY_KEEP_SCREEN_AWAKE = "keep_screen_awake"
 # handful of apps are ever in play in one turn; the cap bounds sidecar RSS.
 SNAPSHOT_TTL_SECS = 90
 MAX_INDEXED_APPS = 8
+#: Sessions a :class:`TurnFence` remembers, the one whose turn is the oldest dropped first.
+MAX_FENCED_SESSIONS = 4096
 
 # ── Screenshot ──
 # Computer use does NOT inherit browse's 1920/q70: the tree is the primary
@@ -921,6 +939,34 @@ class AmbiguousLaunchTarget(ComputerUseError):
         self.count = count
 
 
+class TurnFence:
+    """The latest turn each session used or released one thing in: an earlier one is late.
+
+    A turn's number only rises (``live_source.DrivingRegistry``). Not thread-safe: its owner
+    asks under the lock that guards the thing itself.
+    """
+
+    def __init__(self) -> None:
+        self._latest: dict[str, int] = {}
+
+    def late(self, session_key: str, turn: int | None) -> bool:
+        """Whether a later turn than *turn* was here; else *turn* is the latest now.
+
+        A call with no number (``kirocrew computer call``) is never late.
+        """
+        latest = self._latest.get(session_key, 0)
+        if turn is None or turn == latest:
+            return False
+        if turn < latest:
+            return True
+        # Last in the dict, so the first one is the session whose turn is the oldest.
+        self._latest.pop(session_key, None)
+        self._latest[session_key] = turn
+        if len(self._latest) > MAX_FENCED_SESSIONS:
+            del self._latest[next(iter(self._latest))]
+        return False
+
+
 # ── Frozen data containers ──
 
 
@@ -939,6 +985,12 @@ class AppRef:
     as the kernel reports it. An ``allowed_apps`` entry matches an anchored ref only
     when the driver vouches for that anchor (see ``app_identity``); ``key``,
     ``window_key`` and ``label`` do not read either field.
+
+    ``program_bundle_id`` is the id of a macOS ``.bundle`` that is not an application,
+    for a program with no ``.app`` above it. Only the deny paths of ``policy`` read it.
+    It is no part of ``bundle_id``, ``key`` or ``label``, so name resolution and the
+    allow-list answer as they do for a program with no id. A listing shows such a
+    program by its name, and leaves it out when a deny refuses it by that id.
     """
 
     name: str
@@ -948,6 +1000,7 @@ class AppRef:
     window_title: str = ""
     anchor: str = ANCHOR_UNSET
     image_path: str = ""
+    program_bundle_id: str = ""
 
     @property
     def key(self) -> str:

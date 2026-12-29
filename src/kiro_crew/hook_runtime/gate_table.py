@@ -1,13 +1,8 @@
-"""The tool gate table's own soundness: its shell-rule projection and its checks.
+"""The gate table's own soundness: which checks of ``hooks.GATE_TIERS`` judge a shell
+command line (``shell_rules``) and why a tier table is not a sound gate
+(``gate_tier_problems``).
 
-``shell_rules`` is the projection of ``GATE_TIERS`` ``hooks.SHELL_DENY_TIERS``
-writes out as a literal, and ``gate_tier_problems`` is the table's soundness
-check, run once when ``hooks.py`` builds the table. Neither judges a call; both
-read the table as data.
-
-Composed onto ``kiro_crew.hooks``; see :mod:`kiro_crew.hook_runtime`. The checks
-read the facade's ``_GATE_TIER_KINDS`` at call time, so the kind order the facade
-pins is the order they enforce.
+Composed onto ``kiro_crew.hooks``; see :mod:`kiro_crew.hook_runtime`.
 """
 
 from __future__ import annotations
@@ -17,9 +12,6 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from kiro_crew.hooks import _GATE_TIER_KINDS, GateRule, GateTier
-
-
-# ── the table's own soundness ─────────────────────────────────────────────────
 
 
 def shell_rules(tiers: Sequence[GateTier]) -> Iterator[GateTier | GateRule]:

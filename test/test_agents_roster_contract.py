@@ -117,6 +117,9 @@ WITHHELD_RECORD_FIELDS = frozenset(
         # `session_create`'s hand-off (`bot_delegation`), which the crew editor
         # never shows, so it does not round-trip it.
         "delegates_to",
+        # The owner's grant that lets a Bot apply its own goal changes: read only
+        # by the gateway (``handlers.member_self_apply``), never shipped to a page.
+        "self_apply",
     }
 )
 

@@ -593,6 +593,45 @@ jobs:
             echo "::error::the flake-pattern ratchet found no base to compare with; this job exists to give it one, so a run that compared nothing is a failed gate, not a pass"
             exit 1
           fi
+      # Fork (.fork-sync.yml bare-rename-scan-owned-by-fast-gate): the whole-tree
+      # bare-rename scan's enforced home. The product shards skip only this one
+      # test (KIROCREW_BARE_RENAME_RATCHET_COVERED_BY_FAST_GATE) because their
+      # checkout cannot read the upstream sync point. On a sync pull request the
+      # scan excuses only the sites the sync point itself carries; it fails here
+      # when the probe could not tell whether this is a sync, when a sync's point
+      # is missing or could not be fetched, and when it compared nothing.
+      - name: Run the bare-rename ratchet against this change's base
+        shell: /usr/local/bin/ci-shell {0}
+        env:
+          PYTHONPATH: ${{ github.workspace }}
+          EVENT: ${{ github.event_name }}
+          UPSTREAM_SHA: ${{ steps.diffbase.outputs.upstream_sha }}
+          UPSTREAM_MOVED: ${{ steps.diffbase.outputs.upstream_moved }}
+        run: |
+          echo "::remove-matcher owner=python::"
+          unset KIROCREW_BARE_RENAME_RATCHET_COVERED_BY_FAST_GATE
+          if [ "$EVENT" = pull_request ]; then
+            case "$UPSTREAM_MOVED" in
+              true)
+                if [ -z "$UPSTREAM_SHA" ]; then
+                  echo "::error::this pull request moves the upstream sync point, but the sync point could not be fetched; the bare-rename ratchet will not fall back to the fork's base alone"
+                  exit 1
+                fi
+                export RENAME_RATCHET_UPSTREAM="$UPSTREAM_SHA" ;;
+              false) ;;
+              *)
+                echo "::error::the upstream probe could not tell whether this pull request is a sync (upstream_moved='$UPSTREAM_MOVED'); the bare-rename ratchet needs that answer"
+                exit 1 ;;
+            esac
+          fi
+          LOG="$RUNNER_TEMP/bare-rename-ratchet.log"
+          python -m pytest -q -n0 --no-cov -rA \
+            test/test_bare_rename_ratchet.py::test_no_changed_product_or_test_file_gains_a_bare_rename \
+            2>&1 | tee "$LOG"
+          if grep -q "compared nothing" "$LOG" || ! grep -q "^compared with " "$LOG"; then
+            echo "::error::the bare-rename ratchet found no base to compare with; a run that compared nothing is a failed gate, not a pass"
+            exit 1
+          fi
       # Warn-first network guard (testing-conventions D10). Runs only the test
       # files this change adds or changes with KIROCREW_NET_STRICT=1, so a file
       # that looks up or connects to a host other than loopback is named in the

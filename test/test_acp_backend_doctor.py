@@ -15,14 +15,12 @@ import pytest
 
 from kiro_crew.acp import claude
 from kiro_crew.acp import client as acp_client
-from kiro_crew.acp import codex, doctor, goose, opencode, pi
+from kiro_crew.acp import codex, doctor, opencode
 from kiro_crew.acp.types import (
     ACP_BACKEND_CLAUDE,
     ACP_BACKEND_CODEX,
-    ACP_BACKEND_GOOSE,
     ACP_BACKEND_KIRO,
     ACP_BACKEND_OPENCODE,
-    ACP_BACKEND_PI,
 )
 
 
@@ -47,9 +45,7 @@ def _reset_adapter_caches() -> None:
     acp_client._claude_acp_argv_cache = acp_client._UNRESOLVED
     acp_client._claude_code_executable_cache = acp_client._UNRESOLVED
     codex._argv_cache = codex._UNRESOLVED
-    goose._argv_cache = goose._UNRESOLVED
     opencode._argv_cache = opencode._UNRESOLVED
-    pi._argv_cache = pi._UNRESOLVED
 
 
 def _run(backend: str, work_dir: Path) -> tuple[str, list[str]]:
@@ -256,41 +252,6 @@ class TestClaudeRows:
         assert any("bypass the PreToolUse gate" in i for i in issues)
 
 
-class TestGooseRows:
-    def test_a_missing_adapter_is_an_issue(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setattr("kiro_crew.acp.goose.resolve_argv", lambda: None)
-        text, issues = _run(ACP_BACKEND_GOOSE, tmp_path)
-        assert "adapter:     ❌" in text
-        assert "npm install" not in text
-        assert any("adapter not found" in i for i in issues)
-
-    def test_a_resolved_adapter_is_not_an_issue(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setattr(
-            "kiro_crew.acp.goose.resolve_argv", lambda: ["/usr/local/bin/goose", "acp"]
-        )
-        text, issues = _run(ACP_BACKEND_GOOSE, tmp_path)
-        assert "/usr/local/bin/goose" in text
-        assert not any("adapter" in i for i in issues)
-
-    def test_sign_in_is_reported_as_vendor_owned(self, tmp_path: Path) -> None:
-        text, _ = _run(ACP_BACKEND_GOOSE, tmp_path)
-        assert "owned by the vendor CLI" in text
-        assert "goose configure" in text
-
-    def test_tool_gate_is_routed(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setattr(
-            "kiro_crew.acp.goose.resolve_argv", lambda: ["/usr/local/bin/goose", "acp"]
-        )
-        text, issues = _run(ACP_BACKEND_GOOSE, tmp_path)
-        assert "tool gate:   ✅" in text
-        assert "approve" in text
-        assert not any("bypass" in i for i in issues)
-
-
 class TestOpenCodeRows:
     def test_a_missing_adapter_is_an_issue(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -336,36 +297,6 @@ class TestOpenCodeRows:
         path.write_text(json.dumps({"permission": "allow"}))
         _, issues = _run(ACP_BACKEND_OPENCODE, tmp_path)
         assert any("bypass the PreToolUse gate" in i for i in issues)
-
-
-class TestPiRows:
-    def test_a_missing_adapter_is_an_issue(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setattr("kiro_crew.acp.pi.resolve_argv", lambda: None)
-        text, issues = _run(ACP_BACKEND_PI, tmp_path)
-        assert "adapter:     ❌" in text
-        assert "pi-acp" in text
-        assert any("adapter not found" in i for i in issues)
-
-    def test_a_resolved_adapter_is_not_an_issue(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setattr("kiro_crew.acp.pi.resolve_argv", lambda: ["/usr/local/bin/pi-acp"])
-        text, issues = _run(ACP_BACKEND_PI, tmp_path)
-        assert "/usr/local/bin/pi-acp" in text
-        assert not any("adapter" in i for i in issues)
-
-    def test_sign_in_is_reported_as_vendor_owned(self, tmp_path: Path) -> None:
-        text, _ = _run(ACP_BACKEND_PI, tmp_path)
-        assert "owned by the vendor CLI" in text
-        assert "owned by the vendor CLI (pi)" in text
-
-    def test_crew_mcp_forwarding_is_a_note_not_an_issue(self, tmp_path: Path) -> None:
-        text, issues = _run(ACP_BACKEND_PI, tmp_path)
-        assert "crew mcp:" in text
-        assert "may" in text and "not forward" in text
-        assert not any("forward" in i for i in issues)
 
 
 class TestCapabilityNotes:

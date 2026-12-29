@@ -260,13 +260,13 @@ FORBIDDEN_BEFORE_THE_LIST = (
 #: ``computer_use.types_cursor_motion`` (``types`` sat at the line-cap target) and re-exports
 #: them; the module count rose by those two files, which import nothing of the package, and
 #: nothing new loads.
+#: Raised by 1 for ``mcp-core`` (534 to 535): the line-cap split of
+#: ``browser_harness.ops`` moved the walker-source assembly into
+#: ``browser_harness.ops_walker``, which ``ops`` imports; the module count rose by that
+#: one file and nothing new loads.
 #: Raised by 1 for each server on this fork: its ACP worker driver
 #: (``agent_sdk.drivers.acp_worker``) loads with the driver package every listing
-#: already imports; that one file is the whole rise.
-#: Raised by 1 more for ``mcp-core`` on this fork: the line-cap split of
-#: ``hook_runtime.gate_tiers`` moved the gate table's soundness checks into the owner
-#: ``hook_runtime.gate_table``, which ``hooks`` imports with the rest of its owners;
-#: nothing new loads.
+#: already imports; that one file is the whole rise. MEASURE-AT-SYNC
 PACKAGE_MODULE_CEILING = {
     "mcp-core": 536,
     "mcp-cron": 390,

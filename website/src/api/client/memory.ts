@@ -303,7 +303,7 @@ export function createMemoryEndpoints({ get, post, put, del, j, jfetch: fetch }:
     memoryRecords: (store: string, query: MemoryRecordQuery, offset = 0, limit = 50, view: MemoryRecordView = {}) => {
       const params = memoryRecordParams(store, query, offset, limit, view)
       const box = query.filters?.box
-      return (box ? post('/api/memory/records', recordBody(params, box)) : fetch('/api/memory/records?' + params)).then(j) as Promise<{ entries: MemoryRecord[]; total: number; has_more: boolean; facets?: MemoryRecordFacets; hidden?: number; decay?: MemoryStoreDecay }>
+      return (box ? post('/api/memory/records', recordBody(params, box)) : fetch('/api/memory/records?' + params)).then(j) as Promise<{ entries: MemoryRecord[]; total: number; has_more: boolean; removed?: number; facets?: MemoryRecordFacets; hidden?: number; decay?: MemoryStoreDecay }>
     },
     memoryEditPreview: (store: string, selection: MemoryRecordSelection, operation: MemoryEditOperation) =>
       post('/api/memory/bulk/preview', { store: store || 'default', selection: sentSelection(selection), operation }).then(j) as Promise<MemoryEditPreview>,
@@ -339,9 +339,22 @@ export function createMemoryEndpoints({ get, post, put, del, j, jfetch: fetch }:
         source_store: sourceStore, store, action_id: actionId, epoch,
         ...('items' in what ? { items: what.items } : { selection: sentSelection(what.selection) }),
       }).then(j) as Promise<MemoryCopyJobReply>,
-    /** Every copy a memory sent, in every bot's memory that holds one, finished ones too. */
-    memoryCopyJobsOutgoing: (store: string) =>
-      fetch('/api/memory/copy-jobs/outgoing?' + new URLSearchParams({ store })).then(j) as Promise<{ store: string; targets: { store: string; jobs: MemoryCopyJob[]; error?: string; name?: string; epoch?: string }[] }>,
+    /** Every copy a memory sent, in every bot's memory that holds one, finished ones too.
+     *  The server answers a page of stores at a time; this reads each page in turn by its
+     *  `cursor`, so the caller gets every target in one list. */
+    memoryCopyJobsOutgoing: async (store: string) => {
+      type Page = { store: string; targets: { store: string; jobs: MemoryCopyJob[]; error?: string; name?: string; epoch?: string }[]; cursor?: string | null }
+      const read = (cursor?: string) => fetch('/api/memory/copy-jobs/outgoing?' + new URLSearchParams({ store, ...(cursor ? { cursor } : {}) })).then(j) as Promise<Page>
+      const first = await read()
+      if (!first.cursor) return first
+      const targets = [...first.targets]
+      for (let cursor: string | null | undefined = first.cursor; cursor;) {
+        const page = await read(cursor)
+        targets.push(...page.targets)
+        cursor = page.cursor && page.cursor > cursor ? page.cursor : null
+      }
+      return { store: first.store, targets }
+    },
     /** Undo the job's unchanged copies, stopping it first while it copies; named by the run the
      *  page showed, so `stale` means an Undo already began. */
     memoryCopyJobUndo: (job: MemoryCopyJob) =>
@@ -421,7 +434,13 @@ export function createMemoryEndpoints({ get, post, put, del, j, jfetch: fetch }:
 
   const knowledge = {
     // Knowledge
-    knowledgeSearch: (q: string) => get(`/api/knowledge/search-for-context?q=${encodeURIComponent(q)}`).then(j),
+    /**
+     * `slot`: the chat the result goes into (`null` for a chat not opened yet);
+     * the search then reads only what its agent may. Omitted only for a search
+     * that goes into no chat.
+     */
+    knowledgeSearch: (q: string, slot?: string | null) =>
+      get(`/api/knowledge/search-for-context?q=${encodeURIComponent(q)}${slot === undefined ? '' : `&slot=${encodeURIComponent(slot ?? '')}`}`).then(j),
     /** Fill the missing knowledge vectors (the route's default, non-rebuild path). */
     knowledgeEmbeddingGenerate: () =>
       post('/api/knowledge/embedding/generate', {}).then(j) as Promise<{ embedded: number; total: number; remaining: number }>,
