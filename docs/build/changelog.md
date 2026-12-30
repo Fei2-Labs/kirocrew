@@ -9,8 +9,8 @@ Two halves enforce the rules. The `changelog-is-written-at-version-bump-only` ru
 `AUTOSDE.yaml` applies the judgment a reviewer has to make (is this a commit dump?
 should this PR be touching the file at all?), and
 `scripts/check_changelog_history.py` enforces what needs no reading: every section the
-base documents as shipped survives byte-identical, and the file contains **only**
-shipped sections. The parser that renders it into the dashboard is
+base documents as shipped survives byte-identical, except for the two rewrites below,
+and the file contains **only** shipped sections. The parser that renders it into the dashboard is
 `src/kiro_crew/changelog.py`.
 
 ## When it is written
@@ -29,11 +29,13 @@ shipped sections. The parser that renders it into the dashboard is
 - **Never delete or edit a shipped section.** A release PR adds one section and
   leaves every earlier one byte-identical. This has already gone wrong once: a section
   was *replaced* rather than prepended and 322 lines of released history went with it,
-  which no test caught and a user reported as an empty Releases page. The one rewrite
-  the gate accepts is the port of a release's own text to `main`, when `CHANGELOG.md` is
+  which no test caught and a user reported as an empty Releases page. The gate accepts
+  two rewrites. One is the port of a release's own text to `main`, when `CHANGELOG.md` is
   the only changed path and the section is byte-identical to the one on the release
   tag, or on the release branch while that tag does not exist yet
-  ([release.md](release.md) § Changelog).
+  ([release.md](release.md) § Changelog). The other is this fork's: on a push that lands
+  a merged upstream sync, a changed section passes only when it is byte-identical to the
+  upstream sync point's; a deleted section is never excused.
 
 ## The heading shape
 

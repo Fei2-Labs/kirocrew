@@ -512,3 +512,12 @@ def test_fast_gate_runs_the_whole_scan_and_fails_closed() -> None:
         env = yaml.safe_load((workflows / name).read_text(encoding="utf-8"))["env"]
         assert env[COVERED_BY_FAST_GATE_ENV] == "1", name
     assert COVERED_BY_FAST_GATE_ENV not in gate.get("env", {})
+    # Fork: the push of a merged sync names its sync point too, before the
+    # unprivileged boundary, and only a named one reaches the scan.
+    (push,) = [s for s in job["steps"] if s.get("id") == "pushsync"]
+    assert push["if"] == "github.event_name == 'push'"
+    assert "push-sync-point.sh" in push["run"]
+    names = [s.get("name") or s.get("uses", "") for s in job["steps"]]
+    assert names.index(push["name"]) < next(i for i, n in enumerate(names) if "run-as-runner" in n)
+    assert step["env"]["PUSH_UPSTREAM_SHA"] == "${{ steps.pushsync.outputs.upstream_sha }}"
+    assert 'export RENAME_RATCHET_UPSTREAM="$PUSH_UPSTREAM_SHA"' in run

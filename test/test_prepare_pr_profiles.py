@@ -505,6 +505,11 @@ def test_ci_blocking_scans_are_covered_by_the_floor():
         # a pull request event fires, so there is no pre-push analogue. The
         # floor resolves its own base with `git merge-base` inline.
         "scripts/code-review-history.sh",
+        # Fork: names the upstream sync point a push to the default branch merged
+        # in, by asking code-review-history.sh with the push's two ends (it lives
+        # under .github/scripts). It judges no code and exists only once a push
+        # event fires, so there is no pre-push analogue.
+        "scripts/push-sync-point.sh",
         # Polls the GitHub API for the Fast Gate run's verdict on the commit
         # under test (it lives under .github/scripts). It produces no verdict of
         # its own -- it reads another workflow's result over the network -- so it
