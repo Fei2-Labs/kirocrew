@@ -97,6 +97,57 @@ def test_admission_checks_run_before_the_served_spawn(tmp_path):
     assert calls == ["agent_guard", "tool_gate", "served_spawn"]
 
 
+def test_spec_adapter_initialize_session_sends_no_empty_permission_option(tmp_path):
+    """pi's routing is VERIFIED_GATE_EXTENSION, so the adapter must not arm SESSION_CONFIG.
+
+    pi-acp 0.0.35 rejects ``session/set_config_option {configId: '', value: ''}``
+    with ``-32602 Unknown config option:`` and the session dies as
+    AcpToolGateUnroutable before the first prompt.
+    """
+    from kiro_crew import acp_tool_gate
+
+    assert acp_tool_gate.routing_for("pi") is acp_tool_gate.Routing.VERIFIED_GATE_EXTENSION
+    assert acp_tool_gate.permission_config_for("pi") == ("", "")
+    client = _build("pi", tmp_path / "pi")
+    writes: list[tuple[str, str]] = []
+
+    async def fake_write(config_id: str, value: str) -> None:
+        writes.append((config_id, value))
+
+    async def fake_handshake(self, *, new_session_only: bool = False) -> None:
+        return None
+
+    client.set_config_option = fake_write  # type: ignore[method-assign]
+    with mock.patch.object(AcpClient, "_initialize_session", fake_handshake):
+        asyncio.run(client._initialize_session())
+    assert ("", "") not in writes
+
+
+def test_spec_adapter_initialize_session_still_arms_session_config_backends(tmp_path):
+    """The guard keeps arming every SESSION_CONFIG backend composed through the adapter."""
+    from kiro_crew import acp_tool_gate
+
+    backend = "codex"
+    assert acp_tool_gate.routing_for(backend) is acp_tool_gate.Routing.SESSION_CONFIG
+    option_id, value = acp_tool_gate.permission_config_for(backend)
+    client = _build(backend, tmp_path / backend)
+    client._acp_config_options = [
+        {"id": option_id, "options": [{"value": value}]},
+    ]
+    writes: list[tuple[str, str]] = []
+
+    async def fake_write(config_id: str, value: str) -> None:
+        writes.append((config_id, value))
+
+    async def fake_handshake(self, *, new_session_only: bool = False) -> None:
+        return None
+
+    client.set_config_option = fake_write  # type: ignore[method-assign]
+    with mock.patch.object(AcpClient, "_initialize_session", fake_handshake):
+        asyncio.run(client._initialize_session())
+    assert writes == [(option_id, value)]
+
+
 def test_a_refusal_means_the_served_spawn_never_runs(tmp_path):
     from kiro_crew.acp import spec_agent_guard, tool_gate
 
