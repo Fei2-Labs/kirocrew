@@ -15,8 +15,11 @@ class adds the fork's two pre-spawn checks upstream's client does not run:
 
 Upstream's own session-permission arming (``_apply_session_permission_routing``,
 gated on ``Routing.SESSION_CONFIG`` inside the shared handshake) still runs for
-these backends exactly as for every other one; this module composes with the served per-backend
-class, it does not replace it.
+these backends exactly as for every other one; the adapter calls it only when
+``routing_for(backend)`` is ``Routing.SESSION_CONFIG`` as well, so a
+``VERIFIED_GATE_EXTENSION`` backend such as pi never receives the empty
+``session/set_config_option`` that pi-acp rejects. This module composes with the
+served per-backend class, it does not replace it.
 
 Instance fields read: ``_agent``, ``_work_dir``.
 """
@@ -28,6 +31,7 @@ import functools
 from collections.abc import Hashable
 from typing import cast
 
+from kiro_crew import acp_tool_gate
 from kiro_crew.acp import backends as acp_backends
 from kiro_crew.acp import spec_agent_guard, tool_gate
 from kiro_crew.acp.client_class import AcpClient
@@ -35,10 +39,17 @@ from kiro_crew.acp.transport_errors import AcpToolGateUnroutable
 
 
 async def _spec_adapter_initialize_session(self: "SpecAdapterAcpClient") -> None:
-    """Complete the shared handshake, then arm adapter-only permission routing."""
+    """Complete the shared handshake, then arm SESSION_CONFIG permission routing.
+
+    Only a ``Routing.SESSION_CONFIG`` backend has a permission config option to
+    write. A ``VERIFIED_GATE_EXTENSION`` backend (pi) names none, so arming it
+    would send ``session/set_config_option`` with an empty id and value, which
+    pi-acp rejects with ``-32602 Unknown config option:``.
+    """
     await super(SpecAdapterAcpClient, self)._initialize_session()
     # ensure_ready awaits this override before exposing the client to a prompt.
-    await self._apply_session_permission_routing()
+    if acp_tool_gate.routing_for(self.backend) is acp_tool_gate.Routing.SESSION_CONFIG:
+        await self._apply_session_permission_routing()
 
 
 async def _spec_adapter_spawn(self: "SpecAdapterAcpClient") -> None:
