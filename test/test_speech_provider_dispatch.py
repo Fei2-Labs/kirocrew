@@ -946,7 +946,7 @@ class TestCheckIsBounded:
         release, probe_done = threading.Event(), threading.Event()
 
         def slow_probe() -> None:
-            release.wait(30)  # flake-ok: released right after the call returns
+            release.wait(120)  # flake-ok: released right after the call returns
             probe_done.set()
 
         class _Answers(_AcmeStt):
@@ -956,8 +956,13 @@ class TestCheckIsBounded:
                 probe.cancel()
                 return ProviderStatus(False, "server unreachable")
 
-        monkeypatch.setattr(speech_providers, "CHECK_TIMEOUT_SECS", 0.5)
-        monkeypatch.setattr(speech_providers, "_SYNC_GRACE_SECS", 0.1)
+        # The bound is a ceiling, never the subject: it sits far above any
+        # runner stall so only a real regression reaches the timeout path. A
+        # call that waited for asyncio.run to finish would hold until the
+        # bound, still short of the probe's own wait, and report the timeout
+        # instead of the check's answer, which the status assertion catches.
+        monkeypatch.setattr(speech_providers, "CHECK_TIMEOUT_SECS", 30.0)
+        monkeypatch.setattr(speech_providers, "_SYNC_GRACE_SECS", 1.0)
         try:
             status = speech_providers.check_status_sync(_Answers(), SttConfig())
             returned_while_probe_busy = not probe_done.is_set()
