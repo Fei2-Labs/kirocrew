@@ -45,6 +45,7 @@ import os
 import re
 import subprocess
 import sys
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -868,6 +869,35 @@ def _merge_base_with(ref: str, *, cwd: Path | None = None) -> str | None:
     return out.strip() if code == 0 and out.strip() else None
 
 
+#: The commit a pushed branch pointed to before the push (``github.event.before``).
+PUSH_BEFORE_ENV = "RATCHET_PUSH_BEFORE"
+#: ``true`` when the push rewrote the branch (``github.event.forced``).
+PUSH_FORCED_ENV = "RATCHET_PUSH_FORCED"
+_ZERO_SHA = "0" * 40
+
+
+def _push_before(environ: Mapping[str, str], *, cwd: Path | None = None) -> tuple[str | None, str]:
+    """``(the pre-push tip, "")`` when a push can be measured from it, else ``(None, why not)``.
+
+    Only a fast-forward push qualifies: its old tip is an ancestor of the new one,
+    so the tree diff between them is exactly what the push added, however many
+    commits it carried. A new branch has no old tip and a force push's old tip is
+    not in the new history; both, an unset variable and an old tip this checkout
+    cannot read leave the caller's first-parent answer in place, so the resolver
+    never compares nothing where it compared something before.
+    """
+    before = environ.get(PUSH_BEFORE_ENV, "").strip()
+    if not before:
+        return None, ""
+    if before == _ZERO_SHA:
+        return None, "a new branch has no commit before the push"
+    if environ.get(PUSH_FORCED_ENV, "").strip().lower() == "true":
+        return None, "a force push replaced the commit before it"
+    if not _readable(before, cwd=cwd):
+        return None, f"{PUSH_BEFORE_ENV}={before} is not readable here"
+    return before, ""
+
+
 def change_merge_base(
     env_name: str = "FLAKE_RATCHET_BASE",
     *,
@@ -882,6 +912,12 @@ def change_merge_base(
 
     * ``env[env_name]`` when set to a resolvable revision (``FLAKE_RATCHET_BASE``
       by default); an unresolvable value returns ``None`` with a reason.
+    * On a ``push`` event, the commit the branch pointed to before the push
+      (``RATCHET_PUSH_BEFORE``, the workflow's ``github.event.before``), so a push
+      of several commits is measured as a whole and not by its last commit alone.
+      A branch-creation push (the all-zeros sha), a force push
+      (``RATCHET_PUSH_FORCED=true``: the old tip is not in the new history) or a
+      commit that is not readable here falls through to the first parent below.
     * On CI, the merge commit's first parent for a pull request
       (``GITHUB_BASE_REF``) or a ``push``/``merge_group`` event
       (``GITHUB_EVENT_NAME``). A shallow clone with no parent object skips here.
@@ -910,13 +946,20 @@ def change_merge_base(
         return found, f"the merge-base with {override} ({env_name})"
     pr_base = environ.get("GITHUB_BASE_REF", "").strip()
     event = environ.get("GITHUB_EVENT_NAME", "")
+    fallback = ""
+    if not pr_base and event == "push":
+        before, fallback = _push_before(environ, cwd=cwd)
+        if before is not None:
+            return before, f"the commit the branch pointed to before this push ({PUSH_BEFORE_ENV})"
     code, out = _git_result("rev-list", "--parents", "-n", "1", "HEAD", cwd=cwd)
     parents = out.split()[1:] if code == 0 else []
     if parents and _readable(parents[0], cwd=cwd):
         if pr_base and len(parents) >= 2:
             return parents[0], "the pull request merge commit's first parent"
         if not pr_base and event in ("push", "merge_group"):
-            return parents[0], f"the {event} commit's first parent"
+            return parents[0], f"the {event} commit's first parent" + (
+                f" ({fallback})" if fallback else ""
+            )
     branch = pr_base or "main"
     candidates: list[tuple[str, str]] = []
     for remote in ("upstream", "origin"):

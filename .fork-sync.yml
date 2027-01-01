@@ -2106,8 +2106,11 @@ divergences:
       fetched, when the named point is unreadable, and when the scan compared
       nothing. Fast Gate is never skipped. A push that lands a merged sync names
       its sync point the same way (push-sync-point.sh, step "Resolve the upstream
-      sync point of a push"); an ordinary push, or a probe that cannot tell, keeps
-      the push commit's first parent as before.
+      sync point of a push"); an ordinary push, or a probe that cannot tell, names
+      none. A fast-forward push is measured from the commit the branch pointed to
+      before it (RATCHET_PUSH_BEFORE, fetched by that same step), so a push of
+      several commits is judged as a whole; a new branch, a force push or an
+      unreadable old tip keeps the push commit's first parent.
     why: |
       Measured against fork main alone, the scan charged the 0.19 sync with renames
       upstream wrote in six test files, all byte-identical to upstream. The shards'
@@ -2115,7 +2118,7 @@ divergences:
       exists only where the fork's probe runs. Same reason and shape as
       flake-ratchet-scan-owned-by-fast-gate. main has no branch protection, so Fast
       Gate must be green before a merge; the PR text says so.
-    pinned_by: test/test_bare_rename_ratchet.py (test_a_rename_inherited_from_the_sync_point_is_not_this_changes, test_a_fork_rename_beside_upstreams_stays_red, test_a_rename_rewritten_in_the_merge_itself_stays_red, test_a_missing_sync_point_is_red, test_the_scan_skips_only_when_fast_gate_owns_it, test_only_the_whole_tree_scan_reads_the_fast_gate_variable, test_fast_gate_runs_the_whole_scan_and_fails_closed), test/test_code_review_history_fetch.py (upstream_moved)
+    pinned_by: test/test_bare_rename_ratchet.py (test_a_rename_inherited_from_the_sync_point_is_not_this_changes, test_a_fork_rename_beside_upstreams_stays_red, test_a_rename_rewritten_in_the_merge_itself_stays_red, test_a_missing_sync_point_is_red, test_the_scan_skips_only_when_fast_gate_owns_it, test_only_the_whole_tree_scan_reads_the_fast_gate_variable, test_fast_gate_runs_the_whole_scan_and_fails_closed, test_a_push_of_two_commits_is_judged_from_the_commit_before_the_push, test_an_ordinary_merge_push_is_judged_from_the_commit_before_it, test_a_new_branch_push_keeps_the_first_parent, test_a_force_push_keeps_the_first_parent), test/test_code_review_history_fetch.py (upstream_moved)
     decided: 2026-12-28
   - id: flake-ratchet-scan-owned-by-fast-gate
     what: ci.yml and python-next.yml export KIROCREW_FLAKE_RATCHET_COVERED_BY_FAST_GATE=1, and the ratchet's whole-scan test skips with a named reason when it is set. The scan's enforced home is fast-gate.yml, which resolves the upstream sync point correctly for pull_request and push; the product-test shards cannot resolve it (their shallow checkouts carry no upstream objects) and scanning the wrong base at sync scale cost more than the shard budget. The skip is a visible pytest skip, never a deselect, and the resolver's own tests still run in every shard.
