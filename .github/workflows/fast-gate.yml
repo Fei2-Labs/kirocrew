@@ -564,15 +564,28 @@ jobs:
         run: bash .github/scripts/code-review-history.sh
       # Fork (.fork-sync.yml bare-rename-scan-owned-by-fast-gate): a push that
       # lands a merged upstream sync names its sync point the same way, from the
-      # commit graph; an ordinary push, or a probe that cannot tell, names none and
-      # the ratchet keeps the push commit's first parent as before.
+      # commit graph; an ordinary push, or a probe that cannot tell, names none.
+      # Both ratchets below measure a fast-forward push from the commit the
+      # branch pointed to before it, so a push of several commits is judged as a
+      # whole; the depth-2 checkout may not hold that commit, so it is fetched
+      # here, before the unprivileged boundary, and a failed fetch is red. A new
+      # branch or a force push fetches nothing and keeps the first parent.
       - name: Resolve the upstream sync point of a push
         id: pushsync
         if: github.event_name == 'push'
         env:
           BEFORE: ${{ github.event.before }}
+          FORCED: ${{ github.event.forced }}
           AFTER: ${{ github.sha }}
-        run: echo "upstream_sha=$(bash .github/scripts/push-sync-point.sh "$BEFORE" "$AFTER")" >> "$GITHUB_OUTPUT"
+        run: |
+          if [ -n "$BEFORE" ] && [ "$BEFORE" != 0000000000000000000000000000000000000000 ] \
+            && [ "$FORCED" != true ] && ! git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            if ! git fetch --no-tags --depth=1 origin "$BEFORE"; then
+              echo "::error::could not fetch $BEFORE, the commit this push replaced; the ratchets would judge only the last pushed commit"
+              exit 1
+            fi
+          fi
+          echo "upstream_sha=$(bash .github/scripts/push-sync-point.sh "$BEFORE" "$AFTER")" >> "$GITHUB_OUTPUT"
       - uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
         with:
           enable-cache: true
@@ -588,6 +601,9 @@ jobs:
         shell: /usr/local/bin/ci-shell {0}
         env:
           PYTHONPATH: ${{ github.workspace }}
+          # Read by scripts/ratchet_scope.py on a push only.
+          RATCHET_PUSH_BEFORE: ${{ github.event.before }}
+          RATCHET_PUSH_FORCED: ${{ github.event.forced }}
         run: |
           echo "::remove-matcher owner=python::"
           # FLAKE_RATCHET_BASE is set only when the probe above proves this PR
@@ -632,6 +648,9 @@ jobs:
           UPSTREAM_SHA: ${{ steps.diffbase.outputs.upstream_sha }}
           UPSTREAM_MOVED: ${{ steps.diffbase.outputs.upstream_moved }}
           PUSH_UPSTREAM_SHA: ${{ steps.pushsync.outputs.upstream_sha }}
+          # Read by scripts/ratchet_scope.py on a push only.
+          RATCHET_PUSH_BEFORE: ${{ github.event.before }}
+          RATCHET_PUSH_FORCED: ${{ github.event.forced }}
         run: |
           echo "::remove-matcher owner=python::"
           unset KIROCREW_BARE_RENAME_RATCHET_COVERED_BY_FAST_GATE

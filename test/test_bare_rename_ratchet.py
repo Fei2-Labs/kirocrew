@@ -396,6 +396,78 @@ def test_a_site_moved_with_its_function_is_not_new(git_repo) -> None:
     assert change_risen(git_repo, _base(git_repo)) == {"src/kiro_crew/c.py": (2, 1)}
 
 
+def _push_base(root: Path, before: str, *, forced: bool = False) -> tuple[str, str]:
+    """The base Fast Gate's push run resolves, from the env its step sets."""
+    env = {
+        "GITHUB_EVENT_NAME": "push",
+        "RATCHET_PUSH_BEFORE": before,
+        "RATCHET_PUSH_FORCED": "true" if forced else "false",
+    }
+    base, how = ratchet_scope.change_merge_base(BASE_ENV, cwd=root, env=env)
+    assert base is not None, how
+    return base, how
+
+
+def _commit_all(root: Path, message: str) -> str:
+    _run_git(root, "add", "-A")
+    _run_git(root, "commit", "-q", "-m", message)
+    return _run_git(root, "rev-parse", "HEAD")
+
+
+def test_a_push_of_two_commits_is_judged_from_the_commit_before_the_push(git_repo) -> None:
+    before = _run_git(git_repo, "rev-parse", "HEAD")
+    (git_repo / "src" / "kiro_crew" / "b.py").write_text(_WRITER.format(name="b"), encoding="utf-8")
+    _commit_all(git_repo, "adds a bare rename")
+    (git_repo / "notes.txt").write_text("later\n", encoding="utf-8")
+    _commit_all(git_repo, "an unrelated commit on top")
+    # The last commit alone carries no rename: the first parent misses it.
+    assert change_risen(git_repo, _run_git(git_repo, "rev-parse", "HEAD^")) == {}
+    base, how = _push_base(git_repo, before)
+    assert base == before and "before this push" in how
+    assert change_risen(git_repo, base) == {"src/kiro_crew/b.py": (1, 0)}
+
+
+def test_an_ordinary_merge_push_is_judged_from_the_commit_before_it(git_repo) -> None:
+    (git_repo / "src" / "kiro_crew" / "b.py").write_text(_WRITER.format(name="b"), encoding="utf-8")
+    _commit_all(git_repo, "adds a bare rename")
+    _run_git(git_repo, "checkout", "-q", "main")
+    before = _run_git(git_repo, "rev-parse", "HEAD")
+    _run_git(git_repo, "merge", "-q", "--no-ff", "-m", "merge change", "change")
+    assert _run_git(git_repo, "rev-parse", "HEAD^1") == before
+    base, _how = _push_base(git_repo, before)
+    assert base == before
+    assert change_risen(git_repo, base) == {"src/kiro_crew/b.py": (1, 0)}
+
+
+def test_a_new_branch_push_keeps_the_first_parent(git_repo) -> None:
+    (git_repo / "src" / "kiro_crew" / "b.py").write_text(_WRITER.format(name="b"), encoding="utf-8")
+    _commit_all(git_repo, "adds a bare rename")
+    parent = _run_git(git_repo, "rev-parse", "HEAD^")
+    base, how = _push_base(git_repo, "0" * 40)
+    assert base == parent and "first parent" in how and "new branch" in how
+    assert change_risen(git_repo, base) == {"src/kiro_crew/b.py": (1, 0)}
+
+
+def test_a_force_push_keeps_the_first_parent(git_repo) -> None:
+    (git_repo / "notes.txt").write_text("old\n", encoding="utf-8")
+    replaced = _commit_all(git_repo, "the tip the force push replaces")
+    _run_git(git_repo, "reset", "-q", "--hard", "HEAD^")
+    (git_repo / "src" / "kiro_crew" / "b.py").write_text(_WRITER.format(name="b"), encoding="utf-8")
+    _commit_all(git_repo, "adds a bare rename")
+    parent = _run_git(git_repo, "rev-parse", "HEAD^")
+    # The replaced tip is still readable, and is not this push's history.
+    base, how = _push_base(git_repo, replaced, forced=True)
+    assert base == parent and "force push" in how
+    assert change_risen(git_repo, base) == {"src/kiro_crew/b.py": (1, 0)}
+
+
+def test_an_unreadable_pre_push_commit_keeps_the_first_parent(git_repo) -> None:
+    (git_repo / "src" / "kiro_crew" / "b.py").write_text(_WRITER.format(name="b"), encoding="utf-8")
+    _commit_all(git_repo, "adds a bare rename")
+    base, how = _push_base(git_repo, "1" * 40)
+    assert base == _run_git(git_repo, "rev-parse", "HEAD^") and "not readable" in how
+
+
 def _synced(git_repo: Path) -> str:
     """Merge an upstream branch that wrote one bare rename; return its commit."""
     _run_git(git_repo, "checkout", "-q", "-b", "upstream", "main")
@@ -521,3 +593,15 @@ def test_fast_gate_runs_the_whole_scan_and_fails_closed() -> None:
     assert names.index(push["name"]) < next(i for i, n in enumerate(names) if "run-as-runner" in n)
     assert step["env"]["PUSH_UPSTREAM_SHA"] == "${{ steps.pushsync.outputs.upstream_sha }}"
     assert 'export RENAME_RATCHET_UPSTREAM="$PUSH_UPSTREAM_SHA"' in run
+    # A push is judged from the commit before it, which the privileged step fetches;
+    # the flake ratchet shares the resolver and gets the same base.
+    (flake,) = [
+        s
+        for s in job["steps"]
+        if s.get("name") == "Run the flake-pattern ratchet against this change's base"
+    ]
+    for scan in (step, flake):
+        assert scan["env"]["RATCHET_PUSH_BEFORE"] == "${{ github.event.before }}"
+        assert scan["env"]["RATCHET_PUSH_FORCED"] == "${{ github.event.forced }}"
+    assert push["env"]["FORCED"] == "${{ github.event.forced }}"
+    assert 'git fetch --no-tags --depth=1 origin "$BEFORE"' in push["run"]
