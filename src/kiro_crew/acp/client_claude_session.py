@@ -444,9 +444,9 @@ CLAUDE_ACP_SETTING_SOURCES_MIN_VERSION = (0, 84, 0)
 
 #: The claude-agent-acp release the Real Adapter Contract lane pins in
 #: ``test/real_adapters/package.json``, which the live claude captures report. Its
-#: releases are 0.x, where each minor line can break, so the tested range is 0.115.x.
-CLAUDE_ACP_TESTED_VERSION = "0.115.0"
-CLAUDE_ACP_TESTED_RANGE = ((0, 115, 0), (0, 116, 0))
+#: releases are 0.x, where each minor line can break, so the tested range is 0.119.x.
+CLAUDE_ACP_TESTED_VERSION = "0.119.2"
+CLAUDE_ACP_TESTED_RANGE = ((0, 119, 0), (0, 120, 0))
 #: The command that installs it, which the tested-version notice and the withheld
 #: tools' remedy both name, so a chat never shows two upgrade commands.
 CLAUDE_ACP_TESTED_INSTALL = f"npm i -g {claude_mod.CLAUDE_ACP_NPM_PKG}@{CLAUDE_ACP_TESTED_VERSION}"
