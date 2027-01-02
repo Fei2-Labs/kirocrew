@@ -881,11 +881,7 @@ async def _run_hook_inner(
     from kiro_crew.llm_helpers import _steer_host_deny
     from kiro_crew.messaging.alternation_echo import drop_echo
     from kiro_crew.messaging.driver import strip_steering_markers
-    from kiro_crew.providers.base import (  # noqa: F811
-        EVENT_COMPLETE,
-        EVENT_TEXT_CHUNK,
-        EVENT_TOOL_CALL,
-    )
+    from kiro_crew.providers.base import EVENT_COMPLETE, EVENT_TEXT_CHUNK  # noqa: F811
     from kiro_crew.session_directive import strip_quoted_markers
 
     execution: ExecutionContext = (
@@ -988,7 +984,7 @@ async def _run_hook_inner(
     # A turn on a live session it adopted, which already holds an earlier turn,
     # can open with the alternation placeholder (``drop_echo``).
     async for event in drop_echo(client.stream(full_message)):
-        if event.kind == EVENT_TOOL_CALL:
+        if event.kind == acp_vocab.EVENT_TOOL_CALL:
             closed = result_text[refusal.start :]
             if closed.strip():
                 last_segment = closed
