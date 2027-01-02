@@ -257,7 +257,7 @@ _NOTICE_NAMES: dict[str, str] = {ACP_BACKEND_KIRO: "kiro-cli"}
 
 
 def _tested_range_label(low: tuple[int, int, int], high: tuple[int, int, int]) -> str:
-    """``2.x`` for a whole major, ``0.0.35`` for one release, ``2.27.0 to 3.x`` from a
+    """``2.x`` for a whole major, ``0.0.36`` for one release, ``2.27.0 to 3.x`` from a
     release up to a major's end, ``0.117.1 to 0.117.x`` from a release past a minor
     line's first up to that line's end, else ``1.62.x`` for a minor line."""
     if low[1:] == (0, 0) and high == (low[0] + 1, 0, 0):

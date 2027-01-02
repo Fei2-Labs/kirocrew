@@ -19,11 +19,36 @@ the corpus does and does not prove.
 | `write-edit-live.jsonl` | live | a slice: the initialize response, then the `tool_call` and updates of a `write` call (`rawInput` `{path, content}`) and an `edit` call (`{path, edits}`), each naming the file relative to the working directory, and the completed updates' diff blocks; the shapes `dashboard/chat_turn/file_change_shapes.py` reads for the file-change chip |
 | `worker-kit-live.jsonl` | live | the initialize and `session/new` responses of a Bot's worker session, then one turn: a `tool_call` for the Bot's own `mcp__pixel_probe__probe_codeword`, the `session/request_permission` forwarded from the gate extension, the update through `completed` carrying the server's answer, the reply, `usage_update` and `session_info_update` frames, and the result |
 
-Every file is captured off `pi-acp` 0.0.35 spawning `pi` 1.10.0, the pair the Real
-Adapter lane pins in `test/real_adapters/package.json` (installed with `npm ci`
-from that lock, into a scratch folder), driving a scripted OpenAI-compatible endpoint on the loopback interface
-named in pi's own `models.json`; `model-error-live.jsonl` instead names pi's built-in
-`amazon-bedrock` provider, whose call fails before any request leaves the host.
+Seven files (`session-live`, `session-load-live`, `permission-request-live`,
+`compact-live`, `mcp-stdio-mount-live`, `effort-live` and `write-edit-live`) are
+captured off `pi-acp` 0.0.36 spawning `pi` 1.12.0, the pair the Real Adapter lane
+pins in `test/real_adapters/package.json` (installed with `npm ci` from that lock,
+into a scratch folder). The other six (`member-panel-mount-live`,
+`zero-tools-refused-live`, `steering-live`, `saved-spec-projection-live`,
+`model-error-live` and `worker-kit-live`) are still off `pi-acp` 0.0.35 spawning
+`pi` 1.10.0 and are held in `_STALE` in `test/test_real_adapter_fixture_pins.py`
+until their drives are re-run. Each drive names a scripted OpenAI-compatible
+endpoint on the loopback interface in pi's own `models.json`;
+`model-error-live.jsonl` instead names pi's built-in `amazon-bedrock` provider,
+whose call fails before any request leaves the host.
+
+## Re-take on pi-acp 0.0.36 over pi 1.12.0
+
+The seven re-taken files were driven the same way their notes name, with an offline
+scripted loopback model and a throwaway HOME and agent directory. The frames
+changed with the adapter release: `initialize` now carries
+`_meta.steering.supported` and a `close` entry in `sessionCapabilities`; a session
+emits more `usage_update` frames (after session start and around each step);
+`tool_call` first names the tool or kind and a pending `tool_call_update` then
+carries its title and `rawInput`; and a session/load replay reports the rejected
+read as `failed` rather than `completed`. `effort-live` now opens on pi 1.12.0's
+default `claude-opus-5-5`, whose `thinkingLevelMap` maps `off` and `minimal` to
+None, so its `thought_level` select is low through max (the earlier capture's
+`claude-opus-4-8` is still in the catalog with the same fields); `claude-opus-4-5`
+still offers off through high and clamps max to high. `compact-live`'s `used`
+series is 0 -> 1413 -> 1463 -> 1479 -> 1501 -> 1517 -> 1539 -> 1555 -> 1577,
+none during `/compact`, and 1525 after it. `session-live` now reads 1522 on the
+reply's usage update.
 `test/test_real_adapter_fixture_pins.py` reds when
 either pin moves past a header. Agent-to-client lines are verbatim apart from the
 reductions each `_meta.note` names (synthetic session and dialog ids, `<cwd>`, the
@@ -70,7 +95,7 @@ characters to every model request, and `used` rose by about 8,400. So the scratc
 project and the scratch home of each drive sit in a folder beside the checkout, not
 inside it. pi's system prompt also names the absolute paths of its own install's
 documentation and of the working directory, so `used` moves by a few dozen with the
-length of those paths alone: `session-live.jsonl` reads 1484 here; the pi 1.8.0
+length of those paths alone: `session-live.jsonl` reads 1522 here (on pi 1.12.0; 1484 on pi 1.10.0); the pi 1.8.0
 capture read 1460, the pi 1.7.0 one 1492 and the pi 1.6.1 one 1437, each from a folder of another length. A control that had pi 1.6.1 and pi 1.7.0 answer the same
 prompt from the same folder got the same system prompt and the same four tool specs
 from both, once the install path was set aside.
@@ -93,20 +118,20 @@ moved.
 ## What the compaction capture establishes
 
 `compact-live.jsonl` was taken with `scripts/capture_acp_compaction.py` off `pi-acp`
-0.0.35 spawning `pi` 1.10.0, against a scripted OpenAI-compatible endpoint on the
+0.0.36 spawning `pi` 1.12.0, against a scripted OpenAI-compatible endpoint on the
 loopback interface named in pi's own `models.json`. That endpoint reports `prompt_tokens`
 as the character count of the messages pi sent, divided by four, so the `used` series
 measures what pi itself put on the wire. Over four ordinary turns `used` climbed
-13405 -> 25423 -> 37441 -> 49460. The `/compact` turn ended `end_turn` inside the same
-`session/prompt` request with pi's own `Compaction completed` chunk and nothing after
-it. The next ordinary turn added another ~12k-token prompt and read 13467, below the
-pre-compact peak. That is the bar `ACP_BACKENDS_COMPACT` holds its members to, and the
-absence of a status frame is what puts pi in `ACP_BACKENDS_INLINE_COMPACTION` too.
-The script sends its first prompt without waiting for the session-start usage, so the
-first `usage_update` of the file reads 0 on one run (the pi 1.7.0 capture, and the first
-of two pi 1.10.0 takes) and the first turn's number on another (13339 on the pi 1.8.0
-capture, ahead of the turn's own 13388; 13354 on the pi 1.10.0 capture, ahead of
-13405); the note of each capture says which.
+1413 -> 1463 -> 1479 -> 1501 -> 1517 -> 1539 -> 1555 -> 1577. The `/compact` turn
+ended `end_turn` inside the same `session/prompt` request with pi's own
+`Compaction completed` chunk and nothing after it. The next ordinary turn read 1525,
+below the pre-compact peak. That is the bar `ACP_BACKENDS_COMPACT` holds its members
+to, and the absence of a status frame is what puts pi in
+`ACP_BACKENDS_INLINE_COMPACTION` too. The script sends its first prompt without
+waiting for the session-start usage; on this run the session's `usage_update` at 0
+was already in the frames before the first prompt. Earlier captures read 13405 ->
+25423 -> 37441 -> 49460 -> 13467 on pi-acp 0.0.35 over pi 1.10.0 (their notes say
+whether their first frame read 0).
 
 ## What the MCP mount capture establishes
 

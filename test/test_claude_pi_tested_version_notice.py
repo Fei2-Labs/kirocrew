@@ -40,9 +40,9 @@ CASES = {
     ),
     PI: (
         PI_ACP_TESTED_VERSION,
-        "0.0.35",
-        ["0.0.34", "0.0.36", "0.1.0", "1.8.0"],
-        ["0.0.35", "0.0.35+build.1"],
+        "0.0.36",
+        ["0.0.35", "0.0.37", "0.1.0", "1.8.0"],
+        ["0.0.36", "0.0.36+build.1"],
     ),
 }
 
@@ -103,7 +103,7 @@ def test_a_new_session_outside_the_range_gets_one_notice_row(backend, monkeypatc
     ("low", "high", "label"),
     [
         pytest.param((2, 0, 0), (3, 0, 0), "2.x", id="whole-major"),
-        pytest.param((0, 0, 35), (0, 0, 36), "0.0.35", id="one-release"),
+        pytest.param((0, 0, 36), (0, 0, 37), "0.0.36", id="one-release"),
         pytest.param((2, 27, 0), (4, 0, 0), "2.27.0 to 3.x", id="to-a-majors-end"),
         pytest.param((0, 115, 0), (0, 116, 0), "0.115.x", id="minor-line"),
         pytest.param((0, 117, 1), (0, 118, 0), "0.117.1 to 0.117.x", id="past-a-minors-first"),
