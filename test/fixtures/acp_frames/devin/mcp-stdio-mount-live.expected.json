@@ -5,7 +5,7 @@
     "frame": "session/update",
     "session_update": "usage_update",
     "usage": [
-      11320,
+      10914,
       262000
     ],
     "usage_cost": null
@@ -16,7 +16,7 @@
     "frame": "session/update",
     "session_update": "usage_update",
     "usage": [
-      11320,
+      10914,
       262000
     ],
     "usage_cost": null
@@ -42,6 +42,19 @@
   {
     "action": "update",
     "events": [],
+    "frame": "session/update",
+    "session_update": "tool_call_update"
+  },
+  {
+    "action": "update",
+    "events": [
+      {
+        "kind": "tool_call_update",
+        "title": "Connecting to live-probe...",
+        "tool_call_id": "mcp_list_tools:5#call-6",
+        "wire_title": "Connecting to live-probe..."
+      }
+    ],
     "frame": "session/update",
     "session_update": "tool_call_update"
   },
@@ -80,7 +93,7 @@
     "frame": "session/update",
     "session_update": "usage_update",
     "usage": [
-      12141,
+      11755,
       262000
     ],
     "usage_cost": null
@@ -91,7 +104,7 @@
     "frame": "session/update",
     "session_update": "usage_update",
     "usage": [
-      12141,
+      11755,
       262000
     ],
     "usage_cost": null
@@ -182,13 +195,13 @@
     "events": [
       {
         "kind": "text_chunk",
-        "text": "It"
+        "text": "The `live"
       }
     ],
     "frame": "session/update",
     "session_update": "agent_message_chunk",
     "text_chunk": {
-      "text": "It",
+      "text": "The `live",
       "thinking": false
     }
   },
@@ -197,13 +210,13 @@
     "events": [
       {
         "kind": "text_chunk",
-        "text": " returned:"
+        "text": "-probe` server exposes a"
       }
     ],
     "frame": "session/update",
     "session_update": "agent_message_chunk",
     "text_chunk": {
-      "text": " returned:",
+      "text": "-probe` server exposes a",
       "thinking": false
     }
   },
@@ -212,13 +225,88 @@
     "events": [
       {
         "kind": "text_chunk",
-        "text": " `live-probe ok`"
+        "text": " single tool, `live_probe_ok`"
       }
     ],
     "frame": "session/update",
     "session_update": "agent_message_chunk",
     "text_chunk": {
-      "text": " `live-probe ok`",
+      "text": " single tool, `live_probe_ok`",
+      "thinking": false
+    }
+  },
+  {
+    "action": "update",
+    "events": [
+      {
+        "kind": "text_chunk",
+        "text": " (with "
+      }
+    ],
+    "frame": "session/update",
+    "session_update": "agent_message_chunk",
+    "text_chunk": {
+      "text": " (with ",
+      "thinking": false
+    }
+  },
+  {
+    "action": "update",
+    "events": [
+      {
+        "kind": "text_chunk",
+        "text": "20 optional padding"
+      }
+    ],
+    "frame": "session/update",
+    "session_update": "agent_message_chunk",
+    "text_chunk": {
+      "text": "20 optional padding",
+      "thinking": false
+    }
+  },
+  {
+    "action": "update",
+    "events": [
+      {
+        "kind": "text_chunk",
+        "text": " string fields). Called"
+      }
+    ],
+    "frame": "session/update",
+    "session_update": "agent_message_chunk",
+    "text_chunk": {
+      "text": " string fields). Called",
+      "thinking": false
+    }
+  },
+  {
+    "action": "update",
+    "events": [
+      {
+        "kind": "text_chunk",
+        "text": " it —"
+      }
+    ],
+    "frame": "session/update",
+    "session_update": "agent_message_chunk",
+    "text_chunk": {
+      "text": " it —",
+      "thinking": false
+    }
+  },
+  {
+    "action": "update",
+    "events": [
+      {
+        "kind": "text_chunk",
+        "text": " it returned `live-probe ok`."
+      }
+    ],
+    "frame": "session/update",
+    "session_update": "agent_message_chunk",
+    "text_chunk": {
+      "text": " it returned `live-probe ok`.",
       "thinking": false
     }
   },
@@ -228,7 +316,7 @@
     "frame": "session/update",
     "session_update": "usage_update",
     "usage": [
-      12210,
+      11845,
       262000
     ],
     "usage_cost": null
@@ -239,7 +327,7 @@
     "frame": "session/update",
     "session_update": "usage_update",
     "usage": [
-      12210,
+      11845,
       262000
     ],
     "usage_cost": null
@@ -248,9 +336,9 @@
     "frame": "response",
     "id": 8,
     "prompt_tokens": [
-      12181,
-      29,
-      12032,
+      11795,
+      50,
+      11584,
       0
     ],
     "stop_reason": "end_turn"
