@@ -1,7 +1,8 @@
-"""The answer a webhook caller that asked to ``wait`` gets back with its receipt.
+"""The final answer a webhook turn delivers and a ``wait`` caller gets back.
 
-``hooks.return_answer`` turns it on; a ``wait`` value is clamped, never refused; the
-run's text is the delivered (redacted) answer, capped.
+``hooks.return_answer`` turns the caller's copy on; a ``wait`` value is clamped, never
+refused; the run's text is the final answer, redacted and capped. Text before a tool
+call and inline ``<thinking>`` blocks are not answer text.
 
 :mod:`kiro_crew.dashboard.handlers.hooks` is this module's facade: callers and tests import
 and patch every name through it, and a write there reaches this module too
@@ -17,6 +18,7 @@ from typing import Any
 from kiro_crew import webhooks
 from kiro_crew.config.loader import KiroCrewConfig
 from kiro_crew.dashboard.body_numbers import body_int
+from kiro_crew.messaging.markup import strip_thinking_tags
 
 logger = logging.getLogger("kiro_crew.dashboard.handlers.hooks")
 
@@ -28,6 +30,28 @@ _HOOK_ANSWER_MAX_CHARS = 20_000
 
 #: Run outcomes whose text is the agent's answer; any other carries none.
 _HOOK_ANSWER_OUTCOMES = frozenset({webhooks.OUTCOME_COMPLETED, webhooks.OUTCOME_DEGRADED})
+
+
+def _final_answer(text: str, start: int, last_segment: str, segmented: bool) -> str:
+    """The turn's final answer from its collected *text*.
+
+    Text before a tool call is that call's narration, as on the dashboard and
+    Slack: the reply is the text after the last tool call (from *start* in
+    *text*), or when the turn ends on a tool call, the last segment that had
+    text. A whitespace-only segment after the last tool call is no visible
+    answer, not a reason to fall back. Inline ``<thinking>`` blocks are
+    reasoning, not reply text; an opener with no closer cannot be separated from
+    the answer, so it leaves none.
+    """
+    candidate = text[start:]
+    if not candidate:
+        candidate = last_segment
+    if not candidate:
+        return ""
+    cleaned, _thinking = strip_thinking_tags(candidate, strip_whitespace=False, hide_partial=True)
+    if segmented or cleaned != candidate or not cleaned.strip():
+        cleaned = cleaned.strip()
+    return cleaned
 
 
 def _answer_return_enabled() -> bool:

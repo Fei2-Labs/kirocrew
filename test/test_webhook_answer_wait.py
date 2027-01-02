@@ -3,7 +3,7 @@
 Opt-in behind ``hooks.return_answer`` (off by default). With it off, or with a
 value that cannot be honoured, the call keeps the plain accept receipt and the
 response names what was dropped. With it on, a run that ends inside the wait
-answers with its outcome and the text delivery sends, after the same redaction.
+answers with its outcome and the turn's final answer, after the same redaction.
 """
 
 from __future__ import annotations
@@ -17,7 +17,14 @@ from webhooks_api_helpers import wired_fixture  # noqa: F401
 from webhooks_api_helpers import _payload, _req
 
 from kiro_crew import webhooks
-from kiro_crew.acp.types import EVENT_COMPLETE, EVENT_TEXT_CHUNK, AcpEvent
+from kiro_crew.acp.engine_fallback import ModelFallbackNotice
+from kiro_crew.acp.types import (
+    EVENT_COMPLETE,
+    EVENT_MODEL_FALLBACK,
+    EVENT_TEXT_CHUNK,
+    EVENT_TOOL_CALL,
+    AcpEvent,
+)
 from kiro_crew.dashboard.handlers import hooks as H
 from kiro_crew.dashboard.handlers import usage
 from kiro_crew.execution_context import ExecutionContext, MemoryStoreRef
@@ -140,6 +147,49 @@ class _Scripted:
         yield AcpEvent(kind=EVENT_COMPLETE, **self._completion)
 
 
+class _ScriptedEvents:
+    """A session whose turn streams exactly *events*."""
+
+    def __init__(self, *events: AcpEvent) -> None:
+        self._events = events
+
+    async def stream(self, _message: str):
+        for event in self._events:
+            yield event
+
+
+async def _run_stream(events, tmp_path, monkeypatch, **body_fields):
+    """Post one ``wait`` call whose real turn streams *events*."""
+    real_inner = H._run_hook_inner
+    state = _hook_state(tmp_path, monkeypatch, "unused")
+    monkeypatch.setattr(H, "_run_hook_inner", real_inner)
+    execution = ExecutionContext(None, MemoryStoreRef("default"), "template", "kirocrew")
+    monkeypatch.setattr(H, "_load_hook_execution", lambda _key: execution)
+    monkeypatch.setattr(H, "_answer_return_enabled", lambda: True)
+    usage_row = AsyncMock()
+    monkeypatch.setattr(usage, "persist_token_record_async", usage_row)
+    state.context_builder = None
+    client = _ScriptedEvents(*events)
+    state.sessions.get_or_create = AsyncMock(return_value=(client, False, False))
+    state.sessions.record_success = MagicMock()
+    body = {"message": "deploy failed", "sessionKey": KEY, "wait": 30, "deliver": False}
+    body.update(body_fields)
+    req = _post(body, _bearer_source())
+    req.app["state"] = state
+    payload = await _payload(await H.api_hooks_agent(req))
+    await _drain(state)
+    usage_row.assert_awaited_once()
+    return state, payload
+
+
+def _text(text: str) -> AcpEvent:
+    return AcpEvent(kind=EVENT_TEXT_CHUNK, text=text)
+
+
+def _tool(call_id: str = "tc-1") -> AcpEvent:
+    return AcpEvent(kind=EVENT_TOOL_CALL, tool_call_id=call_id, title="Read a file")
+
+
 async def _run_ending_with(stop_reason: str, tmp_path, monkeypatch, **completion):
     """Post one ``wait`` call whose real turn ends with *stop_reason*."""
     real_inner = H._run_hook_inner
@@ -225,6 +275,182 @@ async def test_a_turn_that_was_not_cut_keeps_its_answer(stop_reason, wired, tmp_
     assert (run["outcome"], run["detail"]) == ("completed", "Delivered to notifications")
     state.sessions.record_success.assert_called_once_with(KEY)
     state.sessions.record_failure.assert_not_awaited()
+
+
+async def test_only_the_text_after_the_last_tool_call_is_the_answer(wired, tmp_path, monkeypatch):
+    state, payload = await _run_stream(
+        [
+            _text("Let me check the build log first."),
+            _tool("tc-1"),
+            _text("Now the tests."),
+            _tool("tc-2"),
+            _text("All "),
+            _text("checks "),
+            _text("passed."),
+            AcpEvent(kind=EVENT_COMPLETE, stop_reason="end_turn"),
+        ],
+        tmp_path,
+        monkeypatch,
+    )
+
+    assert payload["answer"] == "All checks passed."
+    assert state.notify.call_count == 0
+
+
+async def test_inline_thinking_is_not_part_of_the_answer(wired, tmp_path, monkeypatch):
+    _, payload = await _run_stream(
+        [
+            _text("<think"),
+            _text("ing>Answer in one short line.</thinking>\n\nAll checks passed."),
+            AcpEvent(kind=EVENT_COMPLETE, stop_reason="end_turn"),
+        ],
+        tmp_path,
+        monkeypatch,
+    )
+
+    assert payload["answer"] == "All checks passed."
+
+
+async def test_a_turn_with_only_thinking_has_an_empty_answer(wired, tmp_path, monkeypatch):
+    _, payload = await _run_stream(
+        [
+            _text("<thinking>Only a draft, no answer yet.</thinking>"),
+            AcpEvent(kind=EVENT_COMPLETE, stop_reason="end_turn"),
+        ],
+        tmp_path,
+        monkeypatch,
+        deliver=True,
+    )
+
+    assert payload["answer"] == ""
+    run = webhooks.run_store().list_runs()[0]
+    assert (run["outcome"], run["detail"], run["result_chars"]) == (
+        "completed",
+        "No result to deliver",
+        0,
+    )
+
+
+async def test_an_unclosed_thinking_block_leaves_no_answer(wired, tmp_path, monkeypatch):
+    _, payload = await _run_stream(
+        [
+            _text("<thinking>A reasoning block that never closes. The answer may follow."),
+            AcpEvent(kind=EVENT_COMPLETE, stop_reason="end_turn"),
+        ],
+        tmp_path,
+        monkeypatch,
+    )
+
+    assert payload["answer"] == ""
+
+
+async def test_the_last_text_is_the_answer_when_a_turn_ends_on_a_tool_call(
+    wired, tmp_path, monkeypatch
+):
+    _, payload = await _run_stream(
+        [
+            _text("Let me check the log."),
+            _tool(),
+            AcpEvent(kind=EVENT_COMPLETE, stop_reason="end_turn"),
+        ],
+        tmp_path,
+        monkeypatch,
+    )
+
+    assert payload["answer"] == "Let me check the log."
+
+
+async def test_whitespace_only_text_after_a_tool_call_has_an_empty_answer(
+    wired, tmp_path, monkeypatch
+):
+    state, payload = await _run_stream(
+        [
+            _text("Let me check the log."),
+            _tool(),
+            _text("  \n"),
+            AcpEvent(kind=EVENT_COMPLETE, stop_reason="end_turn"),
+        ],
+        tmp_path,
+        monkeypatch,
+        deliver=True,
+    )
+
+    assert payload["answer"] == ""
+    state.notify.assert_not_called()
+    run = webhooks.run_store().list_runs()[0]
+    assert (run["outcome"], run["detail"], run["result_chars"]) == (
+        "completed",
+        "No result to deliver",
+        0,
+    )
+
+
+async def test_a_notification_carries_only_the_final_answer(wired, tmp_path, monkeypatch):
+    state, payload = await _run_stream(
+        [
+            _text("Let me check the log."),
+            _tool(),
+            _text("<thinking>Still reasoning, not an answer.</thinking>\n"),
+            _text("Final answer."),
+            AcpEvent(kind=EVENT_COMPLETE, stop_reason="end_turn"),
+        ],
+        tmp_path,
+        monkeypatch,
+        deliver=True,
+    )
+
+    assert payload["answer"] == "Final answer."
+    state.notify.assert_called_once()
+    assert state.notify.call_args.args[2] == "Final answer."
+    run = webhooks.run_store().list_runs()[0]
+    assert (run["detail"], run["result_chars"], run["delivered"]) == (
+        "Delivered to notifications",
+        13,
+        True,
+    )
+
+
+async def test_a_refusal_hop_after_a_tool_call_keeps_only_the_fallback_answer(
+    wired, tmp_path, monkeypatch
+):
+    _, payload = await _run_stream(
+        [
+            _text("Let me read the log."),
+            _tool(),
+            _text("I can't help with that."),
+            AcpEvent(
+                kind=EVENT_MODEL_FALLBACK,
+                model_fallback=ModelFallbackNotice("model-a", "model-b", "refused"),  # type: ignore[arg-type]
+            ),
+            _text("Here is the answer."),
+            AcpEvent(kind=EVENT_COMPLETE, stop_reason="end_turn"),
+        ],
+        tmp_path,
+        monkeypatch,
+    )
+
+    assert payload["answer"] == "Here is the answer."
+
+
+async def test_a_timeout_run_answers_with_its_outcome_alone(wired, tmp_path, monkeypatch):
+    state = _hook_state(tmp_path, monkeypatch, "unused")
+
+    async def _slow(*_args, **_kwargs):
+        raise asyncio.TimeoutError()
+
+    monkeypatch.setattr(H, "_run_hook_inner", _slow)
+    monkeypatch.setattr(H, "_answer_return_enabled", lambda: True)
+    req = _post(
+        {"message": "deploy failed", "sessionKey": KEY, "wait": 30, "deliver": False},
+        _bearer_source(),
+    )
+    req.app["state"] = state
+
+    payload = await _payload(await H.api_hooks_agent(req))
+    await _drain(state)
+
+    assert payload == {"status": "completed", "sessionKey": KEY, "outcome": "timeout"}
+    state.notify.assert_not_called()
 
 
 @pytest.mark.parametrize(

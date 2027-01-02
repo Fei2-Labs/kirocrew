@@ -1170,7 +1170,8 @@ settings with defaults and help, editable in `config.json`:
 - **`hooks.return_answer`** (boolean, default `false`). When `true`, a
   `POST /api/hooks/agent` call that sends `wait` (seconds, capped at 300) is held
   until its run ends or the wait runs out; a run that finished its turn answers
-  with its outcome and the redacted text delivery sends, and a `timeout` or
+  with its outcome and the redacted final answer delivery sends (text before a tool
+  call and inline `<thinking>` blocks stay out of it), and a `timeout` or
   `error` run with its outcome alone. While it is off, `wait` is ignored with a
   `warning` and the call returns the usual accept receipt. The Settings page
   shows it read-only, because it sends agent output to an outside caller. See
