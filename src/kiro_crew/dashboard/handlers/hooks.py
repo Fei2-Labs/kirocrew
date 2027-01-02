@@ -55,7 +55,7 @@ from kiro_crew.constants import (
 )
 from kiro_crew.dashboard.body_numbers import body_int
 from kiro_crew.dashboard.handlers.hooks_scripts import _sel
-from kiro_crew.dashboard.handlers.hooks_webhook_answer import _answer_fields
+from kiro_crew.dashboard.handlers.hooks_webhook_answer import _answer_fields, _final_answer
 from kiro_crew.dashboard.handlers.hooks_webhook_intake import (
     _HOOK_BODY_MAX_BYTES,
     _HOOK_MAX_CONCURRENT,
@@ -972,6 +972,8 @@ async def _run_hook_inner(
         # ``_run_hook_agent`` prepends is not bounded by _HOOK_MESSAGE_MAX_LEN.
         full_message = await asyncio.to_thread(_neutralize_structural_markers, full_message)
     result_text = ""
+    last_segment = ""
+    segmented = False
     refusal = RefusalHopText()
     _complete_event: object | None = None
     # Wall clock for the webhook agent turn: acp leaves TurnUsage.duration_ms
@@ -982,6 +984,11 @@ async def _run_hook_inner(
     # A turn on a live session it adopted, which already holds an earlier turn,
     # can open with the alternation placeholder (``drop_echo``).
     async for event in drop_echo(client.stream(full_message)):
+        if event.kind == acp_vocab.EVENT_TOOL_CALL:
+            closed = result_text[refusal.start :]
+            if closed.strip():
+                last_segment = closed
+            segmented = True
         result_text = refusal.fold(event, result_text)
         if event.kind == EVENT_TEXT_CHUNK:
             result_text += event.text
@@ -1216,6 +1223,7 @@ async def _run_hook_inner(
         logger.debug("usage row (webhook) persist failed", exc_info=True)
 
     # kiro-cli's [STEERING steer-…] ack and a quoted directive marker line are protocol.
+    result_text = _final_answer(result_text, refusal.start, last_segment, segmented)
     result_text = strip_quoted_markers(strip_steering_markers(result_text))
     if not finished:  # raised last, so the cut turn's spend is recorded above
         # Backend text, bound for the log and the run history: redact, then clip.
@@ -1579,5 +1587,6 @@ if TYPE_CHECKING:  # every owner-defined name in _EXPORTS, for type checkers and
 if TYPE_CHECKING:  # names it serves from outside the family, from their homes
     from kiro_crew.agent_discovery import _read_agent_spec, list_agents  # noqa: F401
     from kiro_crew.context_assembly.markers import neutralize_restored_context_frame  # noqa: F401
+    from kiro_crew.messaging.markup import strip_thinking_tags  # noqa: F401
     from kiro_crew.shell_audit_log import platform_spec_hooks  # noqa: F401
     from kiro_crew.validation import sanitize_string  # noqa: F401

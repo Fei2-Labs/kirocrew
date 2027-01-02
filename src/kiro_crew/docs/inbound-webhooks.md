@@ -404,12 +404,17 @@ seconds pass (at most 300), whichever is first:
 {"status": "completed", "sessionKey": "hook:review:pr-123", "outcome": "completed", "answer": "…"}
 ```
 
-- **`answer` is the text delivery sends**, after the same URL and credential
+- **`answer` is the turn's final answer**, after the same URL and credential
   redaction, and at most 20,000 characters (`answerTruncated: true` when cut).
-  `outcome` has the values the status read uses. Only a `completed` or
-  `degraded` run carries `answer`; a `timeout` or `error` run answers with its
-  `outcome` alone, as the status read does, and its failure detail stays in
-  the owner's notifications.
+  Text before a tool call and inline `<thinking>` blocks are not answer text, as
+  on the dashboard and Slack: the answer is the text after the last tool call,
+  or the last text when the turn ends on a tool call. A turn with no visible
+  answer left, including whitespace-only text after a tool call or one whose
+  `<thinking>` block was never closed, answers with an empty string. `outcome`
+  has the values the status read uses. Only a
+  `completed` or `degraded` run carries `answer`; a `timeout` or `error` run
+  answers with its `outcome` alone, as the status read does, and its failure
+  detail stays in the owner's notifications.
 - **A run still going when the wait ends** answers with the plain receipt,
   `{"status": "accepted", …}`. The run is not stopped, and it still delivers;
   read the outcome with the status read below. Hanging up early does not stop
