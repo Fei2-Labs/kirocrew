@@ -2328,6 +2328,40 @@ divergences:
     pinned_by: "test/test_ratchet_scope.py, test/test_git_name_readers.py (the ratchet_scope cases)"
     decided: 2026-12-26
 
+  - id: nightly-manual-dispatch-only
+    what: |
+      `.github/workflows/nightly.yml` has no `schedule:` trigger: the fork starts
+      Nightly Build by hand with `workflow_dispatch` only. `scheduled-failure-watch.yml`
+      no longer lists `Nightly Build`, so the watcher's coverage test still matches
+      the workflow files that carry a `schedule:`. `test_nightly_concurrency.py`
+      expects dispatch-only, and `test_dependency_vulnerability_gate.py` no longer
+      computes a lead time against a nightly cron. `docs/build/release.md` and
+      `docs/ci/ci-and-reviews.md` carry a short fork note at the top saying the
+      fork has no schedule and that mentions of a scheduled or 06:00 UTC nightly
+      describe upstream, plus corrected trigger rows.
+    why: |
+      Hosted macOS runners were often not available to this repository, and the
+      scheduled Nightly Build was failing at the production dependency audit
+      gate; issue 178 tracks the red scheduled run. The cost: the full macOS suite
+      (`platform-tests`), the pod scenario E2E (`pod-scenarios`, Linux, macOS
+      and Windows), the Linux process-leak invariant (`process-leak-invariant`),
+      the package smoke tests (`smoke-linux-packages`, `smoke-install-macos`,
+      `smoke-install-windows`) and the clean install with `pip check` in
+      `build-platform-wheels.yml` no longer run every day; macOS problems show up
+      only when somebody starts the nightly or an on-demand macOS run
+      (`macos-on-demand.yml`).
+    pinned_by: "test/test_nightly_concurrency.py, test/test_scheduled_failure_watch.py, test/test_dependency_vulnerability_gate.py::test_a_daily_early_warning_runs_and_is_watched"
+    decided: 2027-01-02
+    note: |
+      `.github/workflows/**` is `upstream_wins`, so the schedule returns only
+      when upstream edits `nightly.yml` and the conflict is resolved with
+      upstream's version. The tests catch that only while the three pinned test
+      files still carry the fork's assertions; if they are taken from upstream at
+      the same time, the tests pass with the schedule back. Whoever resolves the
+      sync must apply this note again: drop the `schedule:` block, the watcher
+      list removal and the two test adjustments, and keep the fork notes in the
+      two docs.
+
 toolchain:
   python: ".venv/bin/python3"
   node: "npm"

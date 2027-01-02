@@ -104,7 +104,6 @@ on:
       - "KAS Node Watch"
       - "Memory Benchmark (nightly)"
       - "Merge Queue Ruleset Audit"
-      - "Nightly Build"
       - "OTA Update Test (macOS)"
       - "PR Merge-Conflict Label"
       - "PR Readiness Self-Heal Sweep"

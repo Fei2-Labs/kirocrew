@@ -1,8 +1,7 @@
 name: Nightly Build
 
 on:
-  schedule:
-    - cron: "0 6 * * *" # 06:00 UTC = 11pm PDT
+  # Fork: started by hand on purpose; upstream's nightly cron is removed.
   workflow_dispatch: {} # manual trigger for testing
 
 # All build/sign/notarize/publish logic lives in reusable workflows shared
