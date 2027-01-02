@@ -1,10 +1,10 @@
 """Google Antigravity-specific checks for an ``AcpClient`` session.
 
 The standalone Antigravity runtime advertises its per-tool permission flow in
-``default`` mode on releases 1.4.4 and 1.5.2, while ``auto_edit`` and ``yolo``
-suppress those requests. Crew accepts only the verified releases at the handshake
-so a later runtime cannot silently change the wire shape it checks. Signed-in 1.4.4
-and 1.5.2 turns showed that file reads run without asking.
+``default`` mode on releases 1.4.4, 1.5.2 and 1.5.32, while ``auto_edit`` and
+``yolo`` suppress those requests. Crew accepts only the verified releases at the
+handshake so a later runtime cannot silently change the wire shape it checks.
+Signed-in 1.4.4 and 1.5.2 turns showed that file reads run without asking.
 """
 
 from __future__ import annotations

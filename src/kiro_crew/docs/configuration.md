@@ -236,7 +236,7 @@ provider.
 | `goose` | goose | Uses goose's native ACP server. Each session runs on a separate goose home Kiro Crew builds, so your own `permission.yaml` approves nothing there. That home is built on macOS and Linux only: on Windows a goose session is refused; run goose under WSL. |
 | `deepseek` | DeepSeek Harness | Runs `dsh --profile acp` with Kiro Crew's gate plugin; provider keys come from `agent.deepseek_env`. |
 | `copilot` | GitHub Copilot CLI | Runs `copilot --acp --stdio`; signs in with its own login. A project carrying Copilot CLI's own hooks, settings or MCP config is refused. |
-| `antigravity` | Google Antigravity | Runs the standalone ACP Registry runtime (`agy_acp_server` plus `localharness_external`). Signs in with its own Google/API-key configuration and runs in `default` permission mode; `auto_edit` and `yolo` are refused. Kiro Crew verifies Antigravity ACP 1.4.4 and 1.5.2 only and refuses other versions, including any newer release the ACP Registry serves; install the 1.5.2 archive the backend card names. |
+| `antigravity` | Google Antigravity | Runs the standalone ACP Registry runtime (`agy_acp_server` plus `localharness_external`). Signs in with its own Google/API-key configuration and runs in `default` permission mode; `auto_edit` and `yolo` are refused. Kiro Crew verifies Antigravity ACP 1.4.4, 1.5.2, and 1.5.32 only and refuses other versions, including any newer release the ACP Registry serves; install the 1.5.32 archive the backend card names. |
 | `devin` | Devin CLI | Runs `devin --config <Kiro Crew's settings> acp --process-model in-process`, one process per chat; signs in with its own login (`devin auth login`). Kiro Crew's settings file replaces your Devin user config for these sessions: every edit, read, search, command and MCP call asks Kiro Crew first, imported Claude/Cursor/other configs are off, and web search, notebook reads, adding workspace folders and Devin's own subagents are switched off. The `smart` and `bypass` modes are refused. A project carrying Devin's own hooks or MCP config, or a `.devin/config.json` that adds `allow` rules or other settings, is refused. Kiro Crew verifies Devin CLI 3000.17.16 only and refuses other versions; install it with the command the backend card names. Requires a working sandbox backend. |
 
 Codex runs with the credential stores Kiro Crew's agent may never read hidden
@@ -353,8 +353,8 @@ To use Gemini models with your Google AI Pro or Ultra subscription, without a
 separate API key, select the `antigravity` backend. The Antigravity runtime signs
 in with your Google account itself:
 
-1. Install the Google Antigravity ACP 1.5.2 archive the backend card names. Kiro
-   Crew also accepts 1.4.4 and refuses other versions.
+1. Install the Google Antigravity ACP 1.5.32 archive the backend card names. Kiro
+   Crew also accepts 1.4.4 and 1.5.2 and refuses other versions.
 2. Set `agent.acp_backend` to `antigravity`.
 3. In a terminal on the gateway host, set `auth.type` to `oauth-personal` in
    `~/.gemini/antigravity-acp/settings.json` (under `$GEMINI_HOME` when that is

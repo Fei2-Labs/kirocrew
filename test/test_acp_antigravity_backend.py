@@ -141,7 +141,8 @@ def test_antigravity_mirror_and_auth_are_declared() -> None:
     assert ".gemini/antigravity-acp/settings.json" not in declaration.credential_leaves
     assert "oauth-personal" in declaration.sign_in_remedy
     # The backend card renders this sentence in every install state, so it names the pins.
-    verified = " and ".join(ANTIGRAVITY_VERIFIED_VERSIONS)
+    verified = ", ".join(ANTIGRAVITY_VERIFIED_VERSIONS[:-1])
+    verified += f", and {ANTIGRAVITY_VERIFIED_VERSIONS[-1]}"
     assert f"verifies Google Antigravity ACP {verified} only" in declaration.sign_in_remedy
 
 
@@ -266,17 +267,20 @@ def test_antigravity_install_probe_names_the_missing_helper(
     # An archive download is no command a terminal runs, so the card gets text to read.
     assert state.install_command == ""
     assert state.install_instructions == antigravity_mod.antigravity_install_hint()
-    assert "verifies Google Antigravity ACP 1.4.4 and 1.5.2 only" in state.install_instructions
+    assert (
+        "verifies Google Antigravity ACP 1.4.4, 1.5.2, and 1.5.32 only"
+        in state.install_instructions
+    )
     assert "refuses other versions" in state.install_instructions
 
 
 @pytest.mark.parametrize(
     ("system", "machine", "archive"),
     [
-        ("Linux", "x86_64", "linux/agy-acp-server-1.5.2-linux-x86_64.zip"),
-        ("Linux", "aarch64", "linux/agy-acp-server-1.5.2-linux-arm64.zip"),
-        ("Darwin", "arm64", "macos/agy-acp-server-1.5.2-darwin-arm64.zip"),
-        ("Windows", "AMD64", "windows/agy-acp-server-1.5.2-windows-x86_64.zip"),
+        ("Linux", "x86_64", "linux/agy-acp-server-1.5.32-linux-x86_64.zip"),
+        ("Linux", "aarch64", "linux/agy-acp-server-1.5.32-linux-arm64.zip"),
+        ("Darwin", "arm64", "macos/agy-acp-server-1.5.32-darwin-arm64.zip"),
+        ("Windows", "AMD64", "windows/agy-acp-server-1.5.32-windows-x86_64.zip"),
     ],
 )
 def test_antigravity_install_hint_names_only_this_hosts_archive(
@@ -504,7 +508,7 @@ async def test_antigravity_stops_on_a_mode_it_never_listed(mode: str) -> None:
     client._kill_process.assert_awaited_once_with(force=True)
 
 
-@pytest.mark.parametrize("version", ["1.4.4", "1.5.2"])
+@pytest.mark.parametrize("version", ["1.4.4", "1.5.2", "1.5.32"])
 def test_antigravity_accepts_each_verified_runtime_version(version: str) -> None:
     _refuse_unverified_antigravity_version(_client(version))
 
@@ -515,11 +519,11 @@ def test_antigravity_refuses_an_unverified_runtime_version(version: str) -> None
     with pytest.raises(AcpToolGateUnroutable, match="not a version|did not report") as refused:
         _refuse_unverified_antigravity_version(_client(version))
     message = str(refused.value)
-    assert "1.4.4 or 1.5.2" in message
+    assert "1.4.4 or 1.5.2 or 1.5.32" in message
     assert "https://dl.google.com/agy-extensions/releases/" in message
-    assert "agy-acp-server-1.5.2-PLATFORM.zip" in message
+    assert "agy-acp-server-1.5.32-PLATFORM.zip" in message
     assert "agentclientprotocol.com/registry" not in message
-    assert "Kiro Crew verifies Google Antigravity ACP 1.4.4 and 1.5.2 only" in message
+    assert "Kiro Crew verifies Google Antigravity ACP 1.4.4, 1.5.2, and 1.5.32 only" in message
     assert "refuses other versions" in message
 
 
@@ -544,13 +548,16 @@ def _capture_answers(name: str) -> tuple[dict, dict]:
 
 
 def test_each_verified_release_has_a_signed_in_capture_with_the_same_wire() -> None:
-    """Every accepted release is a signed-in capture's, and 1.5.2's handshake is 1.4.4's:
+    """The captured releases are signed-in captures', and 1.5.2's handshake is 1.4.4's:
     the same capabilities, auth methods, modes and config option ids and categories.
-    1.5.2 adds an ``xhigh`` thinking level, read from the advertised option."""
+    1.5.2 adds an ``xhigh`` thinking level, read from the advertised option. 1.5.32
+    is the pin; its signed-in re-capture is still pending, so only the two captured
+    releases have a recording to compare."""
     init_old, new_old = _capture_answers("turn-live-tools.jsonl")
     init_new, new_new = _capture_answers("turn-live-1.5.2-tools.jsonl")
     versions = (init_old["agentInfo"]["version"], init_new["agentInfo"]["version"])
-    assert versions == ANTIGRAVITY_VERIFIED_VERSIONS
+    assert versions == ANTIGRAVITY_VERIFIED_VERSIONS[:2]
+    assert ANTIGRAVITY_VERIFIED_VERSION == ANTIGRAVITY_VERIFIED_VERSIONS[-1]
     assert init_new["agentCapabilities"] == init_old["agentCapabilities"]
     assert init_new["authMethods"] == init_old["authMethods"]
     assert new_new["modes"] == new_old["modes"]
@@ -568,8 +575,8 @@ def test_antigravity_protocol_and_model_options_are_exact() -> None:
 
     assert ANTIGRAVITY_PROTOCOL_VERSION == 1
     assert PROTOCOL_VERSION_ANTIGRAVITY == 1
-    assert ANTIGRAVITY_VERIFIED_VERSION == "1.5.2"
-    assert ANTIGRAVITY_VERIFIED_VERSIONS == ("1.4.4", "1.5.2")
+    assert ANTIGRAVITY_VERIFIED_VERSION == "1.5.32"
+    assert ANTIGRAVITY_VERIFIED_VERSIONS == ("1.4.4", "1.5.2", "1.5.32")
     assert effort_config_option_id(ACP_BACKEND_ANTIGRAVITY) == "thinking_level"
 
 

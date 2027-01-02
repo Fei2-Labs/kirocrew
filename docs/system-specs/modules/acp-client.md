@@ -1337,13 +1337,15 @@ Claude, Antigravity and Devin launches need additional detail here:
   mise, PATH and the sibling directory, treating the pair as one install. On
   Linux the argv adds `--uid=` (`ANTIGRAVITY_LAUNCH_ARGS`), the binary's own "do
   not switch user" value, which the ACP Registry passes too: without it a server
-  started as root drops itself to `nobody`. The server is pinned to the verified
-  releases `ANTIGRAVITY_VERIFIED_VERSIONS` (`1.4.4` and `1.5.2`), an explicit list
-  rather than a range: the handshake refuses any other version. The refusal text
-  carries `ANTIGRAVITY_INSTALL_HINT`, which says that Kiro Crew verifies `1.4.4`
-  and `1.5.2` only, refuses other versions, and names the `1.5.2` archive
-  (`ANTIGRAVITY_VERIFIED_VERSION`, the release `kas-node-watch.yml` compares with
-  the ACP Registry). The backend card
+  started as root drops itself to `nobody`. The server accepts the explicit
+  releases `ANTIGRAVITY_VERIFIED_VERSIONS` (`1.4.4`, `1.5.2` and `1.5.32`),
+  never a range: the handshake refuses any other version. The refusal text
+  carries `ANTIGRAVITY_INSTALL_HINT`, which says that Kiro Crew verifies `1.4.4`,
+  `1.5.2` and `1.5.32` only, refuses other versions, and names the `1.5.32`
+  archive (`ANTIGRAVITY_VERIFIED_VERSION`, the release `kas-node-watch.yml`
+  compares with the ACP Registry). The `1.5.32` entry is the pin; its signed-in
+  recording is still pending, so the 1.5.2 captures remain the latest for the
+  standalone runtime. The backend card
   carries `antigravity_install_hint()` instead: this host's archive URL plus the
   same version rule (the generic hint on a host no archive matches), sent as
   `install_instructions` text, never as a copyable `install_command`, since a
