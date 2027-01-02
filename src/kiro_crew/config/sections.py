@@ -575,6 +575,7 @@ from kiro_crew.config.sections_slack import (  # noqa: F401
     SLACK_TRANSPORTS,
     ChannelConfig,
     CodeChannelDefaultsConfig,
+    SlackBotIntakeGrant,
     SlackConfig,
     SlackSharedAccessConfig,
     _validate_activation,
@@ -582,6 +583,7 @@ from kiro_crew.config.sections_slack import (  # noqa: F401
     _validate_tracking_channels,
     drop_stale_shared_agents,
     is_slack_user_id,
+    normalize_bot_intake_grants,
     shared_user_ids,
 )
 from kiro_crew.config.sections_stt import (  # noqa: F401

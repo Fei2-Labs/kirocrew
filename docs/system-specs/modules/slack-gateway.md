@@ -180,6 +180,35 @@ thread's history.
 
 **Thread replies since the last turn.** Every turn that arrives as a reply in a thread, on either dispatch path (natively through `slack/handler_runtime/turn_context.py`), reads the thread's replies with one `conversations.replies` call (`slack/thread_replies.py`, via `SlackClientOps.fetch_thread_replies` with `oldest`/`latest` bounds) and hands them to the model as `thread_replies_text`, inside a fenced `[SLACK THREAD REPLIES — UNTRUSTED DATA]` block. A session with no turn in the thread yet sees every reply before the one it answers, its own app's included. A later turn sees only replies after the message its last turn answered (remembered in process), or after this app's newest reply in the thread when that is not known, and leaves out this app's own replies. It also leaves out each message a person steered into a turn that landed (`slack/midturn.py` calls `thread_replies.note_steer`): the agent read it in that turn. The thread's first message and the current message are never in the block. Of the replies that one 200-message page returns, it keeps the newest 20, 1,500 characters each and 8,000 bytes together, with a count of what was left out of that page. A reply's text is Slack's plain `text` copy, except when that copy is marked incomplete (empty, a generic Block Kit placeholder, or ending with the `, with interactive elements` tail Slack appends when block content was left out, as it is for a streamed reply with a table) and the reply carries `blocks`: then the blocks are rendered in order by `_extract_blocks_text` (`slack/events_block_text.py`), so the table keeps its rows, in place, as `Fruit | Color` lines, and the copy minus its tail is the fallback when the blocks render nothing. A complete `text` copy is never replaced: the renderer knows no `header` block and skips section fields, so another app's card keeps its full text. Each reply is redacted, a reply whose text or author name matches an injection pattern is withheld whole and audited, and the block's markers are neutralized. The watermark moves only after a turn whose read succeeded has landed, so a failed read is asked for again next turn. This is context only: which messages the bot answers is decided before it runs.
 
+**Scoped Slack bot intake (issue #190).** A verified service bot (its `bot_id`
+admitted through `slack.trusted_bot_ids`) may submit one structured work
+reference to a Slack thread bound to a CEO Bot's own dashboard chat. The message
+body must be a JSON object with `repository` (`owner/repo`) and `issue` (or
+`issue_number`), optionally in a ```json fence and after a leading bot mention.
+An owner grant in `slack.bot_intake` scopes the permission to the workspace
+(`workspace`), `channel`, `thread_ts`, Slack bot identity (`bot_id` and optional
+`bot_user_id`), `ceo_bot`, `cto_bot` and permitted `repositories`;
+`next_check_minutes` sets the receipt's next update time (default 30). The
+grant is checked by the CEO Bot's intake gate before the linked thread's
+owner-only authorization. The native Slack route passes the bot's Slack user id
+as the sender, which the grant's `bot_user_id` (or `bot_id` when Slack sent no
+user id) binds; a route that carries Slack's `bot_id` separately binds it
+exactly. A trusted bot with no matching grant still gets
+`Not authorized.` and nothing changes for ordinary owner or shared-user traffic.
+The gate re-checks the live scope, refuses a malformed reference or a repository
+outside the grant (posting a denial receipt), and deduplicates by repository +
+issue in `slack/bot_intake.py`'s durable store. A new task opens a worker of
+`cto_bot` through `dashboard.bot_delegation` using the CEO Bot's thread as the
+caller (so the worker runs under the CTO Bot's own harness, model, memory,
+permissions and limits) and delivers the task as its first message. If the CTO
+Bot cannot take it (missing list entry, no thread, harness/cap refusal, failed
+delivery) the intake is stored and reported as `blocked`, never fulfilled by a
+CEO worker or subagent. Every handled message gets a Slack receipt that
+separates intake acceptance from the handoff and names the assigned Bot,
+evidence of recipient acceptance (worker session and start/queue result) and the
+next check/update time; duplicate receipts name the earlier intake and create no
+second task. Each decision is audited under SEL operation `slack.bot_intake`.
+
 ## Architecture
 
 The gateway runs no kiro-cli probe at boot. Every KAS spawn runs Kiro Crew's own
@@ -229,6 +258,7 @@ Slack Socket Mode → events.py (dispatch) → handler.py → SessionManager →
 | `slack/team_ids.py` | Channel → Slack workspace (`T…`/`E…`) for the agent child env (`KIROCREW_SLACK_TEAM_ID`, see acp-client "Conversation identity on the child env"). Reads `RealSlackClient._channel_team`, the store that routes outbound calls, which the client registers with `use_channel_team_store` when built; no second copy and no fallback. Imports nothing Slack-specific so the ACP spawn path can read it |
 | `slack/channel_resolver.py` | Channel ID → human-readable name resolution (in-memory + on-disk cache), because `ChannelConfig` stores no name field |
 | `slack/bot_chat.py` | `join_bot_chat` / `leave_bot_chat` / `joined_bot_chat`: `!bot <name>` links the thread to the Bot's open dashboard chat (see the `!bot` row) |
+| `slack/bot_intake.py` | Scoped Slack bot intake for a CEO Bot's bound thread: `parse_work_reference`, `matching_grant`, `handle_intake_message` and the durable `BotIntakeStore` (`<data home>/slack_bot_intake.json`, keyed by repository + issue). Runs inside `route_linked_thread` before the owner-only authorization, only for a `from_trusted_bot` sender; an owner grant in `slack.bot_intake` scopes workspace, channel, thread, `bot_id` (optional `bot_user_id`), CEO Bot, CTO Bot and permitted repositories. A new in-scope task opens the CTO Bot's own worker through `dashboard.bot_delegation` and delivers the task as its first message; a duplicate creates no second task; an unavailable CTO Bot is recorded and reported as blocked with no CEO worker/subagent fallback. Each handled message gets a receipt in the thread separating intake acceptance from the handoff and reporting the assigned Bot, recipient-acceptance evidence and next check/update time (audited under `slack.bot_intake`). Senders without a matching grant keep the existing `Not authorized.` denial |
 | `slack/channel_handler.py` | Channel Bot and Channel Conductor: `channel_bot` / `channel_conductor` (who answers a channel), `may_claim` / `claim` (point the channel's one chat at the message's thread before `route_linked_thread` routes it), `set_bot` / `set_conductor` (`!channel bot`, `!channel conductor`), `status_line` (see "Channel handler") |
 | `slack/channel_crew.py` | `crew_bots` / `resolve_bot_name` / `bots_text` / `bot_label` (the Bots `!bot` and `/kirocrew bot` list and match, and the name a reply gives one Bot, labelled by `agent_files.member_label` as the dashboard labels them), `resolve_channel_crew`: a per-channel agent name that is a Kiro Crew agent record → its `kiro_agent`, crew identity and workspace `cwd` for the chat turn's `get_or_create` (see "Per-channel agent override"). `ChannelCrew`, `resolve_channel_crew` and `chat_runs_bot` are defined in the channel-neutral `session_agent_selection.py`, which `messaging/session_resume.resumed_bot_allocation` also reads, and imported here, so every existing `slack.channel_crew` name still resolves |
 | `slack/outbound.py` | Lifecycle of a posted OPTIONS control. Holds no rendering of its own — `slack/format.py` owns that, so the redaction pipeline exists once |
