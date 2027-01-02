@@ -164,7 +164,7 @@ def test_probe_uses_the_rewriters_config_read_limit(
     argv = footprint_probe._probe_argv(str(socket_path))
     assert argv is not None
     assert "--read-limit" in argv
-    assert stub._parse_args(argv[3:]).read_limit == rewritten.read_limit == str(ceiling)
+    assert stub._parse_args(argv[4:]).read_limit == rewritten.read_limit == str(ceiling)
 
 
 @pytest.fixture

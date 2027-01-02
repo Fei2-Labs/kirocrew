@@ -108,7 +108,7 @@ def _runtime_ships(site: Path, **versions: str) -> Path:
 def _ok(argv: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
     # ``python -m venv <prefix>/venv`` creates the interpreter the next step runs;
     # ``--clear`` empties the directory first.
-    if argv[1:4] == ["-I", "-m", "venv"]:
+    if argv[1:5] == ["-I", "-B", "-m", "venv"]:
         if "--clear" in argv:
             shutil.rmtree(argv[-1], ignore_errors=True)
         python = install.venv_python(Path(argv[-1]).parent)
@@ -200,7 +200,7 @@ def test_install_runs_venv_then_hash_pinned_pip_and_writes_the_marker(
     # Both interpreters run isolated (``-I``): the gateway's cwd (an agent's
     # workspace on a pod) and ``PYTHONPATH`` never reach ``sys.path``, so a
     # ``venv/`` or ``pip/`` package written there cannot shadow the real one.
-    assert calls[0][:5] == [sys.executable, "-I", "-m", "venv", "--clear"]
+    assert calls[0][:6] == [sys.executable, "-I", "-B", "-m", "venv", "--clear"]
     # ``--clear`` empties the directory it is given: the venv's own, never the
     # prefix that also holds the downloaded Chromium.
     assert calls[0][-1] == str(install.venv_dir(prefix)) == str(prefix / "venv")
@@ -208,9 +208,10 @@ def test_install_runs_venv_then_hash_pinned_pip_and_writes_the_marker(
     # and the gateway's pip installs into it.
     assert "--without-pip" in calls[0]
     assert str(install.venv_python(prefix)).startswith(str(prefix / "venv"))
-    assert calls[1][:7] == [
+    assert calls[1][:8] == [
         sys.executable,
         "-I",
+        "-B",
         "-m",
         "pip",
         "--python",
@@ -253,12 +254,13 @@ def test_without_gateway_pip_the_venv_bootstraps_its_own_and_installs_with_it(
     assert calls[0] == [
         sys.executable,
         "-I",
+        "-B",
         "-m",
         "venv",
         "--clear",
         str(install.venv_dir(prefix)),
     ]
-    assert calls[1][:5] == [str(install.venv_python(prefix)), "-I", "-m", "pip", "install"]
+    assert calls[1][:6] == [str(install.venv_python(prefix)), "-I", "-B", "-m", "pip", "install"]
     assert "--python" not in calls[1] and calls[1][-1] == str(install.LOCK_FILE)
 
 
@@ -285,7 +287,13 @@ def test_without_gateway_pip_a_venv_with_its_own_pip_is_kept(tmp_path: Path, mon
     prefix = tmp_path / install.PREFIX_LEAF
     _current_install(prefix, venv_pip=True)
     install.install_sync(tmp_path, runner=runner, components=(install.COMPONENT_HARNESS,))
-    assert len(calls) == 1 and calls[0][:4] == [str(install.venv_python(prefix)), "-I", "-m", "pip"]
+    assert len(calls) == 1 and calls[0][:5] == [
+        str(install.venv_python(prefix)),
+        "-I",
+        "-B",
+        "-m",
+        "pip",
+    ]
 
 
 def _pruned_install(prefix: Path, *, minor: int) -> Path:
@@ -352,6 +360,7 @@ def test_a_windows_venv_whose_base_python_was_removed_is_repaired_in_place(
     assert calls[0] == [
         sys.executable,
         "-I",
+        "-B",
         "-m",
         "venv",
         "--upgrade",
@@ -439,7 +448,7 @@ def test_a_real_windows_venv_over_a_removed_base_python_is_repaired(
 
     def runner(argv: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
         calls.append(argv)
-        if argv[1:4] == ["-I", "-m", "venv"]:
+        if argv[1:5] == ["-I", "-B", "-m", "venv"]:
             # The production venv deadline equals the suite's pytest-timeout, so the
             # child gets the shorter test deadline and a stall fails as a normal test.
             return subprocess.run(
@@ -451,7 +460,7 @@ def test_a_real_windows_venv_over_a_removed_base_python_is_repaired(
     assert _runs(launcher).returncode == 0
     assert install.install_state(tmp_path).installed is True
     install.install_sync(tmp_path, runner=runner, components=(install.COMPONENT_HARNESS,))
-    assert not [c for c in calls if c[1:4] == ["-I", "-m", "venv"]]
+    assert not [c for c in calls if c[1:5] == ["-I", "-B", "-m", "venv"]]
 
     # Base removed: the copied launcher is still a file but cannot start.
     shutil.rmtree(base_python.parent)
@@ -463,7 +472,7 @@ def test_a_real_windows_venv_over_a_removed_base_python_is_repaired(
 
     calls.clear()
     install.install_sync(tmp_path, runner=runner, components=(install.COMPONENT_HARNESS,))
-    assert calls[0][:6] == [sys.executable, "-I", "-m", "venv", "--upgrade", "--without-pip"]
+    assert calls[0][:7] == [sys.executable, "-I", "-B", "-m", "venv", "--upgrade", "--without-pip"]
     assert _runs(launcher).returncode == 0
     assert install.install_state(tmp_path).installed is True
 
@@ -486,7 +495,7 @@ def test_a_venv_whose_base_python_was_removed_is_repaired_in_place(
 
     def runner(argv: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
         calls.append(argv)
-        if argv[1:4] == ["-I", "-m", "venv"]:
+        if argv[1:5] == ["-I", "-B", "-m", "venv"]:
             bindir = install.venv_python(prefix).parent
             links_at_venv.extend(p.name for p in bindir.iterdir() if p.is_symlink())
             # ``venv --upgrade`` re-points ``pyvenv.cfg`` at this interpreter.
@@ -501,6 +510,7 @@ def test_a_venv_whose_base_python_was_removed_is_repaired_in_place(
     assert calls[0] == [
         sys.executable,
         "-I",
+        "-B",
         "-m",
         "venv",
         "--upgrade",
@@ -531,7 +541,7 @@ def test_a_venv_built_by_another_python_minor_is_still_rebuilt(tmp_path: Path, m
         return _ok(argv, timeout)
 
     install.install_sync(tmp_path, runner=runner, components=(install.COMPONENT_HARNESS,))
-    assert calls[0][:5] == [sys.executable, "-I", "-m", "venv", "--clear"]
+    assert calls[0][:6] == [sys.executable, "-I", "-B", "-m", "venv", "--clear"]
 
 
 @requires_symlinks
@@ -551,7 +561,7 @@ def test_a_pruned_runtime_filled_venv_is_rebuilt_not_repaired(tmp_path: Path, mo
         return _ok(argv, timeout)
 
     install.install_sync(tmp_path, runner=runner, components=(install.COMPONENT_HARNESS,))
-    assert calls[0][:6] == [sys.executable, "-I", "-m", "venv", "--clear", "--without-pip"]
+    assert calls[0][:7] == [sys.executable, "-I", "-B", "-m", "venv", "--clear", "--without-pip"]
     assert not sentinel.exists()
 
 
@@ -600,8 +610,8 @@ def test_only_an_install_that_clears_the_venv_calls_before_clear_and_first(
     events: list[object] = []
 
     def runner(argv: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
-        if argv[1:4] == ["-I", "-m", "venv"]:
-            events.append(argv[4])
+        if argv[1:5] == ["-I", "-B", "-m", "venv"]:
+            events.append(argv[5])
         return _ok(argv, timeout)
 
     install.install_sync(
@@ -678,11 +688,11 @@ def test_the_pip_check_is_an_isolated_child_and_its_no_takes_the_ensurepip_path(
 
     install.install_sync(tmp_path, runner=runner, components=(install.COMPONENT_HARNESS,))
     prefix = tmp_path / install.PREFIX_LEAF
-    probe = [sys.executable, "-I", "-c", install._IMPORTABLE_PROBE]
+    probe = [sys.executable, "-I", "-B", "-c", install._IMPORTABLE_PROBE]
     assert calls[:2] == [[*probe, "pip"], [*probe, "ensurepip"]]
     venv = calls[2]
-    assert venv[1:4] == ["-I", "-m", "venv"] and "--without-pip" not in venv
-    assert calls[3][:4] == [str(install.venv_python(prefix)), "-I", "-m", "pip"]
+    assert venv[1:5] == ["-I", "-B", "-m", "venv"] and "--without-pip" not in venv
+    assert calls[3][:5] == [str(install.venv_python(prefix)), "-I", "-B", "-m", "pip"]
 
 
 def test_a_pip_check_that_cannot_start_is_a_preparing_error(tmp_path: Path) -> None:
@@ -1013,6 +1023,7 @@ def test_a_runtime_that_ships_the_pinned_harness_is_copied_and_pip_never_runs(
     assert calls[0] == [
         sys.executable,
         "-I",
+        "-B",
         "-m",
         "venv",
         "--clear",
@@ -1020,8 +1031,8 @@ def test_a_runtime_that_ships_the_pinned_harness_is_copied_and_pip_never_runs(
         str(install.venv_dir(prefix)),
     ]
     # The venv's own interpreter proves it imports the copy at the lock's pins.
-    assert calls[1][:3] == [str(install.venv_python(prefix)), "-I", "-c"]
-    assert calls[1][4:] == [f"{name}=={_lock_pin(name)}" for name in _HARNESS_FAMILY]
+    assert calls[1][:4] == [str(install.venv_python(prefix)), "-I", "-B", "-c"]
+    assert calls[1][5:] == [f"{name}=={_lock_pin(name)}" for name in _HARNESS_FAMILY]
     assert len(calls) == 2
     copied = install._venv_site_packages(prefix)
     expected = {p.relative_to(site) for p in site.rglob("*") if p.is_file()}
@@ -1062,12 +1073,13 @@ def test_a_runtime_off_the_lock_keeps_the_hash_pinned_pip_install(
     assert calls[0] == [
         sys.executable,
         "-I",
+        "-B",
         "-m",
         "venv",
         "--clear",
         str(install.venv_dir(prefix)),
     ]
-    assert calls[1][:5] == [str(install.venv_python(prefix)), "-I", "-m", "pip", "install"]
+    assert calls[1][:6] == [str(install.venv_python(prefix)), "-I", "-B", "-m", "pip", "install"]
     assert "--require-hashes" in calls[1] and calls[1][-1] == str(install.LOCK_FILE)
     assert not list(install.venv_dir(prefix).rglob("*.pth"))
 
@@ -1084,16 +1096,16 @@ def test_a_change_of_source_and_a_repeat_runtime_install_rebuild_the_venv(
 
     calls: list[list[str]] = []
     install.install_sync(tmp_path, runner=_recording_runner(calls), components=harness_only)
-    assert calls[0][3:6] == ["venv", "--clear", "--without-pip"] and len(calls) == 2
+    assert calls[0][4:7] == ["venv", "--clear", "--without-pip"] and len(calls) == 2
 
     calls.clear()
     install.install_sync(tmp_path, runner=_recording_runner(calls), components=harness_only)
-    assert calls[0][3:6] == ["venv", "--clear", "--without-pip"] and len(calls) == 2
+    assert calls[0][4:7] == ["venv", "--clear", "--without-pip"] and len(calls) == 2
 
     runtime_site.clear()
     calls.clear()
     install.install_sync(tmp_path, runner=_recording_runner(calls), components=harness_only)
-    assert calls[0][3:5] == ["venv", "--clear"] and calls[1][2:4] == ["-m", "pip"]
+    assert calls[0][4:6] == ["venv", "--clear"] and calls[1][3:5] == ["-m", "pip"]
 
 
 @pytest.mark.parametrize("update", ["moved", "gone", "off_lock"])
@@ -1374,7 +1386,7 @@ def test_runtime_source_swap_after_collection_is_refused(
     prefix = install.harness_prefix(tmp_path)
 
     def runner(argv: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
-        if argv[1:4] == ["-I", "-m", "venv"]:
+        if argv[1:5] == ["-I", "-B", "-m", "venv"]:
             assert not (prefix / install.MARKER_FILE).exists()
             # Keep the original inode alive so replacement cannot reuse it.
             if swap == "directory_symlink":
@@ -1463,7 +1475,7 @@ def test_runtime_parent_swap_during_collection_is_refused(
     monkeypatch.setattr(install, "os", SimpleNamespace(**{**vars(os), "stat": swapped_stat}))
 
     def runner(argv: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
-        if argv[1:4] == ["-I", "-m", "venv"] and restore_before_copy:
+        if argv[1:5] == ["-I", "-B", "-m", "venv"] and restore_before_copy:
             source.parent.unlink()
             saved.rename(source.parent)
         return _ok(argv, timeout)

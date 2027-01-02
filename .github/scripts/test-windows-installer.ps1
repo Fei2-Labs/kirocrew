@@ -369,7 +369,7 @@ New-Item -ItemType Directory -Path $gatewayHome -Force | Out-Null
 $fakeBackend = Join-Path $evidence "kiro-backend.cmd"
 Set-Content -Encoding ascii -LiteralPath $fakeBackend -Value @(
   '@echo off',
-  "`"$bundledPython`" -s -m kiro_crew.testing.fake_acp_backend %*"
+  "`"$bundledPython`" -B -s -m kiro_crew.testing.fake_acp_backend %*"
 )
 
 $savedGatewayEnv = @{
@@ -407,11 +407,10 @@ try {
   # it empty; PowerShell cannot hold an empty variable, so it is removed). A set
   # prefix makes CPython ignore those caches and compile every module from
   # source, which measured 1.8x to 2.8x slower against the readiness ceiling.
-  # Writes stay allowed, as in the app: modules outside the precompiled closure
-  # write their `__pycache__` beside the bundled sources, and the uninstaller
-  # removes the install directory recursively (`RMDir /r $INSTDIR` in
-  # electron-builder's uninstaller.nsh; installer.nsh defines no
-  # customRemoveFiles), so those files do not outlive the silent uninstall below.
+  # The bundled `-B` flag bars bytecode writes into the installed tree, as the
+  # packaged app's gateway launch does; the uninstaller still removes
+  # `$INSTDIR` recursively (`RMDir /r $INSTDIR` in electron-builder's
+  # uninstaller.nsh; installer.nsh defines no customRemoveFiles).
   Remove-Item -Path Env:PYTHONPYCACHEPREFIX -ErrorAction SilentlyContinue
   $env:PYTHONPATH = $null
   $env:PYTHONNOUSERSITE = "1"

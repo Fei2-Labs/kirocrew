@@ -404,7 +404,7 @@ describe("Linux desktop naming", () => {
     );
     assert.match(
       buildScript,
-      /"\$out\/bin\/python3\.12"(?: -[sP]+)* -m kiro_crew --version/
+      /"\$out\/bin\/python3\.12"(?: -[BsP]+)* -m kiro_crew --version/
     );
   });
 });
@@ -557,10 +557,8 @@ describe("first-download installer design contract", () => {
   it("boots the installed gateway with the bytecode environment the packaged app uses", () => {
     // The script's uninstall-residue assertion is only about the shipped
     // configuration when the gateway boot before it runs with the packaged
-    // app's bytecode variables and nothing more. That is safe because the
-    // generated uninstaller removes $INSTDIR recursively (installer.nsh defines
-    // no customRemoveFiles), so a __pycache__ the boot writes beside the
-    // bundled sources does not outlive the uninstall.
+    // app's bytecode variables and `-B` on its bundled launch, so it reads the
+    // shipped caches and writes nothing into the tree.
     const uninstaller = fs.readFileSync(UNINSTALLER_TEMPLATE, "utf8");
     assert.match(uninstaller, /^\s*RMDir \/r \$INSTDIR\r?$/m);
     assert.doesNotMatch(installer, /customRemoveFiles/);
@@ -584,16 +582,16 @@ describe("first-download installer design contract", () => {
     const bytecodeVariables = [...boot[0].matchAll(/Env:(PYTHON(?:DONTWRITEBYTECODE|PYCACHEPREFIX))\b/gi)]
       .map(match => match[1]);
     assert.deepEqual(bytecodeVariables, Object.keys(shipped));
-    // `-B` would ban the writes the shipped app allows, in the gateway or in
-    // the fake backend it spawns; only the measurement-only path-budget run
-    // keeps it, because measuring must write nothing into the tree.
+    // The packaged Windows app now passes `-B` on every bundled launch too:
+    // the gateway and the fake ACP backend it spawns both carry it, as does
+    // the measurement-only path-budget run, so no launch writes into the tree.
     const gatewayRuns = [...runtimeScript.matchAll(/"-m", "kiro_crew", "gateway"/g)];
     const fakeBackendRuns = [...runtimeScript.matchAll(/-m kiro_crew\.testing\.fake_acp_backend/g)];
     assert.ok(gatewayRuns.length > 0, "no gateway launch found in the gate script");
     assert.ok(fakeBackendRuns.length > 0, "no fake backend launch found in the gate script");
     for (const run of [...gatewayRuns, ...fakeBackendRuns]) {
       const line = runtimeScript.slice(runtimeScript.lastIndexOf("\n", run.index) + 1, run.index);
-      assert.doesNotMatch(line, /(^|[\s"])-B([\s"]|$)/, `interpreter launch carries -B: ${line}`);
+      assert.match(line, /(^|[\s"])-B([\s"]|$)/, `interpreter launch lacks -B: ${line}`);
     }
   });
 

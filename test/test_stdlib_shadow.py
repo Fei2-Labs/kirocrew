@@ -70,6 +70,245 @@ def _import_roots(path: str) -> set[str]:
     return roots
 
 
+_INTERPRETER_NAMES = frozenset(
+    {
+        "python",
+        "py",
+        "python3",
+        "python_exe",
+        "interpreter",
+        "executable",
+        "exe",
+        "venv_py",
+        "venv_python",
+        "target_py",
+        "python_bin",
+        "spawn_bin",
+        "probe_bin",
+    }
+)
+
+_SPAWN_CALL_NAMES = frozenset(
+    {
+        "create_subprocess_limited",
+        "create_subprocess_exec",
+        "create_subprocess_shell",
+        "popen_limited",
+        "spawn_limited",
+        "Popen",
+        "run",
+        "call",
+        "check_call",
+        "check_output",
+        "run_limited",
+        "_step",
+        "_run",
+        "popen",
+        "spawn_process_group",
+    }
+)
+
+
+def _python_module_name(rel_path: str) -> str:
+    """Dotted module name for a path relative to ``src`` (``kiro_crew/...``)."""
+    parts = list(Path(rel_path).with_suffix("").parts)
+    if parts and parts[-1] == "__init__":
+        parts.pop()
+    return ".".join(parts)
+
+
+def _direct_python_argv_problems(sources: dict[str, str]) -> list[str]:
+    """Find direct Python argv that lacks ``-B``.
+
+    Each source is a path relative to ``src`` whose module-level string and
+    tuple constants are resolved, including constants imported from another
+    module in *sources*. It checks literal lists/tuples, positional spawn-call
+    arguments (including ``*interpreter_prefix()``), and ``command``/``args``
+    dict pairs, and treats ``-I``, ``-S`` or ``-m kiro_crew*``/``kirocrew_*``
+    as requiring ``-B``. A call to ``isolated_python_argv`` already carries it.
+    """
+    trees: dict[str, ast.Module] = {}
+    modules: dict[str, str] = {}
+    constants: dict[str, dict[str, ast.AST]] = {}
+    imports: dict[str, dict[str, tuple[str, str]]] = {}
+    for rel, text in sorted(sources.items()):
+        module = _python_module_name(rel)
+        modules[rel] = module
+        tree = ast.parse(text, filename=rel)
+        trees[rel] = tree
+        own: dict[str, ast.AST] = {}
+        for node in tree.body:
+            if isinstance(node, ast.Assign):
+                for target in node.targets:
+                    if isinstance(target, ast.Name):
+                        own[target.id] = node.value
+            elif isinstance(node, ast.AnnAssign) and node.value is not None:
+                if isinstance(node.target, ast.Name):
+                    own[node.target.id] = node.value
+        constants[module] = own
+        imported: dict[str, tuple[str, str]] = {}
+        for node in tree.body:
+            if isinstance(node, ast.ImportFrom) and node.module:
+                if node.module.startswith("kiro_crew"):
+                    for alias in node.names:
+                        imported[alias.asname or alias.name] = (node.module, alias.name)
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name.startswith("kiro_crew"):
+                        imported[alias.asname or alias.name.split(".")[0]] = (alias.name, "")
+        imports[module] = imported
+    by_module = {module: rel for rel, module in modules.items()}
+
+    def resolve_constant(
+        module: str, name: str, active: frozenset[tuple[str, str]] = frozenset()
+    ) -> ast.AST | None:
+        key = (module, name)
+        if key in active:
+            return None
+        active = active | {key}
+        value = constants.get(module, {}).get(name)
+        if value is not None:
+            if isinstance(value, ast.Name):
+                return resolve_constant(module, value.id, active)
+            return value
+        imported = imports.get(module, {}).get(name)
+        if imported and imported[1]:
+            target_module, target_name = imported
+            target_rel = by_module.get(target_module)
+            if target_rel is not None:
+                return resolve_constant(target_module, target_name, active)
+        return None
+
+    def is_interpreter(node: ast.AST) -> bool:
+        if isinstance(node, ast.Attribute):
+            if (
+                isinstance(node.value, ast.Name)
+                and node.value.id == "sys"
+                and node.attr == "executable"
+            ):
+                return True
+            attr = node.attr.lower()
+            return attr in _INTERPRETER_NAMES or "python" in attr
+        if isinstance(node, ast.Name):
+            name = node.id.lower()
+            return name in _INTERPRETER_NAMES or "python" in name
+        if isinstance(node, ast.Call):
+            func = node.func
+            if isinstance(func, ast.Name):
+                callee = func.id
+            elif isinstance(func, ast.Attribute):
+                callee = func.attr
+            else:
+                callee = ""
+            if "interpreter" in callee.lower():
+                return True
+            if callee in ("str", "fspath") and len(node.args) == 1:
+                return is_interpreter(node.args[0])
+        return False
+
+    def flatten(node: ast.AST, module: str, depth: int = 0) -> list[str]:
+        if depth > 8:
+            return ["UNKNOWN"]
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            return [node.value]
+        if isinstance(node, (ast.List, ast.Tuple)):
+            items: list[str] = []
+            for element in node.elts:
+                items.extend(flatten(element, module, depth + 1))
+            return items
+        if isinstance(node, ast.Starred):
+            return flatten(node.value, module, depth + 1)
+        if isinstance(node, ast.Name):
+            if is_interpreter(node):
+                return ["PY"]
+            resolved = resolve_constant(module, node.id)
+            if resolved is not None:
+                return flatten(resolved, module, depth + 1)
+            return ["UNKNOWN"]
+        if isinstance(node, ast.Attribute):
+            return ["PY"] if is_interpreter(node) else ["UNKNOWN"]
+        if isinstance(node, ast.BoolOp):
+            items = []
+            for value in node.values:
+                items.extend(flatten(value, module, depth + 1))
+            return items
+        if isinstance(node, ast.IfExp):
+            return flatten(node.body, module, depth + 1) + flatten(node.orelse, module, depth + 1)
+        if isinstance(node, ast.Call):
+            func = node.func
+            if isinstance(func, ast.Name):
+                callee = func.id
+            elif isinstance(func, ast.Attribute):
+                callee = func.attr
+            else:
+                callee = ""
+            if callee == "isolated_python_argv":
+                return ["PY", "-B"]
+            if is_interpreter(node):
+                return ["PY"]
+            if callee in ("str", "fspath") and len(node.args) == 1:
+                return flatten(node.args[0], module, depth + 1)
+            return ["UNKNOWN"]
+        return ["UNKNOWN"]
+
+    def lacks_b(items: list[str]) -> bool:
+        if "PY" not in items or "-B" in items:
+            return False
+        if "-I" in items or "-S" in items:
+            return True
+        for index, token in enumerate(items[:-1]):
+            if token != "-m":
+                continue
+            target = items[index + 1]
+            if target == "kiro_crew" or target.startswith(("kiro_crew.", "kirocrew_")):
+                return True
+        return False
+
+    def callee_name(node: ast.AST) -> str:
+        if isinstance(node, ast.Name):
+            return node.id
+        if isinstance(node, ast.Attribute):
+            return node.attr
+        return ""
+
+    problems: list[str] = []
+    seen: set[str] = set()
+
+    def note(label: str, items: list[str]) -> None:
+        if lacks_b(items):
+            message = f"{label}: direct Python argv lacks -B: {items}"
+            if message not in seen:
+                seen.add(message)
+                problems.append(message)
+
+    for rel, tree in trees.items():
+        module = modules[rel]
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.List, ast.Tuple)):
+                note(f"{module}:{node.lineno} literal", flatten(node, module))
+            elif isinstance(node, ast.Call) and callee_name(node.func) in _SPAWN_CALL_NAMES:
+                if node.args and not isinstance(node.args[0], (ast.List, ast.Tuple)):
+                    items = []
+                    for argument in node.args:
+                        items.extend(flatten(argument, module))
+                    note(f"{module}:{node.lineno} call {callee_name(node.func)}", items)
+            elif isinstance(node, ast.Dict):
+                values = {
+                    key.value: value
+                    for key, value in zip(node.keys, node.values)
+                    if isinstance(key, ast.Constant) and isinstance(key.value, str)
+                }
+                if "command" not in values:
+                    continue
+                command = flatten(values["command"], module)
+                if "PY" not in command:
+                    continue
+                if "args" in values:
+                    command = command + flatten(values["args"], module)
+                note(f"{module}:{node.lineno} command/args", command)
+    return problems
+
+
 def _stdlib_concurrent_dir() -> Path:
     import concurrent
 
@@ -512,21 +751,22 @@ class TestLaunchersPassSafePath:
         assert bootstrap, "relocate_windows_scripts.py bootstrap not found"
         if '"-B"' not in bootstrap.group("flags"):
             problems.append("packaging/relocate_windows_scripts.py: bootstrap lacks -B")
-        assert re.search(r"_SHEBANG = b\'#!.* -B\\n\'", windows), "Windows launcher shebang lost -B"
+        if not re.search(r"_SHEBANG = b\'#!.* -B\\n\'", windows):
+            problems.append("packaging/relocate_windows_scripts.py: launcher shebang lost -B")
 
         recovery = _GATEWAY_RECOVERY.read_text(encoding="utf-8")
         invocation = re.search(r"function gatewayCliInvocation\(.*?\n}", recovery, re.DOTALL)
         assert invocation, "gatewayCliInvocation not found"
         args = re.search(r"args: \[(.*?)\]", invocation.group(0))
-        assert args and '"-B"' in args.group(
-            1
-        ), "gatewayCliInvocation unwrapped python args lost -B"
+        if not (args and '"-B"' in args.group(1)):
+            problems.append("gatewayCliInvocation: unwrapped python args lost -B")
 
         linux = _LINUX_DESKTOP.read_text(encoding="utf-8")
         helper = re.search(r"function runMetadataHelper\(.*?\n}", linux, re.DOTALL)
         assert helper, "runMetadataHelper not found"
         spawn = re.search(r"spawnSync\(\s*python, \[(.*?)\]", helper.group(0), re.DOTALL)
-        assert spawn and '"-B"' in spawn.group(1), "runMetadataHelper python args lost -B"
+        if not (spawn and '"-B"' in spawn.group(1)):
+            problems.append("runMetadataHelper: python args lost -B")
 
         build_yml = _BUILD_YML.read_text(encoding="utf-8")
         for lineno, line in enumerate(build_yml.splitlines(), 1):
@@ -543,16 +783,10 @@ class TestLaunchersPassSafePath:
         # CI replicas must keep the launchers' shape, including the one flag
         # they copy verbatim.
         for path in (_WIN_INSTALLER_TEST, _WIN_SMOKE):
-            assert '"-B", "-s", "-P", "-m", "kiro_crew"' in path.read_text(encoding="utf-8")
+            if '"-B", "-s", "-P", "-m", "kiro_crew"' not in path.read_text(encoding="utf-8"):
+                problems.append(f"{path.name}: CI bundled Python shape lost -B")
 
-        def is_sys_executable(node: ast.AST) -> bool:
-            return (
-                isinstance(node, ast.Attribute)
-                and isinstance(node.value, ast.Name)
-                and node.value.id == "sys"
-                and node.attr == "executable"
-            )
-
+        sources: dict[str, str] = {}
         for path in sorted((_SRC / "kiro_crew").rglob("*.py")):
             posix_name = path.as_posix()
             if (
@@ -562,23 +796,105 @@ class TestLaunchersPassSafePath:
             ):
                 continue
             text = path.read_text(encoding="utf-8")
-            if "sys.executable" not in text:
+            if not any(
+                token in text
+                for token in (
+                    "sys.executable",
+                    '"-I"',
+                    "'-I'",
+                    '"-S"',
+                    "'-S'",
+                    '"-m"',
+                    "'-m'",
+                    "interpreter",
+                )
+            ) and not re.search(
+                r'^[A-Za-z_]\w*\s*(?::[^=\n]+)?=\s*["\'](?:kiro_crew\.|kirocrew_)',
+                text,
+                re.MULTILINE,
+            ):
                 continue
-            tree = ast.parse(text, filename=str(path))
-            rel = path.relative_to(_SRC).as_posix()
-            for node in ast.walk(tree):
-                if not isinstance(node, (ast.List, ast.Tuple)):
-                    continue
-                if not any(is_sys_executable(element) for element in node.elts):
-                    continue
-                flags = [
-                    element.value
-                    for element in node.elts
-                    if isinstance(element, ast.Constant) and isinstance(element.value, str)
-                ]
-                isolated = "-I" in flags or "-S" in flags
-                kirocrew_module = "-m" in flags and "kiro_crew" in flags
-                if (isolated or kirocrew_module) and "-B" not in flags:
-                    problems.append(f"{rel}:{node.lineno}: direct Python argv lacks -B: {flags}")
+            sources[path.relative_to(_SRC).as_posix()] = text
+        problems.extend(_direct_python_argv_problems(sources))
 
         assert not problems, "bundled Python launch writes bytecode:\n" + "\n".join(problems)
+
+    def test_direct_python_argv_scan_catches_all_launch_shapes(self) -> None:
+        """The AST ratchet itself catches direct argv built outside a literal.
+
+        Positional spawn arguments, ``*interpreter_prefix()``, an expanded
+        constant tuple, ``-m kiro_crew.*`` submodules (literal or imported) and
+        ``command``/``args`` dict pairs must all be seen, or a future spawn
+        could bypass the no-bytecode rule silently.
+        """
+
+        def scan(text: str, extra: dict[str, str] | None = None) -> list[str]:
+            sources = {"kiro_crew/sample.py": text}
+            if extra:
+                sources.update(extra)
+            return _direct_python_argv_problems(sources)
+
+        assert scan("""
+import sys
+async def start(sandbox, supervised_tree):
+    await sandbox.create_subprocess_limited(
+        *supervised_tree.supervisor_interpreter_prefix(), "-I", "-S", "-c", "pass"
+    )
+""")
+        assert scan("""
+import sys
+async def start(sandbox):
+    await sandbox.create_subprocess_limited(sys.executable, "-I", "-c", "pass")
+""")
+        assert scan("""
+import sys
+_ISOLATED = ("-I",)
+def argv():
+    return [sys.executable, *_ISOLATED, "-m", "pip", "install"]
+""")
+        assert not scan("""
+import sys
+_ISOLATED = ("-I", "-B")
+def argv():
+    return [sys.executable, *_ISOLATED, "-m", "pip", "install"]
+""")
+        assert scan("""
+import sys
+def facade():
+    return {"command": sys.executable, "args": [
+        "-P", "-m", "kiro_crew.channel_host", "connect"
+    ]}
+""")
+        assert not scan("""
+import sys
+def facade():
+    return {"command": sys.executable, "args": [
+        "-B", "-P", "-m", "kiro_crew.channel_host", "connect"
+    ]}
+""")
+        stub_module = {
+            "kiro_crew/mcp_gateway/__init__.py": 'STUB_MODULE = "kiro_crew.mcp_gateway.stub"\n'
+        }
+        assert scan(
+            """
+import sys
+from kiro_crew.mcp_gateway import STUB_MODULE
+def probe():
+    return [sys.executable, "-m", STUB_MODULE]
+""",
+            stub_module,
+        )
+        assert not scan(
+            """
+import sys
+from kiro_crew.mcp_gateway import STUB_MODULE
+def probe():
+    return [sys.executable, "-B", "-m", STUB_MODULE]
+""",
+            stub_module,
+        )
+        assert not scan("""
+from kiro_crew import platform_compat
+def argv():
+    return [*platform_compat.isolated_python_argv("-P", "-m", "kiro_crew.channel_host")]
+""")

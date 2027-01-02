@@ -161,6 +161,7 @@ def test_the_start_is_this_interpreter_isolated_on_the_fixed_bootstrap(
     # Everything after ``-c <code>`` is ``sys.argv``, so "--flag" is never an option.
     assert argv == (
         sys.executable,
+        "-B",
         "-I",
         "-c",
         python_spawn._BOOTSTRAP,
@@ -190,7 +191,7 @@ def test_a_relative_script_is_made_absolute_in_this_process(
     _run(sdk.spawn_python(script, [], sha256=_DIGEST, cwd=there))
     [(argv, kwargs)] = created
     # The child's working directory does not change which file is named.
-    assert argv[4] == os.path.join(os.getcwd(), "job.py")
+    assert argv[5] == os.path.join(os.getcwd(), "job.py")
     assert kwargs["cwd"] == str(there)
 
 
@@ -405,6 +406,7 @@ def test_the_head_of_the_start_is_fixed() -> None:
     assert ast.unparse(start.func) == "sandbox.create_subprocess_limited"
     assert [ast.unparse(arg) for arg in start.args] == [
         "sys.executable",
+        "'-B'",
         "'-I'",
         "'-c'",
         "_BOOTSTRAP",

@@ -688,11 +688,15 @@ same way). Key details:
   `kirocrew` shims, the relocated console-script headers and Windows bootstrap,
   `gatewayCliInvocation`'s Windows `.cmd` unwrap, the Linux metadata helper, and
   `platform_compat.isolated_python_argv` for a bundled interpreter all carry
-  `-B`; the direct isolated backend spawns do too. `-B` does not stop CPython
-  reading the shipped caches, so cold-start caching is unchanged.
+  `-B`; the direct isolated backend spawns do too, including the backend SDK
+  supervisor and `spawn_python` children, browser-harness install/supervisor
+  steps, channel-host facades and the MCP footprint probe. `-B` does not stop
+  CPython reading the shipped caches, so cold-start caching is unchanged.
   `test/test_stdlib_shadow.py::TestLaunchersPassSafePath::test_installed_python_launches_pass_no_bytecode`
-  pins the launcher and Electron shapes and scans `src/kiro_crew` for a direct
-  `sys.executable` argv with `-I`, `-S` or `-m kiro_crew` that omits `-B`;
+  pins the launcher and Electron shapes and scans `src/kiro_crew` spawn args
+  (literal lists/tuples, expanded constants, interpreter variables and
+  `command`/`args` pairs) for a direct `-I`, `-S` or `-m kiro_crew*` launch
+  that omits `-B`;
   `test/test_internal_python_isolation.py::test_bundled_parent_isolates_every_helper_routed_argv`
   pins the bundled helper. Policy record: `.fork-sync.yml`
   `signed-bundle-bytecode-floor` (`status: scoped`).

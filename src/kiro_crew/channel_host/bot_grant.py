@@ -89,7 +89,17 @@ def facade_entry(server: str, bot: str, home: str) -> dict[str, Any]:
         "command": sys.executable,
         # The facade reads this gateway's key file, never another home's.
         "env": {"KIROCREW_HOME": home},
-        "args": ["-P", "-m", "kiro_crew.channel_host", "connect", "--server", server, "--bot", bot],
+        "args": [
+            "-B",
+            "-P",
+            "-m",
+            "kiro_crew.channel_host",
+            "connect",
+            "--server",
+            server,
+            "--bot",
+            bot,
+        ],
     }
 
 

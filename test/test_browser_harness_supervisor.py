@@ -296,9 +296,9 @@ async def test_the_daemon_is_started_in_isolated_mode(
         await sup._start_daemon(Path(sys.executable), "http://127.0.0.1:1/s")
     if supervisor.platform_compat.IS_LINUX:
         launcher = Path(supervisor.__file__).with_name("daemon_launch.py")
-        assert seen[0][1:] == ["-I", str(launcher)]
+        assert seen[0][1:] == ["-I", "-B", str(launcher)]
     else:
-        assert seen[0][1:] == ["-I", "-m", "browser_harness.daemon"]
+        assert seen[0][1:] == ["-I", "-B", "-m", "browser_harness.daemon"]
 
 
 def test_get_supervisor_is_one_per_home(tmp_path: Path) -> None:

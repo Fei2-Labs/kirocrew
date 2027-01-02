@@ -74,8 +74,7 @@ def _run_venv_without_symlinks(argv: list[str]) -> subprocess.CompletedProcess[s
 
 
 def _without_no_bytecode(argv: list[str]) -> list[str]:
-    """*argv* without a ``-B`` right after ``-I``: the Strands steps carry it (fork:
-    .fork-sync.yml signed-bundle-bytecode-floor), the browser-harness steps do not."""
+    """*argv* without a ``-B`` right after ``-I`` for the shared parser."""
     return argv[:2] + argv[3:] if argv[1:3] == ["-I", "-B"] else argv
 
 
@@ -160,7 +159,7 @@ def test_a_filesystem_with_symlinks_keeps_venv_clear(tmp_path: Path, monkeypatch
 
     install.install_sync(tmp_path, runner=runner, components=(install.COMPONENT_HARNESS,))
     venv = str(install.venv_dir(tmp_path / install.PREFIX_LEAF))
-    assert calls[0] == [sys.executable, "-I", "-m", "venv", "--clear", "--without-pip", venv]
+    assert calls[0] == [sys.executable, "-I", "-B", "-m", "venv", "--clear", "--without-pip", venv]
 
 
 def test_a_link_error_that_is_not_a_missing_feature_keeps_venv_clear(
@@ -234,8 +233,8 @@ def test_a_copied_interpreter_whose_base_python_is_gone_is_repaired_in_place(
 
     install.install_sync(tmp_path, runner=runner, components=(install.COMPONENT_HARNESS,))
     # The linkless child, so the venv's ``libpython`` copy is refreshed with it.
-    assert calls[0][:3] == [sys.executable, "-I", "-c"]
-    assert "--upgrade" in calls[0][3:-2]
+    assert calls[0][:4] == [sys.executable, "-I", "-B", "-c"]
+    assert "--upgrade" in calls[0][4:-2]
     assert calls[0][-2:] == ["--without-pip", str(install.venv_dir(prefix))]
     assert seen == [[]]
     assert sentinel.is_file()
@@ -309,8 +308,8 @@ def test_a_retry_after_a_failed_repair_still_refreshes_through_the_linkless_chil
         return subprocess.CompletedProcess(argv, 0, "", "")
 
     install.install_sync(tmp_path, runner=runner, components=(install.COMPONENT_HARNESS,))
-    assert calls[0][:3] == [sys.executable, "-I", "-c"]
-    assert "--upgrade" in calls[0][3:-2]
+    assert calls[0][:4] == [sys.executable, "-I", "-B", "-c"]
+    assert "--upgrade" in calls[0][4:-2]
 
 
 def test_another_python_minor_in_home_does_not_stand_in_for_the_base(tmp_path: Path) -> None:

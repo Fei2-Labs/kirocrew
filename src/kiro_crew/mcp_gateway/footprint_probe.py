@@ -107,6 +107,7 @@ def _probe_argv(socket_path: str) -> list[str] | None:
         return None
     return [
         sys.executable,
+        "-B",
         "-m",
         STUB_MODULE,
         "--server",

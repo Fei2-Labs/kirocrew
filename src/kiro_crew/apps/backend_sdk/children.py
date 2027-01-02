@@ -723,6 +723,7 @@ async def _launch(
         try:
             proc = await sandbox.create_subprocess_limited(
                 *supervised_tree.supervisor_interpreter_prefix(),
+                "-B",
                 "-I",
                 "-S",
                 "-c",

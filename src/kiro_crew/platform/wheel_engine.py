@@ -914,7 +914,7 @@ def verify_shadow_venv(
     """
     shadow_python = str(shadow_dir / "bin" / "python3")
     rc, out, err = _spawn_build_child(
-        [shadow_python, "-I", "-m", "pip", "check"],
+        [shadow_python, "-I", "-B", "-m", "pip", "check"],
         _PROBE_TIMEOUT_SECS,
         "the shadow venv dependency check",
         ctx=ctx,
@@ -927,7 +927,7 @@ def verify_shadow_venv(
             "shadow venv has unmet dependencies — not promoting" + (f": {detail}" if detail else "")
         )
     rc, out, err = _spawn_build_child(
-        [shadow_python, "-I", "-X", "utf8", "-c", _PROBE_SOURCE],
+        [shadow_python, "-I", "-B", "-X", "utf8", "-c", _PROBE_SOURCE],
         _PROBE_TIMEOUT_SECS,
         "the shadow venv import probe",
         ctx=ctx,

@@ -173,6 +173,7 @@ async def spawn_python(
         raise RuntimeError("this process has no interpreter path to start")
     proc = await sandbox.create_subprocess_limited(
         sys.executable,
+        "-B",
         "-I",
         "-c",
         _BOOTSTRAP,

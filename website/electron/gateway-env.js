@@ -154,9 +154,11 @@ function buildGatewayEnvironment(
  * stubs the agent runtime starts with the Python variables stripped and a
  * `kirocrew` typed into a terminal.
  *
- * Windows is not locked down, deliberately: Authenticode does not seal resource
- * trees, so a write there is harmless, and letting modules outside the traced
- * closure cache themselves helps later launches. A per-machine install may be
+ * Windows has no environment-level write ban: Authenticode does not seal resource
+ * trees, so `gatewayBytecodeEnvironment("win32", true)` sets only the empty
+ * cache prefix. The installed Windows bundle still passes `-B` on every bundled
+ * launch (the `kirocrew.cmd` shim and the Electron `.cmd` unwrap), so it reads
+ * its shipped caches without writing beside them. A per-machine install may be
  * read-only to the user; Python still consumes the shipped caches either way.
  *
  * No start sets a prefix. With one set, CPython reads bytecode only from under
