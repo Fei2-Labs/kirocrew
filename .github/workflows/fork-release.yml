@@ -45,8 +45,22 @@ jobs:
         working-directory: website
         run: npm ci && npm run build
 
+      - name: Stage frontend into package
+        run: |
+          rm -rf src/kiro_crew/static/dist
+          mkdir -p src/kiro_crew/static
+          cp -R website/dist src/kiro_crew/static/dist
+
       - name: Build wheel
         run: python -m build --wheel
+
+      - name: Verify the wheel ships the dashboard
+        run: python scripts/verify_wheel_dashboard.py dist
+
+      # The public build must name no internal host. Scans the built wheel and
+      # the website dist/, not the source tree (test fixtures there are fine).
+      - name: Verify the build ships no internal host
+        run: python scripts/verify_no_internal_host.py dist website/dist
 
       - name: Derive version tag
         id: tag

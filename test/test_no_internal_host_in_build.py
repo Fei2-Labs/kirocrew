@@ -1,8 +1,9 @@
 """The public build ships no internal host.
 
 `scripts/verify_no_internal_host.py` scans the BUILT artifacts (the wheel in
-`dist/` and the website `dist/`), not the source tree. `build.yml` (every PR)
-and `build-wheel.yml` (release/nightly) run it against the real artifacts.
+`dist/` and the website `dist/`), not the source tree. `build.yml` (every PR),
+`build-wheel.yml` (release/nightly) and `fork-release.yml` (fork releases) run
+it against the real artifacts.
 
 The script keeps its denylist as sha256 digests only, so these tests name no
 internal host either: each planted fixture uses a public dummy host under the
@@ -90,10 +91,10 @@ def _run(dist: Path, web: Path) -> subprocess.CompletedProcess:
     )
 
 
-def test_both_build_lanes_run_the_scan() -> None:
+def test_every_build_lane_runs_the_scan() -> None:
     """Every PR and every published wheel are scanned by the same script."""
     assert _SCRIPT.is_file()
-    for lane in ("build.yml", "build-wheel.yml"):
+    for lane in ("build.yml", "build-wheel.yml", "fork-release.yml"):
         text = (_REPO_ROOT / ".github" / "workflows" / lane).read_text(encoding="utf-8")
         assert "scripts/verify_no_internal_host.py" in text, f"{lane} skips the host scan"
 

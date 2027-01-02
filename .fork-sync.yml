@@ -2328,6 +2328,19 @@ divergences:
     pinned_by: "test/test_ratchet_scope.py, test/test_git_name_readers.py (the ratchet_scope cases)"
     decided: 2026-12-26
 
+  - id: fork-release-wheel-dashboard
+    what: |
+      `.github/workflows/fork-release.yml` stages `website/dist` into
+      `src/kiro_crew/static/dist` before building the wheel, then runs
+      `scripts/verify_wheel_dashboard.py dist` and the internal-host scan before
+      anything is published, so the release wheel carries the dashboard SPA.
+    why: |
+      Fork-only release lane. `setup.py` only warns when `static/dist` is absent,
+      so pushes to main published 55-61 MB wheels with zero dashboard files; the
+      macOS app built in the same workflow already stages its own dashboard.
+    pinned_by: "test/test_verify_wheel_dashboard.py, test/test_no_internal_host_in_build.py"
+    decided: 2027-01-02
+
 toolchain:
   python: ".venv/bin/python3"
   node: "npm"
