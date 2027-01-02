@@ -13,11 +13,15 @@ macOS signing mechanics and notary-credential rotation live in
 [desktop-app.md](desktop-app.md); the PR-time quality gates live in
 [../ci/ci-and-reviews.md](../ci/ci-and-reviews.md).
 
+**Fork note:** In this fork `nightly.yml` has no `schedule:` trigger, so Nightly
+Build starts only by hand. Every mention of a scheduled or 06:00 UTC nightly in
+this document and in workflow comments describes upstream.
+
 ## The three channels
 
 | Channel | Trigger | Version shape |
 |---------|---------|---------------|
-| `nightly` | `nightly.yml`: cron `0 6 * * *` (06:00 UTC) plus manual dispatch, from `main` HEAD | `<base>-nightly.<YYYYMMDD>t<HHMMSS>` |
+| `nightly` | `nightly.yml`: manual `workflow_dispatch` from `main` HEAD (the fork starts it by hand) | `<base>-nightly.<YYYYMMDD>t<HHMMSS>` |
 | `insider` | `release.yml`: push of a prerelease tag (`v0.2.0-rc.1`) | `<x.y.z>-rc.N` |
 | `stable` | `release.yml`: push of a bare semver tag (`v0.2.0`) on the cleared candidate's commit; the run REBUILDS from that commit under the bare version. Byte-for-byte republication of the candidate's artifacts happens only when `vars.STABLE_PROMOTE_BYTES` names that exact base | `<x.y.z>`; under `STABLE_PROMOTE_BYTES` the republished artifacts retain the candidate's embedded `<x.y.z>rcN` version |
 
@@ -298,7 +302,7 @@ concurrency group, and their version derivation.
 
 | Workflow | Kind | Role |
 |---|---|---|
-| `nightly.yml` | trigger (schedule + dispatch) | Derives the date stamp, then calls everything below. `concurrency: nightly-build`; only a scheduled run cancels the run in progress (`cancel-in-progress: ${{ github.event_name == 'schedule' }}`), so a manual dispatch waits behind the scheduled nightly instead of cancelling it. |
+| `nightly.yml` | trigger (dispatch only; the fork starts it by hand) | Derives the date stamp, then calls everything below. `concurrency: nightly-build`; `cancel-in-progress` is true only for a schedule event (`cancel-in-progress: ${{ github.event_name == 'schedule' }}`), so a manual dispatch waits behind the run in progress instead of cancelling it. With no schedule in this fork, every run queues. |
 | `release.yml` | trigger (`push` on `v*` tags) | Derives version + channel + wheel version from the tag. A prerelease tag builds, publishes to insider, and records the immutable promotion bundle. A bare tag verifies the same-commit successful prerelease run, then rebuilds under the bare version by default; `STABLE_PROMOTE_BYTES` opts one base into exact-byte reuse. Then it creates the GitHub Release. `concurrency: release-publish` with `cancel-in-progress: false` (queued). |
 | `dependency-vulnerability.yml` | reusable gate | `scripts/check_npm_audit.py`. On a release every build job needs it; on a nightly every **publish** job needs it and no build job does, so a slow registry delays publication rather than failing the build. Its own daily `schedule:` run at 22:00 UTC gates nothing: it is the early warning that files a `scheduled-failure` issue eight hours before the nightly. |
 | `build-wheel.yml` | reusable build | Stamps the PEP 440 version into `pyproject.toml` and `__init__.py`, stamps the distribution channel, builds the frontend and stages it into the package, then `python -m build`. Uploads artifact `cli-wheel` (wheel + sdist). Credential-free. |
