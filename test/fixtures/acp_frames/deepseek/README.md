@@ -1,8 +1,8 @@
 # DeepSeek Harness frame corpus
 
-Eight files, all live, every one off dsh 0.2.2-rc.5, the Real Adapter Contract
+Eight files, all live, every one off dsh 0.3.0-rc.5, the Real Adapter Contract
 lane's pin. The ACP bridge answers `initialize` as 0.0.1 on every release, so each
-header's `agent_version` names both, `0.0.1 (dsh 0.2.2-rc.5)`, and
+header's `agent_version` names both, `0.0.1 (dsh 0.3.0-rc.5)`, and
 `test/test_real_adapter_fixture_pins.py` holds it to the pin. Read `../README.md`
 first for what a fixture is and what the corpus does and does not prove.
 
@@ -14,8 +14,8 @@ first for what a fixture is and what the corpus does and does not prove.
 | `mcp-stdio-rollback-live.jsonl` | live | the same mount with an unstartable command: `session/new` fails WHOLE and names the server |
 | `permission-request-live.jsonl` | live | `tool_call`, the `session/request_permission` the harness sends with Kiro Crew's gate plugin composed, and the `tool_call_update` through `completed` |
 | `tool-call-id-reuse-live.jsonl` | live | the SAME `toolCallId` (`call_0`) across two consecutive turns of one session: `tool_call`, `session/request_permission` and a terminal `tool_call_update` for each, with the first turn's `session/prompt` result between them |
-| `side-read-only-live.jsonl` | live | six calls in one turn with Kiro Crew's gate plugin composed (dsh 0.2.2-rc.5): `read`, `grep`, `glob`, `write`, `bash` and an unknown `mcp__probe__read`, each a `tool_call` naming the tool in `title`, the `session/request_permission` it raised, and its terminal `tool_call_update` (the three reads `completed` on allow-once, the rest `failed` on reject-once). The evidence `ACP_BACKENDS_SIDE_READONLY` admits deepseek on |
-| `crew-oauth-bridge-args-live.jsonl` | live | dsh 0.2.2-rc.5 with Crew's gate composed: an MCP `tool_call` titled `mcp__probe__lookup` whose `rawInput` equals the arguments the stub server received, and the `session/request_permission` naming only its call id; the evidence deepseek joins `ACP_BACKENDS_CREW_OAUTH_BRIDGE` on |
+| `side-read-only-live.jsonl` | live | six calls in one turn with Kiro Crew's gate plugin composed (dsh 0.3.0-rc.5): `read`, `grep`, `glob`, `write`, `bash` and an unknown `mcp__probe__read`, each a `tool_call` naming the tool in `title`, the `session/request_permission` it raised, and its terminal `tool_call_update` (the three reads `completed` on allow-once, the rest `failed` on reject-once). The evidence `ACP_BACKENDS_SIDE_READONLY` admits deepseek on |
+| `crew-oauth-bridge-args-live.jsonl` | live | dsh 0.3.0-rc.5 with Crew's gate composed: an MCP `tool_call` titled `mcp__probe__lookup` whose `rawInput` equals the arguments the stub server received, and the `session/request_permission` naming only its call id; the evidence deepseek joins `ACP_BACKENDS_CREW_OAUTH_BRIDGE` on |
 
 ## What the MCP mount captures establish
 
@@ -59,7 +59,7 @@ mcp-client(kirocrew-core): initial connection or tool synchronization failed
 It does **not** drop the offending element the way codex-acp does. So one pooled
 broker stub that cannot start costs a whole session here.
 
-Captured off `dsh --profile acp` 0.2.2-rc.5 (bridge 0.0.1), driving a model
+Captured off `dsh --profile acp` 0.3.0-rc.5 (bridge 0.0.1), driving a model
 served locally so no provider credential was involved. Agent-to-client lines are
 verbatim except where a `_meta.note` says a field was pruned.
 
@@ -157,7 +157,7 @@ is reached when the MODEL asks to escalate past the sandbox, not once per tool
 call. An in-policy action runs silently and an out-of-policy one is denied by the
 sandbox itself, with the denial in the tool result and a `status` of `completed`.
 
-One thing this fixture does *not* pin. It was observed on dsh 0.2.2-rc.5 (bridge
+One thing this fixture does *not* pin. It was observed on dsh 0.3.0-rc.5 (bridge
 0.0.1). A dsh bump reds the fixture pin test until it is re-captured, but nothing
 pins per-call emission between captures the way the load-marker read-back pins
 that the plugin loaded.
@@ -192,7 +192,7 @@ A live frame is host data until proved otherwise, so each frame was rebuilt fiel
 by field rather than copied, and these things are pruned:
 
 - the `session/list` summaries, each of which carries the recording host's
-  absolute working directory (the 0.2.2-rc.5 handshake's list came back empty,
+  absolute working directory (the 0.3.0-rc.5 handshake's list came back empty,
   its session having taken no turn, so there was none to prune);
 - the `session/new` config options in `turn-live.jsonl` and
   `mcp-stdio-mount-live.jsonl`, whose results keep only the `sessionId`;
@@ -214,3 +214,22 @@ the recording username and host name, `/home/`, the scratch and run paths, the
 model stub's port, any IP address or uuid, and the catalog entries that were cut,
 and `scripts/check_acp_frame_host_data.py` passes over the whole corpus.
 Re-record through such a sweep rather than by hand.
+
+## Re-taking the captures
+
+The drives are scratch scripts, not committed. What rebuilding them needs on dsh 0.3.0-rc.5:
+
+- Run `dsh --profile acp` over stdio with a throwaway `HOME` and `DSH_HOME` (defaults to
+  `$HOME/.dsh`); an empty `DSH_HOME` auto-initializes the `acp` profile on first boot.
+- Write `$DSH_HOME/.env` with `DEEPSEEK_API_KEY=<placeholder>` and
+  `DEEPSEEK_BASE_URL=http://127.0.0.1:<port>`; a loopback Anthropic Messages stub answers
+  `POST /v1/messages` with the `message_start` / `content_block_*` / `message_delta` /
+  `message_stop` SSE events dsh's translator reads.
+- Gate captures compose the shipped plugin through a `--patch` overlay from
+  `_write_deepseek_gate_patch(sealed, "0.3.0-rc.5")` (the 0.3 rows are
+  `tool-registry-native` / `tool-registry-ptc`), with `DSH_PERMISSION_MODE=workspace-write`;
+  the client answers `session/request_permission` with `allow-once` or `reject-once`.
+- A `session/new` MCP stdio element carries `env` as ACP's array of `{name, value}` pairs,
+  not a mapping: an empty mapping makes the harness drop the mount without failing.
+- dsh 0.3.0-rc.5 declares `engines.node` `^24.22.3 || >=26.13.1`; it still boots on Node
+  22.24.0 with an `EBADENGINE` warning. CI's Node 24 satisfies it.

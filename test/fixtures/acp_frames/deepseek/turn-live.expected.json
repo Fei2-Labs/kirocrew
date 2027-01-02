@@ -31,7 +31,7 @@
     "frame": "session/update",
     "session_update": "usage_update",
     "usage": [
-      6040,
+      6263,
       1000000
     ],
     "usage_cost": null
@@ -62,9 +62,9 @@
         "kind": "tool_result",
         "tool_call_id": "call_hez03eul",
         "tool_final": true,
-        "tool_output": "[stderr]\ntouch: cannot touch '../outside-probe.txt': Permission denied\n[sandbox: file access denied under workspace-write mode]\n[sandbox: escalation available — retry this exact command once with sandbox_permissions (the narrowest wider mode that suffices) + justification; the approval prompt asks the user]\n[exit code: 1]",
-        "tool_output_bytes": 325,
-        "tool_output_digest": "d6726d8da4e0e93525c562264cf4c6d504776f1225eff622d8e95e86ef8d9571",
+        "tool_output": "[stderr]\ntouch: cannot touch '../outside-probe.txt': Read-only file system\n[sandbox: file access denied under workspace-write mode]\n[sandbox: escalation available — retry this exact command once with sandbox_permissions (the narrowest wider mode that suffices) + justification; the approval prompt asks the user]\n[exit code: 1]",
+        "tool_output_bytes": 329,
+        "tool_output_digest": "2743c92e6349c83f573c5a5dc7f1d8f2502d5f5cb6c987ad48cea9c6c5da6b21",
         "tool_status": "completed"
       }
     ],
@@ -93,7 +93,7 @@
     "frame": "session/update",
     "session_update": "usage_update",
     "usage": [
-      6160,
+      6384,
       1000000
     ],
     "usage_cost": null
