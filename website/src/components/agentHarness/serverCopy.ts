@@ -62,8 +62,8 @@ export function localizedServerCopy(text: string): string {
     const match = new RegExp(`^${pattern}$`, 's').exec(text)
     if (!match) continue
     const values: Record<string, string> = Object.fromEntries(names.map((name, i) => [name, match[i + 1]]))
-    // The server joins the verified releases with " and ".
-    if (values.versions) values.versions = fmtList(values.versions.split(' and '))
+    // The server joins the verified releases with commas and the last "and".
+    if (values.versions) values.versions = fmtList(values.versions.split(/, and |, | and /))
     return joinSentences(keys.map((key) => i18nT(key, values)))
   }
   return text

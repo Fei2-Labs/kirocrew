@@ -61,12 +61,13 @@ __all__ = [
 # runtime. The install hint names this release, and kas-node-watch.yml compares it
 # with the ACP Registry.
 ANTIGRAVITY_PROTOCOL_VERSION = 1
-ANTIGRAVITY_VERIFIED_VERSION = "1.5.2"
-#: Every release the handshake accepts: an explicit list, never a range, because
-#: each entry is a release whose wire a signed-in capture re-verified
-#: (``test/fixtures/acp_frames/antigravity/``). 1.5.2's ``initialize``, modes,
-#: config options and commands match 1.4.4's apart from ``agentInfo.version``.
-ANTIGRAVITY_VERIFIED_VERSIONS = ("1.4.4", ANTIGRAVITY_VERIFIED_VERSION)
+ANTIGRAVITY_VERIFIED_VERSION = "1.5.32"
+#: Every release the handshake accepts: an explicit list, never a range. 1.4.4
+#: and 1.5.2's wires were re-verified by signed-in captures
+#: (``test/fixtures/acp_frames/antigravity/``); 1.5.32 is accepted as the pin and
+#: its recording is still pending. 1.5.2's ``initialize``, modes, config options
+#: and commands match 1.4.4's apart from ``agentInfo.version``.
+ANTIGRAVITY_VERIFIED_VERSIONS = ("1.4.4", "1.5.2", ANTIGRAVITY_VERIFIED_VERSION)
 
 #: Launch arguments. On Linux the server's ``InitGoogle`` switches a process
 #: started as root to the ``--uid`` user, ``nobody`` by default, so a root-run
@@ -92,8 +93,17 @@ ANTIGRAVITY_ACP_BIN_ENV = "ANTIGRAVITY_ACP_BIN"
 #: child to the exact sibling it resolved, rather than relying on ambient state.
 ANTIGRAVITY_HARNESS_PATH_ENV = "ANTIGRAVITY_HARNESS_PATH"
 
-#: "1.4.4 and 1.5.2", for the user-facing text.
-_VERIFIED_LIST = " and ".join(ANTIGRAVITY_VERIFIED_VERSIONS)
+
+def _english_list(items: tuple[str, ...]) -> str:
+    if len(items) <= 1:
+        return "".join(items)
+    if len(items) == 2:
+        return f"{items[0]} and {items[1]}"
+    return ", ".join(items[:-1]) + f", and {items[-1]}"
+
+
+#: "1.4.4, 1.5.2, and 1.5.32", for the user-facing text.
+_VERIFIED_LIST = _english_list(ANTIGRAVITY_VERIFIED_VERSIONS)
 
 # The dashboard's install and sign-in help translate this hint, the per-host one
 # below and the sign-in remedy in ``host_auth`` from catalog rows holding their exact
