@@ -18,7 +18,7 @@ corpus does and does not prove.
 its own wire, including the permission request, so there is no class written from a
 declared shape.
 
-Captured off `goose acp` 1.63.0, the release `test/real_adapters/goose.json` pins,
+Captured off `goose acp` 1.64.0, the release `test/real_adapters/goose.json` pins,
 driven over stdio by a scratch client against a scripted model stub on loopback: a
 fake model, not a real one, with a throwaway `HOME` and a placeholder key, so no real
 model and no provider credential was involved. The stub answers from a fixed script
@@ -28,24 +28,22 @@ names, the one CI runs, from a scratch folder, its archive checked against the
 release's own sha256. `test/test_real_adapter_fixture_pins.py` holds every file to
 that pin.
 
-Four things 1.61.1 sent that 1.50.1 did not, three of them seen again on 1.62.0 and
-on 1.63.0: a `usage_update` after each model response as well as at the end of the
+Four things 1.61.1 sent that 1.50.1 did not, three of them seen again on 1.62.0,
+on 1.63.0 and on 1.64.0: a `usage_update` after each model response as well as at the end of the
 turn; `_meta.goose.inference` (the provider and model) on message chunks and
 `tool_call` frames; and, to an MCP server, a `server/discover` request before
 `initialize`. The fourth, a `session_info_update` carrying `_meta.goose.queuedSteer`
-when a steer is accepted, was not driven on 1.62.0 or 1.63.0. None of these releases
+when a steer is accepted, was not driven on 1.62.0, 1.63.0 or 1.64.0. None of these releases
 lists `chat` among its modes.
 
-1.63.0 sends nothing on these drives that 1.62.0 did not. The same drives, and the
-same compaction capture, were run on both releases on one host, and the unreduced
-frames matched in frame kinds, field paths, the mode list, the command list, the
-size of the provider catalog, error codes and error texts; in the reduced frames only
-`agentInfo.version` differs, apart from the run-to-run items below. Both releases
-gave the same compaction series there.
+1.64.0 sends nothing on these drives that 1.63.0 did not. Comparing this re-take
+with the 1.63.0 corpus, the reduced frames match in frame kinds and field paths; only
+`agentInfo.version` differs, apart from the run-to-run items below and the compaction
+series, whose `used` numbers depend on the drive.
 
 ## Re-taking these files
 
-What the 1.62.0 and 1.63.0 re-takes had to find out, so the next one does not:
+What the 1.62.0, 1.63.0 and 1.64.0 re-takes had to find out, so the next one does not:
 
 - Keep each old file's request ids. The drives send `initialize` as id 1, and
   `session/new` as id 2 (id 4 in `handshake-live.jsonl`, after a `session/load` of the
@@ -105,9 +103,9 @@ goose serves a manual `/compact` and finishes it inside the `session/prompt` tur
 `_meta.note` carries the series:
 
 ```
-ordinary turns   used 1172 -> 1248 -> 1324 -> 1400
-/compact turn    used 70, "Compaction complete", stopReason end_turn
-next turn        used 1275
+ordinary turns   used 1164 -> 1235 -> 1307 -> 1378
+/compact turn    used 62, "Compaction complete", stopReason end_turn
+next turn        used 1260
 ```
 
 The turn after `/compact` reads below the pre-compact peak, so the context really
@@ -116,11 +114,11 @@ only done signal. Those two facts are the memberships in `ACP_BACKENDS_COMPACT` 
 `ACP_BACKENDS_INLINE_COMPACTION`.
 
 The numbers are the stub's, and they count what goose sent: the last ordinary request
-before `/compact` carried eight messages (5599 bytes), and the one after it carried
-four (5098 bytes), a summary in place of the earlier turns. So the series measures
+before `/compact` carried eight messages (5511 bytes), and the one after it carried
+four (5037 bytes), a summary in place of the earlier turns. So the series measures
 goose's conversation history, not a model's tokenizer, and the fall is small because
 goose's own system prompt is most of every request. The first `usage_update` of the
-`/compact` turn (2338) is the summarising request itself. The drive ran with goose's
+`/compact` turn (2312) is the summarising request itself. The drive ran with goose's
 default extensions.
 
 ## What the load capture establishes, and why it is the security-relevant one

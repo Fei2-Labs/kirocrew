@@ -62,7 +62,7 @@ def test_macos_is_not_asked_for_bzip2(monkeypatch):
 def test_a_wrong_release_names_the_tool_its_reinstall_needs(monkeypatch):
     _stub_resolvers(monkeypatch)
     monkeypatch.setattr(probe.acp_driver, "self_served_wrong_version", lambda _backend: "1.0.0")
-    monkeypatch.setattr(probe.acp_driver, "self_served_verified_release", lambda _backend: "1.63.0")
+    monkeypatch.setattr(probe.acp_driver, "self_served_verified_release", lambda _backend: "1.64.0")
     state = probe.probe_backend(ACP_BACKEND_GOOSE)
     assert (state.found_version, state.install_tool_missing) == ("1.0.0", "bzip2")
 
