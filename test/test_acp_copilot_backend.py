@@ -1,6 +1,6 @@
 """The Copilot CLI harness: its routing guards, its launch MCP config, its child env.
 
-Copilot CLI 1.0.100 is routed by an ACP v1 session config option (``allow_all``),
+Copilot CLI 1.0.129 is routed by an ACP v1 session config option (``allow_all``),
 which Crew writes ``off`` on every session/new and session/load. Three things hold a
 session there afterwards, and each is pinned here against the live corpus under
 ``test/fixtures/acp_frames/copilot/`` where the corpus carries the frame:

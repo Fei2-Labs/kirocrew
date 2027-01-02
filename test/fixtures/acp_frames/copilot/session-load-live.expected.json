@@ -19,7 +19,7 @@
         "list": {}
       }
     },
-    "agent_version": "1.0.100",
+    "agent_version": "1.0.129",
     "frame": "response",
     "id": 1,
     "protocol_version": 1
@@ -35,8 +35,43 @@
     "events": [
       {
         "kind": "tool_call",
-        "title": "probe-marker",
+        "raw_tool_params": {
+          "limit": 10,
+          "query": "probe MCP marker tool probe-marker"
+        },
+        "title": "tool_search_tool",
         "tool_call_id": "call-1",
+        "tool_input": "{\n  \"query\": \"probe MCP marker tool probe-marker\",\n  \"limit\": 10\n}",
+        "tool_kind": "search",
+        "wire_title": "tool_search_tool"
+      }
+    ],
+    "frame": "session/update",
+    "session_update": "tool_call"
+  },
+  {
+    "action": "update",
+    "events": [
+      {
+        "kind": "tool_result",
+        "tool_call_id": "call-1",
+        "tool_final": true,
+        "tool_output": "No additional deferred tools found matching 'probe MCP marker tool probe-marker'. 9 matching tool(s) are already loaded and available to call directly: probe-marker, apply_patch, list_agents, read_bash, session_store_sql, skill, bash, run_dynamic_workflow, session_artifacts",
+        "tool_output_bytes": 274,
+        "tool_output_digest": "3e15f18ab7190dcb29fdc8d451ed4c5038fc140d728f2e097da15bfb7b3c02cc",
+        "tool_status": "completed"
+      }
+    ],
+    "frame": "session/update",
+    "session_update": "tool_call_update"
+  },
+  {
+    "action": "update",
+    "events": [
+      {
+        "kind": "tool_call",
+        "title": "probe-marker",
+        "tool_call_id": "call-2",
         "tool_kind": "other",
         "wire_title": "probe-marker"
       }
@@ -49,7 +84,7 @@
     "events": [
       {
         "kind": "tool_result",
-        "tool_call_id": "call-1",
+        "tool_call_id": "call-2",
         "tool_final": true,
         "tool_output": "PROBE-MARKER-7731",
         "tool_output_bytes": 17,
@@ -65,6 +100,7 @@
     "events": [
       {
         "kind": "text_chunk",
+        "message_id": "msg-1",
         "text": "PROBE-MARKER-7731"
       }
     ],
@@ -87,7 +123,7 @@
       {
         "kind": "tool_call",
         "title": "apply_patch",
-        "tool_call_id": "call-2",
+        "tool_call_id": "call-3",
         "tool_input": "*** Begin Patch\n*** Add File: edited.txt\n+kiwi\n*** End Patch\n",
         "tool_kind": "edit",
         "wire_title": "apply_patch"
@@ -101,11 +137,11 @@
     "events": [
       {
         "kind": "tool_result",
-        "tool_call_id": "call-2",
+        "tool_call_id": "call-3",
         "tool_final": true,
-        "tool_output": "{\"content\": \"Added 1 file(s): /work/copilot-probe/edited.txt\", \"detailedContent\": \"\\ndiff --git a/work/copilot-probe/edited.txt b/work/copilot-probe/edited.txt\\ncreate file mode 100644\\nindex 0000000..0000000\\n--- a/dev/null\\n+++ b/work/copilot-probe/edited.txt\\n@@ -1,0 +1,2 @@\\n+kiwi\\n+\\n\\n\"}",
-        "tool_output_bytes": 294,
-        "tool_output_digest": "c17156177db91e42bedf7ebeab4f6f35c615baec34a6f971ada219891782103d",
+        "tool_output": "{\"content\": \"Added 1 file(s): /work/copilot-probe/edited.txt\", \"detailedContent\": \"\\ndiff --git a/work/copilot-probe/edited.txt b/work/copilot-probe/edited.txt\\ncreate file mode 100644\\nindex 0000000..0000000\\n--- a/dev/null\\n+++ b/work/copilot-probe/edited.txt\\ncopilot:whole-file-v1\\n@@ -1,0 +1,1 @@\\n+kiwi\\n\\n\"}",
+        "tool_output_bytes": 314,
+        "tool_output_digest": "07adba2f283c927439e5f0f5d09b44f8f7a5f4974f64bd56c3018e860a5837d2",
         "tool_status": "completed"
       }
     ],
@@ -117,6 +153,7 @@
     "events": [
       {
         "kind": "text_chunk",
+        "message_id": "msg-2",
         "text": "Created `edited.txt` containing `kiwi`."
       }
     ],
@@ -155,21 +192,41 @@
         "type": "select"
       },
       {
+        "category": "_agent",
+        "currentValue": "",
+        "description": "Select a custom agent persona, or use the default Copilot agent.",
+        "id": "agent",
+        "name": "Agent",
+        "options": [
+          {
+            "description": "Default Copilot agent",
+            "name": "Copilot",
+            "value": ""
+          }
+        ],
+        "type": "select"
+      },
+      {
         "category": "permissions",
         "currentValue": "off",
         "description": "Controls whether Copilot prompts for approval before using tools, accessing paths, or fetching URLs.",
         "id": "allow_all",
-        "name": "Allow All",
+        "name": "Permissions",
         "options": [
           {
-            "description": "Automatically approve all tool, path, and URL requests",
-            "name": "On",
-            "value": "on"
+            "description": "Require approval for tool, path, and URL requests",
+            "name": "Manual",
+            "value": "off"
           },
           {
-            "description": "Require approval for tool, path, and URL requests",
-            "name": "Off",
-            "value": "off"
+            "description": "LLM review approves requests it judges safe; prompts otherwise. Not a security boundary.",
+            "name": "Assisted",
+            "value": "auto"
+          },
+          {
+            "description": "Automatically approve all tool, path, and URL requests",
+            "name": "Allow All",
+            "value": "on"
           }
         ],
         "type": "select"
@@ -191,10 +248,16 @@
     "action": "update",
     "events": [],
     "frame": "session/update",
+    "session_update": "config_option_update"
+  },
+  {
+    "action": "update",
+    "events": [],
+    "frame": "session/update",
     "session_update": "usage_update",
     "usage": [
-      14039,
-      272000
+      25060,
+      922000
     ],
     "usage_cost": null
   },
@@ -203,6 +266,7 @@
     "events": [
       {
         "kind": "text_chunk",
+        "message_id": "msg-3",
         "text": "ki"
       }
     ],
@@ -218,6 +282,7 @@
     "events": [
       {
         "kind": "text_chunk",
+        "message_id": "msg-3",
         "text": "wi"
       }
     ],
@@ -232,10 +297,10 @@
     "frame": "response",
     "id": 3,
     "prompt_tokens": [
-      12690,
+      23735,
       6,
-      12629,
-      58
+      20992,
+      0
     ],
     "stop_reason": "end_turn"
   },
@@ -258,10 +323,10 @@
     "frame": "response",
     "id": 4,
     "prompt_tokens": [
-      12690,
+      23735,
       6,
-      12629,
-      58
+      20992,
+      0
     ],
     "stop_reason": "end_turn"
   },

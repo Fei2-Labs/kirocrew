@@ -387,7 +387,7 @@ ACP_BACKENDS_SERIAL_SESSION_STARTS = frozenset({ACP_BACKEND_KIRO})
 # ``user_message_chunk`` / ``agent_message_chunk`` updates before answering
 # (``test/fixtures/acp_frames/pi/session-load-live.jsonl``).
 #
-# copilot is a member: Copilot CLI 1.0.100 advertises ``loadSession`` and, in a
+# copilot is a member: Copilot CLI 1.0.129 advertises ``loadSession`` and, in a
 # SECOND process, resolved a ``session/load`` from the id alone, replaying the
 # conversation as ``user_message_chunk`` / ``tool_call`` updates before answering
 # with ``configOptions`` and ``modes``; the next prompt answered out of the restored

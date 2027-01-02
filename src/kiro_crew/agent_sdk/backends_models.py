@@ -114,7 +114,7 @@ ACP_BACKENDS_AUTO_MODEL = frozenset({ACP_BACKEND_KAS})
 # value refusal (``handshake-live.jsonl``: a refused ``allow_all`` value), and an
 # unknown option id answers "Unknown config option", so a session on a plan with
 # only ``auto`` -- whose ``session/new`` advertises no ``model`` select, as every
-# 1.0.100 capture beside it shows -- keeps its default when a pin is inherited.
+# 1.0.129 capture beside it shows -- keeps its default when a pin is inherited.
 #
 # ``ACP_BACKEND_DEVIN`` is a member: Devin CLI 3000.17.16's ``session/new`` result
 # advertises a ``model`` select whose values are the signed-in account's own catalog
@@ -258,7 +258,7 @@ def effort_refused_by_model(backend: str, exc: BaseException) -> bool:
 # starting model a write answers ``-32603`` "This model does not support
 # reasoning_effort configuration" (``effort_refused_by_model``), and after a model
 # switch a write of ``high`` reads back as ``high``. A session on a plan with only
-# ``auto`` advertises no such select (the 1.0.100 captures), so it writes nothing.
+# ``auto`` advertises no such select (the fresh-home 1.0.129 captures), so it writes nothing.
 #
 # devin IS a member, under pi's spelling ``thought_level``: Devin CLI 3000.17.16's
 # signed-in ``session/new`` result carries that select beside ``model``, offering
@@ -605,7 +605,7 @@ def effort_config_option_clear_value(backend: str) -> str | None:
 # a pick that did not come from the capture is a pick the session refuses.
 #
 # ``ACP_BACKEND_COPILOT`` is a member for the capture half, and for what membership
-# keeps OFF its picker. Copilot CLI 1.0.100 advertises no model select and no
+# keeps OFF its picker. Copilot CLI 1.0.129 advertises no model select and no
 # ``models`` block on ``session/new``; ``/model list`` answered "only Auto mode is
 # available on your plan" on the recording account. A non-member's picker is read
 # from kiro-cli's ``--list-models`` catalog, which names models this harness does not
