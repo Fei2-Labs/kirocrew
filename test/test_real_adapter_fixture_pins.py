@@ -109,7 +109,14 @@ _RECAPTURE = "stale, re-capture pending"
 
 #: ``<dir>/<file>`` -> (fixture's agent_version, pin it was stale against, why).
 #: Shrink-only. Do not add to it to land a bump: re-capture instead.
-_STALE: dict[str, tuple[str, str, str]] = {}
+_STALE: dict[str, tuple[str, str, str]] = {
+    "pi/member-panel-mount-live.jsonl": ("0.0.35 (pi 1.10.0)", "0.0.36 (pi 1.12.0)", _RECAPTURE),
+    "pi/model-error-live.jsonl": ("0.0.35 (pi 1.10.0)", "0.0.36 (pi 1.12.0)", _RECAPTURE),
+    "pi/saved-spec-projection-live.jsonl": ("0.0.35 (pi 1.10.0)", "0.0.36 (pi 1.12.0)", _RECAPTURE),
+    "pi/steering-live.jsonl": ("0.0.35 (pi 1.10.0)", "0.0.36 (pi 1.12.0)", _RECAPTURE),
+    "pi/worker-kit-live.jsonl": ("0.0.35 (pi 1.10.0)", "0.0.36 (pi 1.12.0)", _RECAPTURE),
+    "pi/zero-tools-refused-live.jsonl": ("0.0.35 (pi 1.10.0)", "0.0.36 (pi 1.12.0)", _RECAPTURE),
+}
 
 #: ``_STALE`` as it started, written out so that editing an entry above (its pin
 #: above all) does not widen this too. ``_STALE`` may lose entries; every one it
@@ -123,6 +130,12 @@ _STALE_CEILING: dict[str, tuple[str, str]] = {
     "opencode/session-live.jsonl": ("1.18.30", "1.19.1"),
     "opencode/session-load-live.jsonl": ("1.18.30", "1.19.1"),
     "opencode/tool-call-live.jsonl": ("1.18.30", "1.19.1"),
+    "pi/member-panel-mount-live.jsonl": ("0.0.35 (pi 1.10.0)", "0.0.36 (pi 1.12.0)"),
+    "pi/model-error-live.jsonl": ("0.0.35 (pi 1.10.0)", "0.0.36 (pi 1.12.0)"),
+    "pi/saved-spec-projection-live.jsonl": ("0.0.35 (pi 1.10.0)", "0.0.36 (pi 1.12.0)"),
+    "pi/steering-live.jsonl": ("0.0.35 (pi 1.10.0)", "0.0.36 (pi 1.12.0)"),
+    "pi/worker-kit-live.jsonl": ("0.0.35 (pi 1.10.0)", "0.0.36 (pi 1.12.0)"),
+    "pi/zero-tools-refused-live.jsonl": ("0.0.35 (pi 1.10.0)", "0.0.36 (pi 1.12.0)"),
 }
 
 

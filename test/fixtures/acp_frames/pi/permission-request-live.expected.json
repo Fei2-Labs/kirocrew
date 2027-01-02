@@ -12,11 +12,12 @@
         "image": true
       },
       "sessionCapabilities": {
+        "close": {},
         "delete": {},
         "list": {}
       }
     },
-    "agent_version": "0.0.35",
+    "agent_version": "0.0.36",
     "frame": "response",
     "id": 1,
     "protocol_version": 1
@@ -40,15 +41,15 @@
       },
       {
         "category": "thought_level",
-        "currentValue": "medium",
+        "currentValue": "off",
         "description": "Set the reasoning effort for this session",
         "id": "thought_level",
         "name": "Thinking",
         "options": [
           {
             "description": null,
-            "name": "Thinking: medium",
-            "value": "medium"
+            "name": "Thinking: off",
+            "value": "off"
           }
         ],
         "type": "select"
@@ -58,14 +59,9 @@
     "id": 2,
     "modes": {
       "advertised": true,
-      "current": "medium",
+      "current": "off",
       "ids": [
-        "off",
-        "minimal",
-        "low",
-        "medium",
-        "high",
-        "xhigh"
+        "off"
       ]
     },
     "session_id": "pi-session-1"
@@ -83,14 +79,25 @@
   },
   {
     "action": "update",
+    "events": [],
+    "frame": "session/update",
+    "session_update": "usage_update",
+    "usage": [
+      1400,
+      128000
+    ],
+    "usage_cost": null
+  },
+  {
+    "action": "update",
     "events": [
       {
         "is_shell": true,
         "kind": "tool_call",
-        "title": "echo kirocrew-probe-1",
+        "title": "bash",
         "tool_call_id": "call_bash_2",
         "tool_kind": "execute",
-        "wire_title": "echo kirocrew-probe-1"
+        "wire_title": "bash"
       }
     ],
     "frame": "session/update",
@@ -108,6 +115,27 @@
         "wire_title": "echo kirocrew-probe-1"
       }
     ],
+    "frame": "session/update",
+    "session_update": "tool_call_update"
+  },
+  {
+    "action": "update",
+    "events": [
+      {
+        "is_shell": true,
+        "kind": "tool_call_update",
+        "title": "echo kirocrew-probe-1",
+        "tool_call_id": "call_bash_2",
+        "tool_kind": "execute",
+        "wire_title": "echo kirocrew-probe-1"
+      }
+    ],
+    "frame": "session/update",
+    "session_update": "tool_call_update"
+  },
+  {
+    "action": "update",
+    "events": [],
     "frame": "session/update",
     "session_update": "tool_call_update"
   },
@@ -150,6 +178,23 @@
     "action": "update",
     "events": [],
     "frame": "session/update",
+    "session_update": "usage_update",
+    "usage": [
+      1444,
+      128000
+    ],
+    "usage_cost": null
+  },
+  {
+    "action": "update",
+    "events": [],
+    "frame": "session/update",
+    "session_update": "tool_call_update"
+  },
+  {
+    "action": "update",
+    "events": [],
+    "frame": "session/update",
     "session_update": "tool_call_update"
   },
   {
@@ -173,14 +218,25 @@
   },
   {
     "action": "update",
+    "events": [],
+    "frame": "session/update",
+    "session_update": "usage_update",
+    "usage": [
+      1449,
+      128000
+    ],
+    "usage_cost": null
+  },
+  {
+    "action": "update",
     "events": [
       {
         "is_shell": true,
         "kind": "tool_call",
-        "title": "echo kirocrew-probe-2",
+        "title": "bash",
         "tool_call_id": "call_bash_4",
         "tool_kind": "execute",
-        "wire_title": "echo kirocrew-probe-2"
+        "wire_title": "bash"
       }
     ],
     "frame": "session/update",
@@ -198,6 +254,27 @@
         "wire_title": "echo kirocrew-probe-2"
       }
     ],
+    "frame": "session/update",
+    "session_update": "tool_call_update"
+  },
+  {
+    "action": "update",
+    "events": [
+      {
+        "is_shell": true,
+        "kind": "tool_call_update",
+        "title": "echo kirocrew-probe-2",
+        "tool_call_id": "call_bash_4",
+        "tool_kind": "execute",
+        "wire_title": "echo kirocrew-probe-2"
+      }
+    ],
+    "frame": "session/update",
+    "session_update": "tool_call_update"
+  },
+  {
+    "action": "update",
+    "events": [],
     "frame": "session/update",
     "session_update": "tool_call_update"
   },
@@ -251,6 +328,23 @@
   },
   {
     "action": "update",
+    "events": [],
+    "frame": "session/update",
+    "session_update": "usage_update",
+    "usage": [
+      1505,
+      128000
+    ],
+    "usage_cost": null
+  },
+  {
+    "action": "update",
+    "events": [],
+    "frame": "session/update",
+    "session_update": "tool_call_update"
+  },
+  {
+    "action": "update",
     "events": [
       {
         "kind": "tool_result",
@@ -261,6 +355,17 @@
     ],
     "frame": "session/update",
     "session_update": "tool_call_update"
+  },
+  {
+    "action": "update",
+    "events": [],
+    "frame": "session/update",
+    "session_update": "usage_update",
+    "usage": [
+      1510,
+      128000
+    ],
+    "usage_cost": null
   },
   {
     "action": "update",
@@ -283,7 +388,7 @@
     "frame": "session/update",
     "session_update": "usage_update",
     "usage": [
-      1544,
+      1567,
       128000
     ],
     "usage_cost": null

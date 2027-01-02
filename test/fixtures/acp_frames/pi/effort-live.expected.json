@@ -12,11 +12,12 @@
         "image": true
       },
       "sessionCapabilities": {
+        "close": {},
         "delete": {},
         "list": {}
       }
     },
-    "agent_version": "0.0.35",
+    "agent_version": "0.0.36",
     "frame": "response",
     "id": 1,
     "protocol_version": 1
@@ -25,7 +26,7 @@
     "config_options": [
       {
         "category": "model",
-        "currentValue": "anthropic/claude-opus-4-8",
+        "currentValue": "anthropic/claude-opus-5-5",
         "description": "Select the model for this session",
         "id": "model",
         "name": "Model",
@@ -37,8 +38,8 @@
           },
           {
             "description": null,
-            "name": "anthropic/Claude Opus 4.8",
-            "value": "anthropic/claude-opus-4-8"
+            "name": "anthropic/Claude Opus 5.5",
+            "value": "anthropic/claude-opus-5-5"
           }
         ],
         "type": "select"
@@ -50,16 +51,6 @@
         "id": "thought_level",
         "name": "Thinking",
         "options": [
-          {
-            "description": null,
-            "name": "Thinking: off",
-            "value": "off"
-          },
-          {
-            "description": null,
-            "name": "Thinking: minimal",
-            "value": "minimal"
-          },
           {
             "description": null,
             "name": "Thinking: low",
@@ -95,8 +86,6 @@
       "advertised": true,
       "current": "medium",
       "ids": [
-        "off",
-        "minimal",
         "low",
         "medium",
         "high",
@@ -111,13 +100,13 @@
     "events": [
       {
         "kind": "text_chunk",
-        "text": "pi v1.10.0\n---\n"
+        "text": "pi v1.12.0\n---\n"
       }
     ],
     "frame": "session/update",
     "session_update": "agent_message_chunk",
     "text_chunk": {
-      "text": "pi v1.10.0\n---\n",
+      "text": "pi v1.12.0\n---\n",
       "thinking": false
     }
   },
@@ -148,7 +137,7 @@
     "config_options": [
       {
         "category": "model",
-        "currentValue": "anthropic/claude-opus-4-8",
+        "currentValue": "anthropic/claude-opus-5-5",
         "description": "Select the model for this session",
         "id": "model",
         "name": "Model",
@@ -160,8 +149,8 @@
           },
           {
             "description": null,
-            "name": "anthropic/Claude Opus 4.8",
-            "value": "anthropic/claude-opus-4-8"
+            "name": "anthropic/Claude Opus 5.5",
+            "value": "anthropic/claude-opus-5-5"
           }
         ],
         "type": "select"
@@ -173,16 +162,6 @@
         "id": "thought_level",
         "name": "Thinking",
         "options": [
-          {
-            "description": null,
-            "name": "Thinking: off",
-            "value": "off"
-          },
-          {
-            "description": null,
-            "name": "Thinking: minimal",
-            "value": "minimal"
-          },
           {
             "description": null,
             "name": "Thinking: low",
@@ -254,8 +233,8 @@
           },
           {
             "description": null,
-            "name": "anthropic/Claude Opus 4.8",
-            "value": "anthropic/claude-opus-4-8"
+            "name": "anthropic/Claude Opus 5.5",
+            "value": "anthropic/claude-opus-5-5"
           }
         ],
         "type": "select"
@@ -327,8 +306,8 @@
           },
           {
             "description": null,
-            "name": "anthropic/Claude Opus 4.8",
-            "value": "anthropic/claude-opus-4-8"
+            "name": "anthropic/Claude Opus 5.5",
+            "value": "anthropic/claude-opus-5-5"
           }
         ],
         "type": "select"

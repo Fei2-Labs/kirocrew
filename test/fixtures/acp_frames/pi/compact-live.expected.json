@@ -12,11 +12,12 @@
         "image": true
       },
       "sessionCapabilities": {
+        "close": {},
         "delete": {},
         "list": {}
       }
     },
-    "agent_version": "0.0.35",
+    "agent_version": "0.0.36",
     "frame": "response",
     "id": 1,
     "protocol_version": 1
@@ -76,7 +77,18 @@
     "frame": "session/update",
     "session_update": "usage_update",
     "usage": [
-      13354,
+      0,
+      128000
+    ],
+    "usage_cost": null
+  },
+  {
+    "action": "update",
+    "events": [],
+    "frame": "session/update",
+    "session_update": "usage_update",
+    "usage": [
+      1413,
       128000
     ],
     "usage_cost": null
@@ -102,7 +114,7 @@
     "frame": "session/update",
     "session_update": "usage_update",
     "usage": [
-      13405,
+      1463,
       128000
     ],
     "usage_cost": null
@@ -114,6 +126,17 @@
   },
   {
     "action": "update",
+    "events": [],
+    "frame": "session/update",
+    "session_update": "usage_update",
+    "usage": [
+      1479,
+      128000
+    ],
+    "usage_cost": null
+  },
+  {
+    "action": "update",
     "events": [
       {
         "kind": "text_chunk",
@@ -133,7 +156,7 @@
     "frame": "session/update",
     "session_update": "usage_update",
     "usage": [
-      25423,
+      1501,
       128000
     ],
     "usage_cost": null
@@ -145,6 +168,17 @@
   },
   {
     "action": "update",
+    "events": [],
+    "frame": "session/update",
+    "session_update": "usage_update",
+    "usage": [
+      1517,
+      128000
+    ],
+    "usage_cost": null
+  },
+  {
+    "action": "update",
     "events": [
       {
         "kind": "text_chunk",
@@ -164,7 +198,7 @@
     "frame": "session/update",
     "session_update": "usage_update",
     "usage": [
-      37441,
+      1539,
       128000
     ],
     "usage_cost": null
@@ -176,6 +210,17 @@
   },
   {
     "action": "update",
+    "events": [],
+    "frame": "session/update",
+    "session_update": "usage_update",
+    "usage": [
+      1555,
+      128000
+    ],
+    "usage_cost": null
+  },
+  {
+    "action": "update",
     "events": [
       {
         "kind": "text_chunk",
@@ -195,7 +240,7 @@
     "frame": "session/update",
     "session_update": "usage_update",
     "usage": [
-      49460,
+      1577,
       128000
     ],
     "usage_cost": null
@@ -210,13 +255,13 @@
     "events": [
       {
         "kind": "text_chunk",
-        "text": "Compaction completed.\nTokens before: 49460\n\nok\n\n---\n\n**Turn Context (split turn):**\n\nok"
+        "text": "Compaction completed.\nTokens before: 1577\n\nok\n\n---\n\n**Turn Context (split turn):**\n\nok"
       }
     ],
     "frame": "session/update",
     "session_update": "agent_message_chunk",
     "text_chunk": {
-      "text": "Compaction completed.\nTokens before: 49460\n\nok\n\n---\n\n**Turn Context (split turn):**\n\nok",
+      "text": "Compaction completed.\nTokens before: 1577\n\nok\n\n---\n\n**Turn Context (split turn):**\n\nok",
       "thinking": false
     }
   },
@@ -246,7 +291,7 @@
     "frame": "session/update",
     "session_update": "usage_update",
     "usage": [
-      13467,
+      1525,
       128000
     ],
     "usage_cost": null
