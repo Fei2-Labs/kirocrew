@@ -932,7 +932,7 @@ describe("gatewayCliInvocation", () => {
     const cmd = "C:\\App\\resources\\backend-dist\\kirocrew-backend\\bin\\kirocrew.cmd";
     assert.deepEqual(gatewayCliInvocation(cmd, ["gateway-pid"], path.win32), {
       bin: "C:\\App\\resources\\backend-dist\\kirocrew-backend\\python.exe",
-      args: ["-s", "-P", "-m", "kiro_crew", "gateway-pid"],
+      args: ["-B", "-s", "-P", "-m", "kiro_crew", "gateway-pid"],
     });
   });
 

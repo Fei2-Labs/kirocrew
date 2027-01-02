@@ -69,7 +69,7 @@ class TestCatalog:
         assert spec is not None
         assert spec.channel_type == "slack"
         assert spec.bots == (BotSpec(MOMO, "", (OWNER,), MOMO),)
-        assert spec.command == (PY, "-P", "-m", "kirocrew_channel_slack")
+        assert spec.command == (PY, "-B", "-P", "-m", "kirocrew_channel_slack")
 
     def test_the_entry_holds_this_saves_references_never_a_token(self):
         entry = _entry()

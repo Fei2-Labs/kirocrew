@@ -279,7 +279,7 @@ class TestWheelRelease:
         _real_install_engine(_PY, ctx)
         assert spawned == [
             (
-                [str(_PY), "-I", "-P", "-m", "kiro_crew", "kas", "install", "--if-in-use"],
+                [str(_PY), "-I", "-B", "-P", "-m", "kiro_crew", "kas", "install", "--if-in-use"],
                 release_apply.ENGINE_INSTALL_TIMEOUT_SECS,
                 "the KAS engine install",
                 ctx,

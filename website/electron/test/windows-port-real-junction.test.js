@@ -196,7 +196,7 @@ for (const folder of ["Programs", "José Zoë Ünïcode"]) {
 }
 
 describe("gatewayCliInvocation on a real Windows host", { skip: IS_WIN ? false : "a .cmd launcher and its EINVAL refusal exist only on Windows" }, () => {
-  it("unwraps the bundled kirocrew.cmd to the bundled python.exe with -s -P -m kiro_crew", () => {
+  it("unwraps the bundled kirocrew.cmd to the bundled python.exe with -B -s -P -m kiro_crew", () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "kc-cli-inv-"));
     try {
       const backend = path.join(root, "backend-dist", "kirocrew-backend");
@@ -204,7 +204,7 @@ describe("gatewayCliInvocation on a real Windows host", { skip: IS_WIN ? false :
       const { bin, args } = gatewayCliInvocation(cmd, ["gateway-pid"]);
       assert.strictEqual(bin, path.join(backend, "python.exe"));
       assert.ok(path.isAbsolute(bin), "the unwrapped interpreter path is absolute");
-      assert.deepStrictEqual(args, ["-s", "-P", "-m", "kiro_crew", "gateway-pid"]);
+      assert.deepStrictEqual(args, ["-B", "-s", "-P", "-m", "kiro_crew", "gateway-pid"]);
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }

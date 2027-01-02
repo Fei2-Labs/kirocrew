@@ -412,8 +412,8 @@ def test_the_app_child_supervisor_starts_with_the_loader_start(
                 source="app_context",
             )
         )
-    assert seen and seen[0][:7] == [*_self_head(program), "-I", "-S", "-c"]
-    assert seen[0][7] == children._SUPERVISOR_CODE
+    assert seen and seen[0][:8] == [*_self_head(program), "-B", "-I", "-S", "-c"]
+    assert seen[0][8] == children._SUPERVISOR_CODE
 
 
 @linux_only

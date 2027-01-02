@@ -698,7 +698,7 @@ class TestAsgiDispatch:
                 f"bundled-{entry_name}",
                 _manifest(entry_name, backend_type=backend_type),
             )
-        assert seen["argv"][:2] == [sys.executable, "-s"]
+        assert seen["argv"][:3] == [sys.executable, "-B", "-s"]
 
     def test_a_sniffed_asgi_entry_is_served_by_uvicorn(
         self,

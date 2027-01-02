@@ -64,7 +64,7 @@ def test_rewrites_only_scripts_naming_the_bundle_interpreter(interpreter_root: P
     _write_script(bin_dir / "httpx", _simple(frozen))
     _write_script(bin_dir / "tqdm", _long(frozen))
     untouched = {
-        "kirocrew": '#!/bin/bash\nexec "$DIR/python3.12" -s -P -m kiro_crew "$@"\n',
+        "kirocrew": '#!/bin/bash\nexec "$DIR/python3.12" -B -s -P -m kiro_crew "$@"\n',
         "envtool": "#!/usr/bin/env python3\nprint('x')\n",
         "pip3": "#!/bin/sh\n'''exec' \"$(dirname -- \"$0\")/python3.12\" \"$0\" \"$@\"\n' '''\n",
         "other-python": "#!/opt/elsewhere/bin/python3.12\nprint('x')\n",

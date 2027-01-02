@@ -193,7 +193,7 @@ def _exec_bare_name_argv(argv):
         "        sys.exit(127)\n"
         "os.execv(shell, [shell, *argv])\n"
     )
-    return [sys.executable, "-I", "-S", "-c", code, _HOOK_SHELL, *argv]
+    return [sys.executable, "-I", "-S", "-B", "-c", code, _HOOK_SHELL, *argv]
 
 
 def _locate_in_path(name, path, top):

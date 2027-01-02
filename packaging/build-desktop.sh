@@ -632,8 +632,13 @@ DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
 # and -E would discard them too. Children spawned by the backend (operator
 # Python, MCP servers, cron) inherit this scrubbed environment, exactly as they
 # do under the desktop shell.
+#
+# -B keeps every launch through this shim from writing bytecode inside the
+# signed macOS bundle; the shipped caches are read either way, and this covers
+# a caller that reaches the launcher without the desktop shell's
+# PYTHONDONTWRITEBYTECODE.
 unset PYTHONPATH PYTHONHOME
-exec "$DIR/python3.12" -s -P -m kiro_crew "$@"
+exec "$DIR/python3.12" -B -s -P -m kiro_crew "$@"
 LAUNCH
   chmod +x "$out/bin/kirocrew"
   # Every other pip console script in bin/ (httpx, tqdm, f2py, ...) names this
@@ -659,9 +664,9 @@ LAUNCH
   # heavy imports, so it cannot prove the chain alone: the import probe below
   # restores the gate's meaning.
   log "Verifying self-containment ($(basename "$out"))…"
-  PYTHONNOUSERSITE=1 "$out/bin/python3.12" -s -P -m kiro_crew --version >/dev/null \
+  PYTHONNOUSERSITE=1 "$out/bin/python3.12" -B -s -P -m kiro_crew --version >/dev/null \
     || { echo "ERROR: bundled backend is NOT self-contained (missing dep under PYTHONNOUSERSITE=1)" >&2; exit 1; }
-  PYTHONNOUSERSITE=1 "$out/bin/python3.12" -c 'import kiro_crew.cli' \
+  PYTHONNOUSERSITE=1 "$out/bin/python3.12" -B -s -c 'import kiro_crew.cli' \
     || { echo "ERROR: bundled backend is NOT self-contained (missing dep under PYTHONNOUSERSITE=1)" >&2; exit 1; }
 
   # Prune to shrink the bundle.
@@ -795,6 +800,8 @@ build_backend_windows() {
 
   # Relocatable launcher shim: %~dp0 is the .cmd's own directory (bin\),
   # so the interpreter resolves relative to the bundle wherever it lands.
+  # -B for the same reason as the POSIX launcher above: write no bytecode into
+  # an installed bundle.
   # -P for the same reason as the POSIX launcher above: keep the caller's cwd
   # off sys.path so a stdlib-named directory there cannot shadow the stdlib.
   # PYTHONPATH/PYTHONHOME are cleared for the same reason as the POSIX launcher
@@ -804,23 +811,23 @@ build_backend_windows() {
   # keeps the deletion inside this shim: a user running kirocrew.cmd from an
   # interactive cmd window keeps their own PYTHONPATH afterwards.
   mkdir -p "$out/bin"
-  printf '@echo off\r\nsetlocal\r\nset "PYTHONPATH="\r\nset "PYTHONHOME="\r\n"%%~dp0..\\python.exe" -s -P -m kiro_crew %%*\r\n' > "$out/bin/kirocrew.cmd"
+  printf '@echo off\r\nsetlocal\r\nset "PYTHONPATH="\r\nset "PYTHONHOME="\r\n"%%~dp0..\\python.exe" -B -s -P -m kiro_crew %%*\r\n' > "$out/bin/kirocrew.cmd"
   # pip also dropped Scripts\kirocrew.exe, whose embedded shebang is THIS build
   # machine's absolute python.exe path, so it dies with "Fatal error in
   # launcher" once the bundle is installed anywhere else. Replace it
   # with the same relocatable shim: Scripts\ is one level below the bundle
   # root like bin\, so "%~dp0..\python.exe" resolves the same interpreter.
   rm -f "$out/Scripts/kirocrew.exe" "$out/Scripts/kirocrew-script.py"
-  printf '@echo off\r\nsetlocal\r\nset "PYTHONPATH="\r\nset "PYTHONHOME="\r\n"%%~dp0..\\python.exe" -s -P -m kiro_crew %%*\r\n' > "$out/Scripts/kirocrew.cmd"
+  printf '@echo off\r\nsetlocal\r\nset "PYTHONPATH="\r\nset "PYTHONHOME="\r\n"%%~dp0..\\python.exe" -B -s -P -m kiro_crew %%*\r\n' > "$out/Scripts/kirocrew.cmd"
   # Every other pip console script in Scripts\ (httpx, pwcpp, tqdm, ...) has
   # the same frozen shebang, and env.py puts Scripts\ on every agent's PATH.
   # Turn each into a relocatable <name>.exe; native uv.exe is left alone.
   "$out/python.exe" -B -s "$ROOT/packaging/relocate_windows_scripts.py" --root "$out"
 
   log "Verifying self-containment ($(basename "$out"))…"
-  PYTHONNOUSERSITE=1 "$out/python.exe" -s -P -m kiro_crew --version >/dev/null \
+  PYTHONNOUSERSITE=1 "$out/python.exe" -B -s -P -m kiro_crew --version >/dev/null \
     || { echo "ERROR: bundled backend is NOT self-contained (missing dep under PYTHONNOUSERSITE=1)" >&2; exit 1; }
-  PYTHONNOUSERSITE=1 "$out/python.exe" -s -c 'import kiro_crew.cli' \
+  PYTHONNOUSERSITE=1 "$out/python.exe" -B -s -c 'import kiro_crew.cli' \
     || { echo "ERROR: bundled backend is NOT self-contained (missing dep under PYTHONNOUSERSITE=1)" >&2; exit 1; }
 
   log "Pruning bundle ($(basename "$out"))…"

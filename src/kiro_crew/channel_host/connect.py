@@ -1,7 +1,7 @@
 """The stdio facade a bot's agent spec lists to get one channel server's tools.
 
     "mcpServers": {"chat": {"command": "<python>",
-                            "args": ["-P", "-m", "kiro_crew.channel_host", "connect",
+                            "args": ["-B", "-P", "-m", "kiro_crew.channel_host", "connect",
                                      "--server", "chat", "--bot", "momo"]}}
 
 It reads the bot's action key from the host's owner-only key file and relays

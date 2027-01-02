@@ -345,14 +345,12 @@ that dir is appended to the MCP spawn `PATH` automatically
 `python -m kiro_crew <sub>` when the `kirocrew.exe` wrapper isn't resolvable.
 In the desktop bundle the relocatable `bin\kirocrew.cmd` shim is preferred
 over `Scripts\kirocrew.exe` (whose embedded interpreter path names the build
-machine) and is unwrapped to `<root>\python.exe -P -s -m kiro_crew <sub>` when
-spawned. No `-B`: this child INHERITS the gateway env, and on a packaged Windows
-bundle `gatewayBytecodeEnvironment` sets `PYTHONPYCACHEPREFIX=""` on purpose so
-CPython consumes the build-time caches `packaging/precompile_windows.py` ships
-beside the bundled modules; an interpreter flag here would defeat them. `-B` is
-retained only where the prefix provably cannot reach the child — every `-I`
-isolated spawn, which ignores `PYTHON*` entirely (`.fork-sync.yml`
-`signed-bundle-bytecode-floor`, `status: scoped`).
+machine) and is unwrapped to `<root>\python.exe -B -s -P -m kiro_crew <sub>` when
+spawned. `-B` writes no bytecode into an installed bundle and does not stop
+CPython reading the build-time caches `packaging/precompile_windows.py` ships
+beside the bundled modules; the shim, relocated console scripts, Electron
+unwraps and bundled `isolated_python_argv` children all pass it
+(`.fork-sync.yml` `signed-bundle-bytecode-floor`, `status: scoped`).
 
 ## Kiro sandbox delegation and the unsandboxed-exec opt-in
 

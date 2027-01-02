@@ -86,12 +86,14 @@ spawn starts outside the sandbox").
 The shim runs as `<interpreter> -I -S -B -c <captured source>`: `-I` excludes
 environment and user-site influence, `-S` prevents site initialization, and `-B`
 writes no bytecode. Bytecode policy is OWNED by
-`website/electron/gateway-env.js` `gatewayBytecodeEnvironment`, which REDIRECTS
-the cache with `PYTHONPYCACHEPREFIX` rather than forbidding writes — but `-I`
-implies `-E` and so IGNORES that variable. Without `-B` this shim would fall back
-to CPython's default location, beside the bundled sources inside a code-signed
-`.app`; `-B` is scoped to exactly the spawns the redirect cannot reach
-(`.fork-sync.yml` `signed-bundle-bytecode-floor`, `status: scoped`).
+`website/electron/gateway-env.js` `gatewayBytecodeEnvironment`, which reads the
+shipped adjacent caches (`PYTHONPYCACHEPREFIX=""`) and on packaged macOS sets
+`PYTHONDONTWRITEBYTECODE=1`; `-I` implies `-E` and so IGNORES that variable, and
+`-S` skips the `.pth` write-ban too. Every bundled Python launch carries `-B` —
+this shim, the other direct isolated spawns, the launchers and
+`isolated_python_argv` for a bundled interpreter — so nothing falls back to
+CPython's default location beside the bundled sources inside a code-signed
+`.app` (`.fork-sync.yml` `signed-bundle-bytecode-floor`, `status: scoped`).
 
 Seven profiles:
 

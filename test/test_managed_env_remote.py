@@ -463,7 +463,7 @@ def test_the_session_post_goes_only_to_a_proven_gateway(monkeypatch):
 
 def test_the_owner_token_comes_from_kirocrew_token():
     def run(argv, **kw):
-        assert argv[1:5] == ["-P", "-m", "kiro_crew", "token"]
+        assert argv[1:6] == ["-B", "-P", "-m", "kiro_crew", "token"]
         assert argv[argv.index("--ttl") + 1] == "1m"  # a short-lived link, never 20h
         return subprocess.CompletedProcess(argv, 0, "http://127.0.0.1:5476/?token=abc\n", "")
 

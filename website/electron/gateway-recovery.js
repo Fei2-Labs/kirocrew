@@ -606,9 +606,10 @@ function isStaleBundleSignal({ exitCode = null, spawnErrorCode = "" }) {
 // the gateway spawn and the lock-holder probe go through here, so the Windows
 // unwrap has one spelling: Node's shell-free execFile/spawn refuses a
 // `.cmd`/`.bat` (spawn EINVAL), so a bundled `bin\kirocrew.cmd` is replaced by
-// the bundled `python.exe` one directory up, run with `-s -P -m kiro_crew`
-// (`-s`/`-P` keep the user site and the spawn cwd off sys.path, exactly as the
-// shim does). The shim's other job, clearing PYTHONPATH/PYTHONHOME, is done
+// the bundled `python.exe` one directory up, run with `-B -s -P -m kiro_crew`
+// (`-B` writes no bytecode into the signed bundle; `-s`/`-P` keep the user site
+// and the spawn cwd off sys.path, exactly as the shim does). The shim's other job,
+// clearing PYTHONPATH/PYTHONHOME, is done
 // for this unwrapped spawn by buildGatewayEnvironment({ bundled: true }) in
 // gateway-env.js. Any other bin (a POSIX console script, a dev entry point) is
 // called as-is. Pure: `pathMod` defaults to the host's `path`.
@@ -616,7 +617,7 @@ function gatewayCliInvocation(bin, subArgs, pathMod = path) {
   if (bin.endsWith("kirocrew.cmd")) {
     return {
       bin: pathMod.resolve(pathMod.dirname(bin), "..", "python.exe"),
-      args: ["-s", "-P", "-m", "kiro_crew", ...subArgs],
+      args: ["-B", "-s", "-P", "-m", "kiro_crew", ...subArgs],
     };
   }
   return { bin, args: subArgs };

@@ -108,7 +108,7 @@ ERROR_DETAIL_CAP = 2000
 #: press Install. The daemon and the worker are spawned the same way
 #: (``supervisor._start_daemon``, ``_start_worker``); this is the step that lays
 #: down the interpreter they run.
-_ISOLATED: tuple[str, ...] = ("-I",)
+_ISOLATED: tuple[str, ...] = ("-I", "-B")
 
 #: Environment prefixes the children never inherit. ``-I`` already ignores the
 #: ``PYTHON*`` family inside the interpreter; pip reads ``PIP_*`` itself

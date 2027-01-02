@@ -80,6 +80,7 @@ from kiro_crew.browser_harness.relay import (
     request_browser_close,
 )
 from kiro_crew.browser_harness.retiring_lock import RetiringLock, lock_for
+from kiro_crew.browser_harness.worker_reply import _read_worker_reply as _read_worker_reply
 from kiro_crew.loop_lock import LoopBoundLock
 
 logger = logging.getLogger(__name__)
@@ -1366,7 +1367,10 @@ class HarnessSupervisor:
                 try:
                     url_stdin = await _to_the_end(made)
                     proc = await self._spawn_venv_python(
-                        [str(python), "-I", str(launcher)], env=env, pipes=False, stdin=url_stdin
+                        [str(python), "-I", "-B", str(launcher)],
+                        env=env,
+                        pipes=False,
+                        stdin=url_stdin,
                     )
                 finally:
                     if not made.cancelled() and made.exception() is None:
@@ -1376,7 +1380,7 @@ class HarnessSupervisor:
                 # environment; move them to the launcher once each has had a real run.
                 env[CDP_URL_ENV] = relay_url
                 proc = await self._spawn_venv_python(
-                    [str(python), "-I", "-m", "browser_harness.daemon"], env=env, pipes=False
+                    [str(python), "-I", "-B", "-m", "browser_harness.daemon"], env=env, pipes=False
                 )
             deadline = time.monotonic() + DAEMON_START_TIMEOUT_SECS
             while time.monotonic() < deadline:
@@ -1412,7 +1416,7 @@ class HarnessSupervisor:
             env["BH_OWNER"] = owner
         worker_py = Path(__file__).with_name("helper_worker.py")
         proc = await self._spawn_venv_python(
-            [str(state.python), "-I", str(worker_py)], env=env, pipes=True
+            [str(state.python), "-I", "-B", str(worker_py)], env=env, pipes=True
         )
         try:
             reply = await _worker_request(proc, {"id": 0, "ping": True}, WORKER_START_TIMEOUT_SECS)
@@ -1905,57 +1909,6 @@ async def _worker_request(
         # fall back to "helper worker is gone" only if stdout has nothing.
         return await _read_worker_reply(proc, body, deadline, timeout, write_error=exc)
     return await _read_worker_reply(proc, body, deadline, timeout, write_error=None)
-
-
-async def _read_worker_reply(
-    proc: asyncio.subprocess.Process,
-    body: dict[str, Any],
-    deadline: float,
-    timeout: float,
-    *,
-    write_error: BaseException | None,
-) -> dict[str, Any]:
-    """Read lines until the reply for *body* arrives, the deadline passes, or stdout
-    ends. *write_error* is set when writing the request failed: it becomes the
-    "helper worker is gone" message only if stdout had no reply to surface.
-    """
-    assert proc.stdout is not None
-    try:
-        while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise asyncio.TimeoutError
-            try:
-                line = await asyncio.wait_for(proc.stdout.readline(), remaining)
-            except ValueError as exc:
-                # ``readline`` past the stream limit: the rest of the line is still in
-                # the pipe, so nothing read after it would frame correctly. Fatal.
-                return {"ok": False, "error": f"helper reply too long: {exc}", "fatal": True}
-            if not line:
-                # Nothing left in stdout. If the request never reached the worker,
-                # the write failure is the real cause; otherwise the worker exited.
-                if write_error is not None:
-                    return {
-                        "ok": False,
-                        "error": f"helper worker is gone: {write_error}",
-                        "fatal": True,
-                    }
-                return {"ok": False, "error": "helper worker exited", "fatal": True}
-            try:
-                reply = json.loads(line.decode("utf-8"))
-            except ValueError:
-                return {"ok": False, "error": "helper worker answered garbage", "fatal": True}
-            if not isinstance(reply, dict):
-                return {"ok": False, "error": "bad reply", "fatal": True}
-            # ``id: null`` is the worker's own protocol failure (import failed,
-            # invalid JSON): about this request, since nothing else is in flight.
-            if reply.get("id") == body.get("id") or reply.get("id") is None:
-                return reply
-            logger.debug("browser harness: dropping stale worker reply id=%r", reply.get("id"))
-    except asyncio.TimeoutError:
-        return {"ok": False, "error": f"helper timed out after {timeout:.0f}s", "fatal": True}
-    except (OSError, ConnectionError, BrokenPipeError) as exc:
-        return {"ok": False, "error": f"helper worker is gone: {exc}", "fatal": True}
 
 
 def _log_ensure_outcome(task: asyncio.Task[HarnessHandle]) -> None:

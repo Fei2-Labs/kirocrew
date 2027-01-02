@@ -538,7 +538,7 @@ class Connector:
         family, name = protocol.kind_of(kind)
         if family == protocol.KIND_WORKSPACE:
             tools = tools_dir()
-            argv = [sys.executable, "-I", "-u", os.path.join(tools, "workspace_tools.py")]
+            argv = [sys.executable, "-I", "-B", "-u", os.path.join(tools, "workspace_tools.py")]
             return [*argv, "--root", self.grant.root], {}, [tools]
         for exposed in self.grant.mcp:
             if exposed.name == name:

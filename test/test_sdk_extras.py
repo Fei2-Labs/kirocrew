@@ -158,7 +158,7 @@ def test_install_uses_the_locked_hashes_and_renames_into_place(tmp_path: Path, m
     monkeypatch.setattr(sdk_extras.subprocess, "run", _fake_pip(0, seen))
     target = sdk_extras.install_extra("feishu", tmp_path)
     (argv,) = seen
-    assert argv[:4] == [sys.executable, "-I", "-m", "pip"]
+    assert argv[:5] == [sys.executable, "-I", "-B", "-m", "pip"]
     for flag in ("--no-deps", "--require-hashes", "--no-input"):
         assert flag in argv
     assert argv[argv.index("--only-binary") + 1] == ":all:"
@@ -911,7 +911,7 @@ def test_pip_config_parsing_takes_unquoted_values_and_skips_junk() -> None:
 
 def test_a_failing_pip_config_means_nothing_configured(monkeypatch) -> None:
     def _broken(argv, **kwargs):
-        assert argv == [sys.executable, "-I", "-m", "pip", "config", "list"]
+        assert argv == [sys.executable, "-I", "-B", "-m", "pip", "config", "list"]
         raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
 
     monkeypatch.setattr(sdk_extras.subprocess, "run", _broken)

@@ -753,12 +753,12 @@ def build_shadow_venv(
     # Every interpreter child runs isolated (`-I`), the way the gateway's own
     # respawn runs, so an inherited PYTHONPATH never reaches pip's resolution.
     _run(
-        [sys.executable, "-I", "-m", "venv", str(shadow_dir)],
+        [sys.executable, "-I", "-B", "-m", "venv", str(shadow_dir)],
         _VENV_CREATE_TIMEOUT_SECS,
         "venv creation",
         ctx=ctx,
     )
-    shadow_pip = [str(shadow_dir / "bin" / "python3"), "-I", "-m", "pip"]
+    shadow_pip = [str(shadow_dir / "bin" / "python3"), "-I", "-B", "-m", "pip"]
     try:
         # Best-effort pip refresh, exactly as cli.sh does; a failure here is
         # not a failed update (a cancel is, and propagates).
@@ -914,7 +914,7 @@ def verify_shadow_venv(
     """
     shadow_python = str(shadow_dir / "bin" / "python3")
     rc, out, err = _spawn_build_child(
-        [shadow_python, "-I", "-m", "pip", "check"],
+        [shadow_python, "-I", "-B", "-m", "pip", "check"],
         _PROBE_TIMEOUT_SECS,
         "the shadow venv dependency check",
         ctx=ctx,
@@ -927,7 +927,7 @@ def verify_shadow_venv(
             "shadow venv has unmet dependencies — not promoting" + (f": {detail}" if detail else "")
         )
     rc, out, err = _spawn_build_child(
-        [shadow_python, "-I", "-X", "utf8", "-c", _PROBE_SOURCE],
+        [shadow_python, "-I", "-B", "-X", "utf8", "-c", _PROBE_SOURCE],
         _PROBE_TIMEOUT_SECS,
         "the shadow venv import probe",
         ctx=ctx,

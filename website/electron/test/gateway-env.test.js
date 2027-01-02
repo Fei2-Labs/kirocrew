@@ -63,8 +63,8 @@ test("the gateway UTF-8 contract is explicit and stable", () => {
 });
 
 test("every start keeps bytecode beside its sources; packaged macOS also forbids writing it", () => {
-  // Windows: adjacent caches, writes allowed (Authenticode seals no resource
-  // tree, and modules outside the traced closure benefit from caching).
+  // Windows: adjacent caches; no env-level write ban because Authenticode seals
+  // no resource tree. Bundled launches still pass -B on argv (see packaging).
   assert.deepStrictEqual(gatewayBytecodeEnvironment("win32", true), {
     PYTHONPYCACHEPREFIX: "",
   });

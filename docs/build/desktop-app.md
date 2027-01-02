@@ -642,20 +642,22 @@ same way). Key details:
 - **Interpreter** is a python-build-standalone CPython 3.12 with `@executable_path`-
   relative dylib references (genuinely portable, no system Python dependency).
 - **Entry point** is `bin/kirocrew` — a shell script that execs
-  `bin/python3.12 -s -P -m kiro_crew "$@"`. `-s` drops user site-packages so a stray
-  `~/.local/lib` package cannot shadow a bundled module; `-P` keeps the caller's
-  working directory off `sys.path`, so a stdlib-named directory there cannot
-  shadow the bundled standard library. The Windows `bin\kirocrew.cmd` shim, the
-  Electron supervisor's direct `python.exe` spawn, and the CI replicas of both
+  `bin/python3.12 -B -s -P -m kiro_crew "$@"`. `-B` writes no bytecode into the
+  signed macOS bundle; `-s` drops user site-packages so a stray `~/.local/lib`
+  package cannot shadow a bundled module; `-P` keeps the caller's working
+  directory off `sys.path`, so a stdlib-named directory there cannot shadow the
+  bundled standard library. The Windows `bin\kirocrew.cmd` shim, the Electron
+  supervisor's direct `python.exe` spawn, and the CI replicas of both
   (`.github/workflows/build.yml`'s shim, the installer test's gateway spawn)
-  pass the same two flags; `test/test_stdlib_shadow.py` pins every spelling.
+  pass the same three flags; `test/test_stdlib_shadow.py` pins every spelling.
 - **Windows `Scripts\` launchers are relocatable** — pip's `Scripts\<name>.exe`
   launchers embed the build machine's absolute `python.exe` in their `#!` line,
   and `Scripts\` is on every agent's `PATH`. Both Windows bundle writers run
   `packaging/relocate_windows_scripts.py`, which writes each one's script out as
   `<name>-script.py` and rewrites `<name>.exe` with the same stub, a `#!` naming
   `<launcher_dir>\..\python.exe`, and a bootstrap that runs that script with
-  the caller's arguments as a list. It writes no `.cmd`, which cmd.exe would
+  the caller's arguments as a list. The shebang and the bootstrap's child both
+  pass `-B`. It writes no `.cmd`, which cmd.exe would
   parse, splitting an argument at `&` and expanding `%NAME%` in it
   (`Scripts\kirocrew.cmd` is the `bin\` shim's copy). Native executables such as
   `uv.exe` stay as they are; a frozen launcher with no script payload fails the
@@ -667,49 +669,37 @@ same way). Key details:
   `PATH`. `build_backend` runs `packaging/relocate_posix_scripts.py` right after
   writing `bin/kirocrew` and before anything is signed; it swaps each such header
   for one that drops `PYTHONPATH`/`PYTHONHOME` and execs the interpreter beside
-  the script with `-s -P`. Everything else in `bin/` stays byte-identical.
+  the script with `-B -s -P`. Everything else in `bin/` stays byte-identical.
   `test/test_build_desktop_posix_scripts.py` pins the rewrite and its wiring.
-- **Bytecode is REDIRECTED, not forbidden, and one helper owns that** —
+- **Bytecode policy: read the shipped caches, write none into the bundle** —
   `website/electron/gateway-env.js` `gatewayBytecodeEnvironment(platform,
-  cachePath, isPackaged)`, threaded into the gateway spawn by
-  `gateway-supervisor.js`. On POSIX it returns
-  `{ PYTHONPYCACHEPREFIX: <data home>/cache/pycache }`, so ordinary imports write
-  their caches outside `backend-dist/` rather than not at all — the point being a
-  faster warm start. On a PACKAGED WINDOWS bundle it returns
-  `{ PYTHONPYCACHEPREFIX: "" }` on purpose, so CPython consumes the checked-hash
-  caches `packaging/precompile_windows.py` shipped beside the bundled modules;
-  PE Authenticode does not seal a resource tree the way macOS code signing does,
-  and a per-machine install may be read-only to the user. App backend children
-  inherit the prefix through `apps.registry.minimal_env()`, whose allowlist keeps
-  `PYTHONPYCACHEPREFIX` for exactly that reason.
-  No **prefix-reachable** entry point may re-add `-B`. An interpreter flag cannot
-  be lifted by an environment variable, so one appearing there would override the
-  prefix on that path alone and silently give up the warm start this design chose.
-  A child the prefix CANNOT reach is the opposite case — see the next bullet.
-- **Where the redirect cannot reach, `-B` covers it instead** — an `-I`
-  (isolated) child ignores every `PYTHON*` variable including the prefix, and a
-  child spawned with `strip_python_env=True` never receives it, so there the
-  redirect is inert and CPython falls back to writing `__pycache__` beside the
-  bundled sources — inside a code-signed macOS `.app`, where it can invalidate the
-  signature. Those spawns therefore CARRY `-B`: the prerequisite process-group
-  supervisor, the Linux namespace probe, the post-exec resource-limit spawn shim,
-  the namespace launcher itself, the bounded regex evaluator, the interpreter and
-  shadow-tree version probes, and the dev-fleet preflight/sync-runner children.
-  Each is a short-lived one-shot helper, so the cache it gives up is worth
-  nothing, and the warm start the redirect buys is untouched. The rule — not a
-  file list — is pinned by
-  `test/test_build_desktop_launcher_symlink.py::test_bytecode_policy_is_scoped_by_whether_the_prefix_can_reach_the_child`,
-  which fails both on an isolated spawn missing `-B` and on a `-B` reappearing on
-  a prefix-reachable entry point. Policy record: `.fork-sync.yml`
+  isPackaged)`, threaded into the gateway spawn by `gateway-supervisor.js`,
+  returns `{ PYTHONPYCACHEPREFIX: "" }` on every start so CPython reads the
+  adjacent checked-hash/unchanged caches the build ships beside the sources
+  (no per-user cache mirror), and adds `PYTHONDONTWRITEBYTECODE=1` on a PACKAGED
+  MACOS bundle. App backend children do not inherit these keys through
+  `apps.registry.minimal_env()`, but their bundled Python child carries `-B`
+  through `platform_compat.isolated_python_argv`.
+- **Every bundled Python launch also passes `-B`** — an inherited environment
+  variable does not reach a child started with `-I` (isolated) or with
+  `strip_python_env=True`, and a launcher invoked outside the desktop shell has
+  no gateway env at all, so any of those could write `__pycache__` beside the
+  bundled sources inside the code-signed macOS `.app`. The POSIX and Windows
+  `kirocrew` shims, the relocated console-script headers and Windows bootstrap,
+  `gatewayCliInvocation`'s Windows `.cmd` unwrap, the Linux metadata helper, and
+  `platform_compat.isolated_python_argv` for a bundled interpreter all carry
+  `-B`; the direct isolated backend spawns do too, including the backend SDK
+  supervisor and `spawn_python` children, browser-harness install/supervisor
+  steps, channel-host facades and the MCP footprint probe. `-B` does not stop
+  CPython reading the shipped caches, so cold-start caching is unchanged.
+  `test/test_stdlib_shadow.py::TestLaunchersPassSafePath::test_installed_python_launches_pass_no_bytecode`
+  pins the launcher and Electron shapes and scans `src/kiro_crew` spawn args
+  (literal lists/tuples, expanded constants, interpreter variables and
+  `command`/`args` pairs) for a direct `-I`, `-S` or `-m kiro_crew*` launch
+  that omits `-B`;
+  `test/test_internal_python_isolation.py::test_bundled_parent_isolates_every_helper_routed_argv`
+  pins the bundled helper. Policy record: `.fork-sync.yml`
   `signed-bundle-bytecode-floor` (`status: scoped`).
-- **What is STILL not covered, stated plainly** — a Python that is neither
-  prefix-reachable nor `-I`. Two cases remain. A bare shell `kirocrew ...` through
-  `bin/kirocrew` runs `-s -m kiro_crew` with no gateway env in the chain, so it
-  can write bytecode into the bundle; closing that would mean re-adding `-B` to
-  the launcher, i.e. reverting the redirect decision. And a managed MCP probe or
-  pooled backend is spawned with `strip_python_env=True` on an argv this package
-  derives and matches by equality (`agent._kirocrew_mcp_invocation`), so it has
-  neither the prefix nor `-B`.
 - **Stdlib probes verified** — `stdlib_probe_gate` fails the build if any package
   the launcher's readiness check probes is missing from the pruned tree, so a
   drifted probe list breaks the build instead of every user's launch (see
@@ -753,9 +743,9 @@ same way). Key details:
   on its payload.
   `test/test_python_notices.py` pins the generator and its wiring.
 - **Self-containment verified** — the build script runs
-  `PYTHONNOUSERSITE=1 bin/python3.12 -s -P -m kiro_crew --version` (the
+  `PYTHONNOUSERSITE=1 bin/python3.12 -B -s -P -m kiro_crew --version` (the
   launcher's exact argv) followed by
-  `PYTHONNOUSERSITE=1 bin/python3.12 -c 'import kiro_crew.cli'` to catch any
+  `PYTHONNOUSERSITE=1 bin/python3.12 -B -s -c 'import kiro_crew.cli'` to catch any
   missing dependency before packaging. Bare `--version` is a pre-dispatch
   fast-path (see `docs/system-specs/modules/cli.md`), so the import probe is
   the half that resolves the chain.

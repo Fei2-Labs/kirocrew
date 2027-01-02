@@ -323,6 +323,8 @@ function baseDeps(fs, overrides = {}) {
     fs.writeFileSync(`${binDir}/python3.12`, "python-stub");
   }
   const spawnSync = (python, args) => {
+    const scriptAt = args.indexOf("-c");
+    args = [args[0], args[1], args[scriptAt], ...args.slice(scriptAt + 2)];
     const mode = args[3];
     const target = args[4];
     if (mode === "fingerprint") {
@@ -448,10 +450,11 @@ function wrappedHelperFixture(t, label, patchLines) {
     "#!/usr/bin/python3",
     "import sys",
     ...patchLines,
-    "# argv: wrapper, -I, -c, SCRIPT, mode, target, ... -> hand the helper",
+    "# argv: wrapper, [-B,] -I, -c, SCRIPT, mode, target, ... -> hand the helper",
     "# the argv shape `python -I -c SCRIPT` would have produced.",
-    "script = sys.argv[3]",
-    "sys.argv = ['-c'] + sys.argv[4:]",
+    "script_at = sys.argv.index('-c')",
+    "script = sys.argv[script_at + 1]",
+    "sys.argv = ['-c'] + sys.argv[script_at + 2:]",
     "exec(compile(script, '<helper>', 'exec'))",
     "",
   ].join("\n"), { mode: 0o755 });
@@ -463,7 +466,7 @@ function wrappedHelperFixture(t, label, patchLines) {
   const helperRuns = [];
   const spawnSync = (python, args, options) => {
     const result = realChildProcess.spawnSync(python, args, options);
-    helperRuns.push({ mode: args[3], status: result.status,
+    helperRuns.push({ mode: args[args.indexOf("-c") + 2], status: result.status,
       stdout: String(result.stdout || "").trim(), stderr: String(result.stderr || "") });
     return result;
   };

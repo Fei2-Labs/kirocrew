@@ -451,7 +451,7 @@ New-Item -ItemType Directory -Path $gatewayHome -Force | Out-Null
 $fakeBackendLauncher = Join-Path $requestedRoot "kiro-backend.cmd"
 Set-Content -LiteralPath $fakeBackendLauncher -Encoding ascii -Value @(
   "@echo off",
-  "`"$bundledPython`" -s -m kiro_crew.testing.fake_acp_backend %*"
+  "`"$bundledPython`" -B -s -m kiro_crew.testing.fake_acp_backend %*"
 )
 
 $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
@@ -475,12 +475,13 @@ $gatewayEnv = @{
   KIROCREW_FAKE_ACP_TEST_MODE = "1"
   # Embeddings are default-on; never let a smoke test kick the ~610MB download.
   KIROCREW_SKIP_MODEL_DOWNLOAD = "1"
-  # The launcher must not inherit a PYTHONPATH from this job, and bytecode this
-  # boot compiles goes OUTSIDE the installed tree -- the same thing the shipped
-  # desktop app does. Left unset, `__pycache__` lands beside the bundled sources,
-  # and NSIS removes only what its install log recorded, so those post-install
-  # files survive and make the uninstall assertion below fail on residue this
-  # script created rather than on an uninstaller defect.
+  # The launcher must not inherit a PYTHONPATH from this job, and the bundled
+  # launches pass -B so nothing is written into the installed tree; the cache
+  # prefix remains the location for any child that does compile bytecode, as in
+  # the shipped desktop app. Left unset, `__pycache__` lands beside the bundled
+  # sources, and NSIS removes only what its install log recorded, so those
+  # post-install files survive and make the uninstall assertion below fail on
+  # residue this script created rather than on an uninstaller defect.
   PYTHONPYCACHEPREFIX = (Join-Path $gatewayHome "pycache")
   PYTHONPATH = $null
   PYTHONNOUSERSITE = "1"
@@ -504,7 +505,7 @@ try {
 
   # -s: no user site-packages, so the installed payload is what runs.
   $gateway = Start-Process -FilePath $bundledPython -ArgumentList @(
-    "-s", "-P", "-m", "kiro_crew", "gateway", "--no-open", "--port", "$gatewayPort"
+    "-B", "-s", "-P", "-m", "kiro_crew", "gateway", "--no-open", "--port", "$gatewayPort"
   ) -WorkingDirectory $installLocation -RedirectStandardOutput $gatewayStdout `
     -RedirectStandardError $gatewayStderr -WindowStyle Hidden -PassThru
 
@@ -598,7 +599,7 @@ if ($env:BUNDLE_KAS -ne "0") {
       }
     }
     $kasStatusExit = Wait-BoundedExit -FilePath $bundledPython -Arguments @(
-      "-s", "-P", "-m", "kiro_crew", "kas", "status"
+      "-B", "-s", "-P", "-m", "kiro_crew", "kas", "status"
     ) -TimeoutSeconds $MaxCliSeconds -What "Installed kirocrew kas status" `
       -StdoutFile $kasStatusOut -StderrFile $kasStatusErr
   } finally {

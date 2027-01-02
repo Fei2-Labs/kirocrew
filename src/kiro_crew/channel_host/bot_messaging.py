@@ -366,7 +366,7 @@ def server_spec(python: str, sessions: dict[str, str]) -> ServerSpec:
     root = _server_root()
     return ServerSpec(
         SERVER,
-        (python, "-P", "-m", SERVER_MODULE),
+        (python, "-B", "-P", "-m", SERVER_MODULE),
         # The host passes a server no PYTHONPATH, and a source checkout's gateway
         # finds the package through its own; this names where it is.
         {"PYTHONPATH": str(root)} if root is not None else {},
@@ -450,6 +450,7 @@ def facade(slug: str, only: str = "") -> dict[str, Any]:
         "command": sys.executable,
         "env": {**_gate_env(), "KIROCREW_HOME": str(data_home())},
         "args": [
+            "-B",
             "-P",
             "-m",
             "kiro_crew.channel_host",

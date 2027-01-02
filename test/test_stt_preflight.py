@@ -360,8 +360,8 @@ class TestProbeNative:
         monkeypatch.setenv("PYTHONPATH", "/tmp/planted")
         monkeypatch.setenv("PATH", os.environ.get("PATH", "/usr/bin"))
         preflight._run_probe_child(5.0, "/site/_pywhispercpp.so")
-        assert seen["cmd"][:4] == [sys.executable, "-I", "-S", "-c"]
-        assert seen["cmd"][5:] == ["/site/_pywhispercpp.so"]
+        assert seen["cmd"][:5] == [sys.executable, "-I", "-S", "-B", "-c"]
+        assert seen["cmd"][6:] == ["/site/_pywhispercpp.so"]
         assert seen["cwd"] == preflight._CHILD_CWD == sys.prefix
         assert "AWS_SECRET_ACCESS_KEY" not in seen["env"]
         assert "KIROCREW_SESSION_KEY" not in seen["env"]
