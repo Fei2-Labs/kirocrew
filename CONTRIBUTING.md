@@ -290,6 +290,14 @@ before a commit:
 python3 scripts/local-gate.py
 ```
 
+On Linux, `local-gate.py`, `make test` and CI run backend and frontend tests through
+`scripts/offline-test` (bubblewrap, independent network namespace, temporary HOME,
+cleared environment, `KIROCREW_NET_STRICT=1` by default). It fails closed when
+`bwrap` is missing; install dependency packages online first (`make build`), then run
+tests offline. A test that really needs the network is marked `real_network` and runs
+only with the separate command documented under
+[Offline protection](docs/system-specs/common/testing-conventions.md#offline-protection-local-and-ci).
+
 Test
 structure, isolation, worker limits, frontend commands, and platform traps are
 canonical in [Testing conventions](docs/system-specs/common/testing-conventions.md)

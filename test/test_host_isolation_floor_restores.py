@@ -165,6 +165,36 @@ class TestDynamicCredentialEnvironmentIsRestored:
         assert "JIRA_TOKEN_AABBCC" not in os.environ
 
 
+class TestProviderEnvironmentIsScrubbed:
+    """Host model-provider and Slack tokens are hidden from every test.
+
+    Driven through the real floor cycle, as the credential test above does, so the
+    scrub and restore cannot silently become a no-op.
+    """
+
+    def test_host_tokens_are_scrubbed_then_restored(self) -> None:
+        mp = pytest.MonkeyPatch()
+        os.environ["ANTHROPIC_AUTH_TOKEN"] = "host-anthropic-token"
+        os.environ["ANTHROPIC_BASE_URL"] = "https://provider.example"
+        os.environ["SLACK_BOT_TOKEN"] = "xoxb-host-token"
+        try:
+            cycle = _autouse_floor_generator("_isolate_provider_environment")(mp)
+            next(cycle)
+            assert "ANTHROPIC_AUTH_TOKEN" not in os.environ
+            assert "ANTHROPIC_BASE_URL" not in os.environ
+            assert "SLACK_BOT_TOKEN" not in os.environ
+            with pytest.raises(StopIteration):
+                next(cycle)
+            mp.undo()
+            assert os.environ.get("ANTHROPIC_AUTH_TOKEN") == "host-anthropic-token"
+            assert os.environ.get("ANTHROPIC_BASE_URL") == "https://provider.example"
+            assert os.environ.get("SLACK_BOT_TOKEN") == "xoxb-host-token"
+        finally:
+            mp.undo()
+            for key in ("ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "SLACK_BOT_TOKEN"):
+                os.environ.pop(key, None)
+
+
 class TestInheritedShellEnvironmentIsScrubbed:
     """The entries ``name_grant`` refuses as inherited preloads are hidden per test.
 

@@ -1,0 +1,249 @@
+#!/usr/bin/env bash
+# Run a local test or build strictly offline, in an independent network namespace.
+#
+#   scripts/offline-test [--rw DIR] [--ro DIR] [--env NAME=VALUE] -- command [args...]
+#
+# This is the one test entry point for local runs and CI (CISO 7.3). It never
+# falls back to a normal run: Linux, bubblewrap and a clean allowlisted environment
+# are required, and the isolation is verified before the command starts.
+#
+# Isolation:
+#   * network namespace with only loopback and no route (so no host port, no DNS)
+#   * temporary HOME; the real home, /run (Docker and keyring sockets), /tmp,
+#     /var/tmp and /dev/shm are hidden
+#   * the current directory is writable; everything else is read-only
+#   * a new environment with only the variables below; no host tokens
+#   * KIROCREW_NET_STRICT=1 by default, so the pytest floor also refuses the
+#     live gateway port 5476 and any off-loopback address at the call site
+#
+# The variables a test needs can be passed with --env NAME=VALUE. Tools below the
+# real home (uv, node version managers, cargo) are mounted read-only.
+set -euo pipefail
+die() { echo "offline-test: $*" >&2; exit 97; }
+
+# Fail closed even when this is invoked inside an already isolated sandbox: the
+# tool is required, and the pre-run self-check below decides whether to reuse the
+# surrounding namespace or create a new one.
+command -v bwrap >/dev/null || die "bwrap is missing, refusing to run"
+[ "$(uname -s)" = Linux ] || die "Linux only"
+
+real_home=$(getent passwd "$(id -u)" | cut -d: -f6)
+[ -n "$real_home" ] || die "home directory unknown"
+work=$(pwd -P)
+
+hidden() { # paths that must stay hidden, also when named explicitly
+  local p; p=$(realpath -e "$1") || die "no such path: $1"
+  case "$p/" in
+    /|/run/*|/home/|"$real_home/") die "refusing to expose $p" ;;
+  esac
+  local s
+  for s in .kompany .kiro .kirocrew .claude .codex .config .ssh .orca .gnupg .aws .netlify .docker; do
+    case "$p/" in "$real_home/$s/"*) die "refusing to expose $p" ;; esac
+  done
+  printf '%s' "$p"
+}
+
+binds=()
+declare -A extra_env=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --rw) p=$(hidden "$2"); binds+=(--bind "$p" "$p"); shift 2 ;;
+    --ro) p=$(hidden "$2"); binds+=(--ro-bind "$p" "$p"); shift 2 ;;
+    --env)
+      case "$2" in
+        *=*) ;;
+        *) die "--env needs NAME=VALUE" ;;
+      esac
+      name=${2%%=*}
+      case "$name" in
+        ''|*[!A-Za-z0-9_]*) die "--env has an invalid variable name: $name" ;;
+      esac
+      extra_env["$name"]=${2#*=}
+      shift 2 ;;
+    --) shift; break ;;
+    -*) die "unknown option $1" ;;
+    *) break ;;
+  esac
+done
+[ $# -gt 0 ] || die "no command"
+
+# Variables passed through from the caller when they exist. Deliberately small
+# and non-secret: host tokens (ANTHROPIC_*, OPENAI_*, Slack, GitHub) never reach
+# the test unless named with --env.
+forward_names=(
+  CI GITHUB_ACTIONS GITHUB_WORKSPACE GITHUB_STEP_SUMMARY GITHUB_OUTPUT GITHUB_ENV
+  GITHUB_BASE_REF GITHUB_EVENT_NAME GITHUB_REF GITHUB_REF_NAME GITHUB_SHA
+  GITHUB_HEAD_REF GITHUB_REPOSITORY GITHUB_RUN_ID GITHUB_RUN_ATTEMPT
+  GITHUB_SERVER_URL GITHUB_EVENT_PATH GITHUB_ACTOR
+  RUNNER_TEMP RUNNER_TOOL_CACHE RUNNER_OS RUNNER_ARCH
+  PYTHONPATH COVERAGE_CORE KC_COV_BRANCH COVERAGE_FILE HYPOTHESIS_PROFILE
+  PYTEST_XDIST_AUTO_NUM_WORKERS KIROCREW_TEST_SLOTS_BYPASS
+  KIROCREW_OFFLINE_HOST_PORT KIROCREW_OFFLINE_HIDDEN_HOME_FILE
+  CI_MAIN_RED_SKIP CI_COVERAGE_SYSMON CI_SHARD_RETRY CI_SHARD_RETRY_EVENT
+  CI_SHARD_RETRY_RECORD CI_SHARD_RETRY_SHARD CI_SHARD_RETRY_HEAD_SHA
+  CI_SHARD_RETRY_CHANGED_FILES
+  DOCS_READERS_SHA256 BACKEND_FILE FRONTEND_FILE TARGETS_FILE CHANGED_FILE
+  I18N_BASE_REF FLAKE_RATCHET_BASE NET_STRICT_REPORT
+  KIROCREW_TMP_RESIDUE_STRICT KIROCREW_CREW_LOG_READ_BUDGET KIROCREW_LOCK_TEST_ROOT
+  KIROCREW_INTEGRATION KIROCREW_BARE_RENAME_RATCHET_COVERED_BY_FAST_GATE
+  ELECTRON_SKIP_BINARY_DOWNLOAD
+)
+
+env_names=(PATH HOME TMPDIR LANG TERM USER LOGNAME OFFLINE_TEST KIROCREW_OFFLINE_ISOLATED KIROCREW_NET_STRICT)
+declare -A env_values=()
+env_values[PATH]=$PATH
+env_values[HOME]=$real_home
+env_values[TMPDIR]=/tmp
+env_values[LANG]=${LANG:-C.UTF-8}
+env_values[TERM]=${TERM:-dumb}
+env_values[USER]=$(id -un)
+env_values[LOGNAME]=${env_values[USER]}
+env_values[OFFLINE_TEST]=1
+env_values[KIROCREW_OFFLINE_ISOLATED]=1
+env_values[KIROCREW_NET_STRICT]=1
+
+for name in "${forward_names[@]}"; do
+  if [ -n "${!name+x}" ]; then
+    env_values["$name"]=${!name}
+    env_names+=("$name")
+  fi
+done
+for name in "${!extra_env[@]}"; do
+  if [ -z "${env_values[$name]+x}" ]; then
+    env_names+=("$name")
+  fi
+  env_values["$name"]=${extra_env["$name"]}
+done
+
+check_isolation() {
+  local n r r6
+  n=$(tail -n +3 /proc/net/dev | cut -d: -f1 | tr -d ' ' | tr '\n' ' ')
+  r=$(tail -n +2 /proc/net/route | wc -l)
+  r6=$(awk '$NF != "lo" {c++} END {print c+0}' /proc/net/ipv6_route 2>/dev/null || echo 0)
+  [ "$n" = "lo " ] && [ "$r" -eq 0 ] && [ "$r6" -eq 0 ] || return 1
+  [ ! -S /run/docker.sock ] || return 1
+  [ ! -S /dev/docker.sock ] || return 1
+  if [ -n "${KIROCREW_OFFLINE_HIDDEN_HOME_FILE:-}" ]; then
+    [ ! -e "${HOME%/}/$KIROCREW_OFFLINE_HIDDEN_HOME_FILE" ] || return 1
+  fi
+  return 0
+}
+
+if [ "${OFFLINE_TEST:-}" = 1 ] || [ "${KIROCREW_OFFLINE_ISOLATED:-}" = 1 ]; then
+  check_isolation || die "isolation marker is set but the pre-check failed"
+  envp=()
+  for name in "${env_names[@]}"; do envp+=("$name=${env_values[$name]}"); done
+  exec env -i "${envp[@]}" "$@"
+fi
+
+tmp=$(mktemp -d /var/tmp/offline-test.XXXXXX)
+mkdir "$tmp/home" "$tmp/tmp"
+listener_pid=""
+hidden_home_file=""
+cleanup() {
+  [ -n "$listener_pid" ] && kill "$listener_pid" 2>/dev/null || true
+  [ -n "$hidden_home_file" ] && rm -f "$real_home/$hidden_home_file" || true
+  rm -rf "$tmp"
+}
+trap cleanup EXIT
+
+# A live listener on the host's loopback, on a temporary port. The sandbox must
+# not be able to reach it; the isolation tests read the port from the env.
+command -v python3 >/dev/null || die "python3 is missing, refusing to run"
+port_file="$tmp/host-port"
+python3 - "$port_file" <<'PY' &
+import pathlib, socket, sys
+sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+sock.bind(("127.0.0.1", 0))
+sock.listen(16)
+pathlib.Path(sys.argv[1]).write_text(str(sock.getsockname()[1]), encoding="ascii")
+while True:
+    try:
+        conn, _ = sock.accept()
+        conn.close()
+    except OSError:
+        break
+PY
+listener_pid=$!
+for _ in {1..200}; do
+  [ -s "$port_file" ] && break
+  sleep 0.02
+done
+[ -s "$port_file" ] || die "host probe listener did not start"
+host_port=$(cat "$port_file")
+env_values[KIROCREW_OFFLINE_HOST_PORT]=$host_port
+env_names+=(KIROCREW_OFFLINE_HOST_PORT)
+
+# A marker file in the real home: it exists on the host and must be absent inside.
+if [ -w "$real_home" ]; then
+  if marker=$(mktemp "$real_home/.offline-test-home.XXXXXX" 2>/dev/null); then
+    hidden_home_file=$(basename "$marker")
+    env_values[KIROCREW_OFFLINE_HIDDEN_HOME_FILE]=$hidden_home_file
+    env_names+=(KIROCREW_OFFLINE_HIDDEN_HOME_FILE)
+  fi
+fi
+
+tools=()
+for t in .local/share/uv .local/bin .nvm .local/share/pnpm .local/share/fnm .bun .volta .cargo/bin .rustup; do
+  [ -d "$real_home/$t" ] && tools+=(--ro-bind "$real_home/$t" "$real_home/$t")
+done
+# A command run from a virtualenv outside the work tree (for example pytest in a
+# fake scratch repo under /tmp) needs its interpreter and site-packages visible.
+cmd_path=$1
+if [[ "$cmd_path" == */* ]]; then
+  case "$cmd_path" in
+    /*) abs_cmd=$cmd_path ;;
+    *) abs_cmd="$(pwd -P)/$cmd_path" ;;
+  esac
+  venv_dir=$(dirname "$abs_cmd")
+  while [ "$venv_dir" != "/" ] && [ "$venv_dir" != "." ] && [ ! -f "$venv_dir/pyvenv.cfg" ]; do
+    venv_dir=$(dirname "$venv_dir")
+  done
+  if [ -f "$venv_dir/pyvenv.cfg" ]; then
+    case "$venv_dir/" in
+      "$work/"*) ;;
+      *) tools+=(--ro-bind "$venv_dir" "$venv_dir") ;;
+    esac
+  fi
+fi
+# A git worktree keeps its data in the main clone.
+if g=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null); then
+  case "$g/" in
+    "$work/"*) ;;
+    "$real_home/.git"/*) ;;
+    *) tools+=(--ro-bind "$g" "$g") ;;
+  esac
+fi
+
+setenvs=()
+for name in "${env_names[@]}"; do
+  setenvs+=(--setenv "$name" "${env_values[$name]}")
+done
+
+set +e
+bwrap --ro-bind / / --dev /dev --proc /proc --tmpfs /run --tmpfs /dev/shm \
+  --tmpfs /home --bind "$tmp/home" "$real_home" --bind "$tmp/tmp" /tmp --tmpfs /var/tmp \
+  "${tools[@]}" --bind "$work" "$work" "${binds[@]}" \
+  --unshare-net --unshare-ipc --die-with-parent --clearenv \
+  "${setenvs[@]}" --chdir "$work" \
+  /bin/sh -c '
+    check() {
+      n=$(tail -n +3 /proc/net/dev | cut -d: -f1 | tr -d " " | tr "\n" " ")
+      r=$(tail -n +2 /proc/net/route | wc -l)
+      r6=$(awk '\''$NF != "lo" {c++} END {print c+0}'\'' /proc/net/ipv6_route 2>/dev/null || echo 0)
+      [ "$n" = "lo " ] && [ "$r" -eq 0 ] && [ "$r6" -eq 0 ] || return 1
+      [ ! -S /run/docker.sock ] || return 1
+      [ ! -S /dev/docker.sock ] || return 1
+      if [ -n "${KIROCREW_OFFLINE_HIDDEN_HOME_FILE:-}" ]; then
+        [ ! -e "${HOME%/}/$KIROCREW_OFFLINE_HIDDEN_HOME_FILE" ] || return 1
+      fi
+      return 0
+    }
+    if ! check; then
+      echo "offline-test: isolation self-check failed, refusing to run" >&2
+      exit 97
+    fi
+    exec "$@"' sh "$@"
+rc=$?
+exit $rc

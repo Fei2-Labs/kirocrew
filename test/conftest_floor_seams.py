@@ -420,6 +420,48 @@ def _pin_host_verdicts_not_self(_floor_monkeypatch):
     _floor_monkeypatch.setattr(argv_floor, "_resolved_host_verdict", _not_self)
 
 
+#: Host credentials for model providers and Slack. The test entry point starts
+#: from an empty environment, but a bare pytest run or a spawned child would
+#: otherwise inherit a real token and could talk to a live provider. Values a test
+#: fabricates itself are set after the floor runs and are unaffected.
+_PROVIDER_ENV_PREFIXES = ("ANTHROPIC_", "CLAUDE_CODE_", "OPENAI_")
+_PROVIDER_ENV_NAMES = frozenset(
+    {
+        "SLACK_BOT_TOKEN",
+        "SLACK_APP_TOKEN",
+        "SLACK_USER_TOKEN",
+        "SLACK_TOKEN",
+        "SLACK_SIGNING_SECRET",
+    }
+)
+
+
+def _is_provider_env(key: str) -> bool:
+    return (
+        key.startswith(_PROVIDER_ENV_PREFIXES)
+        or key in _PROVIDER_ENV_NAMES
+        or (key.startswith("SLACK_") and key.endswith("_TOKEN"))
+    )
+
+
+@floor_guard
+def _isolate_provider_environment(_floor_monkeypatch):
+    """Hide host model-provider and Slack credentials from every test.
+
+    ``ANTHROPIC_*`` includes ``ANTHROPIC_AUTH_TOKEN`` and ``ANTHROPIC_BASE_URL``:
+    a real token or proxy address in the developer's shell is a live provider call
+    waiting to happen. Slack tokens are the same class. The entry point clears the
+    whole environment; this floor covers bare pytest runs as well.
+    """
+    for key in [key for key in os.environ if _is_provider_env(key)]:
+        _floor_monkeypatch.delenv(key)
+    try:
+        yield
+    finally:
+        for key in [key for key in os.environ if _is_provider_env(key)]:
+            os.environ.pop(key, None)
+
+
 @floor_guard
 def _no_credential_env_residue():
     """Restore the credential env vars a test may have had INJECTED into it.

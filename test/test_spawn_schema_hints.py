@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import functools
+from unittest import mock
 
 import pytest
 from subagent_coverage_helpers import _info, _manager
@@ -33,8 +34,18 @@ def _close_subagent_managers(close_subagent_managers) -> None:
 
 @functools.cache
 def _served() -> dict[str, dict]:
-    """Each served tool's ``properties``; the tool list is built once per run."""
-    return {s["name"]: s["inputSchema"].get("properties", {}) for s in _list_tools()}
+    """Each served tool's ``properties``; the tool list is built once per run.
+
+    The parametrize calls below run at import, during collection and before any
+    fixture. Building the list normally also fetches approved third-party tools
+    from the gateway at ``127.0.0.1:5476``, which made collection reach a live
+    gateway. These checks only cover first-party schemas, so pin that lookup
+    empty and keep collection network-free (CISO 7.3).
+    """
+    from kiro_crew.mcp_tools.catalog import app_tools
+
+    with mock.patch.object(app_tools, "_third_party_tools", return_value=[]):
+        return {s["name"]: s["inputSchema"].get("properties", {}) for s in _list_tools()}
 
 
 def _served_props(tool: str) -> dict:
@@ -79,6 +90,21 @@ def _spawn_integer_fields() -> list[tuple[str, FieldSpec, dict]]:
         for schema in _spawn_schemas()
         for path, spec, prop in _integer_fields(schema, _served_props(schema.tool_name))
     ]
+
+
+def test_served_schemas_do_not_ask_the_gateway(monkeypatch) -> None:
+    """Collection calls ``_served()``; it must not reach the gateway over HTTP."""
+    from kiro_crew.mcp_core_parts import gateway
+
+    def refuse(*_args, **_kwargs):
+        raise AssertionError("building the served spawn schemas asked the gateway")
+
+    monkeypatch.setattr(gateway, "_get", refuse)
+    _served.cache_clear()
+    try:
+        assert "spawn_run" in _served()
+    finally:
+        _served.cache_clear()
 
 
 def test_the_parity_sweep_covers_the_named_fields() -> None:
