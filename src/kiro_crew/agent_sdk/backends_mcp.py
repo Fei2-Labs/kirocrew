@@ -415,7 +415,7 @@ ACP_BACKENDS_UNASKED_NATIVE_TOOLS = frozenset(
 # empty (``refuse_claude_zero_tool_mounts``), and an adapter below
 # ``CLAUDE_ACP_SETTING_SOURCES_MIN_VERSION`` is stopped before its first prompt.
 # Membership also binds ``_deny_zero_tools``, for any request that still arrives.
-# Measured on claude-agent-acp 0.115.0, the installers' pin:
+# Measured on claude-agent-acp 0.115.0 (then the installers' pin):
 # ``test/fixtures/acp_frames/claude/zero-tools-refused-live.jsonl``. With a project
 # allow rule for Bash, Write and WebFetch in force, a prompt asking for all three
 # raised no ``tool_call`` and no permission request and nothing reached the disk;

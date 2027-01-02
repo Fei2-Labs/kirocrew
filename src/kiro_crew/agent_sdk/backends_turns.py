@@ -800,7 +800,7 @@ ACP_BACKENDS_TOOL_TITLE_REFINEMENT = frozenset({ACP_BACKEND_CLAUDE})
 # Backends whose ``tool_call`` can be the call's whole report, so a ``tool_call`` that
 # already carries a terminal status is read as the call's result too, by ``AcpClient``
 # and by the shared ``parse_session_update`` (``settles_on_arrival``).
-# claude-agent-acp 0.101.0, 0.113.0 and 0.115.0 (the Real Adapter Contract pin) send a
+# claude-agent-acp 0.101.0, 0.113.0 and 0.115.0 (the Real Adapter Contract pin then) send a
 # sub-agent launch that fails (an unknown agent type, a denied launch) and a ``SendMessage`` they
 # do not deliver to a child as one such ``tool_call`` and send no ``tool_call_update``
 # for it (``unexposedControlFallback`` in their ``native-subagents.js``). pi and KAS stay out:
