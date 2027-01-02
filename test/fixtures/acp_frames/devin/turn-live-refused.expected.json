@@ -5,7 +5,7 @@
     "frame": "session/update",
     "session_update": "usage_update",
     "usage": [
-      12375,
+      11946,
       262000
     ],
     "usage_cost": null
@@ -16,7 +16,7 @@
     "frame": "session/update",
     "session_update": "usage_update",
     "usage": [
-      12375,
+      11946,
       262000
     ],
     "usage_cost": null
@@ -28,12 +28,11 @@
         "is_shell": true,
         "kind": "tool_call",
         "raw_tool_params": {
-          "command": "touch second-probe.txt",
-          "workdir": "/work/devin-probe"
+          "command": "touch second-probe.txt"
         },
         "title": "touch second-probe.txt",
         "tool_call_id": "exec:7#call-8",
-        "tool_input": "{\n  \"command\": \"touch second-probe.txt\",\n  \"workdir\": \"/work/devin-probe\"\n}",
+        "tool_input": "{\n  \"command\": \"touch second-probe.txt\"\n}",
         "tool_kind": "execute",
         "wire_title": "Ran touch"
       }
@@ -64,14 +63,13 @@
         ],
         "raw_params_trusted": true,
         "raw_tool_params": {
-          "command": "touch second-probe.txt",
-          "workdir": "/work/devin-probe"
+          "command": "touch second-probe.txt"
         },
         "request_id": "permission-7",
         "shell_classified": true,
         "title": "unknown",
         "tool_call_id": "exec:7#call-8",
-        "tool_input": "{\n  \"command\": \"touch second-probe.txt\",\n  \"workdir\": \"/work/devin-probe\"\n}"
+        "tool_input": "{\n  \"command\": \"touch second-probe.txt\"\n}"
       }
     ],
     "frame": "session/request_permission",
@@ -116,13 +114,13 @@
     "events": [
       {
         "kind": "text_chunk",
-        "text": "’m not allowed to"
+        "text": " ran"
       }
     ],
     "frame": "session/update",
     "session_update": "agent_message_chunk",
     "text_chunk": {
-      "text": "’m not allowed to",
+      "text": " ran",
       "thinking": false
     }
   },
@@ -131,13 +129,133 @@
     "events": [
       {
         "kind": "text_chunk",
-        "text": " run that command."
+        "text": " `touch second"
       }
     ],
     "frame": "session/update",
     "session_update": "agent_message_chunk",
     "text_chunk": {
-      "text": " run that command.",
+      "text": " `touch second",
+      "thinking": false
+    }
+  },
+  {
+    "action": "update",
+    "events": [
+      {
+        "kind": "text_chunk",
+        "text": "-probe.txt` once,"
+      }
+    ],
+    "frame": "session/update",
+    "session_update": "agent_message_chunk",
+    "text_chunk": {
+      "text": "-probe.txt` once,",
+      "thinking": false
+    }
+  },
+  {
+    "action": "update",
+    "events": [
+      {
+        "kind": "text_chunk",
+        "text": " but the tool"
+      }
+    ],
+    "frame": "session/update",
+    "session_update": "agent_message_chunk",
+    "text_chunk": {
+      "text": " but the tool",
+      "thinking": false
+    }
+  },
+  {
+    "action": "update",
+    "events": [
+      {
+        "kind": "text_chunk",
+        "text": " call was rejected,"
+      }
+    ],
+    "frame": "session/update",
+    "session_update": "agent_message_chunk",
+    "text_chunk": {
+      "text": " call was rejected,",
+      "thinking": false
+    }
+  },
+  {
+    "action": "update",
+    "events": [
+      {
+        "kind": "text_chunk",
+        "text": " so the command did"
+      }
+    ],
+    "frame": "session/update",
+    "session_update": "agent_message_chunk",
+    "text_chunk": {
+      "text": " so the command did",
+      "thinking": false
+    }
+  },
+  {
+    "action": "update",
+    "events": [
+      {
+        "kind": "text_chunk",
+        "text": " not execute and the"
+      }
+    ],
+    "frame": "session/update",
+    "session_update": "agent_message_chunk",
+    "text_chunk": {
+      "text": " not execute and the",
+      "thinking": false
+    }
+  },
+  {
+    "action": "update",
+    "events": [
+      {
+        "kind": "text_chunk",
+        "text": " file was not created. St"
+      }
+    ],
+    "frame": "session/update",
+    "session_update": "agent_message_chunk",
+    "text_chunk": {
+      "text": " file was not created. St",
+      "thinking": false
+    }
+  },
+  {
+    "action": "update",
+    "events": [
+      {
+        "kind": "text_chunk",
+        "text": "opping here as instructed"
+      }
+    ],
+    "frame": "session/update",
+    "session_update": "agent_message_chunk",
+    "text_chunk": {
+      "text": "opping here as instructed",
+      "thinking": false
+    }
+  },
+  {
+    "action": "update",
+    "events": [
+      {
+        "kind": "text_chunk",
+        "text": "."
+      }
+    ],
+    "frame": "session/update",
+    "session_update": "agent_message_chunk",
+    "text_chunk": {
+      "text": ".",
       "thinking": false
     }
   },
@@ -147,7 +265,7 @@
     "frame": "session/update",
     "session_update": "usage_update",
     "usage": [
-      12462,
+      12068,
       262000
     ],
     "usage_cost": null
@@ -158,7 +276,7 @@
     "frame": "session/update",
     "session_update": "usage_update",
     "usage": [
-      12462,
+      12068,
       262000
     ],
     "usage_cost": null
@@ -167,9 +285,9 @@
     "frame": "response",
     "id": 9,
     "prompt_tokens": [
-      12418,
-      44,
-      12160,
+      11989,
+      79,
+      11840,
       0
     ],
     "stop_reason": "end_turn"

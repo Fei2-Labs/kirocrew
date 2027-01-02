@@ -678,8 +678,8 @@ _DEVIN = BackendDescriptor(
     dialect=Dialect.SPEC,
     # The ask itself comes from the read-only launch config ``acp.harness.devin``
     # names: under its ask rules every edit, read, search, command and MCP call
-    # sends ``session/request_permission`` (measured on 3000.16.16 and 3000.17.16). The mode write
-    # and its read-back live in the routing table (``agent_sdk/backends_routing.py``,
+    # sends ``session/request_permission`` (measured on 3000.16.16, 3000.17.16
+    # and 3000.17.27). The mode write and its read-back live in the routing table (``agent_sdk/backends_routing.py``,
     # SESSION_CONFIG), as Copilot CLI's do, so this descriptor names no option.
     routing=Routing.PERMISSION_REQUEST,
     signin_command="devin auth login",

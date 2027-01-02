@@ -257,7 +257,7 @@ STRANDS_NODE_FLOOR = (22, 12, 0)
 #: install lands on it; a session on another release is named at the handshake
 #: (``acp.harness.devin``). Re-measure with ``scripts/probe_devin_acp.py`` and a
 #: signed-in capture before raising it.
-DEVIN_VERIFIED_VERSION = "3000.17.16"
+DEVIN_VERIFIED_VERSION = "3000.17.27"
 
 #: The goose release Crew's goose contract was recorded on: the goose capture README
 #: (``test/fixtures/acp_frames/goose/README.md``) names 1.63.0 for every capture,

@@ -90,7 +90,7 @@
         "list": {}
       }
     },
-    "agent_version": "3000.17.16",
+    "agent_version": "3000.17.27",
     "frame": "response",
     "id": 1,
     "protocol_version": 1
@@ -160,7 +160,7 @@
       },
       {
         "category": "model",
-        "currentValue": "adaptive",
+        "currentValue": "swe-2-high",
         "description": "AI model to use",
         "id": "model",
         "name": "Model",
@@ -169,8 +169,8 @@
             "_meta": {
               "cognition.ai/supportsImages": true
             },
-            "name": "Adaptive",
-            "value": "adaptive"
+            "name": "SWE-2 High",
+            "value": "swe-2-high"
           }
         ],
         "type": "select"
@@ -242,112 +242,6 @@
     "session_update": "current_mode_update"
   },
   {
-    "config_options": [
-      {
-        "category": "mode",
-        "currentValue": "accept-edits",
-        "id": "mode",
-        "name": "Session Mode",
-        "options": [
-          {
-            "_meta": {
-              "cognition.ai/icon": "code"
-            },
-            "description": "Write and edit code",
-            "name": "Code",
-            "value": "accept-edits"
-          },
-          {
-            "_meta": {
-              "cognition.ai/icon": "sparkles"
-            },
-            "description": "Auto-approve actions the model judges safe",
-            "name": "Smart",
-            "value": "smart"
-          },
-          {
-            "_meta": {
-              "cognition.ai/icon": "message-circle"
-            },
-            "description": "Answer questions without code changes",
-            "name": "Ask",
-            "value": "ask"
-          },
-          {
-            "_meta": {
-              "cognition.ai/icon": "file-text"
-            },
-            "description": "Plan changes before implementing",
-            "name": "Plan",
-            "value": "plan"
-          },
-          {
-            "_meta": {
-              "cognition.ai/icon": "shield-off"
-            },
-            "description": "Auto-approve all tool calls unless your organization's policy requires approval",
-            "name": "Bypass Permissions",
-            "value": "bypass"
-          }
-        ],
-        "type": "select"
-      },
-      {
-        "category": "model",
-        "currentValue": "adaptive",
-        "description": "AI model to use",
-        "id": "model",
-        "name": "Model",
-        "options": [
-          {
-            "_meta": {
-              "cognition.ai/supportsImages": true
-            },
-            "name": "Adaptive",
-            "value": "adaptive"
-          }
-        ],
-        "type": "select"
-      },
-      {
-        "category": "thought_level",
-        "currentValue": "high",
-        "id": "thought_level",
-        "name": "Thinking",
-        "options": [
-          {
-            "name": "Medium",
-            "value": "medium"
-          },
-          {
-            "name": "High",
-            "value": "high"
-          },
-          {
-            "name": "Max",
-            "value": "max"
-          }
-        ],
-        "type": "select"
-      },
-      {
-        "category": "model_config",
-        "currentValue": "standard",
-        "id": "speed",
-        "name": "Speed",
-        "options": [
-          {
-            "name": "Standard",
-            "value": "standard"
-          },
-          {
-            "name": "Ultrafast",
-            "value": "ultrafast"
-          }
-        ],
-        "type": "select"
-      }
-    ],
     "frame": "response",
     "id": 3
   },
@@ -357,7 +251,7 @@
     "frame": "session/update",
     "session_update": "usage_update",
     "usage": [
-      10013,
+      9956,
       262000
     ],
     "usage_cost": null
@@ -368,7 +262,7 @@
     "frame": "session/update",
     "session_update": "usage_update",
     "usage": [
-      10013,
+      9956,
       262000
     ],
     "usage_cost": null
@@ -470,13 +364,13 @@
     "events": [
       {
         "kind": "text_chunk",
-        "text": "Done"
+        "text": "Done. `"
       }
     ],
     "frame": "session/update",
     "session_update": "agent_message_chunk",
     "text_chunk": {
-      "text": "Done",
+      "text": "Done. `",
       "thinking": false
     }
   },
@@ -485,13 +379,73 @@
     "events": [
       {
         "kind": "text_chunk",
-        "text": "."
+        "text": "touch shell-probe.txt` ran successfully"
       }
     ],
     "frame": "session/update",
     "session_update": "agent_message_chunk",
     "text_chunk": {
-      "text": ".",
+      "text": "touch shell-probe.txt` ran successfully",
+      "thinking": false
+    }
+  },
+  {
+    "action": "update",
+    "events": [
+      {
+        "kind": "text_chunk",
+        "text": " (exit code"
+      }
+    ],
+    "frame": "session/update",
+    "session_update": "agent_message_chunk",
+    "text_chunk": {
+      "text": " (exit code",
+      "thinking": false
+    }
+  },
+  {
+    "action": "update",
+    "events": [
+      {
+        "kind": "text_chunk",
+        "text": " 0) — the"
+      }
+    ],
+    "frame": "session/update",
+    "session_update": "agent_message_chunk",
+    "text_chunk": {
+      "text": " 0) — the",
+      "thinking": false
+    }
+  },
+  {
+    "action": "update",
+    "events": [
+      {
+        "kind": "text_chunk",
+        "text": " file was created in `/"
+      }
+    ],
+    "frame": "session/update",
+    "session_update": "agent_message_chunk",
+    "text_chunk": {
+      "text": " file was created in `/",
+      "thinking": false
+    }
+  },
+  {
+    "action": "update",
+    "events": [
+      {
+        "kind": "text_chunk",
+        "text": "tmp/devrec/probe`."
+      }
+    ],
+    "frame": "session/update",
+    "session_update": "agent_message_chunk",
+    "text_chunk": {
+      "text": "tmp/devrec/probe`.",
       "thinking": false
     }
   },
@@ -501,7 +455,7 @@
     "frame": "session/update",
     "session_update": "usage_update",
     "usage": [
-      10094,
+      10046,
       262000
     ],
     "usage_cost": null
@@ -512,7 +466,7 @@
     "frame": "session/update",
     "session_update": "usage_update",
     "usage": [
-      10094,
+      10046,
       262000
     ],
     "usage_cost": null
@@ -521,9 +475,9 @@
     "frame": "response",
     "id": 4,
     "prompt_tokens": [
-      10062,
-      32,
-      9984,
+      10003,
+      43,
+      9856,
       0
     ],
     "stop_reason": "end_turn"
@@ -534,7 +488,7 @@
     "frame": "session/update",
     "session_update": "usage_update",
     "usage": [
-      10420,
+      10159,
       262000
     ],
     "usage_cost": null
@@ -545,7 +499,7 @@
     "frame": "session/update",
     "session_update": "usage_update",
     "usage": [
-      10420,
+      10159,
       262000
     ],
     "usage_cost": null
@@ -639,13 +593,43 @@
     "events": [
       {
         "kind": "text_chunk",
-        "text": "Done."
+        "text": "Created"
       }
     ],
     "frame": "session/update",
     "session_update": "agent_message_chunk",
     "text_chunk": {
-      "text": "Done.",
+      "text": "Created",
+      "thinking": false
+    }
+  },
+  {
+    "action": "update",
+    "events": [
+      {
+        "kind": "text_chunk",
+        "text": " `edit-probe.txt"
+      }
+    ],
+    "frame": "session/update",
+    "session_update": "agent_message_chunk",
+    "text_chunk": {
+      "text": " `edit-probe.txt",
+      "thinking": false
+    }
+  },
+  {
+    "action": "update",
+    "events": [
+      {
+        "kind": "text_chunk",
+        "text": "` with content `hello`."
+      }
+    ],
+    "frame": "session/update",
+    "session_update": "agent_message_chunk",
+    "text_chunk": {
+      "text": "` with content `hello`.",
       "thinking": false
     }
   },
@@ -655,7 +639,7 @@
     "frame": "session/update",
     "session_update": "usage_update",
     "usage": [
-      10495,
+      10234,
       262000
     ],
     "usage_cost": null
@@ -666,7 +650,7 @@
     "frame": "session/update",
     "session_update": "usage_update",
     "usage": [
-      10495,
+      10234,
       262000
     ],
     "usage_cost": null
@@ -675,9 +659,9 @@
     "frame": "response",
     "id": 5,
     "prompt_tokens": [
-      10476,
-      19,
-      0,
+      10207,
+      27,
+      10048,
       0
     ],
     "stop_reason": "end_turn"

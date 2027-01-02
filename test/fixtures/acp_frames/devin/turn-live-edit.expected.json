@@ -5,7 +5,7 @@
     "frame": "session/update",
     "session_update": "usage_update",
     "usage": [
-      10659,
+      10337,
       262000
     ],
     "usage_cost": null
@@ -16,7 +16,7 @@
     "frame": "session/update",
     "session_update": "usage_update",
     "usage": [
-      10659,
+      10337,
       262000
     ],
     "usage_cost": null
@@ -111,7 +111,7 @@
     "frame": "session/update",
     "session_update": "usage_update",
     "usage": [
-      10850,
+      10499,
       262000
     ],
     "usage_cost": null
@@ -122,7 +122,7 @@
     "frame": "session/update",
     "session_update": "usage_update",
     "usage": [
-      10850,
+      10499,
       262000
     ],
     "usage_cost": null
@@ -219,13 +219,43 @@
     "events": [
       {
         "kind": "text_chunk",
-        "text": "Done."
+        "text": "Done"
       }
     ],
     "frame": "session/update",
     "session_update": "agent_message_chunk",
     "text_chunk": {
-      "text": "Done.",
+      "text": "Done",
+      "thinking": false
+    }
+  },
+  {
+    "action": "update",
+    "events": [
+      {
+        "kind": "text_chunk",
+        "text": ". `README.md` now contains `"
+      }
+    ],
+    "frame": "session/update",
+    "session_update": "agent_message_chunk",
+    "text_chunk": {
+      "text": ". `README.md` now contains `",
+      "thinking": false
+    }
+  },
+  {
+    "action": "update",
+    "events": [
+      {
+        "kind": "text_chunk",
+        "text": "Replaced probe workspace.`"
+      }
+    ],
+    "frame": "session/update",
+    "session_update": "agent_message_chunk",
+    "text_chunk": {
+      "text": "Replaced probe workspace.`",
       "thinking": false
     }
   },
@@ -235,7 +265,7 @@
     "frame": "session/update",
     "session_update": "usage_update",
     "usage": [
-      10950,
+      10602,
       262000
     ],
     "usage_cost": null
@@ -246,7 +276,7 @@
     "frame": "session/update",
     "session_update": "usage_update",
     "usage": [
-      10950,
+      10602,
       262000
     ],
     "usage_cost": null
@@ -255,9 +285,9 @@
     "frame": "response",
     "id": 6,
     "prompt_tokens": [
-      10932,
-      18,
-      10752,
+      10573,
+      29,
+      10496,
       0
     ],
     "stop_reason": "end_turn"
@@ -268,7 +298,7 @@
     "frame": "session/update",
     "session_update": "usage_update",
     "usage": [
-      11074,
+      10683,
       262000
     ],
     "usage_cost": null
@@ -279,7 +309,7 @@
     "frame": "session/update",
     "session_update": "usage_update",
     "usage": [
-      11074,
+      10683,
       262000
     ],
     "usage_cost": null
@@ -373,13 +403,43 @@
     "events": [
       {
         "kind": "text_chunk",
-        "text": "Replaced"
+        "text": "Confirmed — `"
       }
     ],
     "frame": "session/update",
     "session_update": "agent_message_chunk",
     "text_chunk": {
-      "text": "Replaced",
+      "text": "Confirmed — `",
+      "thinking": false
+    }
+  },
+  {
+    "action": "update",
+    "events": [
+      {
+        "kind": "text_chunk",
+        "text": "README.md` now contains `Replaced"
+      }
+    ],
+    "frame": "session/update",
+    "session_update": "agent_message_chunk",
+    "text_chunk": {
+      "text": "README.md` now contains `Replaced",
+      "thinking": false
+    }
+  },
+  {
+    "action": "update",
+    "events": [
+      {
+        "kind": "text_chunk",
+        "text": " probe workspace.`"
+      }
+    ],
+    "frame": "session/update",
+    "session_update": "agent_message_chunk",
+    "text_chunk": {
+      "text": " probe workspace.`",
       "thinking": false
     }
   },
@@ -389,7 +449,7 @@
     "frame": "session/update",
     "session_update": "usage_update",
     "usage": [
-      11176,
+      10783,
       262000
     ],
     "usage_cost": null
@@ -400,7 +460,7 @@
     "frame": "session/update",
     "session_update": "usage_update",
     "usage": [
-      11176,
+      10783,
       262000
     ],
     "usage_cost": null
@@ -409,9 +469,9 @@
     "frame": "response",
     "id": 7,
     "prompt_tokens": [
-      11155,
-      21,
-      11008,
+      10756,
+      27,
+      10624,
       0
     ],
     "stop_reason": "end_turn"
