@@ -1,7 +1,7 @@
 """A codex-acp outside the major Crew tested it on gets one warning row; it still runs.
 
-The tested major is 2: the Real Adapter Contract lane pins codex-acp 2.15.0 in
-``test/real_adapters/package.json``, and every live codex capture reports it.
+The tested major is 2: the Real Adapter Contract lane pins codex-acp 2.18.0 in
+``test/real_adapters/package.json``, and the live ``session-live`` capture reports it.
 """
 
 from __future__ import annotations
