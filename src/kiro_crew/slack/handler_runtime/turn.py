@@ -155,6 +155,7 @@ class _SlackTurn:
     route_pinned: "bool"
     asker_key: "str | None"
     from_trusted_bot: "bool"
+    bot_id: "str"
     channel_activation: "str | None"
     had_voice_input: "bool"
     spool_text: "str | None"
@@ -234,6 +235,7 @@ class _SlackTurn:
         route_pinned: "bool",
         asker_key: "str | None",
         from_trusted_bot: "bool",
+        bot_id: "str" = "",
         channel_activation: "str | None",
         had_voice_input: "bool",
         spool_text: "str | None",
@@ -269,6 +271,7 @@ class _SlackTurn:
         self.route_pinned = route_pinned
         self.asker_key = asker_key
         self.from_trusted_bot = from_trusted_bot
+        self.bot_id = bot_id
         self.channel_activation = channel_activation
         self.had_voice_input = had_voice_input
         self.spool_text = spool_text
@@ -675,6 +678,7 @@ async def _run_turn(turn: _SlackTurn) -> bool:
                 route_pinned=route_pinned,
                 asker_key=asker_key,
                 from_trusted_bot=from_trusted_bot,
+                bot_id=turn.bot_id,
                 channel_activation=channel_activation,
                 had_voice_input=had_voice_input,
                 spool_text=turn.spool_text,

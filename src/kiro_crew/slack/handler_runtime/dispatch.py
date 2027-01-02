@@ -212,6 +212,8 @@ async def _dispatch_before_turn(turn: _SlackTurn) -> bool:
         ),
         interpret_commands=interpret_commands,
         had_voice_input=turn.had_voice_input,
+        from_trusted_bot=turn.from_trusted_bot,
+        bot_id=turn.bot_id,
     ):
         return False
 

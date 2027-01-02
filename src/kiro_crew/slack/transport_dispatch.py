@@ -326,6 +326,7 @@ async def handle_message_transport(
     user_display_name: str | None = None,
     gateway: Any | None = None,
     from_trusted_bot: bool = False,
+    bot_id: str = "",
     dm_single_session: bool = False,
     start_priority: StartPriority = StartPriority.BACKGROUND,
     spool_text: str | None = None,
@@ -556,6 +557,8 @@ async def handle_message_transport(
         reply_ts,
         had_voice_input=had_voice_input,
         team_id=team_id,
+        from_trusted_bot=from_trusted_bot,
+        bot_id=bot_id,
     ):
         return
 

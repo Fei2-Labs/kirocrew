@@ -778,6 +778,7 @@ class LinkedRoute(enum.Enum):
     ROUTED = "routed"  # run or queued on the linked slot
     REFUSED = "refused"  # answered with a refusal; nothing was appended
     HELD = "held"  # the caller's gate refused it last: nothing appended or said
+    HANDLED = "handled"  # answered by the CEO-level intake gate; nothing was appended
 
 
 async def route_linked_thread(
@@ -795,6 +796,8 @@ async def route_linked_thread(
     admit: Callable[[], Awaitable[bool]] | None = None,
     had_voice_input: bool | None = None,
     team_id: str = "",
+    from_trusted_bot: bool = False,
+    bot_id: str = "",
 ) -> LinkedRoute:
     """:func:`_route_linked_thread`, after a channel's Bot or Conductor claims the thread.
 
@@ -816,6 +819,8 @@ async def route_linked_thread(
         "admit": admit,
         "had_voice_input": had_voice_input,
         "team_id": team_id,
+        "from_trusted_bot": from_trusted_bot,
+        "bot_id": bot_id,
     }
     args = (text, session_key, user_id, channel, slack, reply_ts)
     if route_pinned and (
@@ -852,6 +857,8 @@ async def _route_linked_thread(
     admit: Callable[[], Awaitable[bool]] | None = None,
     had_voice_input: bool | None = None,
     team_id: str = "",
+    from_trusted_bot: bool = False,
+    bot_id: str = "",
 ) -> LinkedRoute:
     """Route a Slack message to a linked dashboard slot, if one is linked.
 
@@ -984,6 +991,8 @@ async def _route_linked_thread(
             admit=admit,
             had_voice_input=had_voice_input,
             team_id=team_id,
+            from_trusted_bot=from_trusted_bot,
+            bot_id=bot_id,
         )
     # A thread linked to a code channel's session (or a bound or revoked channel's
     # anchor) leads into that owner-only session wherever the thread lives, live
@@ -1032,6 +1041,28 @@ async def _route_linked_thread(
         ):
             return LinkedRoute.REFUSED
         return LinkedRoute.UNROUTED
+
+    # A verified Slack service bot admitted by an owner grant may submit a
+    # structured repository + issue reference to this CEO Bot's bound thread.
+    # Judged before the owner-only check, so a sender without a matching grant
+    # keeps the existing denial. The gate validates scope, deduplicates and
+    # hands the task to the CTO Bot; its receipt is posted here.
+    if from_trusted_bot:
+        from kiro_crew.slack import bot_intake
+
+        intake = await bot_intake.handle_intake_message(
+            text=text,
+            user_id=user_id,
+            bot_id=bot_id,
+            channel=channel,
+            thread_ts=reply_ts,
+            team_id=team_id,
+            slot=_linked_slot,
+            slack=slack,
+            state=_dashboard_state,
+        )
+        if intake.handled:
+            return LinkedRoute.HANDLED
 
     # Auth check FIRST — deny all messages from unauthorized users.
     if not (is_allowed_user(user_id) or is_shared_user(user_id)):
@@ -1116,6 +1147,8 @@ async def _route_linked_thread(
                 admit=admit,
                 had_voice_input=had_voice_input,
                 team_id=team_id,
+                from_trusted_bot=from_trusted_bot,
+                bot_id=bot_id,
             )
 
     # A channel pinned to an agent is served only by that agent. A slot on any
@@ -1213,6 +1246,8 @@ async def _route_linked_thread(
             admit=admit,
             had_voice_input=had_voice_input,
             team_id=team_id,
+            from_trusted_bot=from_trusted_bot,
+            bot_id=bot_id,
         )
     text = _stored
 
@@ -1570,6 +1605,8 @@ async def maybe_route_linked_thread(
     interpret_commands: bool = True,
     had_voice_input: bool | None = None,
     team_id: str = "",
+    from_trusted_bot: bool = False,
+    bot_id: str = "",
 ) -> bool:
     """:func:`route_linked_thread` for callers that only need to know whether
     the message was handled: True when routed OR refused (return without
@@ -1589,5 +1626,7 @@ async def maybe_route_linked_thread(
         interpret_commands=interpret_commands,
         had_voice_input=had_voice_input,
         team_id=team_id,
+        from_trusted_bot=from_trusted_bot,
+        bot_id=bot_id,
     )
     return outcome is not LinkedRoute.UNROUTED

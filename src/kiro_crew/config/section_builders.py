@@ -134,6 +134,7 @@ from kiro_crew.config.sections import (
     _validated_stt_model,
     _validated_stt_provider,
     coerce_effort,
+    normalize_bot_intake_grants,
     shared_user_ids,
 )
 from kiro_crew.config.service_sections import (
@@ -960,6 +961,7 @@ def _build_slack_config(slack_data: dict) -> SlackConfig:
         slack_mcp=section.read("slack_mcp", _safe_bool),
         code_channel_defaults=_build_code_channel_defaults(slack_data.get("code_channel_defaults")),
         shared_access=_build_shared_access(slack_data.get("shared_access")),
+        bot_intake=normalize_bot_intake_grants(slack_data.get("bot_intake")),
     )
 
 

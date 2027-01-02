@@ -5,6 +5,7 @@ An owner of the :mod:`kiro_crew.config.sections` facade; it never imports the fa
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 
 from kiro_crew.config.fields import _meta
@@ -144,6 +145,122 @@ def shared_user_ids(raw: object) -> list[str]:
         value = item.strip() if isinstance(item, str) else ""
         if is_slack_user_id(value) and value not in out:
             out.append(value)
+    return out
+
+
+#: Bounds for ``slack.bot_intake`` grants. One CEO intake thread per grant; the
+#: list is owner-managed and small.
+BOT_INTAKE_GRANTS_MAX = 16
+BOT_INTAKE_REPOS_MAX = 32
+BOT_INTAKE_NEXT_CHECK_MINUTES_DEFAULT = 30
+BOT_INTAKE_NEXT_CHECK_MINUTES_MAX = 1440
+_BOT_INTAKE_TEAM_RE = re.compile(r"^[TE][A-Z0-9]{6,20}$")
+_BOT_INTAKE_CHANNEL_RE = re.compile(r"^[CDGW][A-Z0-9]+$")
+_BOT_INTAKE_TS_RE = re.compile(r"^[0-9]{1,16}\.[0-9]{1,8}$")
+_BOT_INTAKE_BOT_ID_RE = re.compile(r"^B[A-Z0-9]{2,}$")
+_BOT_INTAKE_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}$")
+
+
+@dataclass
+class SlackBotIntakeGrant:
+    """One owner-set scoped Slash intake permission (``slack.bot_intake``).
+
+    A verified Slack bot (its ``bot_id`` is on ``slack.trusted_bot_ids`` or the
+    event reached the gateway as a trusted bot) may submit a structured work
+    reference to one Slack thread bound to Bot ``ceo_bot``'s own session. The
+    grant names the workspace, channel, thread, bot identity and the GitHub
+    repositories it may name; Bot ``cto_bot`` must be on ``ceo_bot``'s
+    ``delegates_to`` list, and receives the task as its own worker session.
+    """
+
+    workspace: str = ""
+    channel: str = ""
+    thread_ts: str = ""
+    bot_id: str = ""
+    bot_user_id: str = ""
+    ceo_bot: str = ""
+    cto_bot: str = ""
+    repositories: list[str] = field(default_factory=list)
+    next_check_minutes: int = BOT_INTAKE_NEXT_CHECK_MINUTES_DEFAULT
+
+
+def normalize_bot_intake_repo(raw: object) -> str:
+    """A GitHub ``owner/repo`` as kept, or ``""`` for an invalid entry."""
+    if not isinstance(raw, str):
+        return ""
+    value = raw.strip()
+    return value if len(value) <= 201 and _BOT_INTAKE_REPO_RE.fullmatch(value) else ""
+
+
+def normalize_bot_intake_grants(raw: object) -> list[SlackBotIntakeGrant]:
+    """``slack.bot_intake`` cleaned: each malformed grant or value is left out.
+
+    The shape is validated here so a hand-edited config never fails to load.
+    Whether ``cto_bot`` is on ``ceo_bot``'s ``delegates_to`` and whether the
+    bot is trusted are judged when a message arrives, where live config is read.
+    """
+    if not isinstance(raw, list):
+        return []
+    out: list[SlackBotIntakeGrant] = []
+    for item in raw:
+        if len(out) >= BOT_INTAKE_GRANTS_MAX:
+            break
+        if not isinstance(item, dict):
+            continue
+        workspace = item.get("workspace")
+        channel = item.get("channel")
+        thread_ts = item.get("thread_ts")
+        bot_id = item.get("bot_id")
+        ceo_bot = item.get("ceo_bot")
+        cto_bot = item.get("cto_bot")
+        if not (
+            isinstance(workspace, str)
+            and _BOT_INTAKE_TEAM_RE.fullmatch(workspace)
+            and isinstance(channel, str)
+            and _BOT_INTAKE_CHANNEL_RE.fullmatch(channel)
+            and isinstance(thread_ts, str)
+            and _BOT_INTAKE_TS_RE.fullmatch(thread_ts)
+            and isinstance(bot_id, str)
+            and _BOT_INTAKE_BOT_ID_RE.fullmatch(bot_id)
+            and isinstance(ceo_bot, str)
+            and 0 < len(ceo_bot) <= 128
+            and isinstance(cto_bot, str)
+            and 0 < len(cto_bot) <= 128
+        ):
+            continue
+        bot_user_id = item.get("bot_user_id")
+        bot_user = (
+            bot_user_id if isinstance(bot_user_id, str) and is_slack_user_id(bot_user_id) else ""
+        )
+        repos_raw = item.get("repositories")
+        repositories: list[str] = []
+        if isinstance(repos_raw, list):
+            for repo in repos_raw:
+                norm = normalize_bot_intake_repo(repo)
+                if norm and norm.lower() not in {r.lower() for r in repositories}:
+                    repositories.append(norm)
+                    if len(repositories) >= BOT_INTAKE_REPOS_MAX:
+                        break
+        if not repositories:
+            continue
+        minutes_raw = item.get("next_check_minutes")
+        if isinstance(minutes_raw, bool) or not isinstance(minutes_raw, int):
+            minutes = BOT_INTAKE_NEXT_CHECK_MINUTES_DEFAULT
+        else:
+            minutes = min(max(minutes_raw, 1), BOT_INTAKE_NEXT_CHECK_MINUTES_MAX)
+        out.append(
+            SlackBotIntakeGrant(
+                workspace=workspace,
+                channel=channel,
+                thread_ts=thread_ts,
+                bot_id=bot_id,
+                bot_user_id=bot_user,
+                ceo_bot=ceo_bot,
+                cto_bot=cto_bot,
+                repositories=repositories,
+                next_check_minutes=minutes,
+            )
+        )
     return out
 
 
@@ -567,6 +684,18 @@ class SlackConfig:
             "Folder, agent, model, reasoning effort and approval mode a new "
             "code-channel session starts with. Takes effect on the next new code "
             "channel; no restart.",
+            tags=["slack"],
+        ),
+    )
+    bot_intake: list[SlackBotIntakeGrant] = field(
+        default_factory=list,
+        metadata=_meta(
+            "Scoped Slack Bot Intake",
+            "Owner-set grants letting a verified Slack bot submit repository + issue "
+            "work references to a CEO Bot's bound intake thread. Each grant names the "
+            "workspace, channel, thread_ts, bot_id (and optional bot_user_id), ceo_bot, "
+            "cto_bot and permitted repositories. Empty by default: no bot is admitted "
+            "to a bound thread.",
             tags=["slack"],
         ),
     )

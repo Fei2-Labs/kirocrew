@@ -856,6 +856,7 @@ async def _dispatch_queued(
                 # Echo-loop guard travels with the queued turn (parity with the
                 # immediate dispatch above).
                 from_trusted_bot=from_trusted_bot,
+                bot_id=str(kwargs.get("bot_id") or ""),
                 dm_single_session=KiroCrewConfig.load().slack.dm_single_session,
                 start_priority=person_priority(not from_trusted_bot),
                 spool_text=_q_spool_text,
@@ -883,6 +884,7 @@ async def _dispatch_queued(
             channel_agent=kwargs.get("agent_override"),
             user_display_name=kwargs.get("user_display_name"),
             from_trusted_bot=from_trusted_bot,
+            bot_id=str(kwargs.get("bot_id") or ""),
             had_voice_input=_q_had_voice_input,
             spool_text=_q_spool_text,
             spool_attachments=_q_spool_attachments,
