@@ -214,14 +214,15 @@ class SelfServedLaunch:
         return self.install_command.startswith("npm i -g ")
 
 
-#: The one Copilot CLI release Crew's Copilot defences were measured against. The
+#: The one Copilot CLI release Crew's Copilot defences are verified against. The
 #: install hint pins it, so a new install lands on it rather than on whatever is newest,
 #: and a session on any other release is refused at the handshake (``acp.
 #: client_copilot._refuse_unverified_copilot_version``): several of those defences
 #: are lists read off this release's bundle and fail open on a release that adds an
 #: entry they do not know.
-#: Re-measure against a fresh capture before raising it.
-COPILOT_VERIFIED_VERSION = "1.0.100"
+#: Re-measure against a fresh capture before raising it. The live frame corpus was
+#: re-taken on 1.0.129; the bundle-derived lists were measured on 1.0.100.
+COPILOT_VERIFIED_VERSION = "1.0.129"
 
 #: The one Strands CLI release Crew's Strands gate is verified on: its
 #: Python-project ACP server forwards a Strands interrupt as

@@ -19,7 +19,7 @@
         "list": {}
       }
     },
-    "agent_version": "1.0.100",
+    "agent_version": "1.0.129",
     "frame": "response",
     "id": 1,
     "protocol_version": 1
@@ -52,21 +52,41 @@
         "type": "select"
       },
       {
+        "category": "_agent",
+        "currentValue": "",
+        "description": "Select a custom agent persona, or use the default Copilot agent.",
+        "id": "agent",
+        "name": "Agent",
+        "options": [
+          {
+            "description": "Default Copilot agent",
+            "name": "Copilot",
+            "value": ""
+          }
+        ],
+        "type": "select"
+      },
+      {
         "category": "permissions",
         "currentValue": "off",
         "description": "Controls whether Copilot prompts for approval before using tools, accessing paths, or fetching URLs.",
         "id": "allow_all",
-        "name": "Allow All",
+        "name": "Permissions",
         "options": [
           {
-            "description": "Automatically approve all tool, path, and URL requests",
-            "name": "On",
-            "value": "on"
+            "description": "Require approval for tool, path, and URL requests",
+            "name": "Manual",
+            "value": "off"
           },
           {
-            "description": "Require approval for tool, path, and URL requests",
-            "name": "Off",
-            "value": "off"
+            "description": "LLM review approves requests it judges safe; prompts otherwise. Not a security boundary.",
+            "name": "Assisted",
+            "value": "auto"
+          },
+          {
+            "description": "Automatically approve all tool, path, and URL requests",
+            "name": "Allow All",
+            "value": "on"
           }
         ],
         "type": "select"
@@ -84,6 +104,12 @@
       ]
     },
     "session_id": "copilot-session-1"
+  },
+  {
+    "action": "update",
+    "events": [],
+    "frame": "session/update",
+    "session_update": "config_option_update"
   },
   {
     "config_options": [
@@ -113,21 +139,41 @@
         "type": "select"
       },
       {
+        "category": "_agent",
+        "currentValue": "",
+        "description": "Select a custom agent persona, or use the default Copilot agent.",
+        "id": "agent",
+        "name": "Agent",
+        "options": [
+          {
+            "description": "Default Copilot agent",
+            "name": "Copilot",
+            "value": ""
+          }
+        ],
+        "type": "select"
+      },
+      {
         "category": "permissions",
         "currentValue": "off",
         "description": "Controls whether Copilot prompts for approval before using tools, accessing paths, or fetching URLs.",
         "id": "allow_all",
-        "name": "Allow All",
+        "name": "Permissions",
         "options": [
           {
-            "description": "Automatically approve all tool, path, and URL requests",
-            "name": "On",
-            "value": "on"
+            "description": "Require approval for tool, path, and URL requests",
+            "name": "Manual",
+            "value": "off"
           },
           {
-            "description": "Require approval for tool, path, and URL requests",
-            "name": "Off",
-            "value": "off"
+            "description": "LLM review approves requests it judges safe; prompts otherwise. Not a security boundary.",
+            "name": "Assisted",
+            "value": "auto"
+          },
+          {
+            "description": "Automatically approve all tool, path, and URL requests",
+            "name": "Allow All",
+            "value": "on"
           }
         ],
         "type": "select"
@@ -141,6 +187,12 @@
     "events": [],
     "frame": "session/update",
     "session_update": "current_mode_update"
+  },
+  {
+    "action": "update",
+    "events": [],
+    "frame": "session/update",
+    "session_update": "config_option_update"
   },
   {
     "config_options": [
@@ -170,21 +222,41 @@
         "type": "select"
       },
       {
+        "category": "_agent",
+        "currentValue": "",
+        "description": "Select a custom agent persona, or use the default Copilot agent.",
+        "id": "agent",
+        "name": "Agent",
+        "options": [
+          {
+            "description": "Default Copilot agent",
+            "name": "Copilot",
+            "value": ""
+          }
+        ],
+        "type": "select"
+      },
+      {
         "category": "permissions",
         "currentValue": "on",
         "description": "Controls whether Copilot prompts for approval before using tools, accessing paths, or fetching URLs.",
         "id": "allow_all",
-        "name": "Allow All",
+        "name": "Permissions",
         "options": [
           {
-            "description": "Automatically approve all tool, path, and URL requests",
-            "name": "On",
-            "value": "on"
+            "description": "Require approval for tool, path, and URL requests",
+            "name": "Manual",
+            "value": "off"
           },
           {
-            "description": "Require approval for tool, path, and URL requests",
-            "name": "Off",
-            "value": "off"
+            "description": "LLM review approves requests it judges safe; prompts otherwise. Not a security boundary.",
+            "name": "Assisted",
+            "value": "auto"
+          },
+          {
+            "description": "Automatically approve all tool, path, and URL requests",
+            "name": "Allow All",
+            "value": "on"
           }
         ],
         "type": "select"
@@ -227,21 +299,41 @@
         "type": "select"
       },
       {
+        "category": "_agent",
+        "currentValue": "",
+        "description": "Select a custom agent persona, or use the default Copilot agent.",
+        "id": "agent",
+        "name": "Agent",
+        "options": [
+          {
+            "description": "Default Copilot agent",
+            "name": "Copilot",
+            "value": ""
+          }
+        ],
+        "type": "select"
+      },
+      {
         "category": "permissions",
         "currentValue": "off",
         "description": "Controls whether Copilot prompts for approval before using tools, accessing paths, or fetching URLs.",
         "id": "allow_all",
-        "name": "Allow All",
+        "name": "Permissions",
         "options": [
           {
-            "description": "Automatically approve all tool, path, and URL requests",
-            "name": "On",
-            "value": "on"
+            "description": "Require approval for tool, path, and URL requests",
+            "name": "Manual",
+            "value": "off"
           },
           {
-            "description": "Require approval for tool, path, and URL requests",
-            "name": "Off",
-            "value": "off"
+            "description": "LLM review approves requests it judges safe; prompts otherwise. Not a security boundary.",
+            "name": "Assisted",
+            "value": "auto"
+          },
+          {
+            "description": "Automatically approve all tool, path, and URL requests",
+            "name": "Allow All",
+            "value": "on"
           }
         ],
         "type": "select"
@@ -254,13 +346,13 @@
     "action": "update",
     "events": [],
     "frame": "session/update",
-    "session_update": "config_option_update"
+    "session_update": "current_mode_update"
   },
   {
     "action": "update",
     "events": [],
     "frame": "session/update",
-    "session_update": "current_mode_update"
+    "session_update": "config_option_update"
   },
   {
     "config_options": [
@@ -290,21 +382,41 @@
         "type": "select"
       },
       {
+        "category": "_agent",
+        "currentValue": "",
+        "description": "Select a custom agent persona, or use the default Copilot agent.",
+        "id": "agent",
+        "name": "Agent",
+        "options": [
+          {
+            "description": "Default Copilot agent",
+            "name": "Copilot",
+            "value": ""
+          }
+        ],
+        "type": "select"
+      },
+      {
         "category": "permissions",
         "currentValue": "off",
         "description": "Controls whether Copilot prompts for approval before using tools, accessing paths, or fetching URLs.",
         "id": "allow_all",
-        "name": "Allow All",
+        "name": "Permissions",
         "options": [
           {
-            "description": "Automatically approve all tool, path, and URL requests",
-            "name": "On",
-            "value": "on"
+            "description": "Require approval for tool, path, and URL requests",
+            "name": "Manual",
+            "value": "off"
           },
           {
-            "description": "Require approval for tool, path, and URL requests",
-            "name": "Off",
-            "value": "off"
+            "description": "LLM review approves requests it judges safe; prompts otherwise. Not a security boundary.",
+            "name": "Assisted",
+            "value": "auto"
+          },
+          {
+            "description": "Automatically approve all tool, path, and URL requests",
+            "name": "Allow All",
+            "value": "on"
           }
         ],
         "type": "select"
@@ -336,16 +448,10 @@
   {
     "error": {
       "code": -32602,
-      "message": "Invalid allow_all value 'bogus'. Use \"on\" or \"off\"."
+      "message": "Invalid allow_all value 'bogus'. Use \"on\", \"auto\", or \"off\"."
     },
     "frame": "response",
     "id": 8
-  },
-  {
-    "action": "update",
-    "events": [],
-    "frame": "session/update",
-    "session_update": "config_option_update"
   },
   {
     "error": {

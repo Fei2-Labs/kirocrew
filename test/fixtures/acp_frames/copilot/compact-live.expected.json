@@ -19,7 +19,7 @@
         "list": {}
       }
     },
-    "agent_version": "1.0.100",
+    "agent_version": "1.0.129",
     "frame": "response",
     "id": 1,
     "protocol_version": 1
@@ -52,21 +52,41 @@
         "type": "select"
       },
       {
+        "category": "_agent",
+        "currentValue": "",
+        "description": "Select a custom agent persona, or use the default Copilot agent.",
+        "id": "agent",
+        "name": "Agent",
+        "options": [
+          {
+            "description": "Default Copilot agent",
+            "name": "Copilot",
+            "value": ""
+          }
+        ],
+        "type": "select"
+      },
+      {
         "category": "permissions",
         "currentValue": "off",
         "description": "Controls whether Copilot prompts for approval before using tools, accessing paths, or fetching URLs.",
         "id": "allow_all",
-        "name": "Allow All",
+        "name": "Permissions",
         "options": [
           {
-            "description": "Automatically approve all tool, path, and URL requests",
-            "name": "On",
-            "value": "on"
+            "description": "Require approval for tool, path, and URL requests",
+            "name": "Manual",
+            "value": "off"
           },
           {
-            "description": "Require approval for tool, path, and URL requests",
-            "name": "Off",
-            "value": "off"
+            "description": "LLM review approves requests it judges safe; prompts otherwise. Not a security boundary.",
+            "name": "Assisted",
+            "value": "auto"
+          },
+          {
+            "description": "Automatically approve all tool, path, and URL requests",
+            "name": "Allow All",
+            "value": "on"
           }
         ],
         "type": "select"
@@ -92,13 +112,90 @@
     "session_update": "config_option_update"
   },
   {
+    "config_options": [
+      {
+        "category": "mode",
+        "currentValue": "https://agentclientprotocol.com/protocol/session-modes#agent",
+        "description": "Controls how Copilot responds: a conversational agent, planning multi-step work, or autonomous autopilot.",
+        "id": "mode",
+        "name": "Mode",
+        "options": [
+          {
+            "description": "Default agent mode for conversational interactions",
+            "name": "Agent",
+            "value": "https://agentclientprotocol.com/protocol/session-modes#agent"
+          },
+          {
+            "description": "Plan mode for creating and executing multi-step plans",
+            "name": "Plan",
+            "value": "https://agentclientprotocol.com/protocol/session-modes#plan"
+          },
+          {
+            "description": "Autonomous mode that enables allow-all and runs until task completion without user interaction (experimental)",
+            "name": "Autopilot",
+            "value": "https://agentclientprotocol.com/protocol/session-modes#autopilot"
+          }
+        ],
+        "type": "select"
+      },
+      {
+        "category": "_agent",
+        "currentValue": "",
+        "description": "Select a custom agent persona, or use the default Copilot agent.",
+        "id": "agent",
+        "name": "Agent",
+        "options": [
+          {
+            "description": "Default Copilot agent",
+            "name": "Copilot",
+            "value": ""
+          }
+        ],
+        "type": "select"
+      },
+      {
+        "category": "permissions",
+        "currentValue": "off",
+        "description": "Controls whether Copilot prompts for approval before using tools, accessing paths, or fetching URLs.",
+        "id": "allow_all",
+        "name": "Permissions",
+        "options": [
+          {
+            "description": "Require approval for tool, path, and URL requests",
+            "name": "Manual",
+            "value": "off"
+          },
+          {
+            "description": "LLM review approves requests it judges safe; prompts otherwise. Not a security boundary.",
+            "name": "Assisted",
+            "value": "auto"
+          },
+          {
+            "description": "Automatically approve all tool, path, and URL requests",
+            "name": "Allow All",
+            "value": "on"
+          }
+        ],
+        "type": "select"
+      }
+    ],
+    "frame": "response",
+    "id": 3
+  },
+  {
+    "action": "update",
+    "events": [],
+    "frame": "session/update",
+    "session_update": "config_option_update"
+  },
+  {
     "action": "update",
     "events": [],
     "frame": "session/update",
     "session_update": "usage_update",
     "usage": [
-      22058,
-      272000
+      26273,
+      922000
     ],
     "usage_cost": null
   },
@@ -107,6 +204,7 @@
     "events": [
       {
         "kind": "text_chunk",
+        "message_id": "msg-1",
         "text": "OK"
       }
     ],
@@ -119,12 +217,12 @@
   },
   {
     "frame": "response",
-    "id": 10,
+    "id": 4,
     "prompt_tokens": [
-      20790,
-      54,
-      7670,
-      13117
+      25235,
+      5,
+      13824,
+      0
     ],
     "stop_reason": "end_turn"
   },
@@ -134,8 +232,8 @@
     "frame": "session/update",
     "session_update": "usage_update",
     "usage": [
-      30579,
-      272000
+      30192,
+      922000
     ],
     "usage_cost": null
   },
@@ -144,6 +242,7 @@
     "events": [
       {
         "kind": "text_chunk",
+        "message_id": "msg-2",
         "text": "OK"
       }
     ],
@@ -156,12 +255,12 @@
   },
   {
     "frame": "response",
-    "id": 11,
+    "id": 5,
     "prompt_tokens": [
-      50054,
-      75,
-      28457,
-      21591
+      55429,
+      10,
+      38912,
+      0
     ],
     "stop_reason": "end_turn"
   },
@@ -171,8 +270,8 @@
     "frame": "session/update",
     "session_update": "usage_update",
     "usage": [
-      39041,
-      272000
+      36027,
+      922000
     ],
     "usage_cost": null
   },
@@ -181,6 +280,7 @@
     "events": [
       {
         "kind": "text_chunk",
+        "message_id": "msg-3",
         "text": "OK"
       }
     ],
@@ -193,12 +293,12 @@
   },
   {
     "frame": "response",
-    "id": 12,
+    "id": 6,
     "prompt_tokens": [
-      87766,
-      120,
-      57718,
-      30039
+      91458,
+      15,
+      68096,
+      0
     ],
     "stop_reason": "end_turn"
   },
@@ -208,8 +308,8 @@
     "frame": "session/update",
     "session_update": "usage_update",
     "usage": [
-      19913,
-      272000
+      28040,
+      922000
     ],
     "usage_cost": null
   },
@@ -218,24 +318,24 @@
     "events": [
       {
         "kind": "text_chunk",
-        "text": "Compacted conversation history and removed 5 messages and 18,284 tokens."
+        "text": "Compacted conversation history and removed 5 messages and 8,356 tokens."
       }
     ],
     "frame": "session/update",
     "session_update": "agent_message_chunk",
     "text_chunk": {
-      "text": "Compacted conversation history and removed 5 messages and 18,284 tokens.",
+      "text": "Compacted conversation history and removed 5 messages and 8,356 tokens.",
       "thinking": false
     }
   },
   {
     "frame": "response",
-    "id": 20,
+    "id": 7,
     "prompt_tokens": [
-      87766,
-      120,
-      57718,
-      30039
+      91458,
+      15,
+      68096,
+      0
     ],
     "stop_reason": "end_turn"
   },
@@ -245,8 +345,8 @@
     "frame": "session/update",
     "session_update": "usage_update",
     "usage": [
-      20843,
-      272000
+      29019,
+      922000
     ],
     "usage_cost": null
   },
@@ -255,6 +355,7 @@
     "events": [
       {
         "kind": "text_chunk",
+        "message_id": "msg-4",
         "text": "Z"
       }
     ],
@@ -270,6 +371,7 @@
     "events": [
       {
         "kind": "text_chunk",
+        "message_id": "msg-4",
         "text": "EB"
       }
     ],
@@ -285,6 +387,7 @@
     "events": [
       {
         "kind": "text_chunk",
+        "message_id": "msg-4",
         "text": "RA"
       }
     ],
@@ -300,6 +403,7 @@
     "events": [
       {
         "kind": "text_chunk",
+        "message_id": "msg-4",
         "text": "0"
       }
     ],
@@ -315,6 +419,7 @@
     "events": [
       {
         "kind": "text_chunk",
+        "message_id": "msg-4",
         "text": " and"
       }
     ],
@@ -330,6 +435,7 @@
     "events": [
       {
         "kind": "text_chunk",
+        "message_id": "msg-4",
         "text": " Z"
       }
     ],
@@ -345,6 +451,7 @@
     "events": [
       {
         "kind": "text_chunk",
+        "message_id": "msg-4",
         "text": "EB"
       }
     ],
@@ -360,6 +467,7 @@
     "events": [
       {
         "kind": "text_chunk",
+        "message_id": "msg-4",
         "text": "RA"
       }
     ],
@@ -375,6 +483,7 @@
     "events": [
       {
         "kind": "text_chunk",
+        "message_id": "msg-4",
         "text": "2"
       }
     ],
@@ -386,28 +495,13 @@
     }
   },
   {
-    "action": "update",
-    "events": [
-      {
-        "kind": "text_chunk",
-        "text": "."
-      }
-    ],
-    "frame": "session/update",
-    "session_update": "agent_message_chunk",
-    "text_chunk": {
-      "text": ".",
-      "thinking": false
-    }
-  },
-  {
     "frame": "response",
-    "id": 21,
+    "id": 8,
     "prompt_tokens": [
-      107341,
-      232,
-      70114,
-      37215
+      119259,
+      28,
+      88064,
+      0
     ],
     "stop_reason": "end_turn"
   }

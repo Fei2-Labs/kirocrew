@@ -19,7 +19,7 @@
         "list": {}
       }
     },
-    "agent_version": "1.0.100",
+    "agent_version": "1.0.129",
     "frame": "response",
     "id": 1,
     "protocol_version": 1
@@ -52,21 +52,41 @@
         "type": "select"
       },
       {
+        "category": "_agent",
+        "currentValue": "",
+        "description": "Select a custom agent persona, or use the default Copilot agent.",
+        "id": "agent",
+        "name": "Agent",
+        "options": [
+          {
+            "description": "Default Copilot agent",
+            "name": "Copilot",
+            "value": ""
+          }
+        ],
+        "type": "select"
+      },
+      {
         "category": "permissions",
         "currentValue": "off",
         "description": "Controls whether Copilot prompts for approval before using tools, accessing paths, or fetching URLs.",
         "id": "allow_all",
-        "name": "Allow All",
+        "name": "Permissions",
         "options": [
           {
-            "description": "Automatically approve all tool, path, and URL requests",
-            "name": "On",
-            "value": "on"
+            "description": "Require approval for tool, path, and URL requests",
+            "name": "Manual",
+            "value": "off"
           },
           {
-            "description": "Require approval for tool, path, and URL requests",
-            "name": "Off",
-            "value": "off"
+            "description": "LLM review approves requests it judges safe; prompts otherwise. Not a security boundary.",
+            "name": "Assisted",
+            "value": "auto"
+          },
+          {
+            "description": "Automatically approve all tool, path, and URL requests",
+            "name": "Allow All",
+            "value": "on"
           }
         ],
         "type": "select"
@@ -84,6 +104,12 @@
       ]
     },
     "session_id": "copilot-session-1"
+  },
+  {
+    "action": "update",
+    "events": [],
+    "frame": "session/update",
+    "session_update": "config_option_update"
   },
   {
     "config_options": [
@@ -113,21 +139,41 @@
         "type": "select"
       },
       {
+        "category": "_agent",
+        "currentValue": "",
+        "description": "Select a custom agent persona, or use the default Copilot agent.",
+        "id": "agent",
+        "name": "Agent",
+        "options": [
+          {
+            "description": "Default Copilot agent",
+            "name": "Copilot",
+            "value": ""
+          }
+        ],
+        "type": "select"
+      },
+      {
         "category": "permissions",
         "currentValue": "off",
         "description": "Controls whether Copilot prompts for approval before using tools, accessing paths, or fetching URLs.",
         "id": "allow_all",
-        "name": "Allow All",
+        "name": "Permissions",
         "options": [
           {
-            "description": "Automatically approve all tool, path, and URL requests",
-            "name": "On",
-            "value": "on"
+            "description": "Require approval for tool, path, and URL requests",
+            "name": "Manual",
+            "value": "off"
           },
           {
-            "description": "Require approval for tool, path, and URL requests",
-            "name": "Off",
-            "value": "off"
+            "description": "LLM review approves requests it judges safe; prompts otherwise. Not a security boundary.",
+            "name": "Assisted",
+            "value": "auto"
+          },
+          {
+            "description": "Automatically approve all tool, path, and URL requests",
+            "name": "Allow All",
+            "value": "on"
           }
         ],
         "type": "select"
@@ -148,8 +194,54 @@
     "frame": "session/update",
     "session_update": "usage_update",
     "usage": [
-      13758,
-      272000
+      22373,
+      922000
+    ],
+    "usage_cost": null
+  },
+  {
+    "action": "update",
+    "events": [
+      {
+        "kind": "tool_call",
+        "raw_tool_params": {
+          "limit": 5,
+          "query": "probe MCP server marker tool"
+        },
+        "title": "tool_search_tool",
+        "tool_call_id": "call-1",
+        "tool_input": "{\n  \"query\": \"probe MCP server marker tool\",\n  \"limit\": 5\n}",
+        "tool_kind": "search",
+        "wire_title": "tool_search_tool"
+      }
+    ],
+    "frame": "session/update",
+    "session_update": "tool_call"
+  },
+  {
+    "action": "update",
+    "events": [
+      {
+        "kind": "tool_result",
+        "tool_call_id": "call-1",
+        "tool_final": true,
+        "tool_output": "Loaded 1 matching tool(s) for the next step:\n- semantic_code_search: Search one GitHub repository's indexed default branch with a natural-language query, including known identifiers. Requires `repo` (owner/name). Excludes workspace changes and GitHub Enterprise Server.",
+        "tool_output_bytes": 269,
+        "tool_output_digest": "f658a07067fc6f209a6680b1432083cee5541ffce7a31ebb10282b8df6295a8a",
+        "tool_status": "completed"
+      }
+    ],
+    "frame": "session/update",
+    "session_update": "tool_call_update"
+  },
+  {
+    "action": "update",
+    "events": [],
+    "frame": "session/update",
+    "session_update": "usage_update",
+    "usage": [
+      21531,
+      922000
     ],
     "usage_cost": null
   },
@@ -159,7 +251,7 @@
       {
         "kind": "tool_call",
         "title": "probe-marker",
-        "tool_call_id": "call-1",
+        "tool_call_id": "call-2",
         "tool_kind": "other",
         "wire_title": "probe-marker"
       }
@@ -189,7 +281,7 @@
         ],
         "shell_classified": true,
         "title": "marker",
-        "tool_call_id": "call-1",
+        "tool_call_id": "call-2",
         "tool_kind": "other"
       }
     ],
@@ -205,7 +297,7 @@
     "events": [
       {
         "kind": "tool_result",
-        "tool_call_id": "call-1",
+        "tool_call_id": "call-2",
         "tool_final": true,
         "tool_output": "PROBE-MARKER-7731",
         "tool_output_bytes": 17,
@@ -222,8 +314,8 @@
     "frame": "session/update",
     "session_update": "usage_update",
     "usage": [
-      13803,
-      272000
+      21730,
+      922000
     ],
     "usage_cost": null
   },
@@ -232,6 +324,7 @@
     "events": [
       {
         "kind": "text_chunk",
+        "message_id": "msg-1",
         "text": "PRO"
       }
     ],
@@ -247,6 +340,7 @@
     "events": [
       {
         "kind": "text_chunk",
+        "message_id": "msg-1",
         "text": "BE"
       }
     ],
@@ -262,6 +356,7 @@
     "events": [
       {
         "kind": "text_chunk",
+        "message_id": "msg-1",
         "text": "-M"
       }
     ],
@@ -277,6 +372,7 @@
     "events": [
       {
         "kind": "text_chunk",
+        "message_id": "msg-1",
         "text": "ARK"
       }
     ],
@@ -292,6 +388,7 @@
     "events": [
       {
         "kind": "text_chunk",
+        "message_id": "msg-1",
         "text": "ER"
       }
     ],
@@ -307,6 +404,7 @@
     "events": [
       {
         "kind": "text_chunk",
+        "message_id": "msg-1",
         "text": "-"
       }
     ],
@@ -322,6 +420,7 @@
     "events": [
       {
         "kind": "text_chunk",
+        "message_id": "msg-1",
         "text": "773"
       }
     ],
@@ -337,6 +436,7 @@
     "events": [
       {
         "kind": "text_chunk",
+        "message_id": "msg-1",
         "text": "1"
       }
     ],
@@ -349,12 +449,12 @@
   },
   {
     "frame": "response",
-    "id": 10,
+    "id": 4,
     "prompt_tokens": [
-      24965,
-      27,
-      12462,
-      12497
+      64676,
+      108,
+      34304,
+      0
     ],
     "stop_reason": "end_turn"
   },
@@ -364,7 +464,7 @@
     "frame": "session/update",
     "session_update": "usage_update",
     "usage": [
-      13868,
+      21342,
       272000
     ],
     "usage_cost": null
@@ -375,7 +475,7 @@
       {
         "kind": "tool_call",
         "title": "apply_patch",
-        "tool_call_id": "call-2",
+        "tool_call_id": "call-3",
         "tool_input": "*** Begin Patch\n*** Add File: edited.txt\n+kiwi\n*** End Patch\n",
         "tool_kind": "edit",
         "wire_title": "apply_patch"
@@ -407,7 +507,7 @@
         "request_id": 1,
         "shell_classified": true,
         "title": "Create file",
-        "tool_call_id": "call-2",
+        "tool_call_id": "call-3",
         "tool_input": "*** Begin Patch\n*** Add File: edited.txt\n+kiwi\n*** End Patch\n",
         "tool_kind": "edit"
       }
@@ -424,11 +524,11 @@
     "events": [
       {
         "kind": "tool_result",
-        "tool_call_id": "call-2",
+        "tool_call_id": "call-3",
         "tool_final": true,
-        "tool_output": "{\"content\": \"Added 1 file(s): /work/copilot-probe/edited.txt\", \"detailedContent\": \"\\ndiff --git a/work/copilot-probe/edited.txt b/work/copilot-probe/edited.txt\\ncreate file mode 100644\\nindex 0000000..0000000\\n--- a/dev/null\\n+++ b/work/copilot-probe/edited.txt\\n@@ -1,0 +1,2 @@\\n+kiwi\\n+\\n\\n\"}",
-        "tool_output_bytes": 294,
-        "tool_output_digest": "c17156177db91e42bedf7ebeab4f6f35c615baec34a6f971ada219891782103d",
+        "tool_output": "{\"content\": \"Added 1 file(s): /work/copilot-probe/edited.txt\", \"detailedContent\": \"\\ndiff --git a/work/copilot-probe/edited.txt b/work/copilot-probe/edited.txt\\ncreate file mode 100644\\nindex 0000000..0000000\\n--- a/dev/null\\n+++ b/work/copilot-probe/edited.txt\\ncopilot:whole-file-v1\\n@@ -1,0 +1,1 @@\\n+kiwi\\n\\n\"}",
+        "tool_output_bytes": 314,
+        "tool_output_digest": "07adba2f283c927439e5f0f5d09b44f8f7a5f4974f64bd56c3018e860a5837d2",
         "tool_status": "completed"
       }
     ],
@@ -441,7 +541,7 @@
     "frame": "session/update",
     "session_update": "usage_update",
     "usage": [
-      13946,
+      21058,
       272000
     ],
     "usage_cost": null
@@ -451,66 +551,7 @@
     "events": [
       {
         "kind": "text_chunk",
-        "text": "Created"
-      }
-    ],
-    "frame": "session/update",
-    "session_update": "agent_message_chunk",
-    "text_chunk": {
-      "text": "Created",
-      "thinking": false
-    }
-  },
-  {
-    "action": "update",
-    "events": [
-      {
-        "kind": "text_chunk",
-        "text": " `"
-      }
-    ],
-    "frame": "session/update",
-    "session_update": "agent_message_chunk",
-    "text_chunk": {
-      "text": " `",
-      "thinking": false
-    }
-  },
-  {
-    "action": "update",
-    "events": [
-      {
-        "kind": "text_chunk",
-        "text": "edited"
-      }
-    ],
-    "frame": "session/update",
-    "session_update": "agent_message_chunk",
-    "text_chunk": {
-      "text": "edited",
-      "thinking": false
-    }
-  },
-  {
-    "action": "update",
-    "events": [
-      {
-        "kind": "text_chunk",
-        "text": ".txt"
-      }
-    ],
-    "frame": "session/update",
-    "session_update": "agent_message_chunk",
-    "text_chunk": {
-      "text": ".txt",
-      "thinking": false
-    }
-  },
-  {
-    "action": "update",
-    "events": [
-      {
-        "kind": "text_chunk",
+        "message_id": "msg-2",
         "text": "`"
       }
     ],
@@ -526,13 +567,14 @@
     "events": [
       {
         "kind": "text_chunk",
-        "text": " containing"
+        "message_id": "msg-2",
+        "text": "edited"
       }
     ],
     "frame": "session/update",
     "session_update": "agent_message_chunk",
     "text_chunk": {
-      "text": " containing",
+      "text": "edited",
       "thinking": false
     }
   },
@@ -541,6 +583,55 @@
     "events": [
       {
         "kind": "text_chunk",
+        "message_id": "msg-2",
+        "text": ".txt"
+      }
+    ],
+    "frame": "session/update",
+    "session_update": "agent_message_chunk",
+    "text_chunk": {
+      "text": ".txt",
+      "thinking": false
+    }
+  },
+  {
+    "action": "update",
+    "events": [
+      {
+        "kind": "text_chunk",
+        "message_id": "msg-2",
+        "text": "`"
+      }
+    ],
+    "frame": "session/update",
+    "session_update": "agent_message_chunk",
+    "text_chunk": {
+      "text": "`",
+      "thinking": false
+    }
+  },
+  {
+    "action": "update",
+    "events": [
+      {
+        "kind": "text_chunk",
+        "message_id": "msg-2",
+        "text": " contains"
+      }
+    ],
+    "frame": "session/update",
+    "session_update": "agent_message_chunk",
+    "text_chunk": {
+      "text": " contains",
+      "thinking": false
+    }
+  },
+  {
+    "action": "update",
+    "events": [
+      {
+        "kind": "text_chunk",
+        "message_id": "msg-2",
         "text": " `"
       }
     ],
@@ -556,6 +647,7 @@
     "events": [
       {
         "kind": "text_chunk",
+        "message_id": "msg-2",
         "text": "ki"
       }
     ],
@@ -571,6 +663,7 @@
     "events": [
       {
         "kind": "text_chunk",
+        "message_id": "msg-2",
         "text": "wi"
       }
     ],
@@ -586,6 +679,7 @@
     "events": [
       {
         "kind": "text_chunk",
+        "message_id": "msg-2",
         "text": "`."
       }
     ],
@@ -598,12 +692,12 @@
   },
   {
     "frame": "response",
-    "id": 11,
+    "id": 5,
     "prompt_tokens": [
-      50164,
-      71,
-      37523,
-      12629
+      106867,
+      245,
+      55223,
+      21266
     ],
     "stop_reason": "end_turn"
   }

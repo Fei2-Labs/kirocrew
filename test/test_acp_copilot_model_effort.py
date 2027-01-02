@@ -1,17 +1,18 @@
 """Copilot CLI takes a model switch and a reasoning effort through config options.
 
-``test/fixtures/acp_frames/copilot/model-effort.jsonl`` is the Copilot CLI 1.0.107
+``test/fixtures/acp_frames/copilot/model-effort.jsonl`` is the Copilot CLI 1.0.129
 capture of a model and an effort switch, on an account whose plan offers model choice:
 ``session/new`` advertises a ``model`` select (category ``model``) and a
 ``reasoning_effort`` select (category ``thought_level``, low through max), an effort
 write on the starting model is refused with ``-32603``, the model write answers with
 the switched select, and an effort write after the switch reads back. It is marked
-synthesized because the capture was edited after recording (each model entry's
-``_meta`` removed), but every frame Crew reads here is as the wire carried it.
+synthesized because the capture was edited after recording (the model catalog was
+cut, each model entry's ``_meta`` removed), but every frame Crew reads here is as
+the wire carried it.
 
-The 1.0.100 captures beside it were taken on an account offering only ``auto``,
-whose ``session/new`` advertises neither select; the last tests pin that such a
-session still writes nothing.
+The live 1.0.129 captures beside it were taken with a fresh Copilot home, where
+``session/new`` advertises neither select; the last tests pin that such a session
+still writes nothing.
 """
 
 from __future__ import annotations
@@ -83,10 +84,10 @@ def test_the_capture_is_the_release_and_account_the_membership_rests_on() -> Non
     lines = CAPTURE.read_text(encoding="utf-8").splitlines()
     meta = json.loads(lines[0])["_meta"]
     assert meta["backend"] == COPILOT
-    assert meta["agent_version"] == "1.0.107"
-    assert _answer(1)["result"]["agentInfo"]["version"] == "1.0.107"
-    # The account offers more than ``auto``: 25 values before the select was cut.
-    assert '"count": 25' in meta["note"]
+    assert meta["agent_version"] == "1.0.129"
+    assert _answer(1)["result"]["agentInfo"]["version"] == "1.0.129"
+    # The account offers more than ``auto``: 20 values before the select was cut.
+    assert '"count": 20' in meta["note"]
 
 
 # ── what session/new advertises ──────────────────────────────────────────────
@@ -100,7 +101,7 @@ def test_session_new_advertises_a_model_and_an_effort_select() -> None:
     assert model["currentValue"] == START == result["models"]["currentModelId"]
     assert [o["value"] for o in model["options"]] == [START, SWITCHED]
     assert effort is not None and effort["category"] == "thought_level"
-    assert effort["currentValue"] == "medium"
+    assert effort["currentValue"] == "high"
     assert [o["value"] for o in effort["options"]] == LEVELS
 
 
@@ -210,7 +211,7 @@ async def test_another_effort_failure_still_raises(tmp_path) -> None:
     assert START not in provider._effort_per_model
 
 
-# ── an account with only auto (the 1.0.100 captures) ────────────────────────
+# ── a session with no model or effort select (the fresh-home 1.0.129 captures) ─
 
 
 @pytest.mark.parametrize(

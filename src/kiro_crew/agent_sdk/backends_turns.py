@@ -359,11 +359,11 @@ ACP_BACKENDS_STEER_RETRACT = frozenset({ACP_BACKEND_KIRO})
 # ``session/prompt`` with ``rawOutput`` ``preTokens`` 31244 -> ``postTokens`` 2656,
 # then ``end_turn`` with no status frame. The next ordinary turn read 13053.
 #
-# copilot is a member on a LIVE drive against Copilot CLI 1.0.100. Over three large
-# turns its ``usage_update.used`` climbed 22058 -> 30579 -> 39041. A ``/compact``
+# copilot is a member on a LIVE drive against Copilot CLI 1.0.129. Over three large
+# turns its ``usage_update.used`` climbed 26273 -> 30192 -> 36027. A ``/compact``
 # prompt then answered its own ``Compacted conversation history ...`` chunk, read
-# ``used: 19913`` and returned ``stopReason: end_turn`` with no status frame after
-# it, and the next ORDINARY turn read 20843, below the pre-compact peak
+# ``used: 28040`` and returned ``stopReason: end_turn`` with no status frame after
+# it, and the next ORDINARY turn read 29019, below the pre-compact peak
 # (``test/fixtures/acp_frames/copilot/compact-live.jsonl``). ``compact`` is in its
 # ``available_commands_update`` and in ``ACP_BACKEND_PROMPT_COMMAND_ALLOWLIST``, so
 # the prompt guard lets it through.
