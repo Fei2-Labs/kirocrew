@@ -1582,6 +1582,16 @@ class TestTheAuditFloor:
         assert state.strict_net is True
         state.active = False
 
+    def test_strict_mode_is_the_default_when_the_switch_is_unset(self, request, monkeypatch):
+        conftest = _root_conftest(request)
+        state = conftest._AuditState()
+        monkeypatch.setattr(conftest, "_AUDIT", state)
+        monkeypatch.delenv("KIROCREW_NET_STRICT", raising=False)
+        item = types.SimpleNamespace(nodeid="s::t", stash={}, get_closest_marker=lambda _name: None)
+        conftest._determinism_floors_begin(item)
+        assert state.strict_net is True
+        state.active = False
+
     def test_a_windows_command_line_taskkill_is_parsed(self, audit):
         sys.audit("subprocess.Popen", "taskkill.exe", "taskkill.exe /F /IM node.exe", None, None)
         assert {detail for _floor, detail in audit.seen} == {
@@ -1597,6 +1607,32 @@ class TestTheAuditFloor:
             ("network", "name lookup 'example.invalid'"),
             ("network", "reverse lookup '192.0.2.9'"),
         }
+
+    def test_strict_mode_refuses_the_live_gateway_port(self, request, audit):
+        import socket
+
+        conftest = _root_conftest(request)
+        audit.strict_net = True
+        with pytest.raises(conftest.OffLoopbackNetworkRefused, match="127.0.0.1:5476"):
+            sys.audit(
+                "socket.connect",
+                _FakeSocket(socket.AF_INET, socket.SOCK_STREAM),
+                ("127.0.0.1", 5476),
+            )
+        with pytest.raises(conftest.OffLoopbackNetworkRefused, match="localhost:5476"):
+            sys.audit("socket.getaddrinfo", "localhost", 5476, 0, 0, socket.AI_NUMERICSERV, 0)
+
+    def test_strict_mode_allows_the_tests_own_ephemeral_loopback_port(self, audit):
+        import socket
+
+        audit.strict_net = True
+        for port in (54321, 1, 65535):
+            sys.audit(
+                "socket.connect",
+                _FakeSocket(socket.AF_INET, socket.SOCK_STREAM),
+                ("127.0.0.1", port),
+            )
+        assert audit.seen == {}
 
     def test_strict_mode_lets_a_route_probe_through(self, audit):
         import socket
@@ -1661,6 +1697,8 @@ class TestTheAuditFloor:
         refusal = conftest._determinism_floors_end(item)
         assert findings == [("network", "probe::test", "connect 192.0.2.1:80 (x3)")]
         assert isinstance(refusal, AssertionError) and "KIROCREW_NET_STRICT" in str(refusal)
+        assert "connect 192.0.2.1:80" in str(refusal)
+        assert "[test probe::test]" in str(refusal)
         assert audit.active is False
 
     def test_the_marker_is_registered(self, request):

@@ -500,12 +500,27 @@ jobs:
             setup.cfg
       - name: Install dependencies
         run: uv pip install --system -e . --group dev
+      - name: Install the offline-test isolation runtime
+        run: |
+          SUDO=sudo
+          if [ "$(id -u)" = 0 ]; then SUDO=""; fi
+          if ! command -v bwrap >/dev/null 2>&1; then
+            $SUDO apt-get update
+            $SUDO apt-get install -y --no-install-recommends bubblewrap
+          fi
+          if [ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)" = 1 ]; then
+            $SUDO sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          bwrap --version
       # Same boundary as backend-test: on a CodeBuild root runner it registers
       # the toolcache libpython and installs jq 1.7 and lsof, which the
       # ratchets' sanitized subprocesses need, and runs pytest as an
       # unprivileged user. Without it the fleet-routing poll tests ran into
       # their 60 s subprocess timeout on the fleet (run 37412794799).
       - uses: ./.github/actions/run-as-runner
+      - name: Run the offline-isolation protection tests
+        shell: /usr/local/bin/ci-shell {0}
+        run: bash scripts/offline-test -- python -m pytest -q -n0 --no-cov test/test_offline_isolation.py
       - name: Run the source-only ratchets
         shell: /usr/local/bin/ci-shell {0}
         env:
@@ -581,6 +596,18 @@ jobs:
             setup.cfg
       - name: Install dependencies
         run: uv pip install --system -e . --group dev
+      - name: Install the offline-test isolation runtime
+        run: |
+          SUDO=sudo
+          if [ "$(id -u)" = 0 ]; then SUDO=""; fi
+          if ! command -v bwrap >/dev/null 2>&1; then
+            $SUDO apt-get update
+            $SUDO apt-get install -y --no-install-recommends bubblewrap
+          fi
+          if [ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)" = 1 ]; then
+            $SUDO sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          bwrap --version
       # Same boundary as static-ratchets: setup actions under the runner
       # identity, pytest through ci-shell as an unprivileged user.
       - uses: ./.github/actions/run-as-runner
@@ -679,7 +706,11 @@ jobs:
         env:
           PYTHONPATH: ${{ github.workspace }}
           NET_STRICT_REPORT: ${{ runner.temp }}/net-strict-report.md
-        run: python scripts/net_strict_changed.py
+        run: |
+          bash scripts/offline-test --rw "$RUNNER_TEMP" \
+            --env "PYTHONPATH=$PYTHONPATH" \
+            --env "NET_STRICT_REPORT=$NET_STRICT_REPORT" \
+            -- python scripts/net_strict_changed.py
       # Runs under the runner identity, which owns the summary file. It runs no
       # file from the workspace (the pull request controls those) and reads the
       # report without following a link, from a regular file only, at most 16

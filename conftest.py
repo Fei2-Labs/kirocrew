@@ -422,6 +422,7 @@ from conftest_floor_seams import (  # noqa: E402,F401 -- bound for pytest and fo
     _isolate_kiro_cli_sign_in_store,
     _isolate_launchd_paths,
     _isolate_pre_exec_stops,
+    _isolate_provider_environment,
     _isolate_sandbox_mount_source_roots,
     _isolate_xdg_config_home,
     _no_central_policy_fetch,
@@ -1460,7 +1461,11 @@ def _determinism_audit_hook(event: str, args: tuple) -> None:
     state.seen[key] = state.seen.get(key, 0) + 1
     if key[0] == "network" and state.strict_net and not state.network_ok:
         if not key[1].startswith("udp-route-probe"):  # a datagram connect sends nothing
-            raise OffLoopbackNetworkRefused(f"off-loopback network refused in a test: {key[1]}")
+            raise OffLoopbackNetworkRefused(
+                f"off-loopback network refused in a test: {key[1]}. Stub the network at the "
+                "seam the product calls, or mark the test @pytest.mark.real_network "
+                f"(testing-conventions D10). [test {state.nodeid}]"
+            )
 
 
 def _determinism_floors_begin(item) -> None:
@@ -1471,7 +1476,7 @@ def _determinism_floors_begin(item) -> None:
     state.pid = os.getpid()
     state.parent_pid = os.getppid()
     state.network_ok = item.get_closest_marker("real_network") is not None
-    state.strict_net = os.environ.get(_NET_STRICT_ENV) == "1"
+    state.strict_net = os.environ.get(_NET_STRICT_ENV, "1") == "1"
     state.seen = {}
     _note_test_start(item.nodeid, time.time())  # flake-ok: compared with file times
     state.active = True
@@ -1497,7 +1502,7 @@ def _determinism_floors_end(item) -> AssertionError | None:
         f"this test reached past loopback under {_NET_STRICT_ENV}=1: "
         + "; ".join(refused)
         + ". Stub the network at the seam the product calls, or mark the test "
-        "@pytest.mark.real_network (testing-conventions D10)."
+        f"@pytest.mark.real_network (testing-conventions D10). [test {item.nodeid}]"
     )
 
 

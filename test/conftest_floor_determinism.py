@@ -143,8 +143,15 @@ _host_time = time
 
 
 #: Turns the network floor from a report into a refusal: an off-loopback connect,
-#: send or name lookup raises at the call and fails the test at teardown.
+#: send or name lookup, or a loopback connection to the live gateway port, raises
+#: at the call and fails the test at teardown. On by default: local tests must be
+#: offline-protected without opting in. Setting it to ``0`` keeps the report-only
+#: floor for a run that deliberately inspects it.
 _NET_STRICT_ENV = "KIROCREW_NET_STRICT"
+
+#: The live gateway's default port. Loopback connections to it can silently reach
+#: the operator's running gateway when tests are not in an isolated namespace.
+_LIVE_GATEWAY_PORT = 5476
 
 #: Turns the package-attribute floor from restore-and-report into restore-and-fail.
 _PKG_ATTR_STRICT_ENV = "KIROCREW_PKG_ATTR_STRICT"
@@ -495,7 +502,24 @@ _HOOKED_EVENTS = _AUDITED_EVENTS | _TMP_AUDITED_EVENTS
 
 
 class OffLoopbackNetworkRefused(ConnectionRefusedError):
-    """Raised under ``KIROCREW_NET_STRICT=1`` when a test reaches past loopback."""
+    """Raised under strict mode when a test reaches off loopback or the live gateway."""
+
+
+def _port_number(value) -> int | None:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _live_gateway_port(value) -> bool:
+    return _port_number(value) == _LIVE_GATEWAY_PORT
+
+
+def _host_text(host) -> str:
+    if isinstance(host, bytes):
+        return host.decode("ascii", "replace")
+    return str(host)
 
 
 def _is_loopback_host(host) -> bool:
@@ -533,10 +557,17 @@ def _network_finding(event: str, args: tuple, state: _AuditState):
 
     if event in ("socket.getaddrinfo", "socket.gethostbyname", "socket.gethostbyaddr"):
         host = args[0] if args else None
+        port = args[1] if len(args) > 1 else None
         if event == "socket.gethostbyaddr" and not _is_loopback_host(host):
             return ("network", f"reverse lookup {host!r}")
         if _is_loopback_host(host) or _is_address_literal(host):
-            return None  # a numeric host resolves without asking anyone
+            # Numeric and loopback hosts resolve without asking anyone. The live
+            # gateway port is still refused under strict mode so a test that asks
+            # for 5476 names the port instead of silently reaching the operator's
+            # gateway through the same loopback interface.
+            if event == "socket.getaddrinfo" and _live_gateway_port(port):
+                return ("network", f"live-gateway resolve {_host_text(host)}:{port}")
+            return None
         name = host.decode("ascii", "replace") if isinstance(host, bytes) else str(host)
         own = _socket.gethostname()
         if name in (own, own.split(".", 1)[0]):
@@ -546,15 +577,21 @@ def _network_finding(event: str, args: tuple, state: _AuditState):
     family = getattr(sock, "family", None)
     if family not in (_socket.AF_INET, _socket.AF_INET6) or not isinstance(address, tuple):
         return None
-    if _is_loopback_host(address[0]):
-        return None
     if event == "socket.sendto":
         kind = "sendto"
     elif getattr(sock, "type", None) == _socket.SOCK_DGRAM:
         kind = "udp-route-probe"  # a datagram connect picks a route and sends nothing
     else:
         kind = "connect"
-    return ("network", f"{kind} {address[0]}:{address[1] if len(address) > 1 else '?'}")
+    port = address[1] if len(address) > 1 else None
+    if _is_loopback_host(address[0]):
+        # A test's own ephemeral listener is on loopback and allowed. The live
+        # gateway port is not: a test reaching 127.0.0.1:5476 can hit the
+        # operator's gateway unless the network namespace is independent.
+        if _live_gateway_port(port):
+            return ("network", f"{kind} {_host_text(address[0])}:{port}")
+        return None
+    return ("network", f"{kind} {_host_text(address[0])}:{port if port is not None else '?'}")
 
 
 def _kill_finding(event: str, args: tuple, state: _AuditState):

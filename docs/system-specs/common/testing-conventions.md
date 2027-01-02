@@ -148,6 +148,11 @@ promise-sleep, `waitForTimeout`); a deliberate one says why with
 - **D10. Loopback only.** Stub the network at the seam the product calls; no test
   depends on a host other than `127.0.0.1` / `::1`. The rootdir network floor reports a
   test that reaches past loopback; one that must is marked `@pytest.mark.real_network`.
+  `KIROCREW_NET_STRICT=1` is the default: it turns the report into a refusal at the
+  call site, and also refuses loopback connections to the live gateway's default port
+  `5476`. A test's own ephemeral loopback listeners stay allowed. Local and CI test
+  runs go through `scripts/offline-test`, which runs in an independent network
+  namespace (see [Offline protection](#offline-protection-local-and-ci)).
   A UNC path (`\\host\share\x`, `//host/share/x`) is a network host too, and the socket
   floor does not see it: on Windows `os.path.realpath`, `Path.resolve`, `stat` and
   `exists` on one open an SMB connection to `host`, and the answer (WinError 53, 64 or
@@ -3546,6 +3551,42 @@ about the code. Each is a hermeticity gap, and each has one fix:
   reads as a refused forward, and the step then starts with no agent socket.
 
 ## Running the suite: the defaults, and how to narrow safely
+
+### Offline protection (local and CI)
+
+Local test runs are offline-protected by default. `scripts/offline-test` is the one
+entry point shared by local runs and CI; `scripts/local-gate.py`, `make test` and the
+fast-gate job call it. It runs the command in a Linux `bwrap` sandbox with:
+
+* an independent network namespace: only `lo`, no route, so external addresses, DNS
+  and services on the host's loopback (including a temporary port the wrapper opens)
+  fail;
+* a temporary `HOME`; `/run`, `/tmp`, `/var/tmp`, `/dev/shm` and the real home are
+  hidden, so Docker/keyring sockets and `~/.kiro`, `~/.claude`, `~/.codex`,
+  `~/.config/gh` are unreachable;
+* the current directory writable and everything else read-only;
+* a clean allowlisted environment (`--env NAME=VALUE` adds one), no host tokens:
+  `ANTHROPIC_*`, `CLAUDE_CODE_*`, `OPENAI_*` and Slack tokens are cleared;
+  `KIROCREW_NET_STRICT=1` is set by default;
+* a pre-run self-check that refuses to start unless the namespace has only loopback
+  and `/run/docker.sock` and `/dev/docker.sock` are absent.
+
+It fails closed: a missing `bwrap` (`bwrap` is required to be installed; on Ubuntu
+`sudo apt-get install -y --no-install-recommends bubblewrap`), a non-Linux host or a
+failed self-check exits 97 instead of running normally. Build and dependency install
+stay online and separate (`make build`, then `make test`; or
+`bash scripts/offline-test -- .venv/bin/python -m pytest ...`). A blocked connection
+fails the test naming the test, host and port; names never carry query parameters or
+secrets. `test/test_offline_isolation.py` proves the five isolation cases and the
+missing-tool exit.
+
+There is no bypass on the entry point. A test that really needs the host network is
+marked `@pytest.mark.real_network` and runs only with the separate command, not by
+default; it names the host and port it connects to in its docstring:
+
+```bash
+.venv/bin/python -m pytest -m real_network -q
+```
 
 The checkpoint run before a commit is the change-related set on both surfaces,
 with a bounded worker count -- the full suite is CI's job:

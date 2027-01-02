@@ -111,6 +111,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
+_OFFLINE_ENTRY = Path(__file__).resolve().parent / "offline-test"
 
 # One selection module for the whole local gate. The per-surface `gates[]`
 # entries in the kirocrew-prepare-pr profile call `run_scoped_tests.py --surface X`
@@ -253,6 +254,19 @@ def _frontend_full(plan: Plan) -> None:
     if install_problem is not None:
         raise GateCannotSee(f"cannot run the frontend full suite (exit 2): {install_problem}")
     plan.add("frontend (full)", ["npm", "test"], _REPO_ROOT / "website")
+
+
+def _offline_command(cmd: list[str]) -> list[str]:
+    """Run a gate command through the repository's offline test entry point.
+
+    Linux only: ``scripts/offline-test`` uses bubblewrap. Other platforms keep
+    the original command because the entry point has no sandbox there yet; each
+    run of this gate on Linux is isolated even when no environment variable is
+    set.
+    """
+    if not sys.platform.startswith("linux"):
+        return cmd
+    return ["/bin/bash", str(_OFFLINE_ENTRY), "--", *cmd]
 
 
 def _resolve_command(cmd: list[str]) -> list[str]:
@@ -649,7 +663,7 @@ def main(argv: list[str] | None = None) -> int:
             continue
         print(f"local-gate: running [{label}]", file=sys.stderr)
         try:
-            proc = subprocess.run(_resolve_command(cmd), cwd=cwd, env=env)
+            proc = subprocess.run(_offline_command(_resolve_command(cmd)), cwd=cwd, env=env)
         except OSError as exc:
             print(f"local-gate: [{label}] FAILED to start: {exc}", file=sys.stderr)
             failures.append((label, 127))

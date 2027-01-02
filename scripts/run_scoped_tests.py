@@ -119,6 +119,7 @@ from pathlib import Path, PurePosixPath
 from types import ModuleType
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+_OFFLINE_ENTRY = Path(__file__).resolve().parent / "offline-test"
 
 # The facade scan's parser (run_scoped_tests_facades.py), the whole-tree guard
 # judge (run_scoped_tests_tree_scans.py) and the argv batcher (run_scoped_tests_argv.py)
@@ -1201,6 +1202,13 @@ def main(argv: list[str]) -> int:
     return 0
 
 
+def _offline_command(cmd: list[str]) -> list[str]:
+    """Run a batch through ``scripts/offline-test`` with an isolated netns on Linux."""
+    if not sys.platform.startswith("linux"):
+        return cmd
+    return ["/bin/bash", str(_OFFLINE_ENTRY), "--", *cmd]
+
+
 def _run_batch(cmd: list[str], cwd: Path) -> int:
     # Suppressed rather than fixed, and the reasoning is worth stating: argv is
     # always a list and shell=True is never used, so there is no shell to inject
@@ -1213,7 +1221,8 @@ def _run_batch(cmd: list[str], cwd: Path) -> int:
     # The annotation must sit on the line Semgrep REPORTS. Splitting this call
     # across lines moved the report onto the argument line, where a comment on the
     # preceding line no longer suppressed it.
-    return subprocess.run(cmd, cwd=str(cwd), env=pytest_worker_env(), check=False).returncode  # noqa: E501  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-tainted-env-args.dangerous-subprocess-use-tainted-env-args
+    argv = _offline_command(cmd)
+    return subprocess.run(argv, cwd=str(cwd), env=pytest_worker_env(), check=False).returncode  # noqa: E501  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-tainted-env-args.dangerous-subprocess-use-tainted-env-args
 
 
 def _self_test() -> int:

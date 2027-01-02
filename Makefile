@@ -43,7 +43,7 @@ PYTEST := $(VENV)/bin/pytest
 # `backend-bin` (which copies website/dist itself) needs no Python for it.
 STAGE_DIST := $(VENV)/bin/python -m kiro_crew.frontend stage .
 
-all: test
+all: build test
 
 # Build the frontend (npm/vite), install the backend into a local venv, stage
 # the dashboard into the package, then install the built-in KAS engine this
@@ -128,8 +128,8 @@ backend:
 	  echo "  → could not install the rest of the dev group from prebuilt wheels (see pip's error above); memory index tests will skip"; }
 	bash packaging/resign-macos-libs.sh $(VENV)/bin/python
 
-test: build
-	$(PYTEST) -q
+test:
+	bash scripts/offline-test -- $(PYTEST) -q
 
 # --- Standalone distribution -------------------------------------------------
 
