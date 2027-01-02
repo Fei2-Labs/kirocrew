@@ -119,6 +119,7 @@ def mint_owner_token(base: str, env, run=subprocess.run) -> str:
         res = run(
             [
                 sys.executable,
+                "-B",
                 "-P",
                 "-m",
                 "kiro_crew",

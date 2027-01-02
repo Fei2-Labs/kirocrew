@@ -482,15 +482,15 @@ test("startLinuxDesktopIntegration keeps the main thread responsive while helper
     realPath.join(appDir, "usr", "share", "icons", "hicolor", "16x16", "apps", "kirocrew-desktop.png"),
     "REAL PNG"
   );
-  // Stand-in interpreter: argv is `-I -c <script> <mode> <target> ...`. Every
+  // Stand-in interpreter: argv is `-I -B -c <script> <mode> <target> ...`. Every
   // start costs 100ms of wall clock, like a cold interpreter, then answers the
   // fingerprint contract (64 hex digits); any other mode reports a structured
   // error, which the module treats as "retain and preserve".
   realFs.writeFileSync(realPath.join(binDir, "python3.12"), [
     "#!/bin/sh",
-    `printf '%s\\n' "$4" >> "${callLog}"`,
+    `printf '%s\\n' "$5" >> "${callLog}"`,
     "sleep 0.1",
-    "if [ \"$4\" = fingerprint ]; then printf '%064d\\n' 0; else echo error; fi",
+    "if [ \"$5\" = fingerprint ]; then printf '%064d\\n' 0; else echo error; fi",
     "",
   ].join("\n"), { mode: 0o755 });
 

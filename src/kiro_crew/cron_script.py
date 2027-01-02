@@ -479,7 +479,7 @@ def run_script_sandboxed(
         argv = (
             [sys.executable, "-I", "-B", launcher_path]
             if stdin_payload is not None
-            else [sys.executable, launcher_path]
+            else [sys.executable, "-B", launcher_path]
         )
         # A granted child must never see the LIVE crons dir OR the script's
         # own parent directory: the launcher's empty-sys.path isolation stops

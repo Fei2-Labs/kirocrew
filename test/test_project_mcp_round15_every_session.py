@@ -148,7 +148,7 @@ async def test_held_array_is_built_off_loop_and_failure_does_not_stop_start(monk
     result = await holds.hold_session_params("", "worker", params)
     [fallback] = result["mcpServers"]
     assert fallback["name"] == "project-server"
-    assert fallback["args"] == ["-I", "-c", ""]
+    assert fallback["args"] == ["-I", "-B", "-c", ""]
     assert fallback["env"] == []
     runtime = SimpleNamespace(acp_backend="")
     assert await holds.hold_project_servers(runtime, [], "worker", project) == [fallback]

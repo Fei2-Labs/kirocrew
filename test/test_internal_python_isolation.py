@@ -133,10 +133,28 @@ def test_bundled_parent_isolates_every_helper_routed_argv(
 ) -> None:
     isolated = cast(Callable[..., list[str]], platform_compat.isolated_python_argv)
 
-    assert isolated("-m", "kiro_crew") == [sys.executable, "-s", "-m", "kiro_crew"]
-    assert isolated("-m", "pip") == [sys.executable, "-s", "-m", "pip"]
+    assert isolated("-m", "kiro_crew") == [sys.executable, "-B", "-s", "-m", "kiro_crew"]
+    assert isolated("-m", "pip") == [sys.executable, "-B", "-s", "-m", "pip"]
     assert isolated("server.py", executable="/bundle/python") == [
         "/bundle/python",
+        "-B",
         "-s",
         "server.py",
+    ]
+    # Even an argv that already carries -s, -I, or a combined spelling must
+    # write no bytecode inside the signed bundle.
+    assert isolated("-I", "-c", "pass") == [sys.executable, "-B", "-I", "-c", "pass"]
+    assert isolated("-s", "-m", "kiro_crew") == [
+        sys.executable,
+        "-B",
+        "-s",
+        "-m",
+        "kiro_crew",
+    ]
+    assert isolated("-us", "-m", "kiro_crew") == [
+        sys.executable,
+        "-B",
+        "-us",
+        "-m",
+        "kiro_crew",
     ]

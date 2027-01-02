@@ -585,7 +585,7 @@ _PROBE_PATH: Final[str] = str(Path(__file__).resolve().with_name("confinement_pr
 
 async def _run_probe(plan: Any, w: _Witnesses, root: str, timeout: float) -> dict[str, Any]:
     probe_path = _PROBE_PATH
-    argv = [sys.executable, "-I", probe_path, json.dumps(w.spec)]
+    argv = [sys.executable, "-I", "-B", probe_path, json.dumps(w.spec)]
     if plan is None:
         child = Confined(argv, child_env(w.scratch), root)
     else:

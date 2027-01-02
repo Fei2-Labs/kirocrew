@@ -250,7 +250,7 @@ def _fill(python: str, target: Path, fingerprint: str) -> None:
     root = target.parent
     staging = root / f"{_STAGING}{os.getpid()}"
     log = root / f"{_STAGING}{os.getpid()}.log"
-    command = [python, "-s", "-P", str(_FILL_SCRIPT), _package_dir()]
+    command = [python, "-B", "-s", "-P", str(_FILL_SCRIPT), _package_dir()]
     from kiro_crew import platform_compat  # noqa: PLC0415  package init imports the launcher
 
     # Never from PATH: it can lead with agent-writable dirs (a venv's bin).

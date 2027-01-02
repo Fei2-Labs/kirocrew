@@ -996,6 +996,7 @@ def _spawn(
         python,
         "-I",
         "-S",
+        "-B",
         "-c",
         _LAUNCHER,
         str(commands),

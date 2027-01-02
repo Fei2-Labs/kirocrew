@@ -368,7 +368,7 @@ def _pip_config_list(interpreter: str | None = None) -> str:
         result = subprocess.run(
             # -I: no current directory on sys.path, so a planted pip.py in the
             # gateway's working directory cannot run in place of pip.
-            [interpreter or sys.executable, "-I", "-m", "pip", "config", "list"],
+            [interpreter or sys.executable, "-I", "-B", "-m", "pip", "config", "list"],
             env=env,
             stdin=subprocess.DEVNULL,
             capture_output=True,
@@ -422,6 +422,7 @@ def _lay_down(extra: str, lock: Path, target: Path, partial: Path) -> None:
     argv = [
         sys.executable,
         "-I",
+        "-B",
         "-m",
         "pip",
         "install",

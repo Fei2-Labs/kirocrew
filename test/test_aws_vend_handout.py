@@ -914,7 +914,7 @@ def short_dir():
 async def _run_helper(helper_path: str, socket_path: str, env: dict[str, str], *args: str):
     def run() -> subprocess.CompletedProcess[str]:
         return subprocess.run(  # noqa: S603 - fixed argv, the interpreter running this test
-            [sys.executable, "-I", "-S", helper_path, "--socket", socket_path, *args],
+            [sys.executable, "-I", "-S", "-B", helper_path, "--socket", socket_path, *args],
             capture_output=True,
             text=True,
             encoding="utf-8",

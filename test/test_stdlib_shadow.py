@@ -44,14 +44,18 @@ import pytest
 from kiro_crew import __version__, stdlib_shadow, version_line
 
 _SRC = Path(__file__).resolve().parent.parent / "src"
-_BUILD_DESKTOP = _SRC.parent / "packaging" / "build-desktop.sh"
-_GATEWAY_SUPERVISOR = _SRC.parent / "website" / "electron" / "gateway-supervisor.js"
-_GATEWAY_RECOVERY = _SRC.parent / "website" / "electron" / "gateway-recovery.js"
-_BUILD_YML = _SRC.parent / ".github" / "workflows" / "build.yml"
-_WIN_INSTALLER_TEST = _SRC.parent / ".github" / "scripts" / "test-windows-installer.ps1"
-_WIN_SMOKE = _SRC.parent / "scripts" / "smoke-windows-install.ps1"
+_REPO_ROOT = _SRC.parent
+_BUILD_DESKTOP = _REPO_ROOT / "packaging" / "build-desktop.sh"
+_RELOCATE_POSIX = _REPO_ROOT / "packaging" / "relocate_posix_scripts.py"
+_RELOCATE_WINDOWS = _REPO_ROOT / "packaging" / "relocate_windows_scripts.py"
+_GATEWAY_SUPERVISOR = _REPO_ROOT / "website" / "electron" / "gateway-supervisor.js"
+_GATEWAY_RECOVERY = _REPO_ROOT / "website" / "electron" / "gateway-recovery.js"
+_LINUX_DESKTOP = _REPO_ROOT / "website" / "electron" / "linux-desktop-integration.js"
+_BUILD_YML = _REPO_ROOT / ".github" / "workflows" / "build.yml"
+_WIN_INSTALLER_TEST = _REPO_ROOT / ".github" / "scripts" / "test-windows-installer.ps1"
+_WIN_SMOKE = _REPO_ROOT / "scripts" / "smoke-windows-install.ps1"
 _CLI_SERVER = _SRC / "kiro_crew" / "cli_server_restart.py"
-SHIM_IN_BUILD_YML = "'\"%~dp0..\\python.exe\" -s -P -m kiro_crew %*'"
+SHIM_IN_BUILD_YML = "'\"%~dp0..\\python.exe\" -B -s -P -m kiro_crew %*'"
 
 
 def _import_roots(path: str) -> set[str]:
@@ -388,16 +392,16 @@ class TestLaunchersPassSafePath:
         m = re.search(r"cat > \"\$out/bin/kirocrew\" <<'LAUNCH'\n(.*?)\nLAUNCH\n", text, re.DOTALL)
         assert m, "POSIX launcher heredoc not found"
         assert re.search(
-            r'^exec "\$DIR/python3\.12" -s -P -m kiro_crew "\$@"$', m.group(1), re.M
+            r'^exec "\$DIR/python3\.12" -B -s -P -m kiro_crew "\$@"$', m.group(1), re.M
         ), m.group(1)
 
     def test_windows_cmd_shim(self) -> None:
         text = _BUILD_DESKTOP.read_text(encoding="utf-8")
-        assert 'python.exe" -s -P -m kiro_crew %%*' in text
+        assert 'python.exe" -B -s -P -m kiro_crew %%*' in text
 
     def test_electron_windows_direct_spawn(self) -> None:
         recovery = _GATEWAY_RECOVERY.read_text(encoding="utf-8")
-        assert 'args: ["-s", "-P", "-m", "kiro_crew", ...subArgs],' in recovery
+        assert 'args: ["-B", "-s", "-P", "-m", "kiro_crew", ...subArgs],' in recovery
         supervisor = _GATEWAY_SUPERVISOR.read_text(encoding="utf-8")
         assert re.search(
             r"\{ bin: spawnBin, args: spawnArgs \} = gatewayCliInvocation\(\s*bin,\s*\[\"gateway\"",
@@ -413,9 +417,9 @@ class TestLaunchersPassSafePath:
         build_yml = _BUILD_YML.read_text(encoding="utf-8")
         assert SHIM_IN_BUILD_YML in build_yml
         installer = _WIN_INSTALLER_TEST.read_text(encoding="utf-8")
-        assert '"-s", "-P", "-m", "kiro_crew", "gateway"' in installer
+        assert '"-B", "-s", "-P", "-m", "kiro_crew", "gateway"' in installer
         smoke = _WIN_SMOKE.read_text(encoding="utf-8")
-        assert '"-s", "-P", "-m", "kiro_crew", "gateway"' in smoke
+        assert '"-B", "-s", "-P", "-m", "kiro_crew", "gateway"' in smoke
 
     def test_every_self_launch_enters_the_module_with_safe_path(self) -> None:
         """Every place Kiro Crew spawns or execs ITSELF through `-m kiro_crew...`
@@ -461,5 +465,120 @@ class TestLaunchersPassSafePath:
         flag the launcher passes that the probe omits is a contract nobody
         verified at build time."""
         text = _BUILD_DESKTOP.read_text(encoding="utf-8")
-        assert '"$out/bin/python3.12" -s -P -m kiro_crew --version' in text
-        assert '"$out/python.exe" -s -P -m kiro_crew --version' in text
+        assert '"$out/bin/python3.12" -B -s -P -m kiro_crew --version' in text
+        assert '"$out/python.exe" -B -s -P -m kiro_crew --version' in text
+
+    def test_installed_python_launches_pass_no_bytecode(self) -> None:
+        """Every Python child launched from the installed package passes ``-B``.
+
+        Bytecode written inside a code-signed macOS ``.app`` invalidates its
+        signature. The launchers, relocated console scripts, Electron spawns
+        and direct isolated backend children are pinned here as launch shapes
+        rather than a file list, so a new spelling without ``-B`` fails with
+        the exact file and line.
+        """
+        problems: list[str] = []
+
+        def require_b(label: str, flags: str) -> None:
+            if "-B" not in flags.split():
+                problems.append(f"{label}: Python launch lacks -B: {flags.strip()!r}")
+
+        build = _BUILD_DESKTOP.read_text(encoding="utf-8")
+        launcher = re.search(
+            r"cat > \"\$out/bin/kirocrew\" <<'LAUNCH'\n(.*?)\nLAUNCH\n", build, re.DOTALL
+        )
+        assert launcher, "POSIX launcher heredoc not found"
+        for line in launcher.group(1).splitlines():
+            if line.startswith("exec ") and "-m kiro_crew" in line:
+                require_b(
+                    "packaging/build-desktop.sh POSIX launcher", line.split("-m kiro_crew")[0]
+                )
+        for lineno, line in enumerate(build.splitlines(), 1):
+            if ("python3.12" in line or "python.exe" in line) and "-m kiro_crew" in line:
+                require_b(f"packaging/build-desktop.sh:{lineno}", line.split("-m kiro_crew")[0])
+
+        posix = _RELOCATE_POSIX.read_text(encoding="utf-8")
+        header = re.search(
+            r"""f'exec "\$\(dirname -- "\$0"\)/\{interpreter_name\}" (?P<flags>[^\n]*?)"\$0" "\$@"\\n'""",
+            posix,
+        )
+        assert header, "relocate_posix_scripts.py header not found"
+        require_b("packaging/relocate_posix_scripts.py", header.group("flags"))
+
+        windows = _RELOCATE_WINDOWS.read_text(encoding="utf-8")
+        bootstrap = re.search(
+            r"subprocess\.call\(\[sys\.executable,(?P<flags>[^\]]*?)script\]", windows
+        )
+        assert bootstrap, "relocate_windows_scripts.py bootstrap not found"
+        if '"-B"' not in bootstrap.group("flags"):
+            problems.append("packaging/relocate_windows_scripts.py: bootstrap lacks -B")
+        assert re.search(r"_SHEBANG = b\'#!.* -B\\n\'", windows), "Windows launcher shebang lost -B"
+
+        recovery = _GATEWAY_RECOVERY.read_text(encoding="utf-8")
+        invocation = re.search(r"function gatewayCliInvocation\(.*?\n}", recovery, re.DOTALL)
+        assert invocation, "gatewayCliInvocation not found"
+        args = re.search(r"args: \[(.*?)\]", invocation.group(0))
+        assert args and '"-B"' in args.group(
+            1
+        ), "gatewayCliInvocation unwrapped python args lost -B"
+
+        linux = _LINUX_DESKTOP.read_text(encoding="utf-8")
+        helper = re.search(r"function runMetadataHelper\(.*?\n}", linux, re.DOTALL)
+        assert helper, "runMetadataHelper not found"
+        spawn = re.search(r"spawnSync\(\s*python, \[(.*?)\]", helper.group(0), re.DOTALL)
+        assert spawn and '"-B"' in spawn.group(1), "runMetadataHelper python args lost -B"
+
+        build_yml = _BUILD_YML.read_text(encoding="utf-8")
+        for lineno, line in enumerate(build_yml.splitlines(), 1):
+            if "python.exe" in line and "-m kiro_crew" in line:
+                require_b(f".github/workflows/build.yml:{lineno}", line.split("-m kiro_crew")[0])
+        for path, label in (
+            (_WIN_INSTALLER_TEST, "installer test"),
+            (_WIN_SMOKE, "Windows smoke"),
+        ):
+            text = path.read_text(encoding="utf-8")
+            for lineno, line in enumerate(text.splitlines(), 1):
+                if '"-m", "kiro_crew"' in line and '"-B"' not in line:
+                    problems.append(f"{label}:{lineno}: bundled Python launch lacks -B")
+        # CI replicas must keep the launchers' shape, including the one flag
+        # they copy verbatim.
+        for path in (_WIN_INSTALLER_TEST, _WIN_SMOKE):
+            assert '"-B", "-s", "-P", "-m", "kiro_crew"' in path.read_text(encoding="utf-8")
+
+        def is_sys_executable(node: ast.AST) -> bool:
+            return (
+                isinstance(node, ast.Attribute)
+                and isinstance(node.value, ast.Name)
+                and node.value.id == "sys"
+                and node.attr == "executable"
+            )
+
+        for path in sorted((_SRC / "kiro_crew").rglob("*.py")):
+            posix_name = path.as_posix()
+            if (
+                "/tests/" in posix_name
+                or "/container_tests/" in posix_name
+                or path.name.startswith("test_")
+            ):
+                continue
+            text = path.read_text(encoding="utf-8")
+            if "sys.executable" not in text:
+                continue
+            tree = ast.parse(text, filename=str(path))
+            rel = path.relative_to(_SRC).as_posix()
+            for node in ast.walk(tree):
+                if not isinstance(node, (ast.List, ast.Tuple)):
+                    continue
+                if not any(is_sys_executable(element) for element in node.elts):
+                    continue
+                flags = [
+                    element.value
+                    for element in node.elts
+                    if isinstance(element, ast.Constant) and isinstance(element.value, str)
+                ]
+                isolated = "-I" in flags or "-S" in flags
+                kirocrew_module = "-m" in flags and "kiro_crew" in flags
+                if (isolated or kirocrew_module) and "-B" not in flags:
+                    problems.append(f"{rel}:{node.lineno}: direct Python argv lacks -B: {flags}")
+
+        assert not problems, "bundled Python launch writes bytecode:\n" + "\n".join(problems)

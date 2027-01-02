@@ -330,7 +330,7 @@ def held_server_element(
     return {
         "name": server.name,
         "command": sys.executable,
-        "args": ["-I", "-c", ""],
+        "args": ["-I", "-B", "-c", ""],
         "env": [],
         "type": "stdio",
     }, notice or (

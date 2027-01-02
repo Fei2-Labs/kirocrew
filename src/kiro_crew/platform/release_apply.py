@@ -74,9 +74,10 @@ ENGINE_FAILED = 3
 ENGINE_INSTALL_TIMEOUT_SECS = 900.0
 
 #: The arguments after the new release's interpreter. ``-I`` like every other
-#: child of an update, so an inherited ``PYTHONPATH`` cannot pick the code, and
-#: ``-P`` like every self-launch of ``-m kiro_crew``.
-ENGINE_INSTALL_ARGS = ("-I", "-P", "-m", "kiro_crew", "kas", "install", "--if-in-use")
+#: child of an update, so an inherited ``PYTHONPATH`` cannot pick the code,
+#: ``-B`` so it writes no bytecode into the installed tree, and ``-P`` like
+#: every self-launch of ``-m kiro_crew``.
+ENGINE_INSTALL_ARGS = ("-I", "-B", "-P", "-m", "kiro_crew", "kas", "install", "--if-in-use")
 
 #: The variable that names the data home.
 DATA_HOME_ENV = "KIROCREW_HOME"

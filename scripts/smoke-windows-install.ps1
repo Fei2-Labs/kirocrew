@@ -504,7 +504,7 @@ try {
 
   # -s: no user site-packages, so the installed payload is what runs.
   $gateway = Start-Process -FilePath $bundledPython -ArgumentList @(
-    "-s", "-P", "-m", "kiro_crew", "gateway", "--no-open", "--port", "$gatewayPort"
+    "-B", "-s", "-P", "-m", "kiro_crew", "gateway", "--no-open", "--port", "$gatewayPort"
   ) -WorkingDirectory $installLocation -RedirectStandardOutput $gatewayStdout `
     -RedirectStandardError $gatewayStderr -WindowStyle Hidden -PassThru
 
@@ -598,7 +598,7 @@ if ($env:BUNDLE_KAS -ne "0") {
       }
     }
     $kasStatusExit = Wait-BoundedExit -FilePath $bundledPython -Arguments @(
-      "-s", "-P", "-m", "kiro_crew", "kas", "status"
+      "-B", "-s", "-P", "-m", "kiro_crew", "kas", "status"
     ) -TimeoutSeconds $MaxCliSeconds -What "Installed kirocrew kas status" `
       -StdoutFile $kasStatusOut -StderrFile $kasStatusErr
   } finally {

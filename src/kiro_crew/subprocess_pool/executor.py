@@ -480,7 +480,7 @@ class _Child:
         # absolutize before sending (see ``realpath_spellings``), so this is the
         # second of two defences, not the only one.
         return subprocess.Popen(
-            [sys.executable, "-I", "-S", "-c", self.source],
+            [sys.executable, "-I", "-S", "-B", "-c", self.source],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,

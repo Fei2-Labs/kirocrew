@@ -391,7 +391,7 @@ def _run_probe_child(timeout: float, extension: str) -> tuple[int | None, str, s
     :data:`_CHILD_ENV_KEEP`, and the child zeroes its own ``RLIMIT_CORE`` before
     touching the extension.
     """
-    cmd = [sys.executable, "-I", "-S", "-c", _PROBE_SOURCE, extension]
+    cmd = [sys.executable, "-I", "-S", "-B", "-c", _PROBE_SOURCE, extension]
     env = {k: v for k, v in os.environ.items() if k in _CHILD_ENV_KEEP}
     try:
         proc = subprocess.run(

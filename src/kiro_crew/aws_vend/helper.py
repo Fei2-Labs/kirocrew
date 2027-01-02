@@ -153,7 +153,7 @@ def config_text(helper: str, socket_path: str) -> str | None:
 
     ``None`` when a path cannot be quoted for that line.
     """
-    parts = [sys.executable, "-I", "-S", helper, "--socket", socket_path]
+    parts = [sys.executable, "-I", "-S", "-B", helper, "--socket", socket_path]
     if any(any(ch in part for ch in '"\r\n') for part in parts):
         return None
     return "[default]\ncredential_process = " + " ".join(f'"{part}"' for part in parts) + "\n"

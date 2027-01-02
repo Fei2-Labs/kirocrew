@@ -396,6 +396,7 @@ class ServerProcess:
                     {
                         "argv": [
                             sys.executable,
+                            "-B",
                             "-P",
                             "-m",
                             "kiro_crew.channel_host",
@@ -413,6 +414,7 @@ class ServerProcess:
                     {
                         "argv": [
                             sys.executable,
+                            "-B",
                             "-P",
                             "-m",
                             "kiro_crew.channel_host",

@@ -53,7 +53,7 @@ os.environ.pop("PYTHONPATH", None)
 os.environ.pop("PYTHONHOME", None)
 signal.signal(signal.SIGINT, signal.SIG_IGN)
 script = os.path.splitext(sys.argv[0])[0] + "-script.py"
-code = subprocess.call([sys.executable, "-s", "-P", script] + sys.argv[1:])
+code = subprocess.call([sys.executable, "-B", "-s", "-P", script] + sys.argv[1:])
 sys.exit(code - (1 << 32) if code >= 1 << 31 else code)
 """
 

@@ -349,7 +349,7 @@ def build_entry(
     elif owner_id:
         grant["owner_id"] = owner_id
     entry = {
-        "command": [python or sys.executable, "-P", "-m", ct.module],
+        "command": [python or sys.executable, "-B", "-P", "-m", ct.module],
         "env": env,
         "account": slug,
         "channel_type": ct.name,

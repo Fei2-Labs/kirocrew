@@ -558,7 +558,7 @@ function runMetadataHelper(fs, path, spawnSync, resourcesPath, args) {
 
   try {
     const result = spawnSync(
-      python, ["-I", "-c", METADATA_HELPER_SCRIPT, ...args],
+      python, ["-I", "-B", "-c", METADATA_HELPER_SCRIPT, ...args],
       { encoding: "utf8", timeout: 5000, maxBuffer: 1024 * 1024, windowsHide: true }
     );
     return result && result.status === 0 ? String(result.stdout || "").trim() : null;

@@ -418,7 +418,7 @@ try {
   $env:PYTHONUTF8 = "1"
   $env:PYTHONIOENCODING = "utf-8:backslashreplace"
   $gatewayProcess = Start-Process -FilePath $bundledPython -ArgumentList @(
-    "-s", "-P", "-m", "kiro_crew", "gateway", "--no-open", "--port", "$gatewayPort"
+    "-B", "-s", "-P", "-m", "kiro_crew", "gateway", "--no-open", "--port", "$gatewayPort"
   ) -WorkingDirectory $installLocation -RedirectStandardOutput $gatewayStdout `
     -RedirectStandardError $gatewayStderr -WindowStyle Hidden -PassThru
 
@@ -520,7 +520,7 @@ try {
 
   # Ask the gateway's resolver, from the bundled interpreter, which launcher it hands out.
   $resolverCode = "from kiro_crew.agent import _resolve_kirocrew_bin; print(_resolve_kirocrew_bin())"
-  $resolvedLauncher = (& $bundledPython -s -P -c $resolverCode | Select-Object -Last 1).Trim()
+  $resolvedLauncher = (& $bundledPython -B -s -P -c $resolverCode | Select-Object -Last 1).Trim()
   if ($LASTEXITCODE -ne 0) {
     throw "The bundled launcher resolver exited with code $LASTEXITCODE."
   }
@@ -530,7 +530,7 @@ try {
 
   # Feed that same resolved value to the production formatter.
   $helperCode = "import json, sys; from kiro_crew.kiro_prerequisite_status import config_set_hints_for_launcher as hints; print(json.dumps(hints(sys.argv[1], sys.argv[2])))"
-  $hintJson = (& $bundledPython -s -P -c $helperCode $resolvedLauncher win32 | Select-Object -Last 1)
+  $hintJson = (& $bundledPython -B -s -P -c $helperCode $resolvedLauncher win32 | Select-Object -Last 1)
   if ($LASTEXITCODE -ne 0) {
     throw "The config-set hint formatter exited with code $LASTEXITCODE."
   }
@@ -563,7 +563,7 @@ try {
   function Reset-ExtraPaths {
     # Directly through the bundled CLI, before EACH shell: a value left by an earlier
     # shell must not let a later, broken shell look green.
-    & $bundledPython -s -P -m kiro_crew config set skills.extra_paths --value-base64=W10= | Out-Null
+    & $bundledPython -B -s -P -m kiro_crew config set skills.extra_paths --value-base64=W10= | Out-Null
     if ($LASTEXITCODE -ne 0) {
       throw "Resetting skills.extra_paths exited with code $LASTEXITCODE."
     }

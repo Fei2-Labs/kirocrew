@@ -13,7 +13,7 @@ name gets "bad interpreter" instead of the tool.
 For each script whose header names an interpreter under the bundle root, this
 helper swaps the header for one that is valid both as ``/bin/sh`` and as
 Python: sh drops ``PYTHONPATH``/``PYTHONHOME`` (the same scrub ``bin/kirocrew``
-does) and execs the same-named interpreter beside the script with ``-s -P``;
+does) and execs the same-named interpreter beside the script with ``-B -s -P``;
 Python reads those lines as one string and runs the body pip wrote.  Everything
 else in ``bin/`` (the interpreter binaries, ``bin/kirocrew``, python-build-
 standalone's own already-relocatable scripts, ``/usr/bin/env`` shebangs) is
@@ -79,7 +79,7 @@ def relocatable_header(interpreter_name: str) -> bytes:
         "#!/bin/sh\n"
         "'''':\n"
         "unset PYTHONPATH PYTHONHOME\n"
-        f'exec "$(dirname -- "$0")/{interpreter_name}" -s -P "$0" "$@"\n'
+        f'exec "$(dirname -- "$0")/{interpreter_name}" -B -s -P "$0" "$@"\n'
         "'''\n"
     ).encode("ascii")
 

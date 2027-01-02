@@ -1695,7 +1695,7 @@ divergences:
 
   - id: signed-bundle-bytecode-floor
     status: scoped
-    what: "SCOPED — -B is retired where PYTHONPYCACHEPREFIX reaches the child, and RETAINED where it cannot."
+    what: "Every bundled Python launch carries -B (re-added after the redirect decision; see revised_task31); PYTHONPYCACHEPREFIX=\"\" still reads the shipped caches."
     why: |
       Introduced by fork commit d82fd1a4b as a blanket interpreter-level `-B` on
       every bundled Python entry point, to stop __pycache__ appearing inside the
@@ -1796,6 +1796,20 @@ divergences:
       also starts the isolated helpers from `supervised_tree.*_interpreter_prefix()`
       instead of `sys.executable`; the fork's `-B` rides after that prefix
       (`sandbox_probe`, `sandbox_rlimit`, `validation_parts/json_schema_args`).
+    revised_task31: |
+      The signed macOS bundle must not be modified at runtime, so `-B` is now
+      carried by every bundled Python launch (superseding HALF 1 above): the POSIX
+      and Windows `kirocrew` launchers, relocated POSIX console-script headers,
+      the Windows relocated-launcher bootstrap, `gatewayCliInvocation`'s Windows
+      unwrap, the Linux metadata helper, `platform_compat.isolated_python_argv`
+      for a bundled interpreter, and the direct isolated backend spawns. The
+      desktop shell's `PYTHONPYCACHEPREFIX=""` and packaged-macOS
+      `PYTHONDONTWRITEBYTECODE=1` stay; shipped adjacent caches are still read.
+      Pinned by
+      `test/test_stdlib_shadow.py::TestLaunchersPassSafePath::test_installed_python_launches_pass_no_bytecode`
+      and
+      `test/test_internal_python_isolation.py::test_bundled_parent_isolates_every_helper_routed_argv`.
+      A future sync must not strip `-B` from the launchers or the bundled helper.
 
   - id: acp-backends-preview-flag
     what: |

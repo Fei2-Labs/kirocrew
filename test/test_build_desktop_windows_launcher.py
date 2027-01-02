@@ -160,7 +160,7 @@ def test_cmd_launcher_scopes_the_deletion_with_setlocal():
 
 
 def test_cmd_launcher_keeps_the_module_invocation_contract():
-    """The interpreter line is unchanged: ``-s -P -m kiro_crew %*``.
+    """The interpreter line is unchanged: ``-B -s -P -m kiro_crew %*``.
 
     ``gateway-recovery.js`` unwraps this shim to the same argv for the desktop
     shell's own spawn, so the two must keep agreeing; and no ``-E`` here either,
@@ -169,7 +169,7 @@ def test_cmd_launcher_keeps_the_module_invocation_contract():
     """
     lines = _render_cmd_launcher()
 
-    assert lines[-1] == '"%~dp0..\\python.exe" -s -P -m kiro_crew %*', lines
+    assert lines[-1] == '"%~dp0..\\python.exe" -B -s -P -m kiro_crew %*', lines
 
 
 # --- every other pip console-script launcher in Scripts\ --------------------

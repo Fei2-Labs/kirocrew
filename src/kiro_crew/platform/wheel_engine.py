@@ -753,12 +753,12 @@ def build_shadow_venv(
     # Every interpreter child runs isolated (`-I`), the way the gateway's own
     # respawn runs, so an inherited PYTHONPATH never reaches pip's resolution.
     _run(
-        [sys.executable, "-I", "-m", "venv", str(shadow_dir)],
+        [sys.executable, "-I", "-B", "-m", "venv", str(shadow_dir)],
         _VENV_CREATE_TIMEOUT_SECS,
         "venv creation",
         ctx=ctx,
     )
-    shadow_pip = [str(shadow_dir / "bin" / "python3"), "-I", "-m", "pip"]
+    shadow_pip = [str(shadow_dir / "bin" / "python3"), "-I", "-B", "-m", "pip"]
     try:
         # Best-effort pip refresh, exactly as cli.sh does; a failure here is
         # not a failed update (a cancel is, and propagates).

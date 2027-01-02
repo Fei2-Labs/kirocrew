@@ -181,7 +181,7 @@ def test_the_pip_settings_are_read_by_the_pip_that_installs(
     reader = (
         sys.executable if gateway_pip else str(install.venv_python(tmp_path / install.PREFIX_LEAF))
     )
-    assert read_with == [[reader, "-I", "-m", "pip", "config", "list"]]
+    assert read_with == [[reader, "-I", "-B", "-m", "pip", "config", "list"]]
     assert _install_spawns(calls)[0][1]["PIP_INDEX_URL"] == "https://m.invalid/s/"  # type: ignore[index]
 
 

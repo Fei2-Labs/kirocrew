@@ -578,8 +578,19 @@ def isolated_python_argv(
     the child's import path through ``PYTHONPATH`` or a script/entry path may
     set ``force_isolation``. This helper is for Kiro Crew-owned processes and
     installers, not user scripts or project tools.
+
+    A bundled interpreter always gets ``-B``: the signed macOS app must not be
+    modified at runtime, and ``-I`` or a stripped environment also skips the
+    desktop shell's ``PYTHONDONTWRITEBYTECODE`` and site's write-ban ``.pth``.
     """
     resolved = os.fspath(executable or sys.executable)
+    bundled = is_bundled_interpreter()
+
+    def _with_write_ban(argv: list[str]) -> list[str]:
+        if bundled and "-B" not in argv[1:]:
+            return [argv[0], "-B", *argv[1:]]
+        return argv
+
     i = 0
     while i < len(args):
         arg = args[i]
@@ -590,11 +601,11 @@ def isolated_python_argv(
             and not arg.startswith(("--", "-W", "-X"))
             and ("s" in arg[1:] or "I" in arg[1:])
         ):
-            return [resolved, *args]
+            return _with_write_ban([resolved, *args])
         i += 2 if arg in _PYTHON_OPTIONS_WITH_VALUES else 1
-    if not force_isolation and not is_bundled_interpreter() and site.ENABLE_USER_SITE is True:
+    if not force_isolation and not bundled and site.ENABLE_USER_SITE is True:
         return [resolved, *args]
-    return [resolved, "-s", *args]
+    return _with_write_ban([resolved, "-s", *args])
 
 
 def _soften_non_unicode_posix_streams() -> None:
@@ -839,9 +850,18 @@ def find_python_interpreter(reject: Optional[Callable[[str], bool]] = None) -> s
             # ``sys.version_info`` to steer WHICH interpreter this loop selects.
             # Because -I implies -E (PYTHON* env vars ignored), the UTF-8 pin
             # must ride the argv as ``-X utf8``, matching
-            # ``dep_sync._probe_interpreter``.
+            # ``dep_sync._probe_interpreter``. -B keeps the probe from writing
+            # bytecode when the chosen interpreter is the bundled one.
             out = subprocess.check_output(
-                [p, "-I", "-X", "utf8", "-c", "import sys; print('%d.%d' % sys.version_info[:2])"],
+                [
+                    p,
+                    "-I",
+                    "-B",
+                    "-X",
+                    "utf8",
+                    "-c",
+                    "import sys; print('%d.%d' % sys.version_info[:2])",
+                ],
                 timeout=5,
                 stderr=subprocess.DEVNULL,
                 **UTF8_TEXT,

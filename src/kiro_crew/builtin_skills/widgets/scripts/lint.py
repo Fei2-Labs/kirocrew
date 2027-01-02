@@ -523,7 +523,17 @@ class Browser:
         env["HOME"] = profile
         with self.log.open("wb") as err:
             self.proc = subprocess.Popen(
-                [sys.executable, "-I", "-S", "-c", LAUNCHER, str(to_child), str(from_child), *argv],
+                [
+                    sys.executable,
+                    "-I",
+                    "-S",
+                    "-B",
+                    "-c",
+                    LAUNCHER,
+                    str(to_child),
+                    str(from_child),
+                    *argv,
+                ],
                 pass_fds=(to_child, from_child),
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
